@@ -3,6 +3,8 @@ import ModelForm from '../models/ModelForm.vue'
 </script>
 
 <template>
-  <ModelForm platform />
-  <ModelForm platform embedding />
+  <div>
+    <ModelForm platform />
+    <ModelForm platform embedding />
+  </div>
 </template>
