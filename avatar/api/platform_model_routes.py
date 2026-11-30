@@ -4,6 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from avatar.accounts.roles import ADMIN_ROLES
 from avatar.api.dependencies import admin
 from avatar.core.revisions import ModifiedAt
 from avatar.models import platform_defaults
@@ -46,7 +47,7 @@ async def save_default(state, kind, body, actor, expected):
     on_change = state.service.models.on_change
     chat_key = config['encrypted_key'] if embedding and body.use_chat_key and not body.api_key else None
     saved = await asyncio.to_thread(platform_defaults.save, state.database, actor, kind, config,
-                                    baseline, on_change, chat_key=chat_key)
+                                    baseline, on_change, chat_key=chat_key, admin_roles=ADMIN_ROLES)
     state.capability_probes.start(
         detect_default(state.database, kind, config, saved['updated_at'], client, vault, on_change=on_change),
         name='avatar-platform-model-capability-detect',
@@ -68,7 +69,7 @@ async def save_embedding(body: EmbeddingInput, request: Request, user=Depends(ad
 def clear_default(kind: ModelKind, request: Request, updated_at: ModifiedAt | None = None, user=Depends(admin)):
     state = request.app.state
     return platform_defaults.save(state.database, user, kind, {}, None, state.service.models.on_change,
-                                  expected=updated_at)
+                                  expected=updated_at, admin_roles=ADMIN_ROLES)
 
 
 async def options(state, kind, body):
