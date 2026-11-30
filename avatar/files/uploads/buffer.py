@@ -4,8 +4,9 @@ import hashlib
 import mmap
 import os
 import uuid
+from fastapi import HTTPException
 from avatar.core.execution import run_blocking
-from avatar.files.word_pdfs import WORD_SUFFIXES, prepare_word_pdf, discard_original
+from avatar.files.word_pdfs import WORD_SUFFIXES, read_word_pdf, link_word_pdf, discard_original
 
 
 @contextmanager
@@ -19,24 +20,38 @@ def upload_buffer(file):
             yield data
 
 
-def write_original(path, data, *, extension=None):
-    """Hash the same bounded blocks written to a newly created private original."""
+def store_word_pdf(path, extension, source=None):
+    try:
+        return link_word_pdf(source, path, extension) if source else read_word_pdf(path, extension)[0]
+    except FileNotFoundError:
+        raise HTTPException(410, 'Word 原件已删除或过期') from None
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+
+
+def write_original(path, data, *, extension=None, source=None, with_md5=False):
+    """Hash the blocks as written. Only an owner-authorized (path, row) may supply a derivative."""
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         checksum = hashlib.sha256()
+        md5 = hashlib.md5(usedforsecurity=False) if with_md5 else None
         with os.fdopen(descriptor, 'wb') as output, memoryview(data) as view:
             for start in range(0, len(view), 1024**2):
                 with view[start:start+1024**2] as block:
                     checksum.update(block)
+                    if md5 is not None:
+                        md5.update(block)
                     output.write(block)
+        digest = checksum.hexdigest()
+        md5_digest = md5.hexdigest() if md5 is not None else ''
+        if source:
+            _, row = source
+            if (len(data) != row['size'] or row['sha256'] and row['sha256'] != digest
+                    or row.get('md5') and row['md5'] != md5_digest):
+                raise HTTPException(409, '源文件校验失败，请重新选择文件')
         if extension in WORD_SUFFIXES:
-            from subprocess import SubprocessError
-            from fastapi import HTTPException
-            try:
-                prepare_word_pdf(path, extension)
-            except (ValueError, SubprocessError):
-                raise HTTPException(422, 'Word 转 PDF 失败，请检查文件格式或联系管理员') from None
-        return checksum.hexdigest()
+            store_word_pdf(path, extension, source[0] if source else None)
+        return digest, md5_digest
     except BaseException:
         discard_original(path)
         raise
@@ -72,9 +87,30 @@ def clean_removed(originals):
 
 
 def recover_removed(database,directory,table):
-    if table not in ('attachments','knowledge_assets'):raise ValueError('Invalid original table')
+    if table not in ('attachments','knowledge_assets') or table != directory.table:
+        raise ValueError('Invalid original table')
     for staged in directory.glob('.removed-*'):
-        identifier=staged.name[len('.removed-'):len('.removed-')+36]
-        with database.connect() as db:exists=db.execute('SELECT 1 FROM '+table+' WHERE id=?',(identifier,)).fetchone()
-        if exists:staged.replace(directory/(identifier+'.blob'))
-        else:clean_removed([(staged.with_name(identifier+'.blob'),staged)])
+        identifier = staged.name[9:45]
+        try:
+            if str(uuid.UUID(identifier)) != identifier or staged.name[45:46] != '-':
+                continue
+        except ValueError:
+            continue
+        owner = staged.parent.parent.name
+        with database.connect(write=True,account_scope=owner) as db:
+            if staged.is_symlink() or not staged.is_file():
+                continue
+            row = db.execute('SELECT user_id FROM '+table+' WHERE id=?',(identifier,)).fetchone()
+            target = staged.with_name(identifier+'.blob')
+            if row is None:
+                if target.exists() or target.is_symlink():
+                    staged.unlink(missing_ok=True)
+                else:
+                    clean_removed([(target,staged)])
+            elif row['user_id'] == owner:
+                try:
+                    os.link(staged, target, follow_symlinks=False)
+                except FileExistsError:
+                    if target.is_symlink() or not staged.samefile(target):
+                        continue
+                staged.unlink(missing_ok=True)

@@ -23,3 +23,18 @@ STATEMENTS = [
       EXCEPTION WHEN invalid_datetime_format OR datetime_field_overflow THEN RETURN NULL; END
     $$""",
 ]
+
+
+def install_file_search_key(connection):
+    row=connection.execute("""SELECT collname FROM pg_catalog.pg_collation
+        WHERE collnamespace='pg_catalog'::regnamespace AND collprovider='i'
+        AND collname IN ('unicode','und-x-icu') ORDER BY collname='unicode' DESC LIMIT 1""").fetchone()
+    expression="replace(lower(value),'ß','ss')"
+    if row:
+        collation=f'pg_catalog."{row[0]}"'
+        # Root-locale upper(lower()) matches folded text in uppercase except that dotless ı must stay distinct.
+        expression=f"""CASE WHEN strpos(value,'ı')=0 THEN upper(lower(value COLLATE {collation}))
+            ELSE (SELECT string_agg(upper(lower(part COLLATE {collation})),'ı' ORDER BY pos)
+                FROM unnest(string_to_array(value,'ı')) WITH ORDINALITY AS parts(part,pos)) END"""
+    connection.execute(f"""CREATE OR REPLACE FUNCTION avatar_file_search_key(value text) RETURNS text
+        LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $body$ SELECT {expression} $body$""")

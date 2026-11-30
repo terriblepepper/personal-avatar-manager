@@ -24,6 +24,36 @@ def usable_text(text):
     return bool(text and not _CONTROL.search(text) and any(ch.isprintable() and not ch.isspace() for ch in text))
 
 
+DOCUMENT_SUFFIXES = ('.pdf', '.doc', '.docx', '.pptx', '.xlsx')
+
+
+def read_document_page(path, extension, page, offset, limit, *, explicit, vision):
+    pdf = extension in ('.pdf', '.doc', '.docx')
+    end = None if explicit else page
+    mode = None
+    if vision and pdf and offset == 0:
+        mode = 'auto' if explicit else 'requested'
+        if explicit:
+            end = page + 15
+    try:
+        parsed = read_original(path, extension, start=page, end=end, offset=offset, limit=limit, page_image=mode)
+    except ValueError as error:
+        return {'coverage':'metadata_only', 'parse_error':str(error)}
+    except (subprocess.SubprocessError, OSError):
+        return {'coverage':'metadata_only', 'parse_error':'文档正文解析失败或超时'}
+    if parsed.get('error'):
+        return {'coverage':'metadata_only', 'parse_error':parsed['error']}
+    if not parsed.get('next') and parsed['requested_end'] < parsed['total_pages']:
+        parsed.update(next={'start':parsed['requested_end']+1, 'offset':0}, complete=False)
+    if parsed.get('image_input'):
+        parsed['coverage'] = 'visual'
+        if explicit:
+            next_image = next((p for p in parsed['empty_pages'] if p > page), None)
+            if next_image and (not parsed.get('next') or next_image < parsed['next']['start']):
+                parsed.update(next={'start':next_image, 'offset':0}, complete=False)
+    return parsed
+
+
 class SessionFiles:
     def __init__(self, files, owner, conversation, proofs, *, grants=None, sandbox_ids=(), outputs=(), staged_reads=None, source_checks=None):
         self.files, self.owner, self.conversation = files, owner, conversation
@@ -197,18 +227,9 @@ class SessionFiles:
                 stream.seek(offset)
                 chunk = stream.read(limit if limit is not None else 8192)
             result.update(self._text_page(chunk,offset,row['size']))
-        elif extension in ('.pdf','.doc','.docx','.ppt','.pptx','.xlsx'):
-            try:
-                parsed = read_original(path,extension,start=page,end=None if explicit else page,offset=offset,
-                                       limit=max(1,limit//4) if limit is not None and not explicit else limit or 2000)
-            except (subprocess.SubprocessError, OSError, ValueError):
-                parsed = {'error':'文档正文解析失败或超时'}
-            if parsed.get('error'):
-                result.update(coverage='metadata_only', parse_error=parsed['error'])
-            else:
-                result.update(parsed)
-                if not explicit and not parsed.get('next') and page<parsed['total_pages']:
-                    result.update(next={'start':page+1,'offset':0}, complete=False)
+        elif extension in DOCUMENT_SUFFIXES:
+            budget = max(1,limit//4) if limit is not None and not explicit else limit or 2000
+            result.update(read_document_page(path, extension, page, offset, budget, explicit=explicit, vision=vision))
         else:
             result.update(coverage='metadata_only')
         if 'text' in result and not usable_text(result['text']):
@@ -217,10 +238,10 @@ class SessionFiles:
         for part in result.get('pages', ()):
             if not usable_text(part.get('text')):
                 part['text']=''
-        result['has_content'] = bool(result.get('text') or any(part['text'] for part in result.get('pages', ())))
+        result['has_content'] = bool(result.get('image_input') or result.get('text') or any(part['text'] for part in result.get('pages', ())))
         if not result['has_content']:
             result['coverage']='metadata_only'
-        if result.get('coverage')=='metadata_only' or result.get('empty_pages'):
+        if result.get('coverage')=='metadata_only' or (result.get('empty_pages') and not result.get('image_input')):
             scope = authorization()
             permitted = (identifier in self.sandbox_ids or (self.grants is None and (
                 row['origin']=='generated' or row['source']=='profile' and

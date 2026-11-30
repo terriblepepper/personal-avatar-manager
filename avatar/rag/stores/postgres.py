@@ -13,6 +13,7 @@ from math import log
 
 import numpy as np
 from psycopg.types.json import Jsonb
+from avatar.core.schema.performance import first_migration
 from avatar.rag.stores.tokenization import tokens
 
 
@@ -32,6 +33,23 @@ def install_vector_schema(connection):
             PRIMARY KEY(user_id,collection,record_id)
         )
     """)
+    if not first_migration(connection, 'file-rag-filename-revisions-v1'):
+        return
+    # Old revisions omitted the filename. Use the name that was actually embedded.
+    connection.execute("""UPDATE rag_publications p SET revision=p.revision||':'||
+        encode(sha256(convert_to(v.metadata->>'filename', 'UTF8')), 'hex')
+        FROM rag_vector_records v WHERE length(p.revision)=64 AND v.user_id=p.user_id
+        AND v.collection=p.collection AND v.record_id=(p.record_ids::jsonb->>0)
+        AND v.metadata->>'filename' IS NOT NULL""")
+    connection.execute("""UPDATE file_rag_documents d SET revision=p.revision FROM rag_publications p
+        JOIN (SELECT 'profile' AS source,id,user_id,filename FROM attachments
+              UNION ALL SELECT 'chat',id,user_id,filename FROM chat_files) f
+            ON (f.source,f.id,f.user_id)=(p.source,p.file_id,p.user_id)
+        WHERE p.id=d.active_publication AND length(d.revision)=64
+        AND p.revision=d.revision||':'||encode(sha256(convert_to(f.filename,'UTF8')),'hex')""")
+    connection.execute("""UPDATE file_rag_documents SET status='queued',error='',generation=generation+1
+        WHERE status='ready' AND length(revision)=64""")
+
 
 def _cache_bytes(value):
     """Conservative size for cached tuples, JSON, BM25 state and owning NumPy arrays."""

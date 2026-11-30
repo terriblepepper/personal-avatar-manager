@@ -2,6 +2,8 @@
 from contextlib import contextmanager
 from pathlib import Path
 import os
+import stat
+import subprocess
 import shutil
 import tempfile
 
@@ -29,17 +31,22 @@ def _stored_pdf(path):
     return None
 
 
-def read_word_pdf(path):
-    path.stat()
-    pdf = _stored_pdf(path)
-    if pdf is None:
-        raise ValueError('Word 的 PDF 副本尚未准备好，请联系管理员')
-    return pdf
+def read_word_pdf(path, extension):
+    if not stat.S_ISREG(path.lstat().st_mode):
+        raise FileNotFoundError(path)
+    if pdf := _stored_pdf(path):
+        return pdf
+    try:
+        return prepare_word_pdf(path, extension)
+    except subprocess.SubprocessError:
+        raise ValueError('Word 转 PDF 失败或超时，请检查文件格式或联系管理员') from None
 
 
 def prepare_word_pdf(path, extension):
     from fcntl import LOCK_EX, flock
 
+    if extension not in WORD_SUFFIXES:
+        raise ValueError('Word 原件扩展名无效')
     with path.open('rb') as original:
         flock(original, LOCK_EX)
         identity = os.fstat(original.fileno())
@@ -70,13 +77,26 @@ def prepare_word_pdf(path, extension):
         return target, vector
 
 
-def link_word_pdf(source, target):
-    pdf = _stored_pdf(source)
+def link_word_pdf(source, target, extension, *, existing_only=False):
+    pdf = _stored_pdf(source) if existing_only else read_word_pdf(source, extension)
     if pdf is None:
         return None
     original, vector = pdf
     destination = target.with_suffix(WORD_PDF_SUFFIXES[vector])
-    os.link(original, destination, follow_symlinks=False)
+    try:
+        os.link(original, destination, follow_symlinks=False)
+    except OSError as error:
+        import errno
+        if error.errno != errno.EXDEV:
+            raise
+        with original.open('rb') as src:
+            fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                with os.fdopen(fd, 'wb') as dst:
+                    shutil.copyfileobj(src, dst)
+            except BaseException:
+                destination.unlink(missing_ok=True)
+                raise
     return destination
 
 

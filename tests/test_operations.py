@@ -914,3 +914,143 @@ def test_conversation_upload_limits_declared_and_streamed_wire_bytes(monkeypatch
             assert (await client.post(path, content=pieces(b'x', 2))).status_code == 201
             assert stored == [wire_limit]
     asyncio.run(check())
+
+
+def test_word_preview_repairs_legacy_and_reuses_verified_copies(context):
+    from tests.support import upload_profile, word_document
+
+    app, user, admin = context
+    owner = user.get('/api/auth/me').json()['user']['id']
+    cid = user.post('/api/conversations', json={'channel':'assistant'}).json()['id']
+    files = '/api/conversations/' + cid + '/files'
+    profile = upload_profile(user, 'legacy.docx', word_document('legacy body')).json()
+    folder = app.state.service.attachments.directory.folder(owner)
+    original = folder / (profile['id'] + '.blob')
+    pdf = next(folder.glob(profile['id'] + '.word-*.pdf'))
+    pdf.unlink()
+    url = profile['download_url'] + '?preview_pdf=true'
+    assert admin.get(url).status_code == 404
+    assert user.get(url).status_code == 200 and pdf.is_file()
+    reference = user.post(files + '/reference', json={'source':'profile','id':profile['id']})
+    assert reference.status_code == 201, reference.text
+    chat_path = app.state.chat.chat_files.directory.path(owner, cid, reference.json()['file_id'] + '.blob')
+    assert pdf.samefile(next(chat_path.parent.glob(chat_path.stem + '.word-*.pdf')))
+    soul = user.post('/api/me/knowledge/assets/import', json={'attachment_id':profile['id']})
+    assert soul.status_code == 201, soul.text
+    assert pdf.samefile(next((folder.parent/'knowledge').glob(soul.json()['id'] + '.word-*.pdf')))
+    second = user.post(files, files={'file':('other.docx',word_document('another original'))})
+    file_id = second.json()['file_id']
+    promoted = user.post(files + '/' + file_id + '/promote', json={})
+    assert promoted.status_code == 200, promoted.text
+    assert next(folder.glob(promoted.json()['attachment_id'] + '.word-*.pdf')).samefile(
+        next(chat_path.parent.glob(file_id + '.word-*.pdf')))
+    contents = original.read_bytes()
+    assert b'legacy body' in contents
+    original.write_bytes(contents.replace(b'legacy body',b'edited body'))
+    refused = user.post(files + '/reference', json={'source':'profile','id':profile['id']})
+    assert refused.status_code == 409 and '源文件校验失败' in refused.json()['detail']
+    original.unlink()
+    assert user.get(url).status_code == 404
+
+
+def test_orphan_cleanup_respects_owner_age_and_file_type(context, tmp_path):
+    import uuid
+    from tests.support import upload_profile
+
+    app, user, _ = context
+    uid = user.get('/api/auth/me').json()['user']['id']
+    saved = upload_profile(user,'saved.txt',b'keep').json()
+    library = app.state.service.attachments.directory.folder(uid)
+    original = library / (saved['id'] + '.blob')
+    other = library.parent.parent / 'other-owner' / 'attachments'
+    other.mkdir(parents=True)
+    staged = other / ('.removed-' + saved['id'] + '-interrupted')
+    staged.write_bytes(b'wrong owner')
+    deleted_id = str(uuid.uuid4())
+    committed = [library / ('.removed-' + deleted_id + '-interrupted'),
+                 library / (deleted_id + '.word-vector.pdf'),
+                 library / ('.word-pdf-' + deleted_id + '-interrupted')]
+    for path in committed:
+        path.write_bytes(b'deleted')
+    from avatar.files.library.attachments import AttachmentService
+    AttachmentService(app.state.database)
+    assert original.read_bytes() == b'keep'
+    assert all(not path.exists() for path in committed)
+
+    knowledge = library.parent/'knowledge'
+    chat = library.parent/'chat_attachments'/'old-workspace'
+    for folder in (knowledge,chat):
+        folder.mkdir(mode=0o700,parents=True,exist_ok=True)
+    identifier = str(uuid.uuid4())
+    expired = [folder/name for folder in (library,knowledge,chat) for name in
+               (identifier + '.blob', identifier + '.word-vector.pdf', '.word-pdf-' + saved['id'] + '-staged')]
+    recent = library / (str(uuid.uuid4()) + '.blob')
+    recent_pdf = recent.with_suffix('.word-vector.pdf')
+    unrelated = library / 'my.file.blob'
+    live_pdf = original.with_suffix('.word-vector.pdf')
+    for path in [recent, recent_pdf, unrelated, live_pdf, *expired]:
+        path.write_bytes(b'fixture')
+    past = time.time() - 8*86400
+    for path in [original, live_pdf, recent_pdf, unrelated, *expired]:
+        os.utime(path,(past,past))
+    outside = tmp_path/'outside'
+    outside.mkdir()
+    untouched = outside / (str(uuid.uuid4()) + '.blob')
+    untouched.write_bytes(b'outside')
+    os.utime(untouched,(past,past))
+    (other.parent/'knowledge').symlink_to(outside, target_is_directory=True)
+    app.state.dialogues.resources.cleanup_orphans()
+    assert all(not path.exists() for path in expired)
+    assert all(path.is_file() for path in (original, live_pdf, recent, recent_pdf, unrelated, untouched))
+
+
+def test_small_upload_chunks_are_batched_and_word_errors_keep_the_reason(tmp_path, monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from avatar.api import attachment_routes
+    from avatar.files.uploads import buffer
+
+    class Sink(list):
+        def write(self, data):
+            self.append(bytes(data))
+    async def chunks():
+        for _ in range(300):
+            yield b'x' * 8192
+    output = Sink()
+    asyncio.run(attachment_routes.spool_upload(chunks(), output, 3*1024**2, 'quota'))
+    assert b''.join(output) == b'x' * (300*8192) and len(output) <= 3
+    with pytest.raises(HTTPException) as overflow:
+        asyncio.run(attachment_routes.spool_upload(chunks(), Sink(), 10000, 'quota'))
+    assert overflow.value.status_code == 413
+    monkeypatch.setattr('avatar.files.parsing.document_images.office_runtime',
+                        lambda: (_ for _ in ()).throw(ValueError('Word 转换需要 LibreOffice')))
+    path = tmp_path/'upload.blob'
+    with pytest.raises(HTTPException) as rejected:
+        buffer.write_original(path, b'content', extension='.doc')
+    assert rejected.value.detail == 'Word 转换需要 LibreOffice' and not path.exists()
+
+
+def test_legacy_shared_word_keeps_download_when_conversion_will_retry(context, monkeypatch):
+    import uuid
+    from tests.support import word_document
+
+    app, user, _ = context
+    owner = user.get('/api/auth/me').json()['user']['id']
+    old, new = [user.post('/api/conversations', json={'channel':'assistant'}).json()['id'] for _ in range(2)]
+    content = word_document('legacy source')
+    old_id = user.post(f'/api/conversations/{old}/files', files={'file':('legacy.docx',content)}).json()['file_id']
+    files = app.state.chat.chat_files
+    folder = files.directory.workspace(owner,old)
+    next(folder.glob(old_id + '.word-*.pdf')).unlink()
+    new_id = str(uuid.uuid4())
+    url = f'/api/conversations/{new}/files/{new_id}'
+    def unavailable():
+        raise ValueError('Word 转换需要 LibreOffice')
+    with monkeypatch.context() as offline:
+        offline.setattr('avatar.files.parsing.document_images.office_runtime', unavailable)
+        with app.state.database.connect(write=True) as db:
+            row = files.owned(db, owner, old, old_id)
+            app.state.dialogues.resources.copy_in(db,row,owner,new,new_id,'reference',True,link=True)
+        assert user.get(url).content == content
+        assert user.get(url+'?preview_pdf=true').status_code == 422
+    assert user.get(url+'?preview_pdf=true').status_code == 200

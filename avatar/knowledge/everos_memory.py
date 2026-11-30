@@ -123,7 +123,7 @@ class EverOSMemory:
                 if refresh:
                     new_evidence={'prompt':row['prompt'],'observations':row['observations'],
                                   'answers':row['interview'],'source_assets':row['asset_ids'],
-                                  'draft_style':row['document']}
+                                  'draft_style':row['document'],**new_evidence}
         tree={**tree,'project':project,'source_project':source}
         inputs={'owner':owner,'project':project,'engine':'everos-native-v2','approved_style_signature':cache_signature(approved),
             'source_project':source,'edits':tree.get('edits',[]),

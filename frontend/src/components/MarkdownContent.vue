@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent } from 'vue'
 import { marked, type Token, type Tokens } from 'marked'
 import DOMPurify from 'dompurify'
 import type { ChatFile } from '../types'
-import { previewKind } from '../utils/previewFile'
+import { previewKind } from '../utils/fileFormats'
 import { chatFileURL } from '../utils/chatFileURL'
 import MermaidDiagram from './MermaidDiagram.vue'
 import InlineTextFile from './chat/InlineTextFile.vue'
@@ -16,14 +16,20 @@ function fileLink(node: HTMLAnchorElement | HTMLImageElement, url: URL) {
   if (!props.files || url.origin !== location.origin) return false
   if (!/^\/api\/(?:me\/attachments\/|conversations\/[^/]+\/files\/)/.test(url.pathname)) return false
   const file = props.files.find(item => chatFileURL(item, props.conversationId) === url.pathname)
-  if (file && node instanceof HTMLImageElement && /\.(?:png|jpe?g|webp|gif|bmp)$/i.test(file.filename)) {
+  if (file && node instanceof HTMLImageElement && previewKind(file.filename) === 'image') {
     node.src = url.pathname
     node.loading = 'lazy'
     node.referrerPolicy = 'no-referrer'
     return true
   }
   const label = file?.filename || node.textContent || node.getAttribute('alt') || '会话文件'
-  if (file) {
+  if (file && !previewKind(file.filename)) {
+    const link = document.createElement('a')
+    link.href = url.pathname
+    link.download = file.filename
+    link.textContent = label
+    node.replaceWith(link)
+  } else if (file) {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'button small file-link'
@@ -133,7 +139,7 @@ const rendered = computed(() => {
     if (!url && !file.expired) return
     flush()
     embedded.add(file.id)
-    blocks.push({kind:'file',file,url,mode:previewKind(file.filename.split('.').pop()?.toLowerCase() || '')})
+    blocks.push({kind:'file',file,url,mode:previewKind(file.filename)})
   }
   function flush() {
     if (pending.length) { blocks.push({ kind: 'text', source: clean(pending) }); pending = [] }
@@ -194,7 +200,8 @@ const rendered = computed(() => {
         <InlineTextFile v-else-if="block.mode === 'text' || block.mode === 'mermaid' || block.mode === 'html'" :file="block.file" :url="block.url" :mode="block.mode" :saved="savedFileIds?.has(block.file.id)" @preview="emit('preview',$event)" @promote="emit('promote',$event)"/>
         <audio v-else-if="block.mode === 'audio'" :src="block.url" :aria-label="block.file.filename" controls preload="none"/>
         <video v-else-if="block.mode === 'video'" :src="block.url" :aria-label="block.file.filename" controls playsinline preload="none"/>
-        <button v-else type="button" class="button small file-link" @click="emit('preview',block.file)">{{ block.file.filename }}</button>
+        <button v-else-if="block.mode" type="button" class="button small file-link" @click="emit('preview',block.file)">{{ block.file.filename }}</button>
+        <a v-else class="button small file-link" :href="block.url" :download="block.file.filename">{{ block.file.filename }}</a>
       </template>
       <div v-else class="markdown-prose" v-html="block.source" />
     </template>

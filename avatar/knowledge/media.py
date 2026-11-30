@@ -1,21 +1,18 @@
-"""受限本地多模态解析；原件不作为 URL，ffmpeg 禁网且限制时长和输出。"""
+"""Soul 素材解析：图像与 Word 保留视觉证据，独立 PDF 提供有界摘要输入。"""
 import base64
-import io
 import json
-import subprocess
+import re
 import sys
-import tempfile
 from pathlib import Path
 from fastapi import HTTPException
-from avatar.core.config import ROOT
+from avatar.files.formats import SOUL_SUFFIXES
+from avatar.files.parsing.media_commands import command
 from avatar.files.uploads.validation import TYPES, inspect_file
 from avatar.files.parsing.images import jpeg_bytes
 from avatar.files.word_pdfs import WORD_SUFFIXES, read_word_pdf
-from avatar.models.model_config import require_complete
 
 MAX_ASSET = 10 * 1024 ** 3
-SOUL_FORMATS = 'Soul 仅支持 PNG、JPEG、WebP、GIF、BMP 图片及 MD、TXT、DOC、DOCX 文档'
-SOUL_SUFFIXES = {'.md', '.txt', '.doc', '.docx',  *(ext for ext, mime in TYPES.items() if mime.startswith('image/'))}
+SOUL_FORMATS = 'Soul 仅支持 PNG、JPEG、WebP、GIF、BMP 图片及 MD、TXT、DOC、DOCX、PDF 文档'
 
 
 def supports_asset(filename):
@@ -27,35 +24,6 @@ def require_asset_format(filename):
         raise HTTPException(415, SOUL_FORMATS)
 
 
-
-def command(args, *, timeout=90):
-    try:
-        if args[0] in ('ffmpeg','ffprobe'):
-            args=[args[0],'-max_alloc','67108864','-format_whitelist','mov,mp3,wav,ogg,flac,matroska,webm',*args[1:]]
-        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout, check=True, cwd=ROOT).stdout
-    except (subprocess.SubprocessError, OSError) as error:
-        if 'avatar.files.parsing.document_images' in args or 'avatar.files.parsing.extract' in args:
-            detail='文档解析失败或超时，请检查转换工具、文件格式或拆分文档后重试'
-            if isinstance(error,subprocess.CalledProcessError):
-                try:detail=json.loads(error.output).get('error') or detail
-                except (ValueError,TypeError):pass
-            raise HTTPException(422,detail) from None
-        raise HTTPException(422, '媒体解析失败或超时，请转换为普通音视频格式后重试') from None
-
-
-def probe(path):
-    raw = command(['ffprobe','-v','error','-protocol_whitelist','file,pipe','-show_entries',
-                   'format=duration:stream=codec_type','-of','json',str(path)],timeout=20)
-    try:
-        info=json.loads(raw); duration=float(info['format']['duration'])
-        if not 0 < duration <= 600:raise ValueError()
-        types={s['codec_type'] for s in info.get('streams',[])}
-        if not types & {'audio','video'}:raise ValueError()
-        return duration, types
-    except (ValueError, KeyError, TypeError):
-        raise HTTPException(422, '单份音视频需为有效的 10 分钟以内素材') from None
-
-
 def validate(filename, data, *, max_size=MAX_ASSET):
     ext=Path(filename).suffix.lower()
     if not filename or len(filename)>200 or any(c in filename for c in ('/','\\')) or any(ord(c)<32 for c in filename):
@@ -64,16 +32,6 @@ def validate(filename, data, *, max_size=MAX_ASSET):
     require_asset_format(filename)
     inspect_file(filename,data,max_size=max_size)
     return ext,TYPES[ext],'image' if TYPES[ext].startswith('image/') else 'document'
-
-
-def require_media_model(config, types, *, credentials=False):
-    if credentials:
-        try:require_complete(config)
-        except HTTPException:raise HTTPException(409,'上传 Soul 音视频前，请先配置可解析该素材的多模态模型及 API Key') from None
-    if 'audio' in types and (not config.get('audio_enabled') or config.get('api_format') not in ('openai','gemini')):
-        raise HTTPException(409,'Soul 音轨需要实际支持音频输入的 OpenAI 兼容或 Gemini 模型，请先选择已自动确认支持音频输入的模型')
-    if 'video' in types and not config.get('vision_enabled'):
-        raise HTTPException(409,'Soul 视频画面需要实际支持图片输入的多模态模型，请先选择已自动确认支持图片输入的模型')
 
 
 def document_visuals(path, *, vector):
@@ -103,7 +61,7 @@ def document_parts(path, extension, config, *, vector=True):
 
 
 def extract(path, filename, kind, config):
-    """返回有界分析片段；全长音轨分片，视频画面采样须在证据说明中明确。"""
+    """根据素材原始类型生成受限分析输入。"""
     if kind=='image':
         if not config.get('vision_enabled'):raise HTTPException(409,'模型未启用图片输入；请选择实际支持视觉的模型后重新构建')
         image=base64.b64encode(jpeg_bytes(path)).decode()
@@ -113,35 +71,45 @@ def extract(path, filename, kind, config):
         extension=Path(filename).suffix.lower()
         if extension in WORD_SUFFIXES:
             try:
-                pdf, vector = read_word_pdf(path)
+                pdf, vector = read_word_pdf(path, extension)
             except ValueError as error:
                 raise HTTPException(422, str(error)) from None
             return document_parts(pdf, '.pdf', config, vector=vector)
+        if extension == '.pdf':
+            return pdf_summary_parts(path, config)
         return document_parts(path, extension, config)
-    duration,types=probe(path)
-    require_media_model(config,types)
-    parts=[]
-    with tempfile.TemporaryDirectory(prefix='soul-media-') as directory:
-        temp=Path(directory)
-        if 'audio' in types:
-            for start in range(0,int(duration)+1,30):
-                if start>=duration:break
-                output=temp/'audio.wav'
-                command(['ffmpeg','-nostdin','-v','error','-protocol_whitelist','file,pipe','-ss',str(start),
-                    '-i',str(path),'-t',str(min(30,duration-start)),'-vn','-ac','1','-ar','16000',
-                    '-threads','1','-y',str(output)])
-                content=output.read_bytes()
-                if len(content)>2*1024*1024:raise HTTPException(422,'音频片段超过解析上限')
-                parts.append({'text':f'音轨 {start}–{min(start+30,duration):.1f} 秒。转录关键措辞，分析语气、语速、停顿和表达习惯，不猜测敏感身份。',
-                              'audio':[{'mime_type':'audio/wav','data':base64.b64encode(content).decode()}]})
-        if 'video' in types:
-            images=[]
-            for index in range(8):
-                stamp=(index+.5)*duration/8
-                content=command(['ffmpeg','-nostdin','-v','error','-protocol_whitelist','file,pipe','-ss',str(stamp),
-                    '-i',str(path),'-frames:v','1','-vf','scale=800:800:force_original_aspect_ratio=decrease',
-                    '-threads','1','-f','image2pipe','-vcodec','mjpeg','pipe:1'])
-                image=jpeg_bytes(io.BytesIO(content))
-                images.append({'mime_type':'image/jpeg','data':base64.b64encode(image).decode()})
-            parts.append({'text':'视频等间隔抽取的 8 帧。仅分析可见形象、姿态和用户呈现偏好；这是画面采样，不能声称逐帧阅读完整视频。','images':images})
-    return parts,f'时长 {duration:.1f} 秒；音轨全长 30 秒分片分析；视频画面为 8 帧采样，不推断未展示内容'
+    raise HTTPException(415, SOUL_FORMATS)
+
+
+def pdf_summary_parts(path, config):
+    parsed=json.loads(command([sys.executable,'-m','avatar.files.parsing.extract',str(path),'.pdf','--native-only']))
+    if parsed.get('status')=='encrypted':
+        raise HTTPException(422,'PDF 已加密，请解密后重新上传')
+    if parsed.get('error'):
+        raise HTTPException(422,parsed['error'])
+    pages=parsed.get('page_count',0)
+    read=parsed.get('pages_read',pages)
+    text=parsed.get('text','').strip()
+    # 六个分片分布在已提取的全文中，使超长文档的尾部也有机会进入摘要。
+    chunk_size=8000
+    chunks=(len(text)+chunk_size-1)//chunk_size
+    indices=range(chunks) if chunks<=6 else [index*(chunks-1)//5 for index in range(6)]
+    parts=[{'text':text[index*chunk_size:(index+1)*chunk_size]} for index in indices]
+    coverage=[f'PDF 原生提取检查 {read}/{pages} 页，摘要采用 {len(parts)}/{chunks} 个文本片段' if chunks else f'PDF 原生提取检查 {read}/{pages} 页，未取得原生正文']
+    if parsed.get('status')=='truncated' or chunks>6:
+        coverage.append('达到解析或摘要上限，内容有截取')
+    if chunks>6:
+        coverage.append('选取片段序号 '+ '、'.join(str(index+1) for index in indices))
+    if parsed.get('empty_pages'):
+        coverage.append(f'{len(parsed["empty_pages"])} 页没有原生文本')
+    if len(re.sub(r'\[第 \d+ 页\]|\s','',text))<30 and pages:
+        selected=sorted({1,(pages+1)//2,pages})
+        raw=command([sys.executable,'-m','avatar.knowledge.pdf_samples',str(path),
+                     json.dumps(selected),'vision' if config.get('vision_enabled') else 'text'],timeout=150)
+        samples=json.loads(raw)
+        parts.extend(samples)
+        covered='、'.join(str(item['page']) for item in samples) or '无'
+        coverage.append(f'抽样页 {selected}，取得 OCR 或视觉证据的页码：{covered}；仅概括可读部分')
+    if not parts:
+        raise HTTPException(422,'PDF 未能提取正文或识别扫描页，请提供可检索版本或配置视觉模型')
+    return parts,'；'.join(coverage)

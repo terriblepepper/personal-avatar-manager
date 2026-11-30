@@ -504,6 +504,15 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
             db.execute("""INSERT INTO chat_messages(user_id,conversation_id,channel,role,content,created_at,
                        task_event) VALUES(?,?,'assistant','assistant','',?,?)""",
                        (source,cid,now(),dump({'kind':'start','task_id':task})))
+    from tests.support import upload_profile
+    current=client.get('/api/auth/me').json()['user']
+    data=b'history original'
+    own_copy=upload_profile(client,'copy.txt',data).json()['id']
+    upload_profile(admin,'other-copy.txt',data)
+    generated=asyncio.run(app.state.chat.chat_files.upload(current,cid,'answer.txt',data,origin='generated'))['file_id']
+    with app.state.database.connect(write=True) as db:
+        db.execute("""UPDATE chat_files SET generated_message_id=(SELECT min(id) FROM chat_messages
+            WHERE conversation_id=? AND user_id=?) WHERE id=?""",(cid,owner,generated))
     original = Connection.execute
     task_queries = []
     def execute(db, sql, params=()):
@@ -516,3 +525,5 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     assert len(rows) == 3 and all(row['user_id']==owner for row in rows)
     assert [r['task_event'].get('reason') for r in rows] == [owner,owner,None]
     assert rows[0]['task_event']['can_retry']
+    assert rows[0]['attachments'][0]['promoted_id']==own_copy
+    assert app.state.chat.chat_files.list(owner,cid)[0]['promoted_id']==own_copy

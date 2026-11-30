@@ -34,6 +34,7 @@ STATEMENTS = (
       collection TEXT NOT NULL,record_id TEXT NOT NULL,delete_after DOUBLE PRECISION NOT NULL,
       PRIMARY KEY(user_id,collection,record_id))""",
     """CREATE TABLE IF NOT EXISTS knowledge_asset_updates(user_id TEXT PRIMARY KEY REFERENCES users(id),revision TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL)""",
+    "ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0",
     """CREATE TABLE IF NOT EXISTS knowledge_assets (
       id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),filename TEXT NOT NULL,
       mime TEXT NOT NULL,size BIGINT NOT NULL,sha256 TEXT NOT NULL,kind TEXT NOT NULL,
@@ -87,6 +88,7 @@ STATEMENTS = (
       legacy BIGINT NOT NULL DEFAULT 0,created_at TEXT NOT NULL,
       FOREIGN KEY(source,file_id) REFERENCES file_rag_documents(source,file_id) ON DELETE CASCADE)""",
     """CREATE INDEX IF NOT EXISTS rag_owner_state ON file_rag_documents(user_id,status)""",
+    """CREATE INDEX IF NOT EXISTS material_folders_with_caption ON material_folders(user_id,path) WHERE caption<>''""",
     """CREATE INDEX IF NOT EXISTS rag_gc_due ON file_rag_gc(delete_after)""",
     """CREATE INDEX IF NOT EXISTS rag_nodes_record ON file_rag_nodes(user_id,collection,record_id)""",
     """CREATE INDEX IF NOT EXISTS rag_publication_owner ON rag_publications(user_id,collection)""",
@@ -105,7 +107,10 @@ INSERT INTO file_rag_documents(source,file_id,user_id,cache_epoch) VALUES('profi
 RETURN NEW; END $avatar$""",
     """CREATE OR REPLACE TRIGGER rag_profile_insert AFTER INSERT ON attachments FOR EACH ROW EXECUTE FUNCTION avatar_trigger_rag_profile_insert()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_rag_profile_update() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
-IF NEW.caption!=OLD.caption OR NEW.sha256!=OLD.sha256 OR NEW.filename!=OLD.filename OR NEW.relative_path!=OLD.relative_path THEN
+IF NEW.caption!=OLD.caption OR NEW.sha256!=OLD.sha256 OR NEW.filename!=OLD.filename OR
+    (NEW.relative_path!=OLD.relative_path AND EXISTS (
+        SELECT FROM material_folders f WHERE f.user_id=NEW.user_id AND f.caption<>'' AND
+            starts_with(NEW.relative_path,f.path||'/')<>starts_with(OLD.relative_path,f.path||'/'))) THEN
 UPDATE file_rag_documents SET status='queued',error='',generation=generation+1 WHERE source='profile' AND file_id=NEW.id;
 END IF;
 RETURN NEW; END $avatar$""",
@@ -126,6 +131,10 @@ INSERT INTO file_rag_gc(user_id,source,file_id,collection,record_id,delete_after
       UPDATE file_rag_gc SET delete_after=0 WHERE user_id=OLD.user_id AND source=OLD.source AND file_id=OLD.file_id;
 RETURN OLD; END $avatar$""",
     """CREATE OR REPLACE TRIGGER rag_document_delete BEFORE DELETE ON file_rag_documents FOR EACH ROW EXECUTE FUNCTION avatar_trigger_rag_document_delete()""",
+    """CREATE OR REPLACE FUNCTION avatar_detach_soul_asset_source() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
+UPDATE knowledge_assets SET source_attachment_id='' WHERE user_id=OLD.user_id AND source_attachment_id=OLD.id;
+RETURN OLD; END $avatar$""",
+    """CREATE OR REPLACE TRIGGER detach_soul_asset_source AFTER DELETE ON attachments FOR EACH ROW EXECUTE FUNCTION avatar_detach_soul_asset_source()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_knowledge_assets_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';

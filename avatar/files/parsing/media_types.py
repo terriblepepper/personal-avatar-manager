@@ -1,8 +1,7 @@
-"""音视频格式与文件头校验；资料库与 Soul 共用，不调用解析模型。"""
+"""音视频上传格式与文件头校验。"""
 from fastapi import HTTPException
 
-MEDIA = {'.mp3':'audio/mpeg','.wav':'audio/wav','.m4a':'audio/mp4','.ogg':'audio/ogg',
-         '.flac':'audio/flac','.webm':'video/webm','.mp4':'video/mp4','.mov':'video/quicktime'}
+from avatar.files.formats import MEDIA
 
 
 def validate_media(extension, data):

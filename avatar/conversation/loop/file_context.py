@@ -26,8 +26,9 @@ def load_explicit_files(reader, rows, config, *, sandbox):
     images = []
     for item in files:
         if image:=item.pop('image_input',None):
-            images.append(image)
-            item['image_order']=len(images)
+            if image not in images:
+                images.append(image)
+            item['image_order']=images.index(image)+1
     return files,images
 
 
@@ -64,7 +65,7 @@ def explicit_file_context(config, prompt, objective, *, limit=None):
     remaining = room-1
     for n,item in enumerate(sorted(files,key=lambda item:len(item.get('text',''))+
                                    sum(len(p['text']) for p in item.get('pages',())))):
-        card={k:item[k] for k in ('filename','content_type','sha256','size','coverage','parse_error','image_order','description','next_offset') if k in item}
+        card={k:item[k] for k in ('filename','content_type','sha256','size','coverage','parse_error','image_order','image_page','description','next_offset') if k in item}
         card['file_id']=item['id']
         share=max(0,remaining//(len(files)-n))
         available=max(0,share-estimate(_dump(card))-48)
@@ -91,7 +92,7 @@ def explicit_file_context(config, prompt, objective, *, limit=None):
         if estimate(_dump(card))>share:
             card.pop('description',None)
         if estimate(_dump(card))>share:
-            card={k:card[k] for k in ('file_id','filename','content_type','image_order') if k in card}
+            card={k:card[k] for k in ('file_id','filename','content_type','image_order','image_page') if k in card}
             card['coverage']='visual' if 'image_order' in card else 'metadata_only'
         cost=estimate(_dump(card))+1
         if cost<=remaining:

@@ -14,6 +14,59 @@ from tests.support import upload
 GiB=1024**3
 
 
+def test_file_type_filters_match_all_upload_suffixes_and_media_families():
+    from avatar.files.uploads.validation import TYPES
+
+    for suffix, mime in TYPES.items():
+        item = {'filename': 'Example' + suffix.upper()}
+        assert FileQuery(query='q', file_type=suffix[1:]).matches(item)
+        for family in ('image', 'audio', 'video'):
+            assert FileQuery(query='q', file_type=family).matches(item) == mime.startswith(family + '/')
+
+
+def test_public_material_requires_saved_permission_through_delivery(context):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from avatar.conversation.jobs.pipeline import capture_authorization
+    from avatar.conversation.loop.personal import source_snapshot
+    from avatar.files.library.delivery import SavedMaterials
+
+    app, owner_client, visitor_client = context
+    owner = owner_client.get('/api/auth/me').json()['user']['id']
+    visitor = visitor_client.get('/api/auth/me').json()['user']['id']
+    parent = visitor_client.post('/api/conversations', json={'channel':'assistant'}).json()['id']
+    unsaved = upload(owner_client, 'draft.txt')['id']
+    saved = upload(owner_client, 'published.txt')['id']
+    for identifier in (unsaved, saved):
+        assert owner_client.patch('/api/me/attachments/'+identifier, json={'visibility':'public'}).status_code == 200
+    dbs = app.state.database
+    with dbs.connect(write=True) as db:
+        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES(?,'file-owner','{}','{}','1','1','1')""", (owner,))
+    rag = app.state.chat.rag
+    scope = (owner, 'file-owner', {'id':parent}, [])
+    library = SavedMaterials(app.state.service.attachments,owner)
+    public_rows = rag.documents(*scope,False)
+    public_delivery = library.documents(public_only=True)
+    with dbs.connect(write=True) as db:
+        db.execute('UPDATE attachments SET saved_at=NULL WHERE id=?', (unsaved,))
+    with dbs.connect() as db:
+        assert set(capture_authorization(db,visitor,SimpleNamespace(conversation_id=parent))['materials']) == {saved}
+        assert set(source_snapshot(db,visitor,parent,owner,'file-owner')['materials']) == {saved}
+    published = visitor_client.get('/api/avatars/file-owner/public').json()['profile']['attachments']
+    assert {row['id'] for row in published} == {saved}
+    assert visitor_client.get('/api/avatars/file-owner/attachments/'+unsaved).status_code == 404
+    assert {row['id'] for row in rag.documents(*scope,False)} == {saved}
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(rag.read_tool((*scope,False), {'file_id':unsaved}))
+    assert error.value.status_code == 404
+    assert asyncio.run(rag.read_tool((*scope,False), {'file_id':saved})).content['pages'][0]['text'] == 'published.txt'
+    assert rag._live_search_keys(public_rows) == rag._live_search_keys(public_delivery) == {('profile',saved)}
+    for owner_rows in (rag.documents(*scope,True),library.documents()):
+        assert rag._live_search_keys(owner_rows) == {('profile',unsaved),('profile',saved)}
+    assert owner_client.get('/api/me/attachments/'+unsaved).content == b'draft.txt'
+
+
 def quiet(**changes):
     return replace(ResourceSample(cpu_percent=10,cpu_cores=80,total_bytes=94*GiB,
         available_bytes=70*GiB,process_bytes=GiB),**changes)
@@ -383,6 +436,55 @@ def test_sync_only_requeues_incomplete_publications(context,monkeypatch):
             (owner,identifier))
     assert sync_status() == 'queued'
 
+def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(context,monkeypatch):
+    from unittest.mock import Mock
+    from avatar.rag.indexing.service import revision
+    from avatar.rag.stores.postgres import PostgresFiles, install_vector_schema
+    from tests.support import saved_file
+
+    rag, owner, kept, _ = prepared_index(context, monkeypatch)
+    monkeypatch.setattr(rag, 'store', PostgresFiles(rag.database))
+    renamed = saved_file(context[1], '原名.txt', b'renamed sample')
+    for identifier in (kept, renamed):
+        asyncio.run(rag.index('profile', identifier, owner))
+    marker = 'file-rag-filename-revisions-v1'
+    with rag.database.connect(write=True) as db:
+        db.execute('DELETE FROM data_migrations WHERE name=?', (marker,))
+        db.execute("UPDATE attachments SET filename='新名.txt',relative_path='新名.txt' WHERE id=?", (renamed,))
+        db.execute("UPDATE rag_publications SET revision=split_part(revision,':',1) WHERE file_id=ANY(?::text[])", ([kept,renamed],))
+        db.execute("UPDATE file_rag_documents SET revision=split_part(revision,':',1),status='ready' WHERE file_id=ANY(?::text[])", ([kept,renamed],))
+
+    def states(db):
+        return {row['file_id']:tuple(row)[1:] for row in db.execute("""SELECT d.file_id,d.status,d.revision,
+            p.revision,d.xmin::text,p.xmin::text FROM file_rag_documents d JOIN rag_publications p ON p.id=d.active_publication
+            WHERE d.file_id=ANY(?::text[])""", ([kept,renamed],))}
+
+    with rag.database.connect() as db:
+        before = states(db)
+    with pytest.raises(RuntimeError, match='rollback migration'):
+        with rag.database.connect(write=True) as db:
+            install_vector_schema(db.raw)
+            assert db.execute('SELECT 1 FROM data_migrations WHERE name=?',(marker,)).fetchone()
+            assert states(db)[kept][1] != before[kept][1]
+            raise RuntimeError('rollback migration')
+    with rag.database.connect() as db:
+        assert not db.execute('SELECT 1 FROM data_migrations WHERE name=?',(marker,)).fetchone()
+        assert states(db) == before
+
+    rag.database.initialize()
+    with rag.database.connect(write=True) as db:
+        after = states(db)
+        expected = revision(rag.file(db,'profile',kept,owner))
+        assert after[kept][:3] == ('ready', expected, expected)
+        assert after[renamed][0] == 'queued'
+        repeated = Mock(wraps=db.raw)
+        install_vector_schema(repeated)
+        assert not any(call.args[0].lstrip().upper().startswith('UPDATE') for call in repeated.execute.call_args_list)
+    rag.database.initialize()
+    with rag.database.connect() as db:
+        assert states(db) == after
+
+
 def test_published_index_survives_failed_same_content_rebuild(context,monkeypatch):
     from avatar.rag.indexing.service import revision,signature
     from avatar.models.embedding import EmbeddingSettings
@@ -557,12 +659,15 @@ def test_unclaimed_index_error_leaves_claimed_job_alone(context, monkeypatch, st
         assert db.execute('SELECT status FROM file_rag_documents WHERE file_id=?', (fid,)).fetchone()[0] == 'running'
 
 
-def test_index_status_can_read_profile_only_and_counts_partial(context):
+def test_index_status_can_read_profile_only_and_counts_partial(context, monkeypatch):
     from tests.support import saved_file
     app, user, _ = context
     file_id = saved_file(user, 'partial.txt', b'partial')
     with app.state.database.connect(write=True) as db:
         db.execute("UPDATE file_rag_documents SET status='partial' WHERE source='profile' AND file_id=?", (file_id,))
+    def no_status_disk_scan(*args):
+        raise AssertionError('Polling touched original storage')
+    monkeypatch.setattr(app.state.chat.rag, 'original_available', no_status_disk_scan)
     url = '/api/me/file-index'
     value = user.get(url, params={'source': 'profile'}).json()
     assert set(value['summary']) == {'profile'}
@@ -570,6 +675,12 @@ def test_index_status_can_read_profile_only_and_counts_partial(context):
     assert all(row['source'] == 'profile' for row in value['items'])
     assert set(user.get(url).json()['summary']) == {'profile', 'chat'}
     assert user.get(url, params={'source': 'invalid'}).status_code == 422
+    monkeypatch.setattr(app.state.chat.rag, 'original_available', lambda *a:False)
+    missing = user.post(url+'/sync', json={}).json()
+    assert any(r['file_id']==file_id and r['status']=='failed' and '原件' in r['error'] for r in missing['items'])
+    monkeypatch.undo()
+    restored = user.post(url+'/sync', json={}).json()
+    assert any(r['file_id']==file_id and r['status']=='queued' for r in restored['items'])
 
 
 # PostgreSQL exact-cosine retrieval and transactional pruning
@@ -804,3 +915,121 @@ def test_atomic_pdf_read_keeps_a_cursor_through_blank_pages(tmp_path):
                                                  ReadRequest(file_id='pdf', **first['next']),
                                                  vision=False, audio=False))
     assert second['complete'] and second['empty_pages'] == [17]
+
+
+def test_encrypted_pdf_publishes_metadata_and_filename_changes_revision(tmp_path):
+    from types import SimpleNamespace
+    from pypdf import PdfWriter
+    from avatar.rag.indexing.service import FileRag, native_text, revision
+
+    path = tmp_path / 'private.pdf'
+    writer = PdfWriter()
+    writer.add_blank_page(width=200, height=200)
+    writer.encrypt('fixture-password')
+    writer.write(path)
+    parsed = native_text(path, '.pdf')
+    assert parsed['status'] == 'encrypted'
+    assert parsed['text'] == '' and parsed['pages_read'] == 0
+    row = {'user_id':'owner', 'sha256':'abc', 'filename':'private.pdf',
+           'caption':'会议', 'content_type':'application/pdf'}
+    assert revision(row) != revision({**row, 'filename':'renamed.pdf'})
+    assert revision(row) == revision({**row, 'relative_path':'moved/private.pdf'})
+    from avatar.rag.service import _read_revision
+    assert _read_revision(row) != _read_revision({**row, 'relative_path':'moved/private.pdf'})
+
+    async def execute(owner, stage, function, *args):
+        return function(*args)
+    rag = SimpleNamespace(work=SimpleNamespace(execute=execute),
+                          cache=SimpleNamespace(get=lambda *a:parsed, put=lambda *a:None))
+    rows, coverage = asyncio.run(FileRag._prepare(rag, row, {}, {}, path, '.pdf', vector=True, coverage=[]))
+    assert coverage == 'metadata_only:encrypted'
+    assert len(rows) == 1 and '会议' in rows[0]['text'] and '已加密' in rows[0]['text']
+
+
+def test_pdf_visuals_ignore_page_rules_and_keep_charts(tmp_path):
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import DecodedStreamObject, NameObject
+    from avatar.files.parsing.document_images import pdf_images, pdf_visual_pages
+    from PIL import Image
+    from io import BytesIO
+
+    path = tmp_path / 'chart.pdf'
+    writer = PdfWriter()
+    for ops in (b'0 0 200 200 re f 10 190 m 110 190 l S 1 1 20 40 re S',
+                b'2 30 m 30 40 l 55 30 l 60 55 l S',
+                b'3 4 m 20 50 80 20 120 35 c S',
+                b'40 30 22 50 re f 95 30 22 90 re f',
+                b'20 40 m 60 40 l 60 70 l 100 70 l 100 120 l S',
+                b'10 30 30 12 re f 40 30 49 12 re f 89 30 66 12 re f'):
+        page = writer.add_blank_page(width=200, height=200)
+        stream = DecodedStreamObject()
+        stream.set_data(ops)
+        page[NameObject('/Contents')] = writer._add_object(stream)
+    writer.write(path)
+    assert list(pdf_visual_pages(PdfReader(path))) == [2, 3, 4, 5]
+    pictures = list(pdf_images(path))
+    assert [p['page'] for p in pictures] == [2, 3, 4, 5]
+    for item in pictures:
+        assert max(Image.open(BytesIO(item['data'])).size) <= 1600
+        assert len(item['data']) <= 1024**2
+
+
+def test_pdf_visual_batch_uses_spare_capacity_and_drains_cancellation():
+    from types import SimpleNamespace
+    from avatar.rag.indexing.service import FileRag
+
+    async def check():
+        controller = ResourceController(ResourcePolicy(max_jobs=8, query_reserved=1), sampler=lambda:quiet())
+        peak, active = 0, 0
+        hold = asyncio.Event()
+        started = asyncio.Event()
+
+        async def describe(row, data, model, *, bounded_jpeg):
+            nonlocal active, peak
+            assert bounded_jpeg
+            async with controller.slot(row['user_id'], 'vision'):
+                active += 1
+                peak = max(active, peak)
+                try:
+                    started.set()
+                    if model.get('wait'):
+                        await hold.wait()
+                    await asyncio.sleep(.01)
+                    return str(data), 'llm_vision'
+                finally:
+                    active -= 1
+
+        rag = SimpleNamespace(resources=controller, describe=describe)
+        batch = [{'data':i} for i in range(3)]
+        async def process(model):
+            async with controller.slot('owner', 'index'):
+                return await FileRag._describe_batch(rag, {'user_id':'owner'}, batch, model, bounded_jpeg=True)
+
+        assert await process({}) == [(str(i), 'llm_vision') for i in range(3)]
+        assert 1 < peak <= 3
+        assert not controller.active_jobs
+        started.clear()
+        task = asyncio.create_task(process({'wait':True}))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not active and not controller.active_jobs
+
+        controller.current_jobs = 12
+        controller.limits['vision'] = 10
+        leases = [controller.try_reserve('owner', 'vision') for _ in range(3)]
+        assert all(leases) and controller.try_reserve('owner', 'vision') is None
+        other = controller.try_reserve('peer', 'vision')
+        assert other is not None
+        other.release()
+        for lease in leases:
+            lease.release()
+
+        controller.current_jobs = 2
+        controller.reserved = 1
+        peak = 0
+        assert len(await asyncio.wait_for(process({}), 2)) == 3
+        assert peak == 1 and not controller.active_jobs
+
+    asyncio.run(check())

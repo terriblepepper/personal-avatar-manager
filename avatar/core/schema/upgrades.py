@@ -2,7 +2,7 @@
 from avatar.core.schema.performance import first_migration
 from avatar.core.dispatch_schema import install_dispatch
 from avatar.core.migrations.peer_states import migrate_peer_states
-from avatar.core.migrations.soul import restore_asset_sources
+from avatar.core.migrations.soul import clear_invalid_asset_sources
 from avatar.core.migrations.task_workspaces import install_task_workspaces
 
 
@@ -23,6 +23,12 @@ def upgrade(connection):
     connection.execute("ALTER TABLE agent_task_files ADD COLUMN IF NOT EXISTS source_file_id TEXT")
     connection.execute("ALTER TABLE profile_records ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
     connection.execute("ALTER TABLE profile_submissions ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
+
+    if first_migration(connection, 'inherited-public-material-save-v1'):
+        connection.execute("""UPDATE attachments a SET saved_at=coalesce(nullif(updated_at,''),nullif(created_at,''),now()::text)
+            WHERE visibility='public' AND visibility_override=0 AND saved_at IS NULL AND (
+                SELECT f.visibility FROM material_folders f WHERE f.user_id=a.user_id AND f.visibility IS NOT NULL
+                    AND starts_with(a.relative_path,f.path||'/') ORDER BY length(f.path) DESC LIMIT 1)='public'""")
 
     migrate_names = connection.execute("""INSERT INTO data_migrations(name,applied_at)
         VALUES('unified_avatar_name',now()::text) ON CONFLICT DO NOTHING RETURNING name""").fetchone()
@@ -72,7 +78,9 @@ def upgrade(connection):
         WHERE table_schema=current_schema() AND table_name='knowledge_assets' AND column_name='source_attachment_id'""")
     if asset_source.fetchone() is None:
         connection.execute("ALTER TABLE knowledge_assets ADD COLUMN source_attachment_id TEXT NOT NULL DEFAULT ''")
-        restore_asset_sources(connection)
+    if first_migration(connection, 'soul-live-asset-sources-v1'):
+        clear_invalid_asset_sources(connection)
+    connection.execute("CREATE INDEX IF NOT EXISTS knowledge_asset_owner_source ON knowledge_assets(user_id,source_attachment_id)")
 
     connection.execute("""CREATE TABLE IF NOT EXISTS chat_agent_pauses (
         conversation_id TEXT PRIMARY KEY REFERENCES chat_conversations(id) ON DELETE CASCADE,

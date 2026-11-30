@@ -109,6 +109,18 @@ describe('conversation file selection',()=>{
   })
 })
 
+it('offers legacy Office uploads and a download for files without a browser preview', async () => {
+  request.mockResolvedValue([{id:'slides',filename:'report.PPT',download_url:'/api/conversations/a/files/slides',referenced:true}])
+  const view = mount(ChatFilesManager,{props:{conversationId:'a'}})
+  try {
+    await flushPromises()
+    expect(view.get<HTMLInputElement>('input[type=file]').element.accept.split(',')).toEqual(expect.arrayContaining(['.doc','.ppt','.pptx','.xlsx']))
+    const actions = view.get('.compact-chat-file .actions')
+    expect(actions.text()).not.toContain('预览')
+    expect(actions.get('a').attributes('href')).toBe('/api/conversations/a/files/slides')
+  } finally { view.unmount() }
+})
+
 it('blocks sending while uploading and releases the state on conversation switch',async()=>{
   request.mockImplementation((path:string,method?:string)=>{
     if(method==='POST')return new Promise(()=>{})

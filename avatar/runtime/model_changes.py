@@ -1,5 +1,5 @@
 """Coordinate index invalidation with the transaction that saves model settings."""
-from avatar.knowledge.model_refresh import schedule
+from avatar.knowledge.model_refresh import schedule, visual_identity
 from avatar.models.embedding import index_identity
 from avatar.rag.invalidation import invalidate, modalities
 
@@ -16,5 +16,5 @@ def model_changed(db, owner, previous, current, *, embedding=False, embedding_ke
     before, after = modalities(previous), modalities(current)
     if before != after:
         invalidate(db, owner)
-        if before[0] != after[0]:
-            schedule(db, owner, visual=True)
+    if after[0] and visual_identity(previous) != visual_identity(current):
+        schedule(db, owner, visual=True)

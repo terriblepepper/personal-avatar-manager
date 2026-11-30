@@ -446,6 +446,31 @@ def test_member_settings_and_shared_file_lock_their_respective_owners(peers, mon
     assert not path.exists()
 
 
+def test_shared_file_promotions_are_owned_by_each_viewer(peers):
+    app, actor, peer = peers
+    users = [client.get('/api/auth/me').json()['user'] for client in (actor, peer)]
+    resources = app.state.dialogues.resources
+    files = app.state.chat.chat_files
+    task_id = actor.post('/api/agent-dialogues',json={'target_aic':'admin','objective':'share','request_id':'share'}).json()['id']
+    with app.state.database.connect(write=True) as tx:
+        task = dict(tx.execute('SELECT * FROM agent_dialogues WHERE id=?',(task_id,)).fetchone())
+        workspace = resources.workspace(tx,users[0]['id'],task['session_id'],task_id)
+    item, = asyncio.run(files.upload(users[0],workspace,'shared.txt',b'one original'))['items']
+    with app.state.database.connect(write=True) as tx:
+        tx.execute('INSERT INTO agent_task_files(task_id,file_id,source_user_id) VALUES(?,?,?)',
+                   (task_id,item['id'],users[0]['id']))
+    promoted = []
+    for user in users:
+        result = asyncio.run(files.promote(user,workspace,item['id'],'','private'))
+        promoted.append(result['attachment_id'])
+    assert len(set(promoted)) == 2
+    with app.state.database.connect() as tx:
+        for user, identifier in zip(users,promoted,strict=True):
+            assert resources.metadata_many(tx,[task],user['id'])[task_id][0]['promoted_id'] == identifier
+            assert files.list(user['id'],workspace)[0]['promoted_id'] == identifier
+        assert tx.execute('SELECT promoted_id FROM chat_files WHERE id=?',(item['id'],)).fetchone()[0] == promoted[0]
+
+
 def test_contact_tool_requires_confirmation_and_rejects_foreign_files(peers, monkeypatch):
     from tests.support import MODEL, saved_file
 

@@ -133,7 +133,7 @@ def extract(path, extension):
         if len(source) > 1024 * 1024:
             return text[:MAX_TEXT], 'truncated'
     elif extension in ('.doc','.docx'):
-        pdf, _ = read_word_pdf(path)
+        pdf, _ = read_word_pdf(path, extension)
         return extract(pdf, '.pdf')
     elif extension == '.xlsx':
         text = spreadsheet_text(path)
@@ -198,13 +198,33 @@ def main():
             print(json.dumps(native_plain(path),ensure_ascii=False));return
         if '--native-only' in sys.argv and extension=='.pdf':
             from pypdf import PdfReader
-            reader=PdfReader(path,strict=False);parts=[];missing=[];size=0;truncated=False
-            for index,page in enumerate(reader.pages):
-                if index>=PDF_MAX_PAGES or size>=PDF_MAX_TEXT:truncated=True;break
-                body=page.extract_text() or '';size+=len(body)
-                if body.strip():parts.append(f'[第 {index+1} 页]\n'+body)
-                else:missing.append(index+1)
-            print(json.dumps({'text':'\n'.join(parts)[:PDF_MAX_TEXT],'status':'truncated' if truncated else 'partial' if missing else 'extracted','empty_pages':missing,'page_count':len(reader.pages)},ensure_ascii=False));return
+            reader = PdfReader(path, strict=False)
+            if reader.is_encrypted:
+                result = {'text':'', 'status':'encrypted', 'empty_pages':[], 'page_count':0, 'pages_read':0}
+            else:
+                count = len(reader.pages)
+                parts, missing, length, pages_read = [], [], 0, 0
+                truncated = False
+                for index in range(min(count, PDF_MAX_PAGES)):
+                    page = index + 1
+                    body = reader.pages[index].extract_text() or ''
+                    pages_read = page
+                    if body.strip():
+                        fragment = f'[第 {page} 页]\n'+body
+                        room = PDF_MAX_TEXT - length - bool(parts)
+                        if len(fragment) > room:
+                            parts.append(fragment[:max(0,room)])
+                            truncated = True
+                            break
+                        parts.append(fragment)
+                        length += len(fragment) + (len(parts) > 1)
+                    else:
+                        missing.append(page)
+                status = 'truncated' if truncated or pages_read<count else 'partial' if missing else 'extracted'
+                result = {'text':'\n'.join(parts)[:PDF_MAX_TEXT], 'status':status, 'empty_pages':missing,
+                          'page_count':count, 'pages_read':pages_read}
+            print(json.dumps(result,ensure_ascii=False))
+            return
         if '--native-only' in sys.argv and extension in ('.png','.jpg','.jpeg','.webp','.gif','.bmp'):
             text,status='','needs_description'
         else:text,status=extract(path,extension)

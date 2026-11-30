@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { useConfirmation } from '../../composables/useConfirmation'
 import { fileSizeMB, quotaSummary, type StorageQuota } from '../../utils/format'
-import { SOUL_ACCEPT, supportsSoulAsset } from '../../utils/soulFormats'
+import { SOUL_ACCEPT, supportsSoulAsset, previewKind } from '../../utils/fileFormats'
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElButton, ElCheckbox, ElInput, ElMessage, ElMessageBox } from 'element-plus'
 import AppDialog from '../AppDialog.vue'
-import { request, notifyError, getCsrfToken } from '../../api/client'
+import { request, notifyError } from '../../api/client'
 import AppIcon from '../AppIcon.vue'
 import MaterialTypeIcon from '../MaterialTypeIcon.vue'
 import RecordPagination from '../RecordPagination.vue'
@@ -32,7 +32,7 @@ async function upload(event:Event){
   if(!files.length)return
   if (!files.some(file => supportsSoulAsset(file.name))) {
     input.value = ''
-    ElMessage.error('请选择图片或 MD、TXT、DOC、DOCX 文档')
+    ElMessage.error('请选择图片或 PDF、MD、TXT、DOC、DOCX 文档')
     return
   }
   const batch=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')
@@ -41,8 +41,7 @@ async function upload(event:Event){
     for(const file of files){
       if (!supportsSoulAsset(file.name)) { skipped++; continue }
       const form=new FormData();form.append('file',file);form.append('relative_path',[folder.value,file.webkitRelativePath||file.name].filter(Boolean).join('/'))
-      const response=await fetch('/api/me/knowledge/assets',{method:'POST',credentials:'same-origin',headers:{'X-CSRF-Token':getCsrfToken(),'X-Upload-Batch':batch},body:form})
-      if(!response.ok){const error:unknown=await response.json().catch(()=>null);throw Error(error && typeof error==='object' && 'detail' in error && typeof error.detail==='string'?error.detail:'附件上传失败')}
+      await request('/me/knowledge/assets','POST',form,undefined,null,{'X-Upload-Batch':batch})
       completed++
     }
   } catch(e){notifyError(e)} finally {
@@ -133,11 +132,11 @@ onMounted(loadFolders)
 <template>
   <section class="soul-library">
     <div class="cardhead"><h3>知识库素材</h3><span class="sub">共 {{ assets.length }} 个文件</span></div>
-    <p class="sub">支持 PNG、JPEG、WebP、GIF、BMP 图片和 MD、TXT、DOC、DOCX 文档。资料文件引用不计入上传额度。<template v-if="quota">{{ quotaSummary(quota) }}。</template></p>
+    <p class="sub">支持 PNG、JPEG、WebP、GIF、BMP 图片和 PDF、MD、TXT、DOC、DOCX 文档。PDF 按正文生成摘要，正文过少时最多抽取三页识别。资料库原件保留期间，导入的素材不重复占用额度。删除原件后，保留的私有副本计入 Soul 存储额度。<template v-if="quota">{{ quotaSummary(quota) }}。</template></p>
     <div class="file-command-bar">
       <button type="button" class="button small" :disabled="busy" @click="create"><AppIcon name="newFolder" :size="14"/>新建文件夹</button>
       <label class="button small" tabindex="0" @keydown.enter.prevent="($event.currentTarget as HTMLElement).querySelector('input')?.click()"><AppIcon name="upload" :size="14"/>上传文件<input type="file" multiple :accept="SOUL_ACCEPT" hidden :disabled="busy" @change="upload"></label>
-      <label class="button small" tabindex="0" @keydown.enter.prevent="($event.currentTarget as HTMLElement).querySelector('input')?.click()"><AppIcon name="folderUpload" :size="14"/>上传文件夹<input type="file" multiple webkitdirectory hidden :disabled="busy" @change="upload"></label>
+      <label class="button small" tabindex="0" @keydown.enter.prevent="($event.currentTarget as HTMLElement).querySelector('input')?.click()"><AppIcon name="folderUpload" :size="14"/>上传文件夹<input type="file" multiple webkitdirectory :accept="SOUL_ACCEPT" hidden :disabled="busy" @change="upload"></label>
       <button type="button" class="button small" :disabled="busy" @click="openImport"><AppIcon name="import" :size="14"/>从资料文件导入</button>
       <button type="button" class="button small danger" :disabled="busy || (!selectedFiles.length&&!selectedFolders.length)" @click="remove">删除所选</button>
       <button v-if="selectedFiles.length || selectedFolders.length" type="button" class="button small" @click="selectedFiles=[];selectedFolders=[]">清空选择</button>
@@ -194,7 +193,7 @@ onMounted(loadFolders)
                 </button>
               </td>
               <td><input type="checkbox" :checked="selected.includes(entry.asset.id)" :disabled="!supportsSoulAsset(entry.asset.filename)" :aria-label="'用于构建 '+entry.asset.filename" @change="emit('update:selected',($event.target as HTMLInputElement).checked ? [...selected,entry.asset.id] : selected.filter(id=>id!==entry.asset.id))"></td>
-              <td><div class="soul-asset-actions"><button type="button" class="button small" @click="preview=entry.asset">预览</button><a class="button small" :href="entry.asset.download_url || `/api/me/knowledge/assets/${encodeURIComponent(entry.asset.id)}`" target="_blank" rel="noopener">下载</a><button type="button" class="button small" @click="rename('',entry.asset)">重命名</button></div></td>
+              <td><div class="soul-asset-actions"><button v-if="previewKind(entry.asset.filename)" type="button" class="button small" @click="preview=entry.asset">预览</button><a class="button small" :href="entry.asset.download_url || `/api/me/knowledge/assets/${encodeURIComponent(entry.asset.id)}`" target="_blank" rel="noopener">下载</a><button type="button" class="button small" @click="rename('',entry.asset)">重命名</button></div></td>
             </template>
           </tr>
         </tbody>

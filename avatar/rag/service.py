@@ -21,6 +21,11 @@ from avatar.files.library.folders import with_folder_captions
 SearchMaterialRequest = FileQuery
 
 
+def _read_revision(row):
+    path = row.get('relative_path') or row['filename']
+    return 'read:' + hashlib.sha256((revision(row)+'\0'+path).encode()).hexdigest()
+
+
 class MaterialRag(FileRag):
     def __init__(self, chat, *, agent_answer=None):
         super().__init__(chat)
@@ -53,7 +58,11 @@ class MaterialRag(FileRag):
     def _validate_revisions(self, scope, revisions, *, originals=False):
         expected = {tuple(key): value for key, value in revisions}
         rows = self.documents(*scope, file_keys=expected.keys(), revisions_only=True, originals=originals)
-        fresh = {(row['source'], row['id']): revision(row) for row in rows}
+        fresh = {}
+        for row in rows:
+            key = (row['source'], row['id'])
+            # Older checkpoints fingerprinted indexed fields only. New reads also pin their displayed path.
+            fresh[key] = _read_revision(row) if expected[key].startswith('read:') else revision(row)
         if fresh != expected:
             raise HTTPException(409,'文件或访问权限已变化，请重发问题')
 
@@ -69,7 +78,7 @@ class MaterialRag(FileRag):
         catalog = fit_catalog(catalog, plan.query, 2048)
         keys = {(item['source'], item['file_id']) for item in [*evidence, *catalog]}
         notices = [message for key, message in notices if key in keys]
-        revisions = [((row['source'], row['id']), revision(row)) for row in documents
+        revisions = [((row['source'], row['id']), _read_revision(row)) for row in documents
                      if (row['source'], row['id']) in keys]
         if revisions:
             await run_blocking(self._validate_revisions, scope, revisions, originals=True)
@@ -91,7 +100,7 @@ class MaterialRag(FileRag):
         result, images, sounds = await read_original_tool(
             path, row['filename'],
             media_type, request, vision=vision, audio=audio)
-        revisions = [((row['source'], row['id']), revision(row))]
+        revisions = [((row['source'], row['id']), _read_revision(row))]
         await run_blocking(self._validate_revisions, scope, revisions, originals=True)
         sources = []
         if read_has_content(result) or images or sounds:
@@ -205,17 +214,17 @@ class MaterialRag(FileRag):
                 raise HTTPException(404, '目标分身不存在')
             rows = []
             if profile_ids is None or profile_ids:
-                fields = 'id,user_id,size,sha256,relative_path,caption' if revisions_only else '*'
-                query = f"SELECT {fields} FROM attachments WHERE user_id=? AND (visibility='public' OR ?=1)"
+                fields = 'id,user_id,filename,size,sha256,relative_path,caption' if revisions_only else '*'
+                query = f"SELECT {fields} FROM attachments WHERE user_id=? AND (?=1 OR (visibility='public' AND saved_at IS NOT NULL))"
                 params = [owner_id, int(include_private)]
                 if profile_ids is not None:
                     query += ' AND id IN (SELECT value FROM json_each(?))'
                     params.append(json.dumps(sorted(profile_ids)))
                 rows = with_folder_captions(db, db.execute(query, params), owner_id)
                 for row in rows:
-                    row['source'] = 'profile'
+                    row.update(source='profile', public_only=not include_private)
             if selected:
-                fields = 'id,user_id,conversation_id,size,sha256,description' if revisions_only else '*'
+                fields = 'id,user_id,conversation_id,filename,size,sha256,description' if revisions_only else '*'
                 parent = session.get('parent_id') or session['id']
                 selection = json.dumps([{'id': identifier, 'owner': user_id} for identifier, user_id in selected])
                 chat_rows = db.execute(f"SELECT {fields} FROM chat_files WHERE conversation_id=? AND referenced=1 "
@@ -250,12 +259,12 @@ class MaterialRag(FileRag):
             return set()
         columns = ([r['user_id'] for r in documents], [r['source'] for r in documents],
                    [r['id'] for r in documents], [r['sha256'] for r in documents],
-                   [r.get('visibility')=='public' for r in documents], [r.get('conversation_id') for r in documents])
+                   [r.get('public_only', True) for r in documents], [r.get('conversation_id') for r in documents])
         with self.database.connect() as db:
             rows = db.execute("""WITH wanted(owner,source,id,sha,public_only,conversation_id) AS
                 (SELECT * FROM unnest(?::text[],?::text[],?::text[],?::text[],?::boolean[],?::text[]))
                 SELECT w.owner,w.source,w.id,a.size,w.conversation_id FROM wanted w JOIN attachments a ON a.user_id=w.owner AND a.id=w.id
-                WHERE w.source='profile' AND a.sha256=w.sha AND (NOT w.public_only OR a.visibility='public')
+                WHERE w.source='profile' AND a.sha256=w.sha AND (NOT w.public_only OR (a.visibility='public' AND a.saved_at IS NOT NULL))
                 UNION ALL
                 SELECT w.owner,w.source,w.id,f.size,f.conversation_id FROM wanted w JOIN chat_files f ON f.user_id=w.owner AND f.id=w.id
                 WHERE w.source='chat' AND f.sha256=w.sha AND f.referenced=1 AND f.conversation_id=w.conversation_id

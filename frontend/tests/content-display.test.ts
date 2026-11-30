@@ -73,6 +73,21 @@ it.each(['txt', 'pdf'])('cycles matching %s pages forwards and backwards, includ
   wrapper.unmount()
 })
 
+it('keeps generated code previewable and provides downloads for Office files without a viewer', async () => {
+  const {fileFormat, previewKind} = await import('../src/utils/fileFormats')
+  expect(previewKind('query.PY')).toBe('text')
+  expect(fileFormat('query.PY')).toBeUndefined()
+  for (const name of ['report.PPT','report.pptx','data.xlsx']) {
+    expect(fileFormat(name)).toBeDefined()
+    expect(previewKind(name)).toBe('')
+  }
+  const view = mount(MarkdownContent, { props: { conversationId:'c', source:'[[attachment:slides]]',
+    files:[{id:'slides',filename:'report.PPT',origin:'generated'}] } })
+  try {
+    expect(view.get('a[download="report.PPT"]').attributes('href')).toBe('/api/conversations/c/files/slides')
+  } finally { view.unmount() }
+})
+
 it('formats decimal megabytes and keeps nonempty small files distinct from empty ones', () => {
   expect([0, 1, 9999, 10000, 1250000].map(fileSizeMB)).toEqual(['0 MB', '<0.01 MB', '<0.01 MB', '0.01 MB', '1.25 MB'])
 })

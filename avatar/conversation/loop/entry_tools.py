@@ -75,16 +75,22 @@ async def bind_entry_tools(chat, context, entry, *, sandbox=None, status=None, d
     read_images = {}
     other_images = list(config.get('_image_inputs', ()))
 
-    def attach_image(identifier, image):
+    def explicit_image_order(identifier, page):
+        return next((item['image_order'] for item in config.get('_explicit_session_files', ())
+                     if item.get('id') == identifier and item.get('image_page', 1) == page and item.get('image_order')), None)
+
+    def attach_image(identifier, page, image):
         explicit_images = list(config.get('_explicit_image_inputs', ()))
-        explicit = next((item for item in config.get('_explicit_session_files', ())
-                         if item.get('id')==identifier and item.get('image_order')),None)
-        if explicit:
-            return explicit['image_order']
+        if order := explicit_image_order(identifier, page):
+            return order
+        if image in explicit_images:
+            return explicit_images.index(image) + 1
         if len(explicit_images)>=5:
             return None
-        read_images.pop(identifier,None)
-        read_images[identifier]=image
+        source = (identifier, page)
+        if image in read_images.values():
+            return len(explicit_images) + list(read_images.values()).index(image) + 1
+        read_images[source] = image
         while len(explicit_images)+len(read_images)>5:
             del read_images[next(iter(read_images))]
         config['_image_inputs'] = (explicit_images+list(read_images.values())+other_images)[:5]
@@ -112,19 +118,21 @@ async def bind_entry_tools(chat, context, entry, *, sandbox=None, status=None, d
                 config['_image_inputs'] = (images+list(config.get('_image_inputs',())))[:5]
             if store:
                 await run_blocking(store.merge,{'session_file_reads':dict(session_files.proofs)})
-        if current_schema and config.get('vision_enabled'):
-            for identifier in state.get('session_image_ids', ()):
-                if identifier not in session_files.proofs:
-                    raise HTTPException(409,'此前的视觉原件授权已改变')
-                image = await run_blocking(session_files.read,identifier,0,1,sandbox=sandbox is not None,vision=True)
-                if binary := image.pop('image_input',None):
-                    attach_image(identifier,binary)
     elif temporary_files is not None:
         config['_load_session_source'] = session_files.html
     elif previous_reads or source_checks:
         raise HTTPException(409, '此前读取的原件已失去会话授权')
 
     if session_files is not None:
+        if current_schema and config.get('vision_enabled'):
+            for source in state.get('session_image_ids', ()):
+                identifier, page = (source, 1) if isinstance(source, str) else source
+                if session_access is not None and identifier not in session_files.proofs:
+                    raise HTTPException(409,'此前的视觉原件授权已改变')
+                image = await run_blocking(session_files.read, identifier, 0, page, sandbox=sandbox is not None, vision=True)
+                if not (binary := image.get('image_input')):
+                    raise HTTPException(409,'此前读取的文件画面已不可用')
+                attach_image(identifier, page, binary)
         known_files = files or outputs or config.get('_agent_saved_files')
         if not known_files:
             if temporary_files is not None:
@@ -178,15 +186,15 @@ async def bind_entry_tools(chat, context, entry, *, sandbox=None, status=None, d
                 room = config.get('_session_page_bytes')
                 if room is None:
                     room = max(4,(input_budget(config)*3-512)//2)
-                capacity = len(config.get('_explicit_image_inputs',()))<5 or any(
-                    item.get('id')==request.file_id and item.get('image_order') for item in config.get('_explicit_session_files',()))
+                capacity = len(config.get('_explicit_image_inputs',())) < 5 or explicit_image_order(request.file_id, request.page)
                 result = await run_blocking(session_files.read, request.file_id, request.offset, request.page,
                                             sandbox=sandbox is not None, limit=min(room,256*1024),
                                             vision=bool(config.get('vision_enabled') and capacity))
-                if not capacity and result['content_type'].startswith('image/'):
+                if config.get('vision_enabled') and not capacity and (result['content_type'].startswith('image/')
+                        or result['filename'].lower().endswith(('.pdf','.doc','.docx'))):
                     result['notice']='本次已有五张显式图片，请缩小范围'
                 if image := result.pop('image_input',None):
-                    order = attach_image(request.file_id,image)
+                    order = attach_image(request.file_id, result.get('image_page', 1), image)
                     if order:
                         result['image_order']=order
                     else:

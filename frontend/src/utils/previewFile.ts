@@ -1,14 +1,4 @@
 export const TEXT_PREVIEW_LIMIT = 1024 * 1024
-export function previewKind(ext: string) {
-  if (ext === 'mmd') return 'mermaid'
-  if (ext === 'html' || ext === 'htm') return 'html'
-  if (ext === 'pdf' || ext === 'doc' || ext === 'docx') return 'pdf'
-  if (['png','jpg','jpeg','webp','gif','bmp'].includes(ext)) return 'image'
-  if (['mp3','wav','m4a','ogg','flac'].includes(ext)) return 'audio'
-  if (['mp4','mov','webm'].includes(ext)) return 'video'
-  if (['md','markdown','txt','csv','tsv','json','log','yaml','yml','toml','ini','py','js','ts','css','xml','sh','sql','svg'].includes(ext)) return 'text'
-  return ''
-}
 
 export async function readPreviewBytes(url: string, limit: number, signal: AbortSignal) {
   const response = await fetch(url, {credentials:'same-origin', redirect:'error', cache:'no-store', signal})

@@ -3,6 +3,7 @@ import { useConfirmation } from '../composables/useConfirmation'
 import { usePolling } from '../composables/usePolling'
 import { fileSizeMB, quotaSummary, type StorageQuota } from '../utils/format'
 import { droppedFiles, type UploadFile } from '../utils/droppedFiles'
+import { fileFormat, previewKind, UPLOAD_ACCEPT } from '../utils/fileFormats'
 import { htmlUploadError } from '../utils/htmlFile'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElButton, ElMessage, ElMessageBox } from 'element-plus'
@@ -110,6 +111,7 @@ const visibleFiles = computed(() => {
 })
 const visibleFolders=computed(()=>search.value?[]:folders.value.items.filter(p=>p.split('/').slice(0,-1).join('/')===folder.value))
 const context=ref<{kind:'folder'|'file';value:string;x:number;y:number}|null>(null)
+const contextFile = computed(() => context.value?.kind === 'file' ? files.value.find(file => file.id === context.value?.value) : undefined)
 function openContext(event: MouseEvent, kind: 'folder' | 'file', value: string) {
   event.preventDefault();
   context.value = {
@@ -129,7 +131,7 @@ async function contextAction(actionName: 'open' | 'rename' | 'public' | 'private
     if (file) chooseFile(file)
   }
   if (actionName === 'rename') await rename();
-  else if (actionName === 'open' && item.kind === 'file' && chosen.value) preview.value = chosen.value;
+  else if (actionName === 'open' && item.kind === 'file' && chosen.value && previewKind(chosen.value.filename)) preview.value = chosen.value;
   else if (actionName === 'public' || actionName === 'private' || actionName === 'delete') {
     selected.value = [(item.kind === 'folder' ? 'd:' : 'f:') + item.value];
     await batch(actionName)
@@ -255,7 +257,6 @@ async function batch(actionName: 'public' | 'private' | 'delete') {
     await apply()
   }
 }
-const allowed=/\.(txt|md|mmd|html?|csv|tsv|xlsx|json|log|png|jpe?g|webp|gif|bmp|pdf|docx?|pptx?|wav|mp3|m4a|ogg|flac|mp4|mov|webm)$/i
 async function uploadFiles(list:UploadFile[], directory:boolean, emptyFolders:string[]=[]){
   if(busy.value || (!list.length&&!emptyFolders.length))return
   const sizeError = htmlUploadError(list.map(item => item.file))
@@ -277,7 +278,7 @@ async function uploadFiles(list:UploadFile[], directory:boolean, emptyFolders:st
       }
     }
     for (const {file, path} of list) {
-      if (directory && !allowed.test(file.name)) { skipped++; continue }
+      if (directory && !fileFormat(file.name)) { skipped++; continue }
       status.value = '正在上传：' + file.name
       const relative = [destination, path].filter(Boolean).join('/')
       await request('/me/attachments', 'POST', file, controller.signal, undefined, {
@@ -398,8 +399,8 @@ onMounted(load); onBeforeUnmount(()=>{disposed=true;loadSequence++;controller?.a
       <button type="button" class="button small" :disabled="busy" @click="folderInput?.click()">
         <AppIcon name="folderUpload" />上传文件夹
       </button>
-      <input ref="fileInput" type="file" multiple :disabled="busy" @change="upload" hidden>
-      <input ref="folderInput" type="file" webkitdirectory multiple :disabled="busy" @change="upload" hidden>
+      <input ref="fileInput" type="file" :accept="UPLOAD_ACCEPT" multiple :disabled="busy" @change="upload" hidden>
+      <input ref="folderInput" type="file" :accept="UPLOAD_ACCEPT" webkitdirectory multiple :disabled="busy" @change="upload" hidden>
       <button v-if="busy" type="button" class="button small" @click="controller?.abort()">取消上传</button>
       <button v-if="canIndex" type="button" class="button small" @click="syncIndex()">
         <AppIcon name="sync" />同步索引
@@ -486,7 +487,7 @@ onMounted(load); onBeforeUnmount(()=>{disposed=true;loadSequence++;controller?.a
                       :value="'f:'+entry.file.id">
                     <MaterialEntry :name="entry.file.filename" :path="entry.file.relative_path" :metadata="entry.file"
                       :aria-pressed="chosen?.id===entry.file.id" @click="chooseFile(entry.file)"
-                      @dblclick="preview=entry.file" />
+                      @dblclick="previewKind(entry.file.filename) && (preview=entry.file)" />
                   </td>
                   <td>
                     <span class="tag">{{ entry.file.visibility==='public'?'公开':'私密' }}</span>
@@ -509,6 +510,8 @@ onMounted(load); onBeforeUnmount(()=>{disposed=true;loadSequence++;controller?.a
       <aside class="material-inspector" :class="{'material-inspector-empty':!chosen&&!folder}">
         <template v-if="chosen">
           <h3>{{ chosen.filename }}</h3>
+          <p v-if="fileFormat(chosen.filename)?.metadataOnly" class="sub">索引仅包含文件名和资料说明。</p>
+          <p v-else-if="fileFormat(chosen.filename) && !previewKind(chosen.filename)" class="sub">可索引正文。请下载原件查看。</p>
           <label class="field">资料说明<textarea placeholder=" " class="form-control" v-model="chosen.caption" maxlength="2000" @input="rememberFile('caption')"/>
           </label>
           <label>可见性<select class="form-control" v-model="chosen.visibility" @change="rememberFile('visibility')">
@@ -518,7 +521,7 @@ onMounted(load); onBeforeUnmount(()=>{disposed=true;loadSequence++;controller?.a
           </label>
           <div class="actions"><el-button :disabled="busy" @click="save">保存</el-button><el-button
               v-if="fileDrafts.has(chosen.id)" :disabled="busy" @click="discardFileDraft">放弃草稿并刷新</el-button><el-button
-              @click="preview=chosen">预览</el-button><el-button tag="a"
+              v-if="previewKind(chosen.filename)" @click="preview=chosen">预览</el-button><el-button tag="a"
               :href="'/api/me/attachments/'+encodeURIComponent(chosen.id)">下载文件</el-button></div>
         </template>
         <template v-else-if="folder">
@@ -533,7 +536,7 @@ onMounted(load); onBeforeUnmount(()=>{disposed=true;loadSequence++;controller?.a
   <div v-if="context" class="card" :style="{position:'fixed',left:context.x+'px',top:context.y+'px',zIndex:2000}"
     @mouseleave="context=null">
     <div v-for="name in (['open','rename','public','private','delete'] as const)" :key="name"><el-button text
-        @click="contextAction(name)">{{ {open:context.kind==='file'?'预览':'打开',rename:'重命名',public:'公开',private:'设为私密',delete:'删除'}[name] }}</el-button>
+        @click="contextAction(name)">{{ {open:contextFile?(previewKind(contextFile.filename)?'预览':'详情'):'打开',rename:'重命名',public:'公开',private:'设为私密',delete:'删除'}[name] }}</el-button>
     </div>
   </div>
   <FilePreview v-if="preview" :file="preview" :url="'/api/me/attachments/'+encodeURIComponent(preview.id)"
