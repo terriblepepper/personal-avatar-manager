@@ -14,7 +14,7 @@ from avatar.core.text_budget import AgentText
 from avatar.files.parsing.document_images import traverse
 from avatar.files.parsing.images import jpeg_bytes
 from avatar.files.word_pdfs import WORD_SUFFIXES, read_word_pdf
-from avatar.knowledge.media import command, probe
+from avatar.files.parsing.media_commands import command, probe
 
 
 def read_has_content(item):
@@ -65,7 +65,7 @@ async def read_original_tool(path, filename, media_type, request, *, vision, aud
             return {'coverage':'首帧图像', 'complete':True, 'next':None}, [_image(await run_blocking(jpeg_bytes, path))], []
         vector = True
         if extension in WORD_SUFFIXES:
-            path, vector = await run_blocking(read_word_pdf, path)
+            path, vector = await run_blocking(read_word_pdf, path, extension)
             extension = '.pdf'
         end = None if request.mode == 'full' else request.end
         if request.mode == 'pages' and end is None:
@@ -101,7 +101,7 @@ async def _pdf_observation(path, request, result, images, *, vision, vector):
         async with aclosing(traverse(path, {request.start}, vector=vector)) as visuals:
             item = await anext(visuals, None)
         if item:
-            images.append(_image(await run_blocking(jpeg_bytes, BytesIO(item['data']))))
+            images.append(_image(item['data']))
             result['image_page'] = request.start
     if result['requested_end'] > request.start:
         result['warning'] = '本次最多附带起始页画面，其他页仅读取正文；可按页查看画面。'

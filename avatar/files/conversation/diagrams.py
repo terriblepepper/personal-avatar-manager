@@ -26,5 +26,5 @@ async def save_mermaid(sessions,user,conversation_id,source,caption,visibility,n
                 raise HTTPException(409,'相同 Mermaid 源码已在资料库，可在资料页重命名')
             return {'attachment_id':existing['id'],'already_exists':True}
         created=await sessions.attachments.upload(user,None,filename,data,caption,deduplicate=True,
-            visibility=visibility,check_name=new_name is not None)
+            visibility=visibility)
     return {'attachment_id':created['id']}

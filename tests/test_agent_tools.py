@@ -460,3 +460,81 @@ def test_disclosure_rechecks_state_on_resume_guesses_and_truncation():
 
     assert asyncio.run(_run_react_probe(stream,config)).text == '已读。'
     execute.assert_awaited_once_with(name,{})
+
+
+def test_session_pdf_images_follow_requested_page_and_resume(context):
+    import io
+    from PIL import Image
+    from avatar.conversation.loop.entry_tools import bind_entry_tools, EntryToolContext, SessionFileAccess
+    from avatar.conversation.loop.store import MemoryRunStore
+
+    app, client, _ = context
+    chat = app.state.chat
+    actor = client.get('/api/auth/me').json()['user']
+    session = chat.session(actor['id'], 'assistant')
+    data = io.BytesIO()
+    pages = [Image.new('RGB', (40, 40), color) for color in ('red','blue','green','yellow','purple','gray')]
+    pages[0].save(data, format='PDF', save_all=True, append_images=pages[1:])
+    file = asyncio.run(chat.chat_files.upload(actor, session['id'], 'scan.pdf', data.getvalue()))['items'][0]
+    entry = EntryToolContext(actor['id'], 'test', session, [file])
+    store = MemoryRunStore()
+    store.merge({'schema_version': 2})
+
+    async def bind(vision=True):
+        config = {'_run_store': store, 'vision_enabled': vision, 'context_tokens': 32768}
+        await bind_entry_tools(chat, (config, 'key', '', []), entry,
+                               session_access=SessionFileAccess(session['id']))
+        return config
+
+    async def read():
+        config = await bind()
+        first, = config['_image_inputs']
+        explicit, = config['_explicit_session_files']
+        assert explicit['image_page'] == 1 and explicit['next'] == {'start':2, 'offset':0}
+        report = json.loads(await config['_execute_entry_tool']('read_session_file', {'file_id':file['id'], 'page':2}))
+        assert report['has_content'] and report['image_page'] == 2 and report['image_order'] == 2
+        assert 'image_input' not in report and 'sandbox' not in report
+        assert len(config['_image_inputs']) == 2 and config['_image_inputs'][1] != first
+        resumed = await bind()
+        assert resumed['_image_inputs'] == config['_image_inputs']
+        for page in range(3, 7):
+            receipt = json.loads(await config['_execute_entry_tool']('read_session_file', {'file_id':file['id'], 'page':page}))
+            assert receipt['image_page'] == page and receipt['image_order'] == min(page, 5)
+        assert len(config['_image_inputs']) == 5 and config['_image_inputs'][0] == first
+        store.merge({'session_image_ids':[file['id']]})
+        assert (await bind())['_image_inputs'] == [first]
+        text_only = await bind(False)
+        assert not text_only.get('_image_inputs')
+        chat.chat_files.reference_enabled(actor['id'], session['id'], file['id'], False)
+        with pytest.raises(HTTPException) as revoked:
+            await bind()
+        assert revoked.value.status_code == 409
+
+    asyncio.run(read())
+
+
+def test_town_scan_reads_first_page_without_a_sandbox(tmp_path):
+    import hashlib
+    from PIL import Image
+    from avatar.conversation.loop.town import TemporarySessionFiles
+
+    path = tmp_path / 'scan'
+    Image.new('RGB', (30, 40), 'red').save(path, format='PDF')
+    previous = {'id':'scan', 'name':'scan.pdf', 'path':path, 'size':path.stat().st_size,
+                'sha256':hashlib.sha256(path.read_bytes()).hexdigest(), 'mimeType':'application/pdf'}
+    files = TemporarySessionFiles(SimpleNamespace(chat_files=None), 'owner', [], tmp_path, {}, {'scan':previous})
+    scan = files.read('scan', 0, 1, vision=True, sandbox=False)
+    assert scan['has_content'] and scan['image_page'] == 1
+    assert scan['image_input']['mime_type'] == 'image/jpeg' and 'sandbox' not in scan
+    previous.update(name='slides.ppt', mimeType='application/vnd.ms-powerpoint')
+    slides = files.read('scan', 0, 1, vision=True, sandbox=False)
+    assert slides['coverage'] == 'metadata_only' and 'pages' not in slides
+
+    from tests.support import word_document
+    original = tmp_path / 'word'
+    original.write_bytes(word_document('Readable legacy document'))
+    previous.update(name='legacy.docx', path=original, size=original.stat().st_size,
+                    sha256=hashlib.sha256(original.read_bytes()).hexdigest(),
+                    mimeType='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+    word = files.read('scan', 0, 1, vision=True, sandbox=False)
+    assert word['image_page'] == 1 and 'Readable legacy document' in word['pages'][0]['text']

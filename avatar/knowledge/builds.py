@@ -236,6 +236,7 @@ class SoulBuildService:
     def disable(self,user):
         with self.database.connect(write=True,account_scope=user['id']) as db:
             db.execute('DELETE FROM active_souls WHERE user_id=?',(user['id'],))
+            db.execute('DELETE FROM knowledge_asset_updates WHERE user_id=?',(user['id'],))
             self.learning.reset_settings(db,user['id'])
             event(db,user['id'],user['username'],'停用分身 soul',actor_id=user['id'])
         return {'active_build_id':None}

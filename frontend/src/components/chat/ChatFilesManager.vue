@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useConfirmation } from '../../composables/useConfirmation'
+import { previewKind, UPLOAD_ACCEPT } from '../../utils/fileFormats'
 import { date, fileSizeMB } from '../../utils/format'
 import RecordPagination from '../RecordPagination.vue'
 import { defineAsyncComponent, computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
@@ -274,7 +275,7 @@ async function promote(value:FilePromotion) {
   <button v-if="!readOnly" type="button" class="button small" :disabled="busy||working||!conversationId" @click="uploadInput?.click()">上传本地文件</button>
   <button v-if="!readOnly" type="button" class="button small" :disabled="busy||working||!conversationId" @click="openLibrary">{{ temporary ? '从资料库添加' : '从资料库引用' }}</button>
   <button v-if="uploadController" type="button" class="button small" @click="uploadController.abort()">取消上传</button>
-  <input ref="uploadInput" hidden type="file" multiple accept=".png,.jpg,.jpeg,.webp,.gif,.bmp,.txt,.md,.mmd,.html,.htm,.csv,.tsv,.xlsx,.json,.log,.pdf,.docx,.pptx,.mp3,.wav,.m4a,.ogg,.flac,.webm,.mp4,.mov" :disabled="busy||working||!conversationId" @change="upload">
+  <input ref="uploadInput" hidden type="file" multiple :accept="UPLOAD_ACCEPT" :disabled="busy||working||!conversationId" @change="upload">
 </div>
 <p v-if="!readOnly" class="sub">{{ temporary?'发送选中的原件副本，最多五份。':'后续提问最多同时引用五份，超过时可继续上传。其他会话临时文件需先转存为资料；索引与检索使用模型额度。' }} 本地上传每个文件最多 100 MiB。</p>
 <p v-if="status" class="sub" role="status">{{ status }}</p>
@@ -283,7 +284,8 @@ async function promote(value:FilePromotion) {
       <template v-if="file.expires_at"><time :datetime="expiryTimestamp(file.expires_at)">{{ date(expiryTimestamp(file.expires_at)) }}</time> 到期自动删除</template>
       <template v-else>未设到期时间</template>
     </div>
-    <div class="actions"><el-button @click="preview=file">{{ /\.mmd$/i.test(file.filename) ? '预览与下载' : '预览' }}</el-button>
+    <div class="actions"><el-button v-if="previewKind(file.filename)" @click="preview=file">{{ /\.mmd$/i.test(file.filename) ? '预览与下载' : '预览' }}</el-button>
+    <el-button v-else-if="temporary" tag="a" :href="file.download_url" :download="file.filename">下载</el-button>
     <el-button v-if="temporary" :disabled="busy||working" @click="toggleAttachment(file)">{{ included(file) ? '移除附件' : '添加为附件' }}</el-button>
     <template v-else>
       <el-button v-if="!readOnly" @click="openDetail(file)">详情与说明</el-button>

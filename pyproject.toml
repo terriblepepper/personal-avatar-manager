@@ -42,7 +42,7 @@ include = ["avatar*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-avatar = ["sandbox/runtime.ts"]
+avatar = ["sandbox/runtime.ts", "files/formats.json"]
 
 [dependency-groups]
 dev = [

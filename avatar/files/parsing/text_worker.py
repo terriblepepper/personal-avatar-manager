@@ -35,6 +35,12 @@ def supports(extension):
 
 @measure('material_read')
 def read_original(path,extension,**options):
+    if extension in ('.doc', '.docx'):
+        from avatar.files.word_pdfs import read_word_pdf
+        path, vector = read_word_pdf(Path(path), extension)
+        extension = '.pdf'
+        if options.get('page_image'):
+            options['visual_vectors'] = vector
     if supports(extension):
         return parse(path, extension, 'read', **options)
     result=subprocess.run([sys.executable,'-m','avatar.files.parsing.reader',str(path),extension],input=json.dumps(options).encode(),cwd=config.ROOT,capture_output=True,timeout=45,check=True)

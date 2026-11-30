@@ -32,6 +32,7 @@ from avatar.conversation.tools.material_delivery import recent_deliveries
 from avatar.conversation.tools.skills import SessionSkills
 from avatar.core.tokens import estimate
 from avatar.files.conversation.attachments import ChatFiles
+from avatar.files.conversation.resources import PROMOTED_ID
 from avatar.files.library.catalog import fit_catalog
 from avatar.knowledge.soul_document import approved_style
 from avatar.models.context_budget import fit_turn, compression_budget
@@ -107,7 +108,8 @@ class AvatarChat:
             if personal:
                 result[-1]['summary_through']=session['summary_through']
             message_ids = [row['id'] for row in result]
-            references = db.execute("""SELECT links.message_id,f.id,f.filename,f.conversation_id,f.origin,f.expires_at,f.promoted_id,f.content_type,f.size,-1 AS attachment_position
+            references = db.execute(f"""SELECT links.message_id,f.id,f.filename,f.conversation_id,f.origin,f.expires_at,
+                {PROMOTED_ID} AS promoted_id,f.content_type,f.size,-1 AS attachment_position
                 FROM (
                     SELECT message_id,file_id FROM chat_file_usages WHERE message_id=ANY(?)
                     UNION SELECT generated_message_id,id FROM chat_files WHERE generated_message_id=ANY(?)
@@ -119,7 +121,7 @@ class AvatarChat:
                 FROM chat_message_materials m JOIN attachments a ON a.id=m.attachment_id
                 WHERE m.message_id=ANY(?) AND a.user_id=?
                 ORDER BY message_id,attachment_position,id""",
-                (message_ids, message_ids, user_id, session['id'], message_ids, user_id)).fetchall()
+                (user_id, message_ids, message_ids, user_id, session['id'], message_ids, user_id)).fetchall()
             intents = db.execute("""SELECT id,conversation_id,status,task_id,message_id,document
                 FROM agent_intents WHERE user_id=? AND conversation_id=? AND message_id=ANY(?)""",
                 (user_id, session['id'], message_ids)).fetchall()

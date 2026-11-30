@@ -9,13 +9,18 @@ from fastapi import HTTPException
 from avatar.core.db import now
 from avatar.files.uploads.validation import TYPES, chat_file_limit
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
-from avatar.files.uploads.buffer import upload_buffer, upload_work
-from avatar.files.word_pdfs import WORD_SUFFIXES, link_word_pdf, prepare_word_pdf
+from avatar.files.uploads.buffer import store_word_pdf, upload_buffer, upload_work
+from avatar.files.word_pdfs import WORD_SUFFIXES
 from avatar.files.library.folders import validate_path, with_folder_caption
 from avatar.files.library.public import PublicMaterials
 from avatar.files.parsing.images import jpeg_bytes
 
 OUTPUT_TYPES = {**TYPES, '.zip': 'application/zip'}
+
+# A shared file records the storage owner's promotion; each viewer sees their own matching original.
+PROMOTED_ID = """(SELECT a.id FROM attachments a WHERE a.user_id=?
+    AND (a.id=f.promoted_id OR (f.sha256<>'' AND a.sha256=f.sha256))
+    ORDER BY (a.id IS NOT DISTINCT FROM f.promoted_id) DESC,a.created_at,a.id LIMIT 1)"""
 
 
 def original_hashes(path, size, destination=None):
@@ -61,22 +66,55 @@ class ConversationResources:
     # 引用目录只包含长期资料；会话临时文件须先转存为独立资料。
     def library(self,user_id,conversation_id,search='',offset=0,folder='',recursive=False):
         validate_path(folder,root=True)
+        prefix=folder+'/' if folder else ''
+        limit=100 if recursive else 10
+        file_path="coalesce(nullif(a.relative_path,''),a.filename)"
         with self.database.connect() as db:
             self.session(db,user_id,conversation_id)
-            rows=[dict(row) for row in db.execute("""SELECT a.id,a.filename,a.relative_path,a.sha256,a.content_type,a.animation_metadata,a.size,a.caption AS description,a.created_at,'profile' AS source,
-                     EXISTS(SELECT 1 FROM chat_files f WHERE f.conversation_id=? AND f.sha256=a.sha256 AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)) AS already_referenced
-                     FROM attachments a WHERE a.user_id=? ORDER BY a.created_at DESC,a.id""",(conversation_id,user_id))]
-            folders={row['path']:row['caption'] for row in db.execute('SELECT path,caption FROM material_folders WHERE user_id=? ORDER BY path',(user_id,))}
-        for row in rows:
-            row.update(json.loads(row.pop('animation_metadata')))
-        prefix=folder+'/' if folder else ""
-        files=[row for row in rows if (row['relative_path'] or row['filename']).startswith(prefix)]
-        if search:
-            files=[row for row in rows if search.casefold() in ' '.join([row['relative_path'] or row['filename'],row['description'],row.get('title',''),*row.get('tags',[])]).casefold()]
-        elif not recursive:files=[row for row in files if '/' not in (row['relative_path'] or row['filename'])[len(prefix):]]
-        directories=[] if search or recursive else [{'id':'folder:'+path,'filename':path[len(prefix):],'path':path,'source':'folder','description':folders[path],'count':sum((r['relative_path'] or r['filename']).startswith(path+'/') for r in rows),'size':sum(r['size'] for r in rows if (r['relative_path'] or r['filename']).startswith(path+'/'))} for path in folders if path.startswith(prefix) and path!=folder and '/' not in path[len(prefix):]]
-        items=directories+files;limit=100 if recursive else 10
-        return {'items':items[offset:offset+limit],'total':len(items),'offset':offset,'limit':limit,'folder':folder}
+            items=[]
+            folder_count=0
+            if not search and not recursive:
+                children="""FROM material_folders WHERE user_id=? AND starts_with(path,?) AND path<>?
+                    AND strpos(substr(path,?),'/')=0"""
+                args=(user_id,prefix,folder,len(prefix)+1)
+                folder_count=db.execute("SELECT count(*) "+children,args).fetchone()[0]
+                if offset<folder_count:
+                    directories=db.execute(f"""SELECT d.path,d.caption,count(a.id) AS count,coalesce(sum(a.size),0) AS size
+                        FROM (SELECT path,caption {children} ORDER BY path LIMIT ? OFFSET ?) d
+                        LEFT JOIN attachments a ON a.user_id=? AND starts_with({file_path},d.path||'/')
+                        GROUP BY d.path,d.caption ORDER BY d.path""",(*args,limit,offset,user_id))
+                    items=[{'id':'folder:'+row['path'],'filename':row['path'][len(prefix):],
+                        'path':row['path'],'source':'folder','description':row['caption'],
+                        'count':row['count'],'size':row['size']} for row in directories]
+            args=[user_id]
+            predicate='FROM attachments a WHERE a.user_id=?'
+            if search:
+                predicate+=f""" AND strpos(avatar_file_search_key(concat_ws(' ',{file_path},a.caption,
+                    coalesce(a.animation_metadata::jsonb->>'title',''),(
+                        SELECT string_agg(tag,' ' ORDER BY ord) FROM jsonb_array_elements_text(a.animation_metadata::jsonb->'tags')
+                            WITH ORDINALITY tags(tag,ord)
+                    ))),avatar_file_search_key(?))>0"""
+                args.append(search)
+            else:
+                predicate+=f' AND starts_with({file_path},?)'
+                args.append(prefix)
+                if not recursive:
+                    predicate+=f" AND strpos(substr({file_path},?),'/')=0"
+                    args.append(len(prefix)+1)
+            file_count=db.execute('SELECT count(*) '+predicate,args).fetchone()[0]
+            if len(items)<limit and max(0,offset-folder_count)<file_count:
+                rows=db.execute(f"""SELECT a.id,a.filename,a.relative_path,a.sha256,a.content_type,a.animation_metadata,
+                    a.size,a.caption AS description,a.created_at,'profile' AS source,EXISTS(
+                        SELECT 1 FROM chat_files f WHERE f.conversation_id=? AND f.sha256=a.sha256
+                            AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)
+                    ) AS already_referenced {predicate}
+                    ORDER BY a.created_at DESC,a.id LIMIT ? OFFSET ?""",
+                    (conversation_id,*args,limit-len(items),max(0,offset-folder_count)))
+                for row in rows:
+                    item=dict(row)
+                    item.update(json.loads(item.pop('animation_metadata')))
+                    items.append(item)
+        return {'items':items,'total':folder_count+file_count,'offset':offset,'limit':limit,'folder':folder}
 
     # 将已保存资料复制为当前会话的独立附件，源资料与会话副本各自管理。
     async def reference(self,user,conversation_id,source,identifier,*,temporary=False):
@@ -95,15 +133,16 @@ class ConversationResources:
         row,directory=await upload_work(source_row)
         # 原件只按数据库 ID 定位；复制前验证大小及 SHA-256。
         try:
-            original = directory.new(user['id'],row['id']+'.blob').open('rb')
+            path = directory.new(user['id'],row['id']+'.blob')
+            original = path.open('rb')
         except FileNotFoundError:
             raise HTTPException(404,'源文件已删除') from None
         with original, upload_buffer(original) as data:
-            if len(data) != row['size'] or (await upload_work(hashlib.sha256,data)).hexdigest() != row['sha256']:
+            if not row['sha256']:
                 raise HTTPException(409,'源文件校验失败，请重新保存资料文件')
             return await self.upload(user,conversation_id,row['filename'],data,origin='reference',
                 description=row['caption'][:2000],source_label='个人资料文件',temporary=temporary,
-                html_mode=json.loads(row['animation_metadata']).get('html_mode'))
+                html_mode=json.loads(row['animation_metadata']).get('html_mode'),source=(path,row))
 
     # 职责：与成功回答共用事务保存生成文件；提交失败或取消时删除本次原件和预览。
     # 结果与约束：生成文件保留单轮处理边界，原上传文件不被覆盖。
@@ -151,12 +190,7 @@ class ConversationResources:
                         sha=hashlib.sha256(item['data']).hexdigest()
                 extension = Path(item['filename']).suffix.lower()
                 if extension in WORD_SUFFIXES:
-                    if source:
-                        pdf = link_word_pdf(original, path)
-                    else:
-                        pdf, _ = prepare_word_pdf(path, extension)
-                    if pdf is not None:
-                        paths.append(pdf)
+                    paths.append(store_word_pdf(path, extension, original if source else None))
                 if mime.startswith('image/'):
                     encoded=jpeg_bytes(path);preview=path.with_suffix('.jpg')
                     with os.fdopen(os.open(preview,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as stream:

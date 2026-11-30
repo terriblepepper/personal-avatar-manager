@@ -19,6 +19,7 @@ import threading
 from fastapi import HTTPException
 from avatar.files.uploads.buffer import upload_work
 from avatar.files.parsing import text_worker
+from avatar.files.formats import METADATA_ONLY_SUFFIXES
 from avatar.files.word_pdfs import WORD_SUFFIXES, read_word_pdf
 from avatar.core.config import ROOT
 from avatar.core.performance import measure
@@ -39,7 +40,9 @@ from avatar.rag.stores.postgres import PostgresFiles
 
 
 def revision(row):
-    return hashlib.sha256(dump([row['sha256'],row.get('caption',row.get('description',''))]).encode()).hexdigest()
+    content = hashlib.sha256(dump([row['sha256'],row.get('caption',row.get('description',''))]).encode()).hexdigest()
+    filename = hashlib.sha256(row['filename'].encode()).hexdigest()
+    return content + ':' + filename
 
 
 @measure('rag_parse')
@@ -102,33 +105,35 @@ class FileRag:
 
     def status(self,user,requested_source=None):
         with self.database.connect() as db:
-            query = 'SELECT source,file_id,status,coverage,error,updated_at FROM file_rag_documents WHERE user_id=?'
-            args = [user['id']]
-            if requested_source is not None:
-                query += ' AND source=?'
-                args.append(requested_source)
-            rows = [dict(row) for row in db.execute(query,args)]
-            config=EmbeddingSettings.current(db,user['id'])
-            summary={}
-            live=set()
-            for source,table in (('profile','attachments'),('chat','chat_files')):
+            from collections import Counter
+            config = EmbeddingSettings.current(db, user['id'])
+            summary, rows = {}, []
+            for source, table in (('profile','attachments'), ('chat','chat_files')):
                 if requested_source is not None and source != requested_source:
                     continue
-                eligible=" AND referenced=1 AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)" if source=='chat' else ''
-                fields = 'id,size,conversation_id' if source=='chat' else 'id,size,NULL'
-                identifiers={r[0] for r in db.execute('SELECT '+fields+' FROM '+table+' WHERE user_id=?'+eligible,(user['id'],))
-                             if self.original_available(source,user['id'],r[0],r[1],r[2])}
-                live.update((source, identifier) for identifier in identifiers)
-                states={r['file_id']:r['status'] for r in rows if r['source']==source}
-                from collections import Counter
-                counts=Counter(states.get(identifier,'queued') for identifier in identifiers)
-                summary[source]={'total':len(identifiers),'completed':counts['ready'],'remaining':len(identifiers)-counts['ready'],
-                    'running':counts['running'],'queued':counts['queued']+counts['stale'],
-                    'failed':counts['failed'],'blocked':counts['blocked'],'partial':counts['partial']}
-            rows=[r for r in rows if (r['source'],r['file_id']) in live]
+                eligible = (" AND f.referenced=1 AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)"
+                            if source == 'chat' else '')
+                records = db.execute(f"""SELECT f.id AS file_id,d.status,d.coverage,d.error,d.updated_at FROM {table} f
+                    LEFT JOIN file_rag_documents d ON d.source=? AND d.file_id=f.id AND d.user_id=f.user_id
+                    WHERE f.user_id=?{eligible}""", (source, user['id']))
+                counts = Counter()
+                for record in records:
+                    counts[record['status'] or 'queued'] += 1
+                    if record['status']:
+                        rows.append(dict(record, source=source))
+                total = sum(counts.values())
+                summary[source] = {'total':total, 'completed':counts['ready'], 'remaining':total-counts['ready'],
+                                   'running':counts['running'], 'queued':counts['queued']+counts['stale'],
+                                   'failed':counts['failed'], 'blocked':counts['blocked'], 'partial':counts['partial']}
         return {'configured':bool(config),'updating':any(row['status'] in ('queued','running') for row in rows),'items':rows,'summary':summary}
 
     def sync(self,user,*,force=False):
+        owner = user['id']
+        with self.database.connect() as db:
+            originals = db.execute("""SELECT 'profile' AS source,id,size,NULL AS conversation FROM attachments WHERE user_id=?
+                UNION ALL SELECT 'chat',id,size,conversation_id FROM chat_files WHERE user_id=? AND referenced=1
+                AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)""", (owner, owner)).fetchall()
+        missing = [r for r in originals if not self.original_available(r['source'],owner,r['id'],r['size'],r['conversation'])]
         with self.database.connect(write=True, account_scope=user['id']) as db:
             embedding=EmbeddingSettings.current(db,user['id']);require_embedding(embedding)
             for source,table in (('profile','attachments'),('chat','chat_files')):
@@ -140,6 +145,11 @@ class FileRag:
                 model=self.chat.service.models.current(db,user['id'])
                 token=signature(embedding,model)
                 self.queue_changed_documents(db, user['id'], token)
+            for row in missing:
+                if not self.original_available(row['source'], owner, row['id'], row['size'], row['conversation']):
+                    db.execute("""UPDATE file_rag_documents SET status='failed',error='原件缺失或大小已改变',
+                        lease_until=0,generation=generation+1,updated_at=? WHERE user_id=? AND source=? AND file_id=?""",
+                        (now(), owner, row['source'], row['id']))
         return self.status(user)
 
     def queue_changed_documents(self, db, owner, signature):
@@ -206,11 +216,11 @@ class FileRag:
             return vectors
         return await self.cache.vectors(user_id,config,inputs,generate,record_usage=record)
 
-    async def describe(self,row,source,model):
+    async def describe(self,row,source,model, *, bounded_jpeg=False):
         async with self.work.slot(row['user_id'],'vision'):
-            return await self._describe(row,source,model)
+            return await self._describe(row,source,model,bounded_jpeg=bounded_jpeg)
 
-    async def _describe(self,row,source,model):
+    async def _describe(self,row,source,model, *, bounded_jpeg=False):
         if not model.get('vision_enabled'):return '', 'metadata_only'
         target={key:model.get(key) for key in ('provider','base_url','model','vision_enabled')}
         if row.get('_cache_epoch'):target['cache_epoch']=row['_cache_epoch']
@@ -223,7 +233,7 @@ class FileRag:
         if cached is not None:return tuple(cached)
         usage=None
         def vision_input():
-            data=jpeg_bytes(io.BytesIO(source) if isinstance(source,bytes) else source)
+            data=source if bounded_jpeg else jpeg_bytes(io.BytesIO(source) if isinstance(source,bytes) else source)
             return {'mime_type':'image/jpeg','data':base64.b64encode(data).decode()}
         try:
             image=await self.work.execute(row['user_id'],'parse',vision_input)
@@ -244,7 +254,9 @@ class FileRag:
         extension = Path(row['filename']).suffix.lower()
         if extension in WORD_SUFFIXES:
             try:
-                pdf, vector = await upload_work(read_word_pdf, path)
+                pdf, vector = await upload_work(read_word_pdf, path, extension)
+            except FileNotFoundError:
+                raise HTTPException(404, 'Word 原件已删除或过期') from None
             except ValueError as error:
                 raise HTTPException(422, str(error)) from None
             return await self._prepare(row, embedding, model, pdf, '.pdf', vector=vector, coverage=['word_pdf'])
@@ -253,9 +265,9 @@ class FileRag:
     async def _prepare(self, row, embedding, model, path, extension, *, vector, coverage):
         caption=row.get('caption',row.get('description',''))
         label=row['filename']+'\n'+caption;rows=[]
-        if row['content_type'].startswith(('audio/','video/')):
-            coverage.append('metadata_only:media')
-            rows.append({'page':None,'text':label+'\n[音视频原件已保存，未解析音轨或画面；仅索引文件名和资料说明]','modality':'text'})
+        if extension in METADATA_ONLY_SUFFIXES or row['content_type'].startswith(('audio/','video/')):
+            coverage.append('metadata_only:ppt' if extension == '.ppt' else 'metadata_only:media')
+            rows.append({'page':None,'text':label+'\n[原件已保存，仅索引文件名和资料说明]','modality':'text'})
         elif row['content_type'].startswith('image/'):
             if embedding.get('multimodal_enabled'):
                 rows.append({'page':None,'text':'[原图已直接嵌入，无文字转写]','modality':'image','input':await upload_work(image_input,path)})
@@ -266,7 +278,7 @@ class FileRag:
                 rows.append({'page':None,'text':text or label+'\n[仅文件名和资料说明，未解析图片内容]','modality':'text'})
                 if text:rows.append({'page':None,'text':label,'modality':'text'})
         else:
-            native_key=[row['sha256'],extension];native_target='native-v3-document-images'+(':'+row['_cache_epoch'] if row.get('_cache_epoch') else '')
+            native_key=[row['sha256'],extension];native_target=('native-v4-pdf' if extension == '.pdf' else 'native-v3-document-images')+(':'+row['_cache_epoch'] if row.get('_cache_epoch') else '')
             try:
                 extracted=await upload_work(self.cache.get,row['user_id'],'parse',native_target,native_key)
                 if extracted is None:
@@ -275,28 +287,17 @@ class FileRag:
                 if 'word_pdf' in coverage:
                     raise HTTPException(422, '无法提取 Word 转换后的 PDF 正文') from error
                 extracted={'text':'','status':'needs_description'}
-            text=extracted['text'];coverage.append('native_text' if text.strip() else 'metadata_only')
+            encrypted = extracted['status'] == 'encrypted'
+            text=extracted['text'];coverage.append('native_text' if text.strip() else 'metadata_only:encrypted' if encrypted else 'metadata_only')
             if text.strip():
                 rows.extend(await self.work.execute(row['user_id'],'parse',partition,extracted,embedding_window(embedding)))
                 rows.append({'page':None,'text':label,'modality':'text'})
                 if extracted['status'] in ('truncated','ocr_partial','partial'):coverage.append('partial')
             else:
-                rows.append({'page':None,'text':label+'\n[仅文件名和资料说明，正文未解析]','modality':'text'})
-            if extension == '.pdf':
-                async with aclosing(traverse(path, vector=vector)) as visuals:
-                    async for item in visuals:
-                        if embedding.get('multimodal_enabled'):
-                            rows.append({'page':item['page'],'text':item['label'],'modality':'image','input':{'image':'data:image/jpeg;base64,'+base64.b64encode(item['data']).decode()}})
-                            coverage.append('image_direct')
-                        if model.get('vision_enabled'):
-                            text,mode=await self.describe(row,item['data'],model)
-                            if not text:raise HTTPException(502,item['label']+'未能完成视觉解析；已保留原件，请重试')
-                            coverage.append(mode)
-                            rows.append({'page':item['page'],'text':item['label']+'\n'+text,'modality':'text'})
-                        elif not embedding.get('multimodal_enabled'):
-                            coverage.append('partial:document_images_require_vision')
-                            rows.append({'page':item['page'],'text':item['label']+'尚未解析，需要支持图片输入的模型或多模态嵌入；不得声称已理解图片','modality':'text'})
-                        if len(rows)>2000:raise HTTPException(413,'文档文字和图片超过 2000 个分片，请拆分文档；未作为完整索引')
+                reason = 'PDF 已加密，仅索引文件名和资料说明' if encrypted else '仅文件名和资料说明，正文未解析'
+                rows.append({'page':None,'text':label+'\n['+reason+']','modality':'text'})
+            if extension == '.pdf' and not encrypted:
+                await self._document_images(row, path, vector, embedding, model, rows, coverage)
         # 每个输入均服从当前窗口；元信息过长也分片，不静默丢弃说明。
         bounded=[];width=max(128,embedding_window(embedding)-128)
         for item in rows:
@@ -306,6 +307,67 @@ class FileRag:
         rows=bounded
         if len(rows)>2000:raise HTTPException(413,'文件索引超过 2000 个分片，请拆分资料后上传')
         return rows,','.join(dict.fromkeys(coverage))
+
+    async def _document_images(self, row, path, vector, embedding, model, rows, coverage):
+        direct = bool(embedding.get('multimodal_enabled'))
+        vision = bool(model.get('vision_enabled'))
+        async with aclosing(traverse(path, vector=vector, size=2400 if direct else 1600)) as visuals:
+            while True:
+                batch = []
+                for _ in range(3):
+                    item = await anext(visuals, None)
+                    if item is None:
+                        break
+                    batch.append(item)
+                if not batch:
+                    return
+                extra = len(batch) * (int(direct) + int(vision) or 1)
+                if len(rows) + extra > 2000:
+                    raise HTTPException(413,'文档文字和图片超过 2000 个分片，请拆分文档；未作为完整索引')
+                descriptions = await self._describe_batch(row, batch, model, bounded_jpeg=not direct) if vision else []
+                for index, item in enumerate(batch):
+                    if direct:
+                        rows.append({'page':item['page'], 'text':item['label'], 'modality':'image',
+                                     'input':{'image':'data:image/jpeg;base64,'+base64.b64encode(item['data']).decode()}})
+                        coverage.append('image_direct')
+                    if vision:
+                        text, mode = descriptions[index]
+                        if not text:
+                            raise HTTPException(502, item['label']+'未能完成视觉解析；已保留原件，请重试')
+                        coverage.append(mode)
+                        rows.append({'page':item['page'], 'text':item['label']+'\n'+text, 'modality':'text'})
+                    elif not direct:
+                        coverage.append('partial:document_images_require_vision')
+                        rows.append({'page':item['page'], 'text':item['label']+'尚未解析，需要支持图片输入的模型或多模态嵌入；不得声称已理解图片', 'modality':'text'})
+
+    async def _describe_batch(self, row, batch, model, *, bounded_jpeg):
+        async def describe(item):
+            return await self.describe(row, item['data'], model, bounded_jpeg=bounded_jpeg)
+
+        async def reserved(lease, item):
+            async with lease:
+                return await describe(item)
+
+        tasks = {}
+        try:
+            # The index worker keeps its own lane. Siblings only run when the controller grants spare capacity.
+            for index in range(1, len(batch)):
+                lease = self.resources.try_reserve(row['user_id'], 'vision')
+                if lease is None:
+                    break
+                try:
+                    task = asyncio.create_task(reserved(lease, batch[index]))
+                except BaseException:
+                    lease.release()
+                    raise
+                task.add_done_callback(lambda _, lease=lease:lease.release())
+                tasks[index] = task
+            return [await tasks[i] if i in tasks else await describe(item) for i, item in enumerate(batch)]
+        finally:
+            for task in tasks.values():
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks.values(), return_exceptions=True)
 
     async def index(self,source,identifier,user_id):
         identity=(source,identifier)

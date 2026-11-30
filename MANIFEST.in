@@ -4,6 +4,7 @@ include redis/redis.conf redis/service.sh
 include kafka/broker.env kafka/service.sh
 include vendor/wheels/*.whl
 recursive-include avatar *.py *.ts
+include avatar/files/formats.json
 recursive-include frontend/public *
 include frontend/package.json frontend/package-lock.json frontend/index.html frontend/tsconfig.json frontend/vite.config.ts
 include frontend/vitest.config.ts frontend/playwright.config.ts

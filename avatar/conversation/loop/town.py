@@ -1,7 +1,6 @@
 """Tool bindings for a temporary ACPs turn using the same agent loop as Web chat."""
 from base64 import b64encode
 import hashlib
-import subprocess
 import uuid
 from pathlib import Path
 
@@ -12,12 +11,11 @@ from avatar.conversation.loop.runtime import restore_files
 from avatar.conversation.loop.public_materials import bind_public_material_tools
 from avatar.core.execution import run_blocking
 from avatar.files.conversation.resources import validate_output
-from avatar.files.conversation.session_files import SessionFiles, usable_text
+from avatar.files.conversation.session_files import DOCUMENT_SUFFIXES, SessionFiles, read_document_page, usable_text
 from avatar.files.library.delivery import SavedMaterials
 from avatar.files.parsing import PLAIN_TEXT_EXTENSIONS
 from avatar.sandbox.python_tool import AtomicPython
 from avatar.files.parsing.images import jpeg_bytes
-from avatar.files.parsing.text_worker import read_original
 
 
 class TemporarySessionFiles(SessionFiles):
@@ -72,24 +70,19 @@ class TemporarySessionFiles(SessionFiles):
             if usable_text(result.get('text')):
                 self.staged_reads[identifier] = digest
                 result['has_content'] = True
-        else:
+        elif extension in DOCUMENT_SUFFIXES or vision and mime.startswith('image/'):
             if path is None:
                 path = self.path / str(uuid.UUID(identifier))
                 if not path.exists():
                     path.write_bytes(data)
-            if extension in ('.pdf','.doc','.docx','.ppt','.pptx','.xlsx'):
-                try:
-                    parsed = read_original(path,extension,start=page,end=page,offset=offset,limit=max(1,limit//4))
-                except (subprocess.SubprocessError, OSError, ValueError):
-                    parsed = {'coverage':'metadata_only','parse_error':'文档正文解析失败或超时'}
-                result.update(parsed)
-                result['has_content'] = any(usable_text(part.get('text')) for part in parsed.get('pages',()))
-                if not parsed.get('next') and page<parsed.get('total_pages',0):
-                    result.update(next={'start':page+1,'offset':0}, complete=False)
-            if vision and mime.startswith('image/'):
+            if extension in DOCUMENT_SUFFIXES:
+                result.update(read_document_page(path, extension, page, offset, max(1,limit//4), explicit=explicit, vision=vision))
+                result['has_content'] = bool(result.get('image_input') or any(usable_text(part.get('text')) for part in result.get('pages',())))
+            else:
                 result.update(coverage='visual',has_content=True,
                               image_input={'mime_type':'image/jpeg','data':b64encode(jpeg_bytes(path)).decode('ascii')})
         if not result['has_content']:
+            result['coverage'] = 'metadata_only'
             result['sandbox'] = ('可以将文件 ID 交给 Python 读取原始字节。' if size<=8*1024*1024
                                  else '原件超出沙箱输入上限。')
         return result

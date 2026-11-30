@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
+from avatar.files.formats import TYPES
 from avatar.files.parsing.media_types import MEDIA, validate_media
 
 
@@ -12,15 +13,6 @@ from avatar.files.parsing.media_types import MEDIA, validate_media
 MAX_FILE = 10 * 1024 * 1024
 MAX_CHAT_UPLOAD = 100 * 1024**2
 CHAT_UPLOAD_ERROR = '会话附件不能超过 100 MiB'
-
-
-TYPES = {'.txt': 'text/plain', '.md': 'text/markdown', '.mmd': 'text/x-mermaid', '.html': 'text/html', '.htm': 'text/html', '.csv': 'text/csv', '.json': 'application/json',
-         '.log': 'text/plain', '.tsv': 'text/tab-separated-values',
-         '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-         '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.pdf': 'application/pdf',
-         '.doc': 'application/msword', '.ppt': 'application/vnd.ms-powerpoint',
-         '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-         '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',**MEDIA}
 
 
 ARTIFACT_SUFFIXES = ('.html', '.htm')
@@ -88,7 +80,7 @@ def inspect_file(filename, data, *, max_size=None, generated=False):
                 if any('vbaproject' in item.filename.lower() for item in items):
                     raise ValueError()
         except (zipfile.BadZipFile, ValueError):
-            raise HTTPException(415, 'Office 文件格式无效、包含宏或目录超限，请使用普通 DOCX/PPTX')
+            raise HTTPException(415, 'Office 文件格式无效、包含宏或目录超限，请使用普通 DOCX/PPTX/XLSX')
     signatures = {'.pdf': b'%PDF-', '.png': b'\x89PNG\r\n\x1a\n', '.jpg': b'\xff\xd8', '.jpeg': b'\xff\xd8',
                   '.gif': b'GIF8', '.bmp': b'BM', '.doc': b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1',
                   '.ppt': b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'}

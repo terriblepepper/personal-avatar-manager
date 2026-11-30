@@ -14,7 +14,7 @@ def word_pdf(resolve):
     if extension not in WORD_SUFFIXES:
         raise HTTPException(415, '此文件不支持 Word 版式预览')
     try:
-        pdf, _ = read_word_pdf(path)
+        pdf, _ = read_word_pdf(path, extension)
         if pdf.stat().st_size > MAX_WORD_PREVIEW_BYTES:
             raise HTTPException(413, 'Word 预览超过 10 MiB，请下载原件查看')
         content = pdf.read_bytes()

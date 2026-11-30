@@ -140,7 +140,18 @@ def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
     monkeypatch.setattr(artifact_cache, 'MAX_ITEMS', 2)
     for key in ('a', 'b'):
         cache.put('cache-user', 'test', 's', key, '你好')
+    with db.connect(write=True) as tx:
+        tx.execute("UPDATE model_artifact_cache SET updated_at='2020-01-01' WHERE digest=?",
+                   (artifact_cache.fingerprint('a'),))
     assert cache.get('cache-user', 'test', 's', 'a') == '你好'
+    def last_touch():
+        with db.connect() as tx:
+            return tx.execute("SELECT updated_at FROM model_artifact_cache WHERE digest=?",
+                              (artifact_cache.fingerprint('a'),)).fetchone()[0]
+    refreshed = last_touch()
+    assert refreshed > '2020-01-01'
+    assert cache.get('cache-user', 'test', 's', 'a') == '你好'
+    assert last_touch() == refreshed
     cache.put('cache-user', 'test', 's', 'c', 3)
     assert cache.get('cache-user', 'test', 's', 'b') is None
     with db.connect() as tx:
@@ -150,6 +161,19 @@ def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
     cache.put('cache-user', 'test', 's', 'd', 42)
     assert cache.get('cache-user', 'test', 's', 'a') is None
     assert cache.get('cache-user', 'test', 's', 'd') == 42
+
+    from unittest.mock import Mock
+    import asyncio
+    monkeypatch.setattr(artifact_cache, 'MAX_BYTES', 8192)
+    monkeypatch.setattr(artifact_cache, 'MAX_ITEMS', 64)
+    prune_batch = Mock(wraps=artifact_cache.prune)
+    monkeypatch.setattr(artifact_cache, 'prune', prune_batch)
+    async def embed(items):
+        return [[item] for item in items]
+    keys = [*range(9), 0]
+    for _ in range(2):
+        assert asyncio.run(cache.vectors('cache-user', {}, keys, embed)) == [[k] for k in keys]
+        assert prune_batch.call_count == 2
 
 
 def test_upgrade_preserves_protocol_file_and_checkpoint_keys(pg_database):
@@ -346,8 +370,8 @@ def test_rag_catalog_reads_are_bounded_and_recheck_permissions(pg_database, monk
     count = 0
     for size in (1, 100, 500):
         with pg_database.connect(write=True) as db:
-            db.executemany("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extraction_status,created_at,visibility,relative_path)
-                              VALUES(?,'owner','note.txt','text/plain',1,'hash','ready','','public','folder/note.txt')""",
+            db.executemany("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extraction_status,created_at,visibility,saved_at,relative_path)
+                              VALUES(?,'owner','note.txt','text/plain',1,'hash','ready','','public','2026-01-01','folder/note.txt')""",
                            [(f'profile-{i}',) for i in range(count, size)])
             db.executemany("""INSERT INTO chat_files(id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at)
                               VALUES(?,'peer','parent','chat.txt','text/plain',1,'ready','')""",

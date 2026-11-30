@@ -7,6 +7,7 @@ import { date, statusLabel } from '../../utils/format'
 import { computed, onMounted, ref } from 'vue'
 import { ElButton, ElCheckbox, ElInput, ElMessage } from 'element-plus'
 import AppDialog from '../AppDialog.vue'
+import { previewKind } from '../../utils/fileFormats'
 import FilePreview from '../FilePreview.vue'
 import MarkdownContent from '../MarkdownContent.vue'
 import { request, notifyError } from '../../api/client'
@@ -89,8 +90,9 @@ function entries(value: unknown): [string, unknown][] {
 }
 const selectedRows = ref<Record<string, Review>>({})
 const assets = computed(() => {
+  const row = selectedRow.value
   if (
-    !detail.value ||
+    !row || !detail.value ||
     typeof detail.value !== 'object' ||
     !('assets' in detail.value) ||
     !Array.isArray(detail.value.assets)
@@ -104,7 +106,10 @@ const assets = computed(() => {
       typeof item.id === 'string' &&
       'filename' in item &&
       typeof item.filename === 'string'
-  )
+  ).map(asset => ({
+    ...asset,
+    url: '/api/admin/review-queue/soul/' + encodeURIComponent(row.id) + '/assets/' + encodeURIComponent(asset.id)
+  }))
 })
 function selectRow(row: Review, value: boolean) {
   const key = `${row.kind}:${row.id}`
@@ -433,17 +438,10 @@ onMounted(load)
           <p v-for="(note, i) in objects(record.notes)" :key="i" class="sub">
             {{ note.filename }} · {{ note.coverage }} · {{ note.caption }}
           </p>
-          <ElButton
-            v-for="asset in assets"
-            :key="asset.id"
-            @click="
-              preview = {
-                ...asset,
-                url: `/api/admin/review-queue/soul/${encodeURIComponent(selectedRow!.id)}/assets/${encodeURIComponent(asset.id)}`
-              }
-            "
-            >查看原料 · {{ asset.filename }}</ElButton
-          >
+          <template v-for="asset in assets" :key="asset.id">
+            <ElButton v-if="previewKind(asset.filename)" @click="preview = asset">查看原料 · {{ asset.filename }}</ElButton>
+            <a v-else class="button small" :href="asset.url" :download="asset.filename">下载原料 · {{ asset.filename }}</a>
+          </template>
         </details></template
       ><ProfileSnapshot
         v-else-if="selectedRow"

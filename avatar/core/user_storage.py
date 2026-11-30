@@ -37,7 +37,13 @@ class UserBlobs:
 
     def mkdir(self,**kwargs):pass
     def chmod(self,*args):pass
-    def glob(self,pattern):return (self.database.data_dir/'users').glob('*/'+self.kind+'/'+pattern)
+    def glob(self,pattern):
+        users = self.database.data_dir/'users'
+        if self.database.data_dir.is_symlink() or users.is_symlink():
+            return
+        for folder in users.glob('*/'+self.kind):
+            if not folder.parent.is_symlink() and not folder.is_symlink() and folder.is_dir():
+                yield from folder.glob(pattern)
     def __truediv__(self,name):
         if Path(name).name!=name:raise ValueError('Invalid original name')
         identifier=(name[len('.removed-'):] if name.startswith('.removed-') else name)[:36]
@@ -93,7 +99,7 @@ class ConversationBlobs:
 
     def glob(self):
         users = self.database.data_dir / 'users'
-        if users.is_symlink():
+        if self.database.data_dir.is_symlink() or users.is_symlink():
             return
         for bucket in users.glob('*/chat_attachments'):
             if bucket.parent.is_symlink() or bucket.is_symlink():

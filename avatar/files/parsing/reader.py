@@ -7,10 +7,10 @@ from avatar.files.parsing.extract import extract, text_content
 from avatar.files.word_pdfs import read_word_pdf
 
 
-def read(path,extension,start=1,end=None,offset=0,limit=12000,query='',visual_text=None):
+def read(path,extension,start=1,end=None,offset=0,limit=12000,query='',visual_text=None,*,page_image=None,visual_vectors=True):
     if extension in ('.doc', '.docx'):
-        pdf, _ = read_word_pdf(Path(path))
-        return read(pdf, '.pdf', start, end, offset, limit, query, visual_text)
+        pdf, vector = read_word_pdf(Path(path), extension)
+        return read(pdf, '.pdf', start, end, offset, limit, query, visual_text, page_image=page_image, visual_vectors=vector)
     if extension=='.pdf':
         from pypdf import PdfReader
         reader=PdfReader(path,strict=False)
@@ -42,10 +42,22 @@ def read(path,extension,start=1,end=None,offset=0,limit=12000,query='',visual_te
             if page<end:continuation={'start':page+1,'offset':0}
             break
         if size>=limit and page<end:continuation={'start':page+1,'offset':0};break
-    return {'pages':parts,'total_pages':total,'requested_end':end,'next':continuation,'empty_pages':missing,
+    result = {'pages':parts,'total_pages':total,'requested_end':end,'next':continuation,'empty_pages':missing,
             'coverage':'native_text' if extension=='.pdf' else status,'complete':continuation is None and (extension=='.pdf' or status!='truncated'),
             'parse_truncated':extension!='.pdf' and status=='truncated',
             **({'query':query,'found':bool(parts)} if query else {})}
+    if extension == '.pdf' and page_image and not (offset or query):
+        from base64 import b64encode
+        from subprocess import SubprocessError
+        from fastapi import HTTPException
+        from avatar.files.parsing.document_images import pdf_image, pdf_visual_pages
+        try:
+            if page_image == 'requested' or start in missing or any(pdf_visual_pages(reader, pages={start}, vector=visual_vectors)):
+                image = pdf_image(path, start)
+                result.update(image_page=start, image_input={'mime_type':'image/jpeg','data':b64encode(image).decode('ascii')})
+        except (OSError, ValueError, SubprocessError, HTTPException):
+            result['parse_error'] = '本页画面未能读取'
+    return result
 
 
 def main():

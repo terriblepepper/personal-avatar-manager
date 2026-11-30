@@ -123,6 +123,46 @@ it('keeps the memory tree and saved revision scoped to the open build', async ()
   } finally { wrapper.unmount() }
 })
 
+it('reports the existing Soul asset path when a PDF upload conflicts', async () => {
+  const {default:AssetLibrary} = await import('../src/components/knowledge/AssetLibrary.vue')
+  const {notifyError} = await import('../src/api/client')
+  const conflict = Error('相同素材已存在于 笔记/旧稿.pdf')
+  request.mockImplementation(async (path:string) => {
+    if (path === '/me/knowledge/assets') throw conflict
+    return {items:[],captions:{}}
+  })
+  const view = mount(AssetLibrary,{props:{assets:[],selected:[]}})
+  try {
+    await flushPromises()
+    const input = view.get<HTMLInputElement>('input[type=file]')
+    expect(input.element.accept.split(',')).toContain('.pdf')
+    Object.defineProperty(input.element,'files',{value:[new File(['pdf'],'new.PDF')]})
+    await input.trigger('change')
+    await flushPromises()
+    expect(notifyError).toHaveBeenCalledWith(conflict)
+    expect(view.text()).toContain('保留的私有副本计入 Soul 存储额度')
+  } finally { view.unmount() }
+})
+
+it('only selects supported Soul assets and keeps a PDF deselected across refreshes', async () => {
+  const {default:KnowledgeView} = await import('../src/views/KnowledgeView.vue')
+  const {default:AssetLibrary} = await import('../src/components/knowledge/AssetLibrary.vue')
+  const assets = [{id:'pdf',filename:'notes.PDF'}, {id:'old',filename:'old.mp3'}]
+  request.mockImplementation(async (path:string) => path === '/me/knowledge'
+    ? {assets,builds:[],model:{model:'test'}} : {items:[]})
+  const wrapper = mount(KnowledgeView,{global:{stubs:{AssetLibrary:true,QuestionnaireDialog:true,AppDialog:true}}})
+  try {
+    await flushPromises()
+    const library = wrapper.getComponent(AssetLibrary)
+    expect(library.props('selected')).toEqual(['pdf'])
+    library.vm.$emit('update:selected',[])
+    assets.push({id:'new',filename:'more.txt'},{id:'legacy',filename:'old.ppt'})
+    library.vm.$emit('refresh')
+    await flushPromises()
+    expect(library.props('selected')).toEqual(['new'])
+  } finally { wrapper.unmount() }
+})
+
 it('polls a settled Soul every 30s and pending learning or folder work every 3s', async () => {
   const {default:KnowledgeView} = await import('../src/views/KnowledgeView.vue')
   const empty = {assets:[], builds:[], active_build_id:null, model:{model:'test'}}

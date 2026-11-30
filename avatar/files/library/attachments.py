@@ -96,7 +96,7 @@ class AttachmentService:
     # 职责：接收有界原件并在隔离线程中解析入库。
     # 输入：user 为已认证账户，last_modified_at 可选核对文件集合日期，filename 与 data 为限长文件，caption 可留空后续填写。
     # 结果与约束：上传说明最多 2000 字符但允许空；说明选填，不影响索引或引用，每进程最多两个解析任务，未保存文件可立即删除。
-    async def upload(self, user, last_modified_at, filename, data, caption='', *, relative_path='', deduplicate=False, batch_id='', generated=False, visibility=None, check_name=False):
+    async def upload(self, user, last_modified_at, filename, data, caption='', *, relative_path='', deduplicate=False, batch_id='', generated=False, visibility=None, source=None):
         caption = caption.strip()
         if len(caption) > 2000:
             raise HTTPException(422, '资料说明最多 2000 字')
@@ -109,19 +109,19 @@ class AttachmentService:
                 raise HTTPException(422,'文件夹路径无效，请使用相对目录且保留原文件名')
         async with self.parsing:
             extension = await upload_work(self.inspect_file, filename, data, max_size=MAX_STORED_SIZE, generated=generated)
-            return await upload_work(self._store, user, last_modified_at, filename, data, extension, caption, relative_path, deduplicate, batch_id, visibility, check_name)
+            return await upload_work(self._store, user, last_modified_at, filename, data, extension, caption, relative_path, deduplicate, batch_id, visibility, source)
 
     # 职责：保存不可变原件并提交元数据，派生索引由后台更新。
     # 输入：校验后的用户、修改日期、名称、字节、扩展名及可为空的暂存说明。
     # 结果与约束：写入 0600 UUID 文件，最终事务重新检查日期与配额；失败删除未登记原件，解析失败仍保留文件供补充说明。
-    def _store(self, user, last_modified_at, filename, data, extension, caption, relative_path='', deduplicate=False, batch_id='', visibility=None, check_name=False):
+    def _store(self, user, last_modified_at, filename, data, extension, caption, relative_path='', deduplicate=False, batch_id='', visibility=None, source=None):
         with self.database.connect() as db:
             self.editable(db, user['id'], last_modified_at)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.directory.chmod(0o700)
         identifier = str(uuid.uuid4())
         path = self.directory.new(user['id'],identifier + '.blob')
-        checksum = write_original(path,data,extension=extension)
+        checksum, md5 = write_original(path, data, extension=extension, source=source, with_md5=source is not None)
         try:
             extracted,status='','rag_pending'
             with self.database.connect(write=True, account_scope=user['id']) as db:
@@ -130,24 +130,27 @@ class AttachmentService:
                 quota = self.quota(db,user['id'])
                 if quota['used_bytes']+len(data)>quota['limit_bytes']:
                     raise HTTPException(413,'资料文件总大小不能超过 10 GiB，请先删除不需要的文件')
-                if check_name:ensure_filename_available(db,user['id'],relative_path or filename)
+                ensure_filename_available(db,user['id'],relative_path or filename)
                 ensure_folders(db,user['id'],'/'.join(relative_path.split('/')[:-1]))
                 modified=self.touch(db,user['id'])
                 effective_visibility=visibility or inherited(db,user['id'],relative_path.rpartition('/')[0])
                 db.execute('INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extracted_text,extraction_status,created_at,caption,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                            (identifier,user['id'],filename,'application/zip' if extension=='.zip' else TYPES[extension],len(data),checksum,extracted,status,now(),caption,modified))
                 db.execute('UPDATE attachments SET extraction_version=1,relative_path=?,visibility=?,visibility_override=?,saved_at=? WHERE id=?',
-                           (relative_path,effective_visibility,int(visibility is not None),modified if visibility is not None else None,identifier))
+                           (relative_path,effective_visibility,int(visibility is not None),modified if visibility is not None or effective_visibility=='public' else None,identifier))
                 event(db, user['id'], user['username'], '上传资料附件', audit_detail(identifier,batch_id), actor_id=user['id'])
         except BaseException:
             discard_original(path)
             raise
         ref = {'id': identifier, 'visibility': effective_visibility, 'caption': caption}
-        return {**self.metadata(user['id'], [ref])[0], 'last_modified_at': modified}
+        result = {**self.metadata(user['id'], [ref])[0], 'last_modified_at': modified}
+        if source is not None:
+            result.update(sha256=checksum, md5=md5)
+        return result
 
     # 职责：将引用解析为本人或管理员可查看的附件摘要。
     # 输入：user_id 固定所有人，references 来自独立文件清单或只读旧审核记录，admin 控制下载路由。
-    # 结果与约束：返回有限文字预览，不暴露磁盘路径；私密附件只用于本人/管理员界面，不用于公开模型背景。
+    # 结果与约束：返回文件摘要，不暴露磁盘路径；私密附件只用于本人/管理员界面，不用于公开模型背景。
     def metadata(self, user_id, references, admin=False):
         references = list(references or ())
         if not references:
@@ -163,8 +166,7 @@ class AttachmentService:
         return [{**by_id[ref['id']], 'visibility': ref.get('visibility','private'), 'caption': ref.get('caption','')}
                 for ref in references if ref['id'] in by_id]
 
-    summary_fields = """id,filename,size,content_type,relative_path,created_at,extraction_status,
-        substr(extracted_text,1,1000) AS text_preview,visibility,caption,visibility_override,
+    summary_fields = """id,filename,size,content_type,relative_path,created_at,visibility,caption,visibility_override,
         saved_at,updated_at,animation_metadata"""
 
     @staticmethod
@@ -179,7 +181,7 @@ class AttachmentService:
     def public_context(self,user_id,references=None,question='',db=None,*,target_aic=None,include_private=False):
         with (nullcontext(db) if db is not None else self.database.connect()) as connection:
             if target_aic is not None and not connection.execute('SELECT 1 FROM avatar_records WHERE aic=? AND user_id=?',(target_aic,user_id)).fetchone():raise HTTPException(404,'目标分身不存在')
-            return [{'id':row['id'],'filename':row['filename'],'caption':row['caption'][:300],'text_excerpt':'','excerpt_only':True} for row in connection.execute("SELECT id,filename,caption FROM attachments WHERE user_id=? AND (visibility='public' OR ?=1) ORDER BY created_at DESC",(user_id,int(include_private)))]
+            return [{'id':row['id'],'filename':row['filename'],'caption':row['caption'][:300],'text_excerpt':'','excerpt_only':True} for row in connection.execute("SELECT id,filename,caption FROM attachments WHERE user_id=? AND (?=1 OR (visibility='public' AND saved_at IS NOT NULL)) ORDER BY created_at DESC",(user_id,int(include_private)))]
 
     # 职责：列出本人独立管理的所有文件。
     # 输入：user_id 为当前认证账户，文件设置来自附件表而非审核快照。

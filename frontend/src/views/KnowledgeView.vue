@@ -9,7 +9,7 @@ import RecordPagination from '../components/RecordPagination.vue'
 import { date } from '../utils/format'
 import MarkdownContent from '../components/MarkdownContent.vue'
 import AssetLibrary from '../components/knowledge/AssetLibrary.vue'
-import { supportsSoulAsset } from '../utils/soulFormats'
+import { supportsSoulAsset } from '../utils/fileFormats'
 import QuestionnaireDialog from '../components/knowledge/QuestionnaireDialog.vue'
 import MemoryEditor from '../components/knowledge/MemoryEditor.vue'
 import { usePolling } from '../composables/usePolling'
@@ -96,7 +96,7 @@ function pollDelay() {
   const value = data.value
   return value?.builds.some((build) => isRunning(build.status)) ||
     isRunning(value?.learning?.status) ||
-    value?.folders?.pending
+    (value?.folders?.pending && !value.folders.error)
     ? 3000
     : 30000
 }
@@ -105,12 +105,13 @@ async function readWorkspace(signal: AbortSignal) {
     const result = await request<Knowledge>('/me/knowledge', 'GET', undefined, signal)
     if (signal.aborted) return
     data.value = result
-    const ids = result.assets.map((asset) => asset.id)
+    const ids = result.assets.filter((asset) => supportsSoulAsset(asset.filename)).map((asset) => asset.id)
+    const available = new Set(ids)
     selected.value = [
-      ...selected.value.filter((id) => ids.includes(id)),
+      ...selected.value.filter((id) => available.has(id)),
       ...ids.filter((id) => !knownAssets.has(id))
     ]
-    knownAssets = new Set(ids)
+    knownAssets = available
     const waiting = result.builds.find(
       (item) =>
         item.status === 'waiting_user' &&

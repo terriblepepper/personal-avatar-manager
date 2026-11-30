@@ -10,7 +10,7 @@ from avatar.files.uploads.buffer import recover_removed, staged_removals, upload
 from avatar.knowledge.media import MAX_ASSET, require_asset_format, validate
 from avatar.files.library.attachments import MAX_STORED_SIZE
 from avatar.files.library.batch import BatchRequest, select
-from avatar.files.library.folders import validate_path, ensure_folders
+from avatar.files.library.folders import validate_path, ensure_folders, ensure_filename_available
 from avatar.files.uploads.batches import audit_detail
 from avatar.files.word_pdfs import discard_original
 from avatar.knowledge.library import changed, check, result
@@ -47,32 +47,34 @@ class KnowledgeAssetStore:
             _,mime,kind=await upload_work(validate,filename,data,max_size=MAX_STORED_SIZE if source_attachment_id else MAX_ASSET)
             return await upload_work(self.store,user,filename,data,mime,kind,caption,relative_path,source_attachment_id,batch_id)
 
-    def store(self,user,filename,data,mime,kind,caption,relative_path='',source_attachment_id='',batch_id=''):
-        if relative_path:
-            validate_path(relative_path)
-            if relative_path.split('/')[-1]!=filename:raise HTTPException(422,'素材路径必须保留文件名')
+    def store(self,user,filename,data,mime,kind,caption,relative_path='',source_attachment_id='',batch_id='',*,source=None):
+        relative_path=validate_path(relative_path or filename)
+        if relative_path.rsplit('/',1)[-1]!=filename:raise HTTPException(422,'素材路径必须保留文件名')
         if len(caption)>2000:raise HTTPException(422,'素材说明最多 2000 字')
         identifier=str(uuid.uuid4());path=self.directory.new(user['id'],identifier+'.blob')
-        checksum=write_original(path,data,extension=Path(filename).suffix.lower())
+        checksum, _ = write_original(path, data, extension=Path(filename).suffix.lower(), source=source)
         try:
             with self.database.connect(write=True,account_scope=user['id']) as db:
                 previous=db.execute('SELECT * FROM knowledge_assets WHERE user_id=? AND sha256=?',(user['id'],checksum)).fetchone()
-                if source_attachment_id and not db.execute('SELECT 1 FROM attachments WHERE id=? AND user_id=? AND sha256=?',(source_attachment_id,user['id'],checksum)).fetchone():
+                if source_attachment_id and not db.execute('SELECT 1 FROM attachments WHERE id=? AND user_id=? AND sha256=? FOR SHARE',
+                                                           (source_attachment_id,user['id'],checksum)).fetchone():
                     raise HTTPException(409,'来源资料文件已改变，请重新引用')
                 if previous:
-                    if source_attachment_id:
-                        db.execute('UPDATE knowledge_assets SET source_attachment_id=? WHERE id=?',(source_attachment_id,previous['id']))
+                    location=previous['relative_path'] or previous['filename']
+                    if (location,previous['caption'],previous['source_attachment_id'])!=(relative_path,caption,source_attachment_id):
+                        raise HTTPException(409,f'相同素材已存在于 {location}')
                     if batch_id:
                         event(db,user['id'],user['username'],'上传知识库素材',audit_detail(previous['id'],batch_id),actor_id=user['id'])
                     discard_original(path)
-                    return self.asset(user['id'],previous['id'],db)
-                total=db.execute("SELECT COALESCE(SUM(size),0) FROM knowledge_assets WHERE user_id=? AND source_attachment_id=''",(user['id'],)).fetchone()[0]
-                if not source_attachment_id and total+len(data)>MAX_ASSET:
-                    raise HTTPException(413,'Soul 上传素材总大小不能超过 10 GiB；从资料库引用不占用此额度')
-                db.execute('INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                           (identifier,user['id'],filename,mime,len(data),checksum,kind,caption,now()))
+                    return dict(previous)
+                ensure_filename_available(db,user['id'],relative_path,table='knowledge_folders')
                 ensure_folders(db,user['id'],relative_path.rpartition('/')[0],table='knowledge_folders')
-                db.execute('UPDATE knowledge_assets SET relative_path=?,source_attachment_id=? WHERE id=?',(relative_path or filename,source_attachment_id,identifier))
+                if not source_attachment_id:
+                    total=db.execute("SELECT COALESCE(SUM(size),0) FROM knowledge_assets WHERE user_id=? AND source_attachment_id=''",(user['id'],)).fetchone()[0]
+                    if total+len(data)>MAX_ASSET:
+                        raise HTTPException(413,'Soul 独立素材总大小不能超过 10 GiB；可从资料库引用')
+                db.execute('''INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at,relative_path,source_attachment_id)
+                              VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(identifier,user['id'],filename,mime,len(data),checksum,kind,caption,now(),relative_path,source_attachment_id))
                 changed(db,user['id'])
                 event(db,user['id'],user['username'],'上传知识库素材',audit_detail(identifier,batch_id),actor_id=user['id'])
                 return self.asset(user['id'],identifier,db)
@@ -89,8 +91,8 @@ class KnowledgeAssetStore:
                 with path.open('rb') as source,upload_buffer(source) as data:
                     _,mime,kind=validate(item['filename'],data,max_size=MAX_STORED_SIZE)
                     relative_path=(folder+'/' if folder else '')+item['filename']
-                    return self.store(user,item['filename'],data,mime,kind,item.get('caption',''),relative_path,identifier)
-            except OSError:
+                    return self.store(user,item['filename'],data,mime,kind,item.get('caption',''),relative_path,identifier,source=(path,item))
+            except FileNotFoundError:
                 raise HTTPException(404,'资料文件已删除，请刷新后重新选择') from None
         async with self.upload_lock:
             return await upload_work(copy)

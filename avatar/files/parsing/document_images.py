@@ -1,5 +1,6 @@
 """Local Word conversion and exhaustive document visual traversal; no model keys."""
 from contextlib import contextmanager
+from itertools import groupby, islice
 import io
 import os
 from pathlib import Path
@@ -18,7 +19,13 @@ RASTER = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tif', '.tiff', '.webp')
 
 
 def pdf_image(path,page):
-    return _render_page(path,page,1600)
+    return _bounded_page(_render_page(path, page, 1600), 1600)
+
+
+def _bounded_page(data, size):
+    if size == 1600 and len(data) > 1024**2:
+        return jpeg_bytes(io.BytesIO(data))
+    return data
 
 
 def _render_page(path, page, size):
@@ -92,26 +99,130 @@ def word_vectors(path, extension):
     return vector
 
 
+def _visual_content(content, resources, reader, vector, seen):
+    from pypdf.generic import ContentStream
+
+    if hasattr(resources, 'get_object'):
+        resources = resources.get_object()
+    objects = resources.get('/XObject', {}) if resources else {}
+    if hasattr(objects, 'get_object'):
+        objects = objects.get_object()
+    point = last_axis = None
+    directions = set()
+    turns = 0
+    shaped = False
+    rectangles = []
+    bars = {}
+    for args, op in content.operations:
+        if op == b'INLINE IMAGE' or (vector and op == b'sh'):
+            return True
+        if op == b'Do' and args and args[0] in objects:
+            obj = objects[args[0]].get_object()
+            if obj.get('/Subtype') == '/Image':
+                return True
+            if obj.get('/Subtype') == '/Form' and id(obj) not in seen:
+                if len(seen) >= 128:
+                    return True  # Render unusually complex form graphs instead of expanding them indefinitely.
+                seen.add(id(obj))
+                if _visual_content(ContentStream(obj, reader), obj.get('/Resources', resources),
+                                   reader, vector, seen):
+                    return True
+        if not vector:
+            continue
+        if op == b'm' and len(args) == 2:
+            shaped |= turns >= 2 and len(directions) == 2
+            point, last_axis, turns = tuple(args), None, 0
+            directions.clear()
+        elif op == b'l' and len(args) == 2 and point:
+            dx, dy = args[0]-point[0], args[1]-point[1]
+            if dx and dy:
+                shaped = True
+            elif dx or dy:
+                axis = 'x' if dx else 'y'
+                directions.add((axis, (dx or dy)>0))
+                turns += last_axis is not None and last_axis != axis
+                last_axis = axis
+            point = tuple(args)
+        elif op in (b'c', b'v', b'y'):
+            shaped = True
+        elif op == b'h':
+            turns = 0
+        elif op == b're' and len(args) == 4:
+            rectangles.append(tuple(args))
+        elif op in (b'S', b's', b'f', b'F', b'f*', b'B', b'B*', b'b', b'b*', b'n'):
+            if op != b'n' and (shaped or (turns >= 2 and len(directions) == 2)):
+                return True
+            if op not in (b'S', b's', b'n'):
+                for x, y, width, height in rectangles:
+                    # Aligned bars share a baseline and thickness, while their values and positions differ.
+                    for key, position, value in ((('v',y,width),x,height), (('h',x,height),y,width)):
+                        previous = bars.setdefault(key, (position,value))
+                        if previous[0] != position and previous[1] != value:
+                            return True
+            shaped, point, last_axis, turns = False, None, None, 0
+            directions.clear()
+            rectangles.clear()
+    return False
+
+
 def pdf_visual_pages(reader, *, vector=True, pages=None):
-    paints = {b'Do', b'INLINE IMAGE'}
-    if vector:
-        paints.update((b'sh', b'S', b's', b'f', b'f*', b'F', b'B', b'B*', b'b', b'b*'))
     for index in range(1, len(reader.pages)+1) if pages is None else sorted(pages):
         if not 1 <= index <= len(reader.pages):
             continue
-        content = reader.pages[index-1].get_contents()
-        if content is not None and any(operator in paints for _, operator in content.operations):
+        page = reader.pages[index-1]
+        content = page.get_contents()
+        resources = page.get('/Resources', {})
+        if content is not None and _visual_content(content, resources, reader, vector, set()):
             yield index
 
 
-def pdf_images(path, pages=None, *, vector=True):
+def _jpeg_pages(data):
+    # Poppler emits baseline JPEGs. Headers contain arbitrary bytes, even FF D9.
+    pos = 0
+    while pos < len(data):
+        start = pos
+        if not data.startswith(b'\xff\xd8', pos):
+            raise ValueError('PDF 页面渲染结果无效')
+        pos += 2
+        while True:
+            if pos+4 > len(data) or data[pos] != 0xff:
+                raise ValueError('PDF 页面渲染结果不完整')
+            marker = data[pos+1]
+            length = int.from_bytes(data[pos+2:pos+4], 'big')
+            pos += 2+length
+            if length < 2 or pos > len(data):
+                raise ValueError('PDF 页面渲染结果无效')
+            if marker == 0xda:  # Entropy data escapes every literal FF, so EOI is unambiguous.
+                end = data.find(b'\xff\xd9', pos)
+                if end < 0:
+                    raise ValueError('PDF 页面渲染结果不完整')
+                pos = end+2
+                yield data[start:pos]
+                break
+
+
+def _render_pages(path, numbers, size):
+    for _, group in groupby(enumerate(numbers), key=lambda pair: pair[1]-pair[0]):
+        while batch := [page for _, page in islice(group, 4)]:
+            if len(batch) == 1:
+                yield batch[0], _bounded_page(_render_page(path, batch[0], size), size)
+                continue
+            completed = subprocess.run(['pdftoppm', '-f', str(batch[0]), '-l', str(batch[-1]),
+                                        '-scale-to', str(size), '-jpeg', '-jpegopt', 'progressive=n', str(path)],
+                                       stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30*len(batch))
+            for number, data in zip(batch, _jpeg_pages(completed.stdout), strict=True):
+                yield number, _bounded_page(data, size)
+
+
+def pdf_images(path, pages=None, *, vector=True, size=1600):
     from pypdf import PdfReader
     reader = PdfReader(path, strict=False)
     if reader.is_encrypted:
         raise ValueError('PDF 已加密，无法解析图片')
-    for number in pdf_visual_pages(reader, vector=vector, pages=pages):
-        # Render the page as well: vector plots, masks and nested forms are visual evidence too.
-        yield {'id':f'page-{number}', 'page':number, 'label':f'第 {number} 页完整画面（含图表、矢量图及布局）', 'data':_render_page(path,number,2400)}
+    numbers = pdf_visual_pages(reader, vector=vector, pages=pages)
+    for number, data in _render_pages(path, numbers, size):
+        # A full page preserves charts and layout even if an embedded bitmap cannot be decoded.
+        yield {'id':f'page-{number}', 'page':number, 'label':f'第 {number} 页完整画面（含图表、矢量图及布局）', 'data':data}
         try:
             images = reader.pages[number-1].images
             for index in range(len(images)):
@@ -143,7 +254,7 @@ def needs_word_render(xml):
     return False
 
 
-async def traverse(path, pages=None, *, vector=True):
+async def traverse(path, pages=None, *, vector=True, size=1600):
     import asyncio
     import base64
     import json
@@ -151,7 +262,7 @@ async def traverse(path, pages=None, *, vector=True):
     with measure('document_image_process_start'):
         process = await asyncio.create_subprocess_exec(
             sys.executable, '-m', 'avatar.files.parsing.document_images', str(path),
-            json.dumps(sorted(pages) if pages is not None else None), *([] if vector else ['--images-only']),
+            json.dumps(sorted(pages) if pages is not None else None), *([] if vector else ['--images-only']), *(['--embedding-size'] if size==2400 else []),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             stdin=asyncio.subprocess.DEVNULL, cwd=config.ROOT, limit=16*1024*1024, start_new_session=True,
         )
@@ -187,7 +298,8 @@ def main():
         pages = json.loads(sys.argv[2])
         collected = []
         size = 0
-        for item in pdf_images(Path(sys.argv[1]), set(pages) if pages is not None else None, vector='--images-only' not in sys.argv):
+        for item in pdf_images(Path(sys.argv[1]), set(pages) if pages is not None else None, vector='--images-only' not in sys.argv,
+                               size=2400 if '--embedding-size' in sys.argv else 1600):
             value = {**item, 'data':base64.b64encode(item['data']).decode()}
             if '--collect' in sys.argv:
                 size += len(value['data'])

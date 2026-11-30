@@ -675,20 +675,23 @@ def test_legacy_soul_visual_refresh_reads_owned_word_derivative(tmp_path):
     from types import SimpleNamespace
     from PIL import Image
     from avatar.core.execution import run_blocking
-    from avatar.knowledge.model_refresh import has_visual_input
+    from avatar.knowledge.model_refresh import visual_assets
 
     path=tmp_path/'original.blob'
     path.write_bytes(b'word original')
     Image.new('RGB',(20,20),'white').save(path.with_suffix('.word-vector.pdf'))
     async def execute(user,stage,call,*args):
         return await run_blocking(call,*args)
-    asset={'filename':'document.docx','mime':'application/vnd.openxmlformats-officedocument.wordprocessingml.document'}
+    asset={'filename':'document.docx','sha256':'word-sha','mime':'application/vnd.openxmlformats-officedocument.wordprocessingml.document'}
     def owned_file(user,identifier):
         assert (user,identifier)==('owner','original')
         return path,asset
     service=SimpleNamespace(asset=lambda *args:asset,file=owned_file,
-                            chat=SimpleNamespace(rag=SimpleNamespace(work=SimpleNamespace(execute=execute))))
-    assert asyncio.run(has_visual_input(service,{'user_id':'owner','asset_ids':['original'],'notes':[]}))
+                            chat=SimpleNamespace(rag=SimpleNamespace(work=SimpleNamespace(execute=execute),
+                                cache=SimpleNamespace(get=lambda *args:None,put=lambda *args:None))))
+    async def check():
+        return [item async for item in visual_assets(service,{'user_id':'owner','asset_ids':['original'],'notes':[]},{})]
+    assert asyncio.run(check())==['original']
 
 
 @pytest.mark.parametrize('operation', ('learn', 'build', 'sync', 'visual_refresh', 'unexpected_error'))
@@ -705,7 +708,7 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
     database, knowledge, runner = app.state.database, app.state.knowledge, app.state.soul_builds
     actor = client.get('/api/auth/me').json()['user']
     uid = actor['id']
-    assert client.put('/api/me/model-settings', json={'model_config_input': MODEL}).status_code == 200
+    assert client.put('/api/me/model-settings', json={'model_config_input': {**MODEL,'vision_enabled': operation=='visual_refresh'}}).status_code == 200
     document = dict.fromkeys(FIELDS, '') | {'voice': '平实'}
     traits = {'length': 'short', 'tones': ['direct']}
     calls = set()
@@ -715,6 +718,9 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
         nonlocal fail_episode
         if operation == 'unexpected_error':
             raise RuntimeError('synthetic-private-details')
+        if config.get('_image_inputs'):
+            calls.add('visual_analysis')
+            return ModelResult('图中以蓝色手写标题呈现。',None)
         if config.get('_tools'):
             calls.add('profile')
             return ModelResult('', None, tool_calls=({
@@ -750,6 +756,11 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
         if operation in ('sync', 'visual_refresh'):
             db.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at,relative_path)
                        VALUES('image',?,'sample.png','image/png',1,'synthetic-image','image',?,'sample.png')""", (uid, stamp))
+        if operation=='sync':
+            db.execute('''INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at,relative_path) VALUES('old',?,'old.zip','application/zip',1,'old','document',?,'old.zip')''',(uid,stamp))
+        if operation=='visual_refresh':
+            from PIL import Image
+            Image.new('RGB',(20,20),'blue').save(knowledge.directory.new(uid,'image.blob'),format='PNG')
         identifier = 'initial'
         queued = operation in ('build', 'unexpected_error')
         db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at,document)
@@ -820,3 +831,120 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
             assert calls == {'observations', 'episode', 'profile', 'embed'}
         elif operation == 'build':
             assert calls == {'episode', 'embed', 'draft'}
+        elif operation=='visual_refresh':
+            result=db.execute('SELECT document,observations,notes FROM soul_builds WHERE id=?',(identifier,)).fetchone()
+            assert json.loads(result['document'])==document
+            assert json.loads(result['observations'])==['图中以蓝色手写标题呈现。']
+            assert json.loads(result['notes'])[0]['visual'] and 'visual_analysis' in calls
+            assert 'draft' not in calls
+
+
+def test_soul_pdf_summary_is_bounded_and_cached(tmp_path, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from avatar.knowledge import media
+    from avatar.knowledge.build_worker import SoulBuildWorker
+
+    path=tmp_path/'source.blob'
+    path.write_bytes(b'%PDF')
+    inputs=[]
+    def command(args, **kwargs):
+        assert args[-1]=='--native-only'
+        inputs.append('parse')
+        return json.dumps({'text':'[第 1 页]\n'+'facts '*90000,'status':'truncated',
+                           'page_count':40,'pages_read':35,'empty_pages':[]}).encode()
+    monkeypatch.setattr(media,'command',command)
+    @asynccontextmanager
+    async def slot(*args):
+        yield
+    async def execute(uid,kind,action,*args):
+        return action(*args)
+    values={}
+    cache=SimpleNamespace(get=lambda *keys:values.get(keys),put=lambda *args:values.update({args[:-1]:args[-1]}))
+    chat=SimpleNamespace(rag=SimpleNamespace(work=SimpleNamespace(slot=slot,execute=execute),cache=cache))
+    asset={'filename':'source.pdf','kind':'document','mime':'application/pdf','caption':'','sha256':'pdf-sha'}
+    worker=SoulBuildWorker.__new__(SoulBuildWorker)
+    worker.chat=chat;worker.file=lambda *args:(path,asset);worker.progress=lambda *args,**kwargs:None
+    async def generate(row,config,key,system,message,**kwargs):
+        assert '摘要' in system
+        inputs.append('model')
+        return '摘要结果'
+    worker.generate=generate
+    args=({'id':'revision','user_id':'owner','asset_captions':{}},'asset',{},'key',{})
+    assert media.supports_asset(asset['filename'])
+    note,observations=asyncio.run(worker.analyse_asset(*args))
+    assert observations==['摘要结果'] and note['visual'] is False
+    assert '35' in note['coverage'] and '40' in note['coverage'] and '截' in note['coverage']
+    assert 1 < inputs.count('model') <= 7
+    before=list(inputs)
+    assert asyncio.run(worker.analyse_asset(*args))==(note,observations) and inputs==before
+
+
+def test_soul_asset_sync_backs_off_and_clears_on_disable(context, monkeypatch):
+    from fastapi import HTTPException
+    from avatar.core.db import dump,now
+    from avatar.knowledge.library import changed,folders,sync_assets
+    from avatar.knowledge.soul_document import FIELDS
+
+    app,client,_=context
+    service=app.state.knowledge
+    actor=client.get('/api/auth/me').json()['user']
+    uid=actor['id'];stamp=now()
+    with service.database.connect(write=True) as db:
+        db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,
+            created_at,updated_at,document) VALUES('active',?,'','[]','{}',?,'approved','',?,?,?)""",
+            (uid,stamp,stamp,stamp,dump(dict.fromkeys(FIELDS,'风格'))))
+        db.execute("INSERT INTO active_souls VALUES(?,'active')",(uid,))
+        db.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at,relative_path)
+            VALUES('file',?,'new.txt','text/plain',1,'sha','document',?,'new.txt')""",(uid,stamp))
+        changed(db,uid)
+    def due():
+        with service.database.connect(write=True) as db:
+            db.execute("UPDATE knowledge_asset_updates SET updated_at='2000-01-01T00:00:00+00:00' WHERE user_id=?",(uid,))
+    calls=[]
+    def unavailable(*args, **kwargs):
+        calls.append(1)
+        raise HTTPException(503,'临时不可用')
+    monkeypatch.setattr(service,'refine',unavailable)
+    due();sync_assets(service);sync_assets(service)
+    assert len(calls)==1 and not folders(service,uid)['pending']
+    for _ in range(3):
+        due();sync_assets(service)
+    assert len(calls)==3 and folders(service,uid)['error']=='临时不可用'
+    with service.database.connect(write=True) as db:
+        changed(db,uid)
+    assert folders(service,uid)['pending']
+    service.disable(actor)
+    assert not folders(service,uid)['pending'] and not folders(service,uid)['error']
+
+
+def test_soul_pdf_scan_fallback_and_images_require_vision(tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from avatar.knowledge import media,pdf_samples
+    recognized=[]
+    def recognize(path,index):
+        recognized.append(index)
+        return '扫描件识别到的文字'
+    monkeypatch.setattr(pdf_samples,'pdf_page_text',recognize)
+    scan=pdf_samples.samples(tmp_path/'source.blob',[1,5,10,12],True)
+    assert recognized==[0,4,9] and all('扫描件识别到的文字' in part['text'] and not part.get('images') for part in scan)
+    native={'text':'','status':'partial','empty_pages':list(range(1,11)),'page_count':10,'pages_read':10}
+    def command(args, **kwargs):
+        if '--native-only' in args:
+            return json.dumps(native).encode()
+        assert json.loads(args[-2])==[1,5,10]
+        if args[-1]=='text':
+            return b'[]'
+        return json.dumps([{'page':5,'text':'中间页','images':[{'data':'sample'}]}]).encode()
+    monkeypatch.setattr(media,'command',command)
+    path=tmp_path/'document.blob'
+    with pytest.raises(HTTPException,match='PDF') as error:
+        media.extract(path,'scan.pdf','document',{})
+    assert error.value.status_code==422
+    parts,coverage=media.extract(path,'scan.pdf','document',{'vision_enabled':True})
+    assert parts[0]['images'] and 'OCR' in coverage and '10' in coverage
+    native['status']='encrypted'
+    with pytest.raises(HTTPException,match='加密'):
+        media.extract(path,'scan.pdf','document',{})
+    with pytest.raises(HTTPException,match='视觉'):
+        media.extract(path,'image.png','image',{'vision_enabled':False})

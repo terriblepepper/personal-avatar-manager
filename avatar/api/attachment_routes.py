@@ -60,6 +60,28 @@ def delete_material_folder(body:FolderRequest,request:Request,user=Depends(auth.
     return {**result,**MaterialFolders(files).list(user['id']),'files':files.inventory(user['id'])}
 
 
+async def spool_upload(chunks, payload, limit, reason):
+    buffered = bytearray()
+    size = 0
+    block_size = 1024**2
+    async for chunk in chunks:
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(413, reason)
+        if len(chunk) >= block_size:
+            if buffered:
+                await upload_work(payload.write, buffered)
+                buffered.clear()
+            await upload_work(payload.write, chunk)
+        else:
+            buffered.extend(chunk)
+            if len(buffered) >= block_size:
+                await upload_work(payload.write, buffered)
+                buffered.clear()
+    if buffered:
+        await upload_work(payload.write, buffered)
+
+
 @router.post('/me/attachments', status_code=201)
 async def upload_attachment(request: Request, filename: str | None = Query(default=None, min_length=1, max_length=200), last_modified_at: ModifiedAt | None = Query(default=None), user=Depends(auth.current_user)):
     encoded = request.headers.get('x-attachment-caption-base64')
@@ -85,12 +107,7 @@ async def upload_attachment(request: Request, filename: str | None = Query(defau
     if int(request.headers.get('content-length') or 0) > limit:
         raise HTTPException(413,reason)
     with TemporaryFile() as payload:
-        size = 0
-        async for chunk in request.stream():
-            size += len(chunk)
-            if size > limit:
-                raise HTTPException(413,reason)
-            await upload_work(payload.write,chunk)
+        await spool_upload(request.stream(), payload, limit, reason)
         with upload_buffer(payload) as data:
             return await files.upload(user,last_modified_at,filename,data,caption,
                 relative_path=unquote(request.headers.get("x-attachment-relative-path","")),batch_id=upload_batch_id(request))

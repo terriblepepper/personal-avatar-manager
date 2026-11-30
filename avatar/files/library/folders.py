@@ -15,13 +15,26 @@ def validate_path(path,*,root=False):
     return path
 
 
+def folder_files(table):
+    if table == 'material_folders':return 'attachments'
+    if table == 'knowledge_folders':return 'knowledge_assets'
+    raise ValueError('Invalid directory table')
+
+
 def ensure_folders(db,user_id,path,*,table='material_folders'):
-    if table not in ('material_folders','knowledge_folders'):raise ValueError('Invalid directory table')
+    file_table = folder_files(table)
     validate_path(path,root=True)
-    parts=path.split('/') if path else []
-    existing={row[0] for row in db.execute('SELECT path FROM '+table+' WHERE user_id=?',(user_id,))}
-    needed={'/'.join(parts[:i]) for i in range(1,len(parts)+1)}-existing
-    if len(existing)+len(needed)>2000:raise HTTPException(413,'资料文件夹最多 2000 个')
+    if not path:return
+    parts=path.split('/')
+    ancestors=['/'.join(parts[:i]) for i in range(1,len(parts)+1)]
+    if db.execute(f"""SELECT 1 FROM {file_table} WHERE user_id=? AND
+            coalesce(nullif(relative_path,''),filename)=ANY(?::text[]) LIMIT 1""",(user_id,ancestors)).fetchone():
+        raise HTTPException(409,'同名文件或文件夹已存在')
+    existing={row[0] for row in db.execute('SELECT path FROM '+table+' WHERE user_id=? AND path=ANY(?::text[])',(user_id,ancestors))}
+    needed=set(ancestors)-existing
+    if not needed:return
+    count=db.execute('SELECT count(*) FROM '+table+' WHERE user_id=?',(user_id,)).fetchone()[0]
+    if count+len(needed)>2000:raise HTTPException(413,'资料文件夹最多 2000 个')
     db.executemany('INSERT INTO '+table+'(user_id,path) VALUES(?,?)',[(user_id,item) for item in sorted(needed)])
 
 
@@ -37,11 +50,18 @@ def folder_visibility(settings,path):
     return 'private'
 
 
-def refresh_inherited(db,files,user_id,stamp):
+def refresh_inherited(db,user_id,stamp,ids):
+    if not ids:return 0
     settings={r['path']:r['visibility'] for r in db.execute('SELECT path,visibility FROM material_folders WHERE user_id=?',(user_id,))}
-    rows=db.execute('SELECT id,relative_path,visibility FROM attachments WHERE user_id=? AND visibility_override=0',(user_id,)).fetchall()
-    db.executemany('UPDATE attachments SET visibility=?,updated_at=? WHERE id=? AND user_id=?',
-        [(folder_visibility(settings,r['relative_path'].rpartition('/')[0]),stamp,r['id'],user_id) for r in rows if r['visibility']!=folder_visibility(settings,r['relative_path'].rpartition('/')[0])])
+    rows=db.execute("""SELECT id,relative_path,visibility,saved_at FROM attachments
+        WHERE user_id=? AND visibility_override=0 AND id=ANY(?::text[])""",(user_id,ids))
+    updates=[]
+    for row in rows:
+        visibility=folder_visibility(settings,row['relative_path'].rpartition('/')[0])
+        if row['visibility']!=visibility or visibility=='public' and not row['saved_at']:
+            updates.append((visibility,stamp if visibility=='public' else None,stamp,row['id'],user_id))
+    db.executemany('UPDATE attachments SET visibility=?,saved_at=coalesce(saved_at,?),updated_at=? WHERE id=? AND user_id=?',updates)
+    return len(updates)
 
 
 class FolderRequest(BaseModel):
@@ -101,9 +121,16 @@ def rename_folder(files,user,body):
         path=validate_path(body.path)
         with files.database.connect(write=True, account_scope=user['id']) as db:
             files.editable(db,user['id'],body.last_modified_at)
-            if not db.execute('UPDATE material_folders SET caption=? WHERE user_id=? AND path=?',(body.caption.strip(),user['id'],path)).rowcount:raise HTTPException(404,'文件夹不存在')
-            modified=files.touch(db,user['id']);prefix=path+'/'
-            db.execute("UPDATE file_rag_documents SET status='queued',error='',generation=generation+1 WHERE user_id=? AND source='profile' AND file_id IN (SELECT id FROM attachments WHERE user_id=? AND substr(relative_path,1,?)=?)",(user['id'],user['id'],len(prefix),prefix))
+            caption=body.caption.strip()
+            current=db.execute('SELECT caption FROM material_folders WHERE user_id=? AND path=?',(user['id'],path)).fetchone()
+            if not current:raise HTTPException(404,'文件夹不存在')
+            modified=files.touch(db,user['id'])
+            if caption!=current['caption']:
+                db.execute('UPDATE material_folders SET caption=? WHERE user_id=? AND path=?',(caption,user['id'],path))
+                db.execute("""UPDATE file_rag_documents SET status='queued',error='',generation=generation+1
+                    WHERE user_id=? AND source='profile' AND file_id IN (
+                        SELECT id FROM attachments WHERE user_id=? AND starts_with(relative_path,?))""",
+                    (user['id'],user['id'],path+'/'))
             event(db,user['id'],user['username'],'修改资料目录说明',path,actor_id=user['id'])
         return {**MaterialFolders(files).list(user['id']),'last_modified_at':modified,'files':files.inventory(user['id'])}
     if body.caption is not None:raise HTTPException(422,'重命名和修改说明请分别保存')
@@ -111,7 +138,7 @@ def rename_folder(files,user,body):
     target=(path.rpartition('/')[0]+'/' if '/' in path else '')+name
     with files.database.connect(write=True, account_scope=user['id']) as db:
         files.editable(db,user['id'],body.last_modified_at)
-        folders=[row[0] for row in db.execute('SELECT path FROM material_folders WHERE user_id=?',(user['id'],))]
+        folders={row[0] for row in db.execute('SELECT path FROM material_folders WHERE user_id=?',(user['id'],))}
         if path not in folders:raise HTTPException(404,'文件夹不存在')
         if path==target:return {**MaterialFolders(files).list(user['id']),'last_modified_at':files.collection_date(user['id'])}
         if target in folders:raise HTTPException(409,'同名文件夹已存在')
@@ -124,7 +151,6 @@ def rename_folder(files,user,body):
         for old,new in updates:db.execute('UPDATE material_folders SET path=? WHERE user_id=? AND path=?',(new,user['id'],old))
         modified=files.touch(db,user['id'])
         db.executemany('UPDATE attachments SET relative_path=?,updated_at=? WHERE user_id=? AND id=?',[(new,modified,user['id'],identifier) for new,identifier in file_updates])
-        refresh_inherited(db,files,user['id'],modified)
         event(db,user['id'],user['username'],'重命名资料文件夹',path+' → '+target,actor_id=user['id'])
     return {**MaterialFolders(files).list(user['id']),'last_modified_at':modified,'path':target,'files':files.inventory(user['id'])}
 
@@ -139,9 +165,12 @@ def renamed_filename(original,name):
     return name[:-len(suffix)]+suffix if suffix else name
 
 
-def ensure_filename_available(db,user_id,target,exclude_id=''):
+def ensure_filename_available(db,user_id,target,exclude_id='',*,table='material_folders'):
     if len(target)>1024:raise HTTPException(422,'文件路径过长')
-    if db.execute("SELECT 1 FROM attachments WHERE user_id=? AND id!=? AND (CASE WHEN relative_path='' THEN filename ELSE relative_path END)=?",(user_id,exclude_id,target)).fetchone() or db.execute('SELECT 1 FROM material_folders WHERE user_id=? AND path=?',(user_id,target)).fetchone():
+    file_table=folder_files(table)
+    if db.execute(f"""SELECT 1 FROM {file_table} WHERE user_id=? AND id!=? AND coalesce(nullif(relative_path,''),filename)=?
+            UNION ALL SELECT 1 FROM {table} WHERE user_id=? AND path=? LIMIT 1""",
+            (user_id,exclude_id,target,user_id,target)).fetchone():
         raise HTTPException(409,'同名文件或文件夹已存在')
 
 

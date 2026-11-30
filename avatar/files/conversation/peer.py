@@ -3,15 +3,18 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 import uuid
+from pathlib import Path
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from fastapi import HTTPException
 from avatar.core.db import now
-from avatar.files.conversation.resources import original_hashes, reference_count
+from avatar.files.conversation.resources import original_hashes, reference_count, PROMOTED_ID
 from avatar.files.uploads.validation import MAX_FILE
-from avatar.files.word_pdfs import WORD_PDF_SUFFIXES, link_word_pdf
+from avatar.files.word_pdfs import WORD_SUFFIXES, WORD_PDF_SUFFIXES, link_word_pdf
+from avatar.files.uploads.buffer import store_word_pdf
 from avatar.files.conversation.session_files import SessionFiles
 
 
@@ -131,21 +134,34 @@ class PeerResources:
                 if suffix=='.blob':
                     if (row['sha256'] and row['sha256']!=digest) or (row['md5'] and row['md5']!=md5):
                         raise HTTPException(409,'会话文件校验失败，未发送原件')
-                    sha=digest
+                    sha, original_md5 = digest, md5
                     source_blob, target_blob = original, path
-            if pdf := link_word_pdf(source_blob, target_blob):
-                paths.append(pdf)
+            extension = Path(row['filename']).suffix.lower()
+            if extension in WORD_SUFFIXES:
+                if link:
+                    # Legacy migration keeps the verified download even when its preview needs repair.
+                    try:
+                        pdf = link_word_pdf(source_blob, target_blob, extension, existing_only=True)
+                    except OSError:
+                        pdf = None
+                        logging.getLogger(__name__).warning('Deferred migrated Word preview for %s', identifier)
+                else:
+                    pdf = store_word_pdf(target_blob, extension, source_blob)
+                if pdf:
+                    paths.append(pdf)
             db.execute("""INSERT INTO chat_files(id,user_id,conversation_id,filename,content_type,size,extracted_text,
                 extraction_status,created_at,origin,description,source_label,sha256,referenced,parse_checked,extraction_version,
-                animation_metadata,animation_digest)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,'分身会话授权文件',?,?,?,?,?,?)""",
+                animation_metadata,animation_digest,md5)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,'分身会话授权文件',?,?,?,?,?,?,?)""",
                 (identifier,owner,workspace,row['filename'],row['content_type'],row['size'],row['extracted_text'],
                  row['extraction_status'],now(),origin,row['description'],sha,int(referenced),row['parse_checked'],
-                 row['extraction_version'],row['animation_metadata'],row['animation_digest']))
+                 row['extraction_version'],row['animation_metadata'],row['animation_digest'],original_md5))
             return paths
-        except BaseException:
+        except BaseException as error:
             for path in paths:
                 path.unlink(missing_ok=True)
+            if isinstance(error, FileNotFoundError):
+                raise HTTPException(410, '会话原件已删除或过期') from None
             raise
 
     @staticmethod
@@ -324,17 +340,21 @@ class PeerResources:
             AND w.scope_id=CASE WHEN d.delivery_mode='message' THEN d.session_id ELSE d.id END"""
         if live:
             rows = db.execute(f"""SELECT a.task_id,f.id,f.user_id,f.conversation_id,f.filename,f.content_type,f.size,
-                f.animation_metadata,f.expires_at,p.id AS promoted_id,a.source_user_id,a.message_id,
+                f.animation_metadata,f.expires_at,{PROMOTED_ID} AS promoted_id,a.source_user_id,a.message_id,
                 CASE WHEN {GENERATED_FILE} THEN 'generated' ELSE f.origin END AS display_origin
                 FROM agent_task_files a JOIN chat_files f ON f.id=a.file_id JOIN agent_dialogues d ON d.id=a.task_id
-                {shared} LEFT JOIN attachments p ON p.id=f.promoted_id AND p.user_id=?
+                {shared}
                 WHERE a.task_id=ANY(?::text[]) AND ((w.conversation_id IS NULL AND f.user_id=?) OR f.conversation_id=w.conversation_id)
                   AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)
                 ORDER BY f.created_at,f.id""", (user_id,live,user_id))
             for row in rows:
                 if self.files.directory.available_in(row['user_id'],row['conversation_id'],row['id'],row['size']):
+                    promoted=row['promoted_id']
+                    if promoted and not self.files.attachments.directory.available(user_id,promoted):
+                        promoted=None
                     cards[row['task_id']].append({
-                        **{key:row[key] for key in ('id','message_id','promoted_id','filename','content_type','size','expires_at')},
+                        **{key:row[key] for key in ('id','message_id','filename','content_type','size','expires_at')},
+                        'promoted_id':promoted,
                         'sender_user_id':row['source_user_id'], 'origin':row['display_origin'], **json.loads(row['animation_metadata']),
                         'download_url':'/api/conversations/'+row['conversation_id']+'/files/'+row['id']})
         if expired:
@@ -399,35 +419,67 @@ class PeerResources:
         self.cleanup_orphans()
 
     def cleanup_orphans(self):
-        from itertools import islice
+        from itertools import chain, islice
+        from avatar.core.user_storage import UserBlobs
+
         if self.orphan_scan is None:
-            self.orphan_scan = iter(self.files.directory.glob())
+            def scan(table, paths):
+                return ((table, path) for path in paths)
+            self.orphan_scan = chain(
+                scan('chat_files', self.files.directory.glob()),
+                scan('attachments', self.files.attachments.directory.glob('*')),
+                scan('knowledge_assets', UserBlobs(self.database, 'knowledge', 'knowledge_assets').glob('*')),
+            )
         paths = list(islice(self.orphan_scan, 128))
         if len(paths) < 128:
             self.orphan_scan = None
-        candidates = []
+        candidates = {}
         cutoff = time.time() - 7*86400
-        for path in paths:
-            if path.is_symlink() or (path.suffix not in ('.blob','.jpg') and not path.name.endswith(WORD_PDF_SUFFIXES)):
-                continue
+        for table, path in paths:
+            partial = path.name.startswith('.word-pdf-')
+            identifier = path.name[10:46] if partial else path.name.partition('.')[0]
+            suffixes = ('.blob', '.jpg', *WORD_PDF_SUFFIXES) if table=='chat_files' else ('.blob', *WORD_PDF_SUFFIXES)
             try:
-                identifier = path.name.partition('.')[0]
-                uuid.UUID(identifier)
-                if path.stat().st_mtime <= cutoff:
-                    candidates.append((identifier,path))
+                if str(uuid.UUID(identifier)) != identifier:
+                    continue
+                if partial:
+                    if path.name[46:47] != '-' or len(path.name) <= 47:
+                        continue
+                elif path.name[len(identifier):] not in suffixes:
+                    continue
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff:
+                    continue
+                if not partial and path.name.endswith(WORD_PDF_SUFFIXES):
+                    # A newly linked PDF retains the old source mtime until its new row commits.
+                    original = path.with_name(identifier + '.blob')
+                    if original.exists() and original.lstat().st_mtime > cutoff:
+                        continue
+                candidates.setdefault(table, []).append((identifier, path, partial, info))
             except (FileNotFoundError,ValueError):
                 continue
         if not candidates:
             return
         with self.database.connect(write=True) as db:
-            known = {row[0] for row in db.execute('SELECT id FROM chat_files WHERE id=ANY(?::text[])',
-                                                   ([identifier for identifier,_ in candidates],))}
             empty = set()
-            for identifier,path in candidates:
-                if identifier not in known:
-                    path.unlink(missing_ok=True)
-                    if path.parent.name != 'chat_attachments':
-                        empty.add((path.parent.parent.parent.name,path.parent.name))
+            for table, items in candidates.items():
+                fields = 'id,user_id,conversation_id' if table=='chat_files' else 'id,user_id'
+                known = {row[0]:tuple(row)[1:] for row in db.execute(
+                    'SELECT '+fields+' FROM '+table+' WHERE id=ANY(?::text[])',([item[0] for item in items],))}
+                for identifier,path,partial,info in items:
+                    workspace = table=='chat_files' and path.parent.name != 'chat_attachments'
+                    scope = ((path.parents[2].name, path.parent.name) if workspace else (path.parent.parent.name,))
+                    if identifier in known and (not partial or known[identifier]!=scope):
+                        continue
+                    try:
+                        current = path.lstat()
+                        if current.st_mtime > cutoff or not os.path.samestat(info, current):
+                            continue
+                        path.unlink()
+                    except FileNotFoundError:
+                        continue
+                    if workspace:
+                        empty.add(scope)
             if empty:
                 existing = {tuple(row) for row in db.execute('SELECT user_id,id FROM chat_conversations WHERE id=ANY(?::text[])',
                                                              ([workspace for _,workspace in empty],))}

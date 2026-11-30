@@ -22,7 +22,7 @@ def generation_scope(job,database=None):
 
 def capture_authorization(db,user_id,body):
     files=[row['id'] for row in db.execute('SELECT id FROM chat_files WHERE user_id=? AND conversation_id=? AND referenced=1',(user_id,body.conversation_id))]
-    materials=[row['id'] for row in db.execute("SELECT id FROM attachments WHERE visibility='public' OR user_id=?",(user_id,))]
+    materials=[row['id'] for row in db.execute("SELECT id FROM attachments WHERE user_id=? OR (visibility='public' AND saved_at IS NOT NULL)",(user_id,))]
     versions={}
     for table,column in (('model_settings','model_config'),('embedding_settings','config')):
         row=db.execute(f'SELECT {column} FROM {table} WHERE user_id=?',(user_id,)).fetchone()

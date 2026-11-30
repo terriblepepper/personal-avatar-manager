@@ -10,7 +10,8 @@ import RecordPagination from './RecordPagination.vue'
 import MarkdownContent from './MarkdownContent.vue'
 import DocumentFields from './DocumentFields.vue'
 import { MAX_HTML_BYTES } from '../utils/htmlFile'
-import { decodePreviewText, previewKind, readPreviewBytes, TEXT_PREVIEW_LIMIT } from '../utils/previewFile'
+import { decodePreviewText, readPreviewBytes, TEXT_PREVIEW_LIMIT } from '../utils/previewFile'
+import { fileFormat, previewKind } from '../utils/fileFormats'
 import MermaidDiagram from './MermaidDiagram.vue'
 
 const HtmlFrame = defineAsyncComponent(() => import('./HtmlFrame.vue'))
@@ -195,7 +196,7 @@ async function load() {
     const ext = extension.value
     const url = new URL(safeURL.value)
     if (ext === 'doc' || ext === 'docx') url.searchParams.set('preview_pdf', 'true')
-    kind.value = previewKind(ext)
+    kind.value = previewKind(props.file.filename)
     if (!kind.value) return
     const limit = kind.value === 'html' ? MAX_HTML_BYTES : ['audio', 'video'].includes(kind.value) ? 64 * 1024 *
       1024 : ['text', 'mermaid'].includes(kind.value) ? TEXT_PREVIEW_LIMIT : 10 * 1024 * 1024
@@ -208,24 +209,8 @@ async function load() {
       const document = await loadPDF(bytes, active.signal)
       if (document) pages.value = document.numPages
     } else {
-      const mime: Record < string, string > = {
-        mp3: 'audio/mpeg',
-        wav: 'audio/wav',
-        m4a: 'audio/mp4',
-        ogg: 'audio/ogg',
-        flac: 'audio/flac',
-        mp4: 'video/mp4',
-        mov: 'video/quicktime',
-        webm: 'video/webm',
-        png: 'image/png',
-        jpg: 'image/jpeg',
-        jpeg: 'image/jpeg',
-        webp: 'image/webp',
-        gif: 'image/gif',
-        bmp: 'image/bmp'
-      }
       objectURL.value = URL.createObjectURL(new Blob([bytes], {
-        type: mime[ext] || 'application/octet-stream'
+        type: fileFormat(props.file.filename)?.mime || 'application/octet-stream'
       }))
     }
   } catch (e) {

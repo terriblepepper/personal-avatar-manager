@@ -3,6 +3,7 @@ import { computed, ref } from 'vue'
 import { marked } from 'marked'
 import { ElMessage } from 'element-plus'
 import { request } from '../../api/client'
+import { previewKind } from '../../utils/fileFormats'
 import { chatFileURL, chatPreviewURL } from '../../utils/chatFileURL'
 import AppIcon from '../AppIcon.vue'
 import ContextMenu from '../ContextMenu.vue'
@@ -26,7 +27,7 @@ function openFileMenu(event: MouseEvent | KeyboardEvent, file: ChatFile) {
       link.download = file.filename
       link.click()
     }}]
-  if (file.origin === 'material' && !/\.mmd$/i.test(file.filename)) actions.unshift({label:'预览', icon:'book', run:() => preview(file)})
+  if (file.origin === 'material' && previewKind(file.filename) && !/\.mmd$/i.test(file.filename)) actions.unshift({label:'预览', icon:'book', run:() => preview(file)})
   if (file.origin !== 'material' && chatFileURL(file, props.conversationId) && !file.promoted_id && !saved.value.has(file.id)) actions.push({label:'转存资料', icon:'save', run:() => {
     panel.value?.hidePopover()
     promoting.value = file
@@ -121,7 +122,7 @@ function preview(file: ChatFile) {
       <div class="source-chips">
         <template v-for="entry in content.entries" :key="entry.key">
           <span v-if="entry.file" class="source-file"><button type="button" class="source-chip" :disabled="!entry.url" :title="entry.name" aria-haspopup="menu"
-            @click="preview(entry.file)" @contextmenu="openFileMenu($event,entry.file)" @keydown="openFileMenu($event,entry.file)">
+            @click="previewKind(entry.name) ? preview(entry.file) : openFileMenu($event,entry.file)" @contextmenu="openFileMenu($event,entry.file)" @keydown="openFileMenu($event,entry.file)">
             <AppIcon name="import"/><span class="source-filename">{{ entry.name }}</span><small>{{ [...entry.kinds].join(' / ') }}</small>
           </button><a v-if="entry.url" :href="entry.url" :download="entry.name" class="source-download"
             :aria-label="'下载 '+entry.name" :title="'下载 '+entry.name"><AppIcon name="download" :size="15"/></a></span>

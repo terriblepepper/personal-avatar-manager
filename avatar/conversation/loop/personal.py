@@ -34,7 +34,7 @@ def source_snapshot(db, user_id, parent_id, owner, aic):
         AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)""",(user_id,parent_id))
     materials = db.execute("""SELECT id,md5(jsonb_build_array(sha256,visibility,filename,relative_path,
         caption,updated_at,extraction_version,animation_digest)::text) AS version
-        FROM attachments WHERE user_id=? AND (user_id=? OR visibility='public')""",(owner,user_id))
+        FROM attachments WHERE user_id=? AND (user_id=? OR (visibility='public' AND saved_at IS NOT NULL))""",(owner,user_id))
     folders = db.execute("""SELECT path,md5(jsonb_build_array(caption,visibility)::text) AS version
         FROM material_folders WHERE user_id=? AND (user_id=? OR visibility='public')""",(owner,user_id))
     return {'identity':dict(row),'files':{r['id']:[r['sha256'],r['description'],r['filename']] for r in files},

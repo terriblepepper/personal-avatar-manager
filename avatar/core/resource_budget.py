@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 GiB=1024**3
 STAGES=('index','query','embedding','vision','rerank','parse')
+MAX_VISION_PER_OWNER = 3
 
 
 class ResourcePolicy(BaseModel):
@@ -47,7 +48,7 @@ class ResourceController:
     def __init__(self,policy=None,*,sampler=None):
         self.policy=policy or ResourcePolicy();self.sampler=sampler or sample_resources
         self.condition=asyncio.Condition();self.settings_lock=asyncio.Lock()
-        self.active=Counter();self.index_users=Counter();self.active_jobs=0
+        self.active=Counter();self.index_users=Counter();self.vision_users=Counter();self.active_jobs=0
         self.waiters=OrderedDict();self.sequence=0
         self.held=ContextVar('rag_resource_scope',default=None)
         self.current_jobs=min(self.policy.max_jobs,self.policy.query_reserved+1)
@@ -99,6 +100,7 @@ class ResourceController:
         if any(self._can_start(value) for value in self.waiters.values()) or not self._can_start(entry):return None
         self.active[stage]+=1;self.active_jobs+=1
         if stage=='index':self.index_users[owner]+=1
+        if stage=='vision':self.vision_users[owner]+=1
         return ResourceLease(self,owner,stage)
 
     def _can_start(self,entry):
@@ -106,6 +108,7 @@ class ResourceController:
         cap=self.limits[stage]
         if stage not in ('index','query') and not is_query:cap=max(1,cap-min(self.policy.query_reserved,max(1,cap//4)))
         if self.active[stage]>=cap:return False
+        if stage=='vision' and self.vision_users[owner]>=MAX_VISION_PER_OWNER:return False
         if not nested:
             reserve=0 if is_query else self.reserved
             if self.active_jobs>=self.current_jobs-reserve:return False
@@ -132,6 +135,7 @@ class ResourceController:
                     first=next((key for key,value in self.waiters.items() if self._can_start(value)),None)
                     if first==ticket:
                         self.active[stage]+=1
+                        if stage=='vision':self.vision_users[owner]+=1
                         if not nested:
                             self.active_jobs+=1
                             if stage=='index':self.index_users[owner]+=1
@@ -147,10 +151,16 @@ class ResourceController:
             if granted:
                 async with self.condition:
                     self.active[stage]-=1
+                    if stage=='vision':self.release_vision(owner)
                     if not nested:
                         self.active_jobs-=1
                         if stage=='index':self.index_users[owner]-=1
                     self.condition.notify_all()
+
+    def release_vision(self, owner):
+        self.vision_users[owner] -= 1
+        if not self.vision_users[owner]:
+            del self.vision_users[owner]
 
     async def run(self):
         while True:
@@ -177,6 +187,7 @@ class ResourceLease:
         self.closed=True;c=self.controller
         c.active[self.stage]-=1;c.active_jobs-=1
         if self.stage=='index':c.index_users[self.owner]-=1
+        if self.stage=='vision':c.release_vision(self.owner)
 
     async def __aexit__(self,*args):
         self.controller.held.reset(self.token);self.release()

@@ -45,6 +45,75 @@ def test_folder_permissions_inherit_without_overwriting_manual_files_or_child_fo
     tree = user.get('/api/me/material-folders').json()
     assert tree['visibility']['parent'] == 'public' and tree['visibility']['parent/sub'] == 'private'
 
+def test_folder_publish_save_names_and_index_generation(context):
+    app, user, _ = context
+    inherited = upload(user, 'first.txt', 'root/first.txt')
+    assert batch(user, 'public', folders=['root']).json()['changed_count'] == 1
+    assert inventory(user)['first.txt']['saved_at']
+    assert batch(user, 'public', folders=['root']).json()['changed_count'] == 0
+    second = upload(user, 'second.txt', 'root/notes/second.txt')
+    assert second['saved_at']
+    owner=user.get('/api/auth/me').json()['user']['id']
+    with app.state.database.connect(write=True) as db:
+        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES(?,'folder-test','{}','{}','1','1','1')""",(owner,))
+        db.execute('UPDATE attachments SET saved_at=NULL WHERE id=?',(inherited['id'],))
+        db.execute("DELETE FROM data_migrations WHERE name='inherited-public-material-save-v1'")
+    app.state.database.initialize()
+    public='/api/avatars/folder-test/attachments/'
+    assert user.get(public+inherited['id']).content==b'first.txt'
+    assert user.get(public+second['id']).content==b'second.txt'
+    assert batch(user,'private',ids=[inherited['id']]).status_code==200
+    assert user.get(public+inherited['id']).status_code==404
+    assert user.post('/api/me/attachments', content=b'other', headers={
+        'X-Attachment-Filename':'first.txt', 'X-Attachment-Relative-Path':'root/first.txt'}).status_code == 409
+    assert user.post('/api/me/material-folders',json={'path':'root/first.txt/nested'}).status_code == 409
+    assert user.patch('/api/me/material-folders',json={'path':'root/notes','caption':'notes'}).status_code == 200
+    def generations():
+        with app.state.database.connect() as db:
+            return dict(db.execute("SELECT file_id,generation FROM file_rag_documents WHERE source='profile'"))
+    before = generations()
+    assert user.patch('/api/me/material-folders',json={'path':'root','new_name':'new'}).status_code == 200
+    after = generations()
+    assert after[inherited['id']] == before[inherited['id']]
+    assert after[second['id']] == before[second['id']] + 1
+    with app.state.database.connect(write=True) as db:
+        db.execute("UPDATE attachments SET relative_path='new/notes/first.txt' WHERE id=?",(inherited['id'],))
+    assert generations()[inherited['id']] == after[inherited['id']] + 1
+
+
+def test_library_page_counts_search_and_directory_boundaries(context):
+    app, user, admin = context
+    cid=user.post('/api/conversations',json={'channel':'assistant'}).json()['id']
+    owner=user.get('/api/auth/me').json()['user']['id']
+    create=lambda path: upload(user,path.rsplit('/',1)[-1],path)
+    target=create('a_%/inner/notes.txt')
+    create('a_%other/unrelated.txt')
+    create('FinalXY.txt')
+    for i in range(8):create('root-'+str(i)+'.txt')
+    upload(admin,'foreign.txt')
+    with app.state.database.connect(write=True) as db:
+        db.execute("UPDATE attachments SET animation_metadata=? WHERE id=?",
+                   ('{"title":"研究进度 Straße oﬃce οδός ıgloo","tags":["Final_%"]}',target['id']))
+        has_icu=db.execute("""SELECT EXISTS(SELECT FROM pg_collation WHERE collnamespace='pg_catalog'::regnamespace
+            AND collprovider='i' AND collname IN ('unicode','und-x-icu'))""").fetchone()[0]
+    def page(**kw):
+        return app.state.chat.chat_files.library(owner,cid,**kw)
+    root=page()
+    assert root['total']==11 and len(root['items'])==10
+    assert [r['id'] for r in root['items'][:2]]==['folder:a_%','folder:a_%other']
+    assert root['items'][0]['count']==1 and root['items'][0]['size']==len(b'notes.txt')
+    assert len(page(offset=10)['items'])==1 and page(offset=11)['items']==[]
+    assert page(folder='a_%')['items'][0]['path']=='a_%/inner'
+    assert [r['id'] for r in page(folder='a_%',recursive=True)['items']]==[target['id']]
+    queries=['研究','final_%','STRASSE','ıgloo']
+    if has_icu:queries.extend(['office','οδόσ','ΟΔΌΣ'])
+    for query in queries:
+        assert [r['id'] for r in page(search=query,folder='a_%other')['items']]==[target['id']],query
+    assert page(search='finalxx')['total']==0
+    assert page(search='igloo')['total']==0
+
+
 def test_batch_file_permissions_and_mixed_folder_delete_are_atomic_and_owner_only(context):
     app, user, admin = context
     first = upload(user, 'first.txt', 'dir/first.txt')
@@ -133,25 +202,66 @@ def test_profile_quota_counts_staged_and_saved_files_and_releases_on_delete(cont
     assert user.delete('/api/me/attachments/' + first['id']).status_code == 200
     assert upload_profile(user, 'after-delete.txt', b'd').status_code == 201
 
-def test_soul_quota_exempts_imports_and_keeps_private_copy_after_source_deletion(context):
+def test_soul_quota_exempts_live_imports_and_charges_retained_copies(context):
     app, user, admin = context
-    first = user.post('/api/me/knowledge/assets', files={'file': ('first.txt', b'first')}).json()
+    assets = '/api/me/knowledge/assets'
+    first = user.post(assets, files={'file': ('first.txt', b'first')}).json()
+    direct_source = upload_profile(user, 'first.txt', b'first', caption='').json()
+    conflict = user.post(assets + '/import', json={'attachment_id': direct_source['id']})
+    assert conflict.status_code == 409 and 'first.txt' in conflict.json()['detail']
+    assert user.get('/api/me/knowledge').json()['quota']['used_bytes'] == len(b'first')
     with app.state.database.connect(write=True) as db:
         db.execute('UPDATE knowledge_assets SET size=? WHERE id=?', (MAX_ASSET, first['id']))
     source = upload_profile(user, 'source.txt', b'private source').json()
-    owner = user.get('/api/auth/me').json()['user']
-    imported = asyncio.run(app.state.knowledge.import_material(owner, source['id']))
+    request = {'attachment_id': source['id'], 'folder': 'archive'}
+    imported = user.post(assets + '/import', json=request).json()
     assert imported['source_attachment_id'] == source['id']
-    assert user.post('/api/me/knowledge/assets', files={'file': ('overflow.txt', b'overflow')}).status_code == 413
-    duplicate = user.post('/api/me/knowledge/assets', files={'file': ('same.txt', b'private source')})
-    assert duplicate.status_code == 201 and duplicate.json()['id'] == imported['id']
+    assert user.post(assets + '/import', json=request).json()['id'] == imported['id']
+    assert admin.post(assets + '/import', json=request).status_code == 404
+    assert user.get('/api/me/knowledge').json()['quota']['used_bytes'] == MAX_ASSET
     assert user.delete('/api/me/attachments/' + source['id']).status_code == 200
-    app.state.database.initialize()
-    copy = user.get('/api/me/knowledge/assets/' + imported['id'])
-    assert copy.status_code == 200 and copy.content == b'private source'
-    assert app.state.knowledge.asset(owner['id'], imported['id'])['source_attachment_id'] == source['id']
-    assert user.delete('/api/me/knowledge/assets/' + first['id']).status_code == 200
-    assert user.post('/api/me/knowledge/assets', files={'file': ('after.txt', b'after')}).status_code == 201
+    view = user.get('/api/me/knowledge').json()
+    assert view['quota']['used_bytes'] == MAX_ASSET + len(b'private source')
+    assert next(row for row in view['assets'] if row['id'] == imported['id'])['source_attachment_id'] == ''
+    assert user.get(assets + '/' + imported['id']).content == b'private source'
+    assert user.post(assets, files={'file': ('overflow.txt', b'overflow')}).status_code == 413
+    assert user.post(assets, files={'file': ('first.txt', b'first')}).json()['id'] == first['id']
+    assert admin.get(assets + '/' + imported['id']).status_code == 404
+    other = upload_profile(user, 'other.txt', b'other').json()
+    assert user.post(assets + '/import', json={'attachment_id': other['id']}).status_code == 201
+    assert user.delete(assets + '/' + first['id']).status_code == 200
+    assert user.post(assets, files={'file': ('after.txt', b'after')}).status_code == 201
+
+
+def test_soul_path_conflicts_and_duplicate_intent(context):
+    from concurrent.futures import ThreadPoolExecutor
+    app, user, _ = context
+    assets = '/api/me/knowledge/assets'
+    folders = '/api/me/knowledge/folders'
+
+    def send(data, path='work/note.txt', caption='note'):
+        return user.post(assets, files={'file': (path.rsplit('/', 1)[-1], data)},
+                         data={'relative_path': path, 'caption': caption})
+
+    first = send(b'A').json()
+    assert send(b'A').json()['id'] == first['id']
+    for path, caption in [('else/note.txt', 'note'), ('work/note.txt', 'revised')]:
+        duplicate = send(b'A', path, caption)
+        assert duplicate.status_code == 409 and 'work/note.txt' in duplicate.json()['detail']
+    assert send(b'B').status_code == 409
+    assert user.post(folders, json={'path': 'work/note.txt/child'}).status_code == 409
+    assert send(b'child', 'work/note.txt/child.txt').status_code == 409
+    assert user.post(folders, json={'path': 'work/box.txt'}).status_code == 201
+    assert send(b'box', 'work/box.txt').status_code == 409
+    legacy = send(b'legacy', 'legacy.txt').json()
+    with app.state.database.connect(write=True) as db:
+        db.execute("UPDATE knowledge_assets SET relative_path='' WHERE id=?", (legacy['id'],))
+    assert user.patch(folders, json={'path': 'work', 'new_name': 'legacy.txt'}).status_code == 409
+    root = send(b'root', 'root.txt').json()
+    assert user.patch(assets + '/' + root['id'] + '/name', json={'new_name': 'legacy.txt'}).status_code == 409
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        statuses = list(pool.map(lambda content: send(content, 'work/race.txt').status_code, (b'x', b'y')))
+    assert sorted(statuses) == [201, 409]
 
 def test_uploads_over_old_single_file_limit_use_disk_backed_buffers(context):
     app, user, _ = context
@@ -169,19 +279,31 @@ def test_uploads_over_old_single_file_limit_use_disk_backed_buffers(context):
     assert user.get(profile.json()['download_url']).content == data
     assert user.get('/api/me/knowledge/assets/' + soul.json()['id']).content == data
 
-def test_legacy_matching_materials_get_durable_import_exemption(context):
-    app, user, _ = context
+def test_soul_legacy_source_links_require_provenance_and_current_owner(context):
+    app, user, admin = context
     source = upload_profile(user, 'source.txt', b'same content').json()
     material = user.post('/api/me/knowledge/assets', files={'file': ('copy.txt', b'same content')}).json()
-    owner = user.get('/api/auth/me').json()['user']
+    owner = user.get('/api/auth/me').json()['user']['id']
     with app.state.database.connect(write=True) as db:
         db.execute('ALTER TABLE knowledge_assets DROP COLUMN source_attachment_id')
     app.state.database.initialize()
-    assert app.state.knowledge.asset(owner['id'], material['id'])['source_attachment_id'] == source['id']
-    upload_profile(user, 'new-source.txt', b'new content')
-    separate = user.post('/api/me/knowledge/assets', files={'file': ('new-copy.txt', b'new content')}).json()
+    assert app.state.knowledge.asset(owner, material['id'])['source_attachment_id'] == ''
+    assets = '/api/me/knowledge/assets'
+    mismatch = user.post(assets, files={'file': ('other.txt', b'other')}).json()
+    foreign = upload_profile(admin, 'private.txt', b'foreign bytes').json()
+    wrong_owner = user.post(assets, files={'file': ('private.txt', b'foreign bytes')}).json()
+    valid = upload_profile(user, 'live.txt', b'live').json()
+    kept = user.post(assets + '/import', json={'attachment_id': valid['id']}).json()
+    with app.state.database.connect(write=True) as db:
+        db.execute("UPDATE knowledge_assets SET source_attachment_id='missing' WHERE id=?", (material['id'],))
+        db.execute('UPDATE knowledge_assets SET source_attachment_id=? WHERE id=?', (source['id'], mismatch['id']))
+        db.execute('UPDATE knowledge_assets SET source_attachment_id=? WHERE id=?', (foreign['id'], wrong_owner['id']))
+        db.execute("DELETE FROM data_migrations WHERE name='soul-live-asset-sources-v1'")
     app.state.database.initialize()
-    assert app.state.knowledge.asset(owner['id'], separate['id'])['source_attachment_id'] == ''
+    assert app.state.knowledge.asset(owner, material['id'])['source_attachment_id'] == ''
+    assert app.state.knowledge.asset(owner, mismatch['id'])['source_attachment_id'] == ''
+    assert app.state.knowledge.asset(owner, wrong_owner['id'])['source_attachment_id'] == ''
+    assert app.state.knowledge.asset(owner, kept['id'])['source_attachment_id'] == valid['id']
 
 
 def test_streamed_upload_batch_completion_and_download(context):
