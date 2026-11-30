@@ -7,6 +7,7 @@ import QuestionBank from '../src/components/admin/QuestionBank.vue'
 import AdminView from '../src/views/AdminView.vue'
 import ConsoleLayout from '../src/layouts/ConsoleLayout.vue'
 import { useSessionStore } from '../src/stores/session'
+import { ApiError } from '../src/api/client'
 import type { User } from '../src/types'
 
 const request = vi.hoisted(() => vi.fn())
@@ -26,7 +27,9 @@ it('renders the overview when the optional admin page parameter is empty', async
 })
 
 it('opens the selected settings category and saves a platform model through the admin API', async () => {
+  let chatUnavailable = true
   request.mockImplementation(async (path: string, method?: string) => {
+    if (path === '/admin/model-defaults/llm' && chatUnavailable) throw new ApiError('页面不存在', 404)
     if (path === '/admin/settings') return { settings: {}, environment: { registration_adapter: 'Demo adapter' } }
     if (path === '/model-providers') return [{ id: 'custom', name: '自定义平台', base_url: '', api_format: 'openai', models: [] }]
     if (path === '/admin/model-defaults/llm' && method === 'PUT') return {
@@ -51,6 +54,11 @@ it('opens the selected settings category and saves a platform model through the 
     expect(router.currentRoute.value.query.tab).toBe('models')
     expect(view.text()).not.toContain('Demo adapter')
     const chat = view.findAll('section').find(section => section.get('h2').text() === '平台默认聊天模型')!
+    expect(chat.get('[role=alert]').text()).toContain('当前服务尚未加载默认模型接口')
+    chatUnavailable = false
+    await chat.get('button').trigger('click')
+    await flushPromises()
+    expect(chat.find('[role=alert]').exists()).toBe(false)
     await chat.get('select').setValue('custom')
     await chat.findAll('label').find(label => label.text() === 'API 根地址')!.get('input').setValue('https://example.com/v1')
     await chat.get('input[type=password]').setValue('example-key')

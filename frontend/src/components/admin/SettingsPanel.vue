@@ -27,7 +27,9 @@ function select(id: string) {
       {{ category.label }}
     </button>
   </nav>
-  <KeepAlive>
-    <component :is="selected.panel" />
-  </KeepAlive>
+  <Transition name="avatar-view">
+    <KeepAlive>
+      <component :is="selected.panel" />
+    </KeepAlive>
+  </Transition>
 </template>

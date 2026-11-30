@@ -2,7 +2,7 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElButton, ElInput, ElMessage, ElMessageBox } from 'element-plus'
 import { date } from '../../utils/format'
-import { request, notifyError } from '../../api/client'
+import { ApiError, request, notifyError } from '../../api/client'
 import { effortLabels, type Effort } from '../../utils/reasoningEffort'
 const props = defineProps<{ embedding?: boolean; platform?: boolean }>()
 interface Provider {
@@ -56,7 +56,7 @@ const providers = ref<Provider[]>([]),
   updated = ref<string | null>(null),
   busy = ref(false),
   ready = ref(false),
-  loadFailed = ref(false),
+  loadError = ref(''),
   notice = ref('')
 const effortLevels = ref<Effort[]>([])
 const source = ref<NonNullable<Saved['source']>>('unconfigured')
@@ -299,7 +299,7 @@ async function disableDefault() {
   }
 }
 async function load() {
-  loadFailed.value = false
+  loadError.value = ''
   try {
     const [catalog, saved] = await Promise.all([
       request<Provider[]>('/model-providers'),
@@ -314,19 +314,23 @@ async function load() {
     ready.value = true
     if (keyConfigured.value) void discover()
   } catch (e) {
-    loadFailed.value = true
-    notifyError(e)
+    loadError.value = props.platform && e instanceof ApiError && e.status === 404
+      ? '当前服务尚未加载默认模型接口。请在前后端都已更新后重试。'
+      : e instanceof Error ? e.message : '无法读取模型配置，请重试。'
   }
 }
 onMounted(load)
 </script>
 <template>
-  <section class="card">
+  <section class="card model-settings">
     <h2 :data-guide-target="embedding || platform ? undefined : 'models'">{{ title }}</h2>
     <p v-if="platform && !embedding && ready" class="sub" role="status">
       {{ savedTarget.key_configured ? '平台 AIP 服务使用此聊天模型，并在模型不可用时提供固定指引。' : '平台 AIP 服务当前提供固定指引。配置默认聊天模型后可使用自然语言服务。' }}
     </p>
-    <el-button v-if="loadFailed" @click="load">重新读取配置</el-button>
+    <div v-if="loadError">
+      <p class="sub model-load-error" role="alert">{{ loadError }}</p>
+      <el-button @click="load">重新读取配置</el-button>
+    </div>
     <p v-else-if="!ready" class="sub" role="status">正在读取模型配置…</p>
     <div v-if="ready && !platform" class="model-source">
       <p class="sub" role="status">
@@ -347,7 +351,7 @@ onMounted(load)
     </div>
     <form v-if="ready && showForm" @submit.prevent="save">
       <p class="sub">保存前会发送少量测试请求，可能产生费用；校验失败保留原配置。</p>
-      <fieldset :disabled="busy || confirmBusy">
+      <fieldset class="model-fields" :disabled="busy || confirmBusy">
         <div class="formgrid">
           <label class="field"
             >模型平台<select class="form-control" v-model="form.provider" @change="changeProvider">
@@ -390,7 +394,7 @@ onMounted(load)
                 options = []
               "
               @blur="discover" /></label
-          ><label v-if="embedding"
+          ><label v-if="embedding" class="model-check"
             ><input
               v-model="form.use_chat_key"
               type="checkbox"
@@ -451,7 +455,7 @@ onMounted(load)
               min="64"
               max="4096"
               required /></label
-          ><label v-if="embedding"
+          ><label v-if="embedding" class="model-check"
             ><input v-model="form.context_enabled" type="checkbox" />手动设置上下文窗口</label
           ><label class="field"
             >上下文窗口（Token）<input
@@ -462,7 +466,7 @@ onMounted(load)
               :disabled="embedding && !form.context_enabled"
               :min="embedding ? 512 : 2048"
               :max="embedding ? 1000000 : 10000000" /></label
-          ><label v-if="embedding"
+          ><label v-if="embedding" class="model-check"
             ><input
               v-model="form.multimodal_enabled"
               type="checkbox"
@@ -493,13 +497,13 @@ onMounted(load)
                 min="0.1"
                 max="0.95"
                 step="0.01" /></label
-            ><label
+            ><label class="model-check"
               ><input
                 v-model="form.vision_enabled"
                 type="checkbox"
                 :disabled="capabilityKnown"
               />支持图片输入</label
-            ><label
+            ><label class="model-check"
               ><input
                 v-model="form.audio_enabled"
                 type="checkbox"
@@ -522,6 +526,11 @@ onMounted(load)
 </template>
 
 <style scoped>
+.model-settings :deep(.el-button) { font-family: inherit; }
+.model-fields { border: 0; padding: 0; margin: 0; min-inline-size: 0; }
+.model-fields .formgrid { align-items: start; }
+.model-check { display: flex; align-items: center; gap: .5rem; font-size: var(--type-control); }
+.model-load-error { color: var(--danger); margin-block-end: .75rem; }
 .model-source { margin-block: 0.75rem; }
 .model-source .el-button + .sub { margin-inline-start: 0.5rem; overflow-wrap: anywhere; }
 .model-source strong { overflow-wrap: anywhere; }
