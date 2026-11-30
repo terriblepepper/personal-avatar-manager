@@ -91,8 +91,10 @@ class ConversationResources:
             if search:
                 predicate+=f""" AND strpos(avatar_file_search_key(concat_ws(' ',{file_path},a.caption,
                     coalesce(a.animation_metadata::jsonb->>'title',''),(
-                        SELECT string_agg(tag,' ' ORDER BY ord) FROM jsonb_array_elements_text(a.animation_metadata::jsonb->'tags')
-                            WITH ORDINALITY tags(tag,ord)
+                        SELECT string_agg(tag,' ' ORDER BY ord) FROM jsonb_array_elements_text(
+                            CASE WHEN jsonb_typeof(a.animation_metadata::jsonb->'tags')='array'
+                                 THEN a.animation_metadata::jsonb->'tags' ELSE '[]'::jsonb END
+                        ) WITH ORDINALITY tags(tag,ord)
                     ))),avatar_file_search_key(?))>0"""
                 args.append(search)
             else:
