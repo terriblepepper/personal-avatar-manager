@@ -10,6 +10,7 @@ from avatar.protocols.transport.endpoints import entity_port_pool, preview_entit
 from avatar.models.artifact_cache import fingerprint
 from avatar.models.capabilities import apply_capabilities, target
 from avatar.models.model_config import public_config
+from avatar.models.platform_defaults import current as platform_model, public_view
 
 
 def counts(db):
@@ -42,8 +43,10 @@ def agent_details(state, db, rows):
     if not owners:
         return []
     configs = {row['user_id']: json.loads(row['model_config']) for row in db.execute(
-        'SELECT user_id,model_config FROM model_settings WHERE user_id=ANY(?::text[])', (owners,))}
-    keys = [(owner,target(config),fingerprint(config.get('model',''))) for owner,config in configs.items() if config]
+        '''SELECT user_id,model_config FROM model_settings
+            WHERE user_id=ANY(?::text[]) AND avatar_model_config_complete(model_config)''', (owners,))}
+    fallback = public_view(platform_model(db, 'llm'), 'llm') if len(configs) < len(owners) else {}
+    keys = [(owner,target(config),fingerprint(config['model'])) for owner,config in configs.items()]
     evidence = {}
     if keys:
         evidence = {r['user_id']: json.loads(r['value']) for r in db.execute(
@@ -65,7 +68,7 @@ def agent_details(state, db, rows):
         uid = row['user_id']
         config = configs.get(uid)
         agent = state.service.decode_agent(row)
-        agent.update(model_config=public_config(apply_capabilities(config,evidence.get(uid,{})) if config else {}),
+        agent.update(model_config=public_config(apply_capabilities(config,evidence.get(uid,{}))) if config else fallback,
                      attachments=files.get(uid,[]), protocol=state.personal_aip.status(uid,
                          endpoint_result=(urls.get(uid), errors.get(uid) or pool.get('error'))),
                      staged_identity=staged_entity_metadata(state.settings.data_dir,uid))

@@ -46,7 +46,7 @@ def configure(state, settings, provider, run_worker, model_client):
     state.oidc = OidcService(state.database, settings)
     state.identity_migration = IdentityMigrationService(state.database, settings)
 
-    state.system_aip = SystemAipRuntime(settings, state.database)
+    state.system_aip = SystemAipRuntime(settings, state.database, state.chat.model_client, state.service.vault)
     state.system_registration = SystemRegistrationRuntime(settings, state.system_aip)
     state.platform_certificate = PlatformCertificate(state.database, settings)
     state.entity_lifecycle = EntityLifecycleService(state.database, settings)

@@ -11,13 +11,13 @@ def full_page(service, db, user, ids):
     owner = user['id']
     pairs = db.execute("""SELECT s.id,s.accepted,m.cleared_through,m.summary_through,m.resource_conversation_id AS settings,
             w.conversation_id AS workspace,a.user_id AS peer,a.aic,a.profile,own.aic AS own_aic,
-            nullif(e.config::jsonb->>'encrypted_key','') IS NOT NULL AS embedded,
-            nullif(oe.config::jsonb->>'encrypted_key','') IS NOT NULL AS own_embedded,
+            peer_models.embedding_configured AS embedded,own_models.embedding_configured AS own_embedded,
             auto.user_id IS NOT NULL AS auto_accept,EXISTS(SELECT 1 FROM agent_dialogues WHERE session_id=s.id) AS has_task
         FROM agent_peer_sessions s JOIN agent_session_members m ON m.session_id=s.id AND m.user_id=? AND m.hidden=0
         JOIN avatar_records a ON a.user_id=CASE WHEN s.left_user_id=m.user_id THEN s.right_user_id ELSE s.left_user_id END
         LEFT JOIN avatar_records own ON own.user_id=m.user_id
-        LEFT JOIN embedding_settings e ON e.user_id=a.user_id LEFT JOIN embedding_settings oe ON oe.user_id=m.user_id
+        JOIN avatar_model_sources peer_models ON peer_models.user_id=a.user_id
+        JOIN avatar_model_sources own_models ON own_models.user_id=m.user_id
         LEFT JOIN agent_shared_workspaces w ON w.scope='session' AND w.scope_id=s.id
         LEFT JOIN agent_peer_auto_accept auto ON auto.user_id=m.user_id AND auto.peer_user_id=a.user_id
         WHERE s.id=ANY(?::text[]) ORDER BY array_position(?::text[],s.id)""",(owner,ids,ids)).fetchall()

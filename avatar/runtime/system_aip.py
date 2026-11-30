@@ -1,4 +1,4 @@
-# 模块说明：系统独立 AIP mTLS 服务的装配与生命周期；读取 wit 已注册身份，不自动注册、申请证书或调用分身。
+# 模块说明：系统独立 AIP mTLS 服务，读取 wit 已注册身份并提供平台管理技能。
 import asyncio
 import json
 import logging
@@ -30,15 +30,15 @@ def system_registration_config(data_dir):
 
 
 # 职责：管理仅供小镇使用的系统 Partner 容器与原生 mTLS 监听。
-# 输入：settings 提供开关、正式 AIC、监听地址及公开 URL，database 保留为兼容装配参数，当前入口回复不读取业务资料。
+# 输入：settings 提供开关、正式 AIC、监听地址及公开 URL，模型能力跟随平台默认聊天配置。
 # 结果与约束：与 Web 问答容器隔离；没有证书或 CA 不可达时关闭协议入口，Web 可继续运行，不降级为匿名 HTTP。
 class SystemAipRuntime:
     # 职责：准备协议组件持有者，不打开端口、不创建注册任务。
     # 输入：settings 为配置，database 为已初始化的应用业务存储。
-    # 结果与约束：默认关闭，任务库仅在显式启用且身份校验成功后创建于 system_identity 下。
-    def __init__(self, settings, database):
+    # 结果与约束：默认关闭，任务回执保存在业务数据库中。
+    def __init__(self, settings, database, model_client=None, vault=None):
         self.settings = settings
-        self.management = SystemManagementService(database, settings.oidc_public_url)
+        self.management = SystemManagementService(database, settings.oidc_public_url, model_client, vault)
         self.agent = None
         self.listener = None
         self.reason = 'disabled'
@@ -119,4 +119,4 @@ class SystemAipRuntime:
         return {'enabled': self.settings.system_aip_enabled, 'serving': serving,
                 'endpoint': self.settings.system_aip_public_url, 'transport': 'JSONRPC',
                 'security': 'mutualTLS', 'reason': 'ready' if serving else self.reason if self.reason != 'ready' else 'identity_unavailable',
-                'avatar_answers': False, 'requester_identity_api_connected': False}
+                'avatar_answers': serving and bool(self.management.model()), 'requester_identity_api_connected': False}

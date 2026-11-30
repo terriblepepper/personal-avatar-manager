@@ -23,6 +23,9 @@ STATEMENTS = (
               extracted_text TEXT NOT NULL DEFAULT '', extraction_status TEXT NOT NULL, created_at TEXT NOT NULL, caption TEXT NOT NULL DEFAULT '', saved_at TEXT, visibility TEXT NOT NULL DEFAULT 'private', updated_at TEXT NOT NULL DEFAULT '', relative_path TEXT NOT NULL DEFAULT '', visibility_override BIGINT NOT NULL DEFAULT 0, extraction_version BIGINT NOT NULL DEFAULT 0)""",
     """CREATE TABLE IF NOT EXISTS embedding_settings (
       user_id TEXT PRIMARY KEY REFERENCES users(id),config TEXT NOT NULL,updated_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS platform_model_defaults (
+      kind TEXT PRIMARY KEY CHECK(kind IN ('llm','embedding')),
+      config TEXT NOT NULL,updated_at TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS file_rag_documents(
       source TEXT NOT NULL CHECK(source IN ('profile','chat')),file_id TEXT NOT NULL,
       user_id TEXT NOT NULL REFERENCES users(id),status TEXT NOT NULL DEFAULT 'queued',

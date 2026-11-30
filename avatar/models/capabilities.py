@@ -10,6 +10,8 @@ from avatar.core.execution import run_blocking
 from avatar.models.artifact_cache import UPSERT, fingerprint, prune
 from avatar.models.discovery import discover
 from avatar.models.metadata import EMBEDDINGS
+from avatar.models.model_config import complete
+from avatar.models import platform_defaults
 
 log = logging.getLogger(__name__)
 
@@ -70,14 +72,17 @@ def refresh_saved(db,user_id,on_change):
     for table,column,embedding in (('model_settings','model_config',False),('embedding_settings','config',True)):
         row=db.execute(f'SELECT {column} FROM {table} WHERE user_id=?',(user_id,)).fetchone()
         if not row:continue
-        previous=json.loads(row[0]);config=automatic(db,user_id,previous,embedding=embedding)
+        previous=json.loads(row[0])
+        if not complete(previous):
+            continue
+        config=automatic(db,user_id,previous,embedding=embedding)
         if config!=previous:db.execute(f'UPDATE {table} SET {column}=? WHERE user_id=?',(dump(config),user_id))
         if not embedding or bool(config.get('multimodal_enabled')) != bool(previous.get('multimodal_enabled')):
             on_change(db,user_id,previous,config,embedding=embedding)
 
 
 async def detect(database,user_id,config,client,vault,*,on_change):
-    if not config.get('encrypted_key'):return
+    if not complete(config):return
     try:
         result=await discover(client,config,vault.decrypt(config['encrypted_key']))
     except HTTPException as error:
@@ -86,15 +91,44 @@ async def detect(database,user_id,config,client,vault,*,on_change):
     await run_blocking(remember,database,user_id,config,result['models'],on_change=on_change)
 
 
+async def detect_default(database, kind, config, stamp, client, vault, *, on_change):
+    if not config.get('encrypted_key'):
+        return
+    try:
+        result = await discover(client, config, vault.decrypt(config['encrypted_key']))
+    except HTTPException as error:
+        log.info('Platform model capability discovery unavailable (HTTP %s)', error.status_code)
+        return
+    info = next((row for row in result['models'] if row['id'] == config['model']), {})
+    refreshed = apply_capabilities(config, info, embedding=kind == 'embedding')
+    if refreshed == config:
+        return
+
+    def publish():
+        with database.connect(write=True) as db:
+            previous, revision = platform_defaults.saved(db, kind)
+            if revision == stamp and previous == config:
+                platform_defaults.write(db, kind, previous, refreshed, stamp, on_change)
+
+    await run_blocking(publish)
+
+
 async def refresh_all(database,client,vault,*,on_change):
     def list_configs():
-        with database.connect() as db:return db.execute('SELECT user_id,model_config FROM model_settings UNION ALL SELECT user_id,config FROM embedding_settings').fetchall()
+        with database.connect() as db:
+            return db.execute('''SELECT user_id,model_config,NULL FROM model_settings
+                UNION ALL SELECT user_id,config,NULL FROM embedding_settings
+                UNION ALL SELECT kind,config,updated_at FROM platform_model_defaults''').fetchall()
     rows=await run_blocking(list_configs)
     semaphore=asyncio.Semaphore(2)
     async def one(row):
         async with semaphore:
             try:
-                await detect(database,row[0],json.loads(row[1]),client,vault,on_change=on_change)
+                identifier, raw, stamp = row
+                if stamp is None:
+                    await detect(database, identifier, json.loads(raw), client, vault, on_change=on_change)
+                else:
+                    await detect_default(database, identifier, json.loads(raw), stamp, client, vault, on_change=on_change)
             except Exception:
                 log.exception('Saved model capability refresh failed')
     await asyncio.gather(*(one(row) for row in rows))

@@ -22,7 +22,7 @@
 
 ## 路由模块一览
 
-`avatar/api/router.py` 按注册顺序挂载各领域路由。1.5.0 的 OpenAPI 定义含 171 个路径、205 个操作。以下模块位于 `avatar/api/`。
+`avatar/api/router.py` 按注册顺序挂载各领域路由。以下模块位于 `avatar/api/`。
 
 | 功能 | 模块 |
 | --- | --- |
@@ -30,7 +30,7 @@
 | 管理、运维、审核与身份迁移 | `admin_routes.py`、`ops_routes.py`、`review_routes.py`、`migration_routes.py` |
 | 聊天、附件、图形与暂停的技能 | `chat_routes.py`、`chat_file_routes.py`、`attachment_routes.py`、`diagram_routes.py`、`skill_routes.py` |
 | 分身协作、收件箱、页面变更推送 | `collaboration_routes.py`、`notification_routes.py`、`update_routes.py` |
-| 模型、资料索引、Soul 与风格学习 | `model_routes.py`、`embedding_routes.py`、`rag_routes.py`、`knowledge_routes.py`、`style_learning_routes.py` |
+| 模型、资料索引、Soul 与风格学习 | `model_routes.py`、`embedding_routes.py`、`platform_model_routes.py`、`rag_routes.py`、`knowledge_routes.py`、`style_learning_routes.py` |
 | 题库、资源预算、系统及分身身份、小镇 | `question_bank_routes.py`、`resource_routes.py`、`system_routes.py`、`entity_routes.py`、`town_routes.py` |
 
 ## 页面入口（`frontend.py`）
@@ -86,7 +86,9 @@
 
 **模型设置**
 
-- `GET /api/me/model-settings`、`PUT /api/me/model-settings`、`POST /api/me/model-options`
+- `GET|PUT|DELETE /api/me/model-settings` 与 `POST /api/me/model-options` 管理聊天模型。嵌入模型使用 `GET|PUT|DELETE /api/me/embedding-settings` 和 `POST /api/me/embedding-settings/options`。
+- 响应的 `source` 为 `platform_default`、`custom` 或 `unconfigured`。`model_config`（聊天）与 `config`（嵌入）返回当前生效的模型摘要。`platform_default` 提供可选的默认模型摘要。当继承默认时，响应隐藏默认网关地址和凭据。
+- `DELETE` 清除该项个人配置并重新解析平台默认，支持用查询参数 `updated_at` 防止覆盖较新的改动。
 
 **通用记录**
 
@@ -96,9 +98,10 @@
 
 - `GET /api/admin/overview` 返回账户、分身、待审和失败创建任务的计数。
 - `GET /api/admin/settings` 返回平台 URL、注册模式及环境信息。
+  - `environment` 为本次启动的环境快照，包括注册适配器与模式、配置的通信地址和端口、框架版本及手册路径。
+- `GET|PUT|DELETE /api/admin/model-defaults/{kind}` 与 `POST /api/admin/model-defaults/{kind}/options` 管理平台默认模型。`kind` 为 `llm` 或 `embedding`。保存与目录查询采用对应的个人模型输入字段，修改要求管理员会话和 CSRF。保存先验证模型可用性，配置摘要仅返回密钥是否已配置。
 - `GET /api/admin/agents/operations?search=&offset=0` 每页返回最多 10 个分身及其最新适用身份任务，并附端口池状态。`GET /api/admin/agents/{user_id}/detail` 返回单个分身的完整管理视图。
 - `GET /api/admin/pending-count` 返回 `{"pending": 整数}`，合计资料和 Soul 待审记录，完整管理员会话可用。
-  - `environment` 为本次启动的环境快照：实际注册适配器与模式、配置的通信地址/端口、已安装框架版本和真实手册路径；缺失元数据或手册返回空值。仅管理员可读取，通信配置不表示实时监听状态。
 - `GET /api/admin/accounts`、`GET /api/admin/accounts/{user_id}/profile`、`PUT /api/admin/accounts/{user_id}/role`。角色为 `user`、`admin` 或 `super_admin`。任命 `super_admin` 需要本地根管理员完整会话。非根管理账户仅可由本人降为 `user`。
 - `POST /api/admin/reviews/{submission_id}`
 - `POST /api/admin/jobs/{job_id}/retry`
@@ -196,7 +199,6 @@
 
 - `GET /api/me/file-index` 可用 `source=profile` 或 `source=chat` 限定本人索引范围。默认包含两类，汇总区分部分索引（`partial`）和阻塞（`blocked`）。索引查询、重建与同步均要求完整会话。
 - `POST /api/me/file-index/rebuild`、`POST /api/me/file-index/sync`（`rag_routes.py`）
-- `GET|PUT /api/me/embedding-settings`、`POST /api/me/embedding-settings/options`（`embedding_routes.py`）
 
 ## RAG 资源预算（`resource_routes.py`）
 

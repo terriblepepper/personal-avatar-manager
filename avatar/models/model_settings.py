@@ -5,10 +5,11 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 from avatar.models.schemas import ModelConfigInput
 from avatar.core.revisions import ModifiedAt, next_modified_at
-from avatar.models.model_config import public_config, require_complete
+from avatar.models.model_config import complete, require_complete
 from avatar.core.db import dump, event
 from avatar.models.capabilities import automatic
 from avatar.models import embedding as embedding_api
+from avatar.models import platform_defaults
 
 
 async def verify_api(client,config,vault,*,embedding=False):
@@ -53,9 +54,20 @@ class ModelSettingsService:
     # 输入：db 为事务，user_id 必须由认证账户或已授权分身目标确定。
     # 结果与约束：无配置返回空对象；内部返回密文配置，仅模型协调器可解密使用。
     @staticmethod
+    def explicit(db, user_id):
+        row = db.execute('SELECT model_config,updated_at FROM model_settings WHERE user_id=?', (user_id,)).fetchone()
+        return (json.loads(row['model_config']), row['updated_at']) if row else ({}, None)
+
+    @staticmethod
+    def resolve_current(db, user_id):
+        config, _, default = platform_defaults.account_configs(db, 'llm', user_id)
+        if complete(config):
+            return automatic(db, user_id, config), True
+        return default, False
+
+    @staticmethod
     def current(db, user_id):
-        row = db.execute('SELECT model_config FROM model_settings WHERE user_id=?', (user_id,)).fetchone()
-        return automatic(db,user_id,json.loads(row['model_config'])) if row else {}
+        return ModelSettingsService.resolve_current(db, user_id)[0]
 
     # 职责：返回本人可显示的模型设置。
     # 输入：user_id 为已认证账户。
@@ -64,23 +76,24 @@ class ModelSettingsService:
         if db is None:
             with self.database.connect() as db:
                 return self.get(user_id, db)
-        row = db.execute('SELECT model_config,updated_at FROM model_settings WHERE user_id=?', (user_id,)).fetchone()
-        config=automatic(db,user_id,json.loads(row['model_config'])) if row else {}
-        return {'model_config': public_config(config), 'updated_at': row['updated_at'] if row else None}
+        config, stamp, default = platform_defaults.account_configs(db, 'llm', user_id)
+        return platform_defaults.user_view('llm', automatic(db, user_id, config), stamp, default)
 
     # 职责：在账户事务内校验并保存立即生效的模型配置。
     # 输入：db、user、input_config 为已认证配置请求，expected 可选核对此前配置日期。
     # 结果与约束：同平台留空可保留 Key，更换平台遵守保险库规则；不写入资料或审核快照，不产生付费调用。
     def save_in_transaction(self, db, user, input_config, expected=None, resolved=None):
-        row = db.execute('SELECT model_config,updated_at FROM model_settings WHERE user_id=?', (user['id'],)).fetchone()
-        if expected is not None and (not row or row['updated_at'] != expected):
+        owner = user['id']
+        explicit, stamp = self.explicit(db, owner)
+        if expected is not None and stamp != expected:
             raise HTTPException(409, '模型配置已变化，请刷新后重新保存')
-        config = automatic(db,user['id'],resolved if resolved is not None else self.vault.resolve(input_config, json.loads(row['model_config']) if row else {}))
-        previous=json.loads(row['model_config']) if row else {}
-        modified = next_modified_at(row['updated_at'] if row else '')
-        db.execute('INSERT INTO model_settings(user_id,model_config,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET model_config=excluded.model_config,updated_at=excluded.updated_at', (user['id'],dump(config),modified))
-        self.on_change(db,user['id'],previous,config)
-        event(db,user['id'],user['username'],'保存模型配置（立即生效）', actor_id=user['id'])
+        config = automatic(db, owner, resolved if resolved is not None else self.vault.resolve(input_config, explicit))
+        require_complete(config)
+        previous = automatic(db, owner, explicit) if complete(explicit) else platform_defaults.current(db, 'llm')
+        modified = next_modified_at(stamp or '')
+        db.execute('INSERT INTO model_settings(user_id,model_config,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET model_config=excluded.model_config,updated_at=excluded.updated_at', (owner,dump(config),modified))
+        self.on_change(db, owner, previous, config)
+        event(db, owner, user['username'], '保存模型配置（立即生效）', actor_id=owner)
 
     # 职责：独立保存用户模型配置并返回可显示结果。
     # 输入：user 为当前账户，request 为 ModelSettingsRequest。
@@ -92,3 +105,16 @@ class ModelSettingsService:
                 if (row[0] if row else None)!=baseline:raise HTTPException(409,'校验期间模型配置已变化，请刷新后重新保存')
             self.save_in_transaction(db,user,request.model_config_input,request.updated_at,resolved=validated)
         return self.get(user['id'])
+
+    def use_default(self, user, expected=None):
+        owner = user['id']
+        with self.database.connect(write=True, account_scope=owner) as db:
+            explicit, stamp = self.explicit(db, owner)
+            if expected is not None and stamp != expected:
+                raise HTTPException(409, '模型配置已变化，请刷新后重试')
+            if stamp:
+                db.execute('DELETE FROM model_settings WHERE user_id=?', (owner,))
+                if complete(explicit):
+                    self.on_change(db, owner, automatic(db, owner, explicit), platform_defaults.current(db, 'llm'))
+                event(db, owner, user['username'], '恢复平台默认聊天模型', actor_id=owner)
+            return self.get(owner, db)

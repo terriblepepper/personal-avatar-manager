@@ -1125,3 +1125,88 @@ def test_account_page_uses_one_snapshot_when_another_connection_registers(contex
     page = AccountManagement(database).list(actor, search=username)
     assert inserted and page['total'] == 0 and page['items'] == []
     assert AccountManagement(database).list(actor, search=username)['total'] == 1
+
+
+def test_platform_model_defaults_are_private_and_independent(context, monkeypatch):
+    app, user, admin = context
+    llm = '/api/admin/model-defaults/llm'
+    embedding = '/api/admin/model-defaults/embedding'
+    own_llm = '/api/me/model-settings'
+    own_embedding = '/api/me/embedding-settings'
+    gateway = 'https://gateway.example.test/v1'
+    key = 'test-platform-secret'
+    platform = {'provider': 'custom', 'base_url': gateway, 'model': 'shared-chat', 'api_key': key}
+    payload = {'model_config_input': platform}
+    assert user.put(llm, json=payload).status_code == 403
+    csrf = admin.headers.pop('X-CSRF-Token')
+    assert admin.put(llm, json=payload).status_code == 403
+    admin.headers['X-CSRF-Token'] = csrf
+    assert user.get(own_llm).json().get('source') == 'unconfigured'
+    async def listing(client, config, credential):
+        assert not config['model'] and credential == key
+        return {'models': [{'id': 'shared-chat', 'category': 'text'}]}
+    with monkeypatch.context() as patch:
+        patch.setattr('avatar.api.platform_model_routes.discover', listing)
+        options = admin.post(llm + '/options', json={**platform, 'model': ''})
+        assert options.status_code == 200 and options.json()['models'][0]['id'] == 'shared-chat'
+    assert not admin.get(llm).json()['updated_at']
+    saved = admin.put(llm, json=payload)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['model_config']['base_url'] == gateway
+    assert key not in saved.text and 'encrypted_key' not in saved.text
+    assert admin.put(llm, json=payload).status_code == 409
+    embedding_input = {'provider': 'custom', 'base_url': gateway,
+                       'model': 'shared-embedding', 'dimensions': 64, 'use_chat_key': True}
+    embedded = admin.put(embedding, json=embedding_input)
+    assert embedded.status_code == 200, embedded.text
+    new = TestClient(app)
+    assert register_auth_user(new).status_code == 201
+    login(new, 'newstudent', 'password123')
+    for account, path, field, model in ((user, own_llm, 'model_config', 'shared-chat'),
+                                       (new, own_embedding, 'config', 'shared-embedding')):
+        view = account.get(path)
+        assert view.json()['source'] == 'platform_default'
+        assert view.json()[field]['model'] == model
+        assert gateway not in view.text and key not in view.text and 'encrypted_key' not in view.text
+    assert user.get(own_embedding).json()['source'] == 'custom'
+    with app.state.database.connect(write=True) as db:
+        for name in ('tester', 'newstudent'):
+            uid = db.execute('SELECT id FROM users WHERE username=?', (name,)).fetchone()[0]
+            db.execute("INSERT INTO file_rag_documents(source,file_id,user_id,status) VALUES('profile',?,?,'indexed')",
+                       (name, uid))
+            if name == 'newstudent':
+                stamp = now()
+                db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,
+                    status,stage,created_at,updated_at) VALUES('approved-default-soul',?,'','[]','{}',?,'approved','',?,?)""",
+                           (uid, stamp, stamp, stamp))
+                db.execute("INSERT INTO active_souls VALUES(?,'approved-default-soul')", (uid,))
+    hot_embedding = admin.put(embedding, json={**embedding_input, 'model': 'new-embedding',
+                                              'updated_at': embedded.json()['updated_at']})
+    assert hot_embedding.status_code == 200, hot_embedding.text
+    with app.state.database.connect() as db:
+        statuses = db.execute('SELECT file_id,status FROM file_rag_documents ORDER BY file_id').fetchall()
+        assert [tuple(row) for row in statuses] == [('newstudent', 'queued'), ('tester', 'indexed')]
+        assert db.execute("SELECT parent_build FROM soul_builds WHERE origin='model_refresh'").fetchone()[0] == 'approved-default-soul'
+    own_stamp = user.get(own_embedding).json()['updated_at']
+    restored_embedding = user.delete(own_embedding, params={'updated_at': own_stamp})
+    assert restored_embedding.status_code == 200 and restored_embedding.json()['config']['model'] == 'new-embedding'
+    with app.state.database.connect() as db:
+        assert db.execute("SELECT status FROM file_rag_documents WHERE file_id='tester'").fetchone()[0] == 'queued'
+    assert user.post('/api/me/model-options', json={**platform, 'api_key': None}).status_code == 422
+    assert user.put(own_llm, json={'model_config_input': {**platform, 'api_key': None}}).status_code == 422
+    assert new.put(own_embedding, json={'provider': 'custom', 'base_url': gateway,
+        'model': 'test-embedding', 'dimensions': 64, 'use_chat_key': True}).status_code == 422
+    custom = user.put(own_llm, json={'model_config_input': MODEL}).json()
+    assert custom['source'] == 'custom'
+    updated = admin.put(llm, json={'model_config_input': {**platform, 'model': 'updated-chat', 'api_key': None},
+                                  'updated_at': saved.json()['updated_at']})
+    assert updated.status_code == 200, updated.text
+    assert user.get(own_llm).json()['model_config']['model'] == MODEL['model']
+    assert user.delete(own_llm, params={'updated_at': '2000-01-01T00:00:00.000000+00:00'}).status_code == 409
+    restored = user.delete(own_llm, params={'updated_at': custom['updated_at']}).json()
+    assert restored['source'] == 'platform_default' and restored['model_config']['model'] == 'updated-chat'
+    assert admin.delete(llm, params={'updated_at': updated.json()['updated_at']}).status_code == 200
+    assert user.get(own_llm).json()['source'] == 'unconfigured'
+    with app.state.database.connect() as db:
+        assert db.execute('SELECT COUNT(*) FROM model_settings').fetchone()[0] == 0
+        assert db.execute('SELECT COUNT(*) FROM embedding_settings').fetchone()[0] == 0

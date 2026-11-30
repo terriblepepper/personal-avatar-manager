@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
-import { ElButton, ElInput, ElMessage } from 'element-plus'
+import { ElButton, ElInput, ElMessage, ElMessageBox } from 'element-plus'
 import { date } from '../../utils/format'
 import { request, notifyError } from '../../api/client'
 import { effortLabels, type Effort } from '../../utils/reasoningEffort'
-const props = defineProps<{ embedding?: boolean }>()
+const props = defineProps<{ embedding?: boolean; platform?: boolean }>()
 interface Provider {
   id: string
   name: string
@@ -47,26 +47,46 @@ interface SavedConfig {
 interface Saved {
   model_config?: SavedConfig
   config?: SavedConfig
+  source?: 'platform_default' | 'custom' | 'unconfigured'
+  platform_default?: SavedConfig | null
   updated_at: string | null
 }
 const providers = ref<Provider[]>([]),
   options = ref<Model[]>([]),
   updated = ref<string | null>(null),
-  keyConfigured = ref(false),
   busy = ref(false),
   ready = ref(false),
   loadFailed = ref(false),
   notice = ref('')
 const effortLevels = ref<Effort[]>([])
-const form = reactive({
+const source = ref<NonNullable<Saved['source']>>('unconfigured')
+const platformDefault = ref<SavedConfig | null>(null)
+const editPersonal = ref(false)
+const confirmBusy = ref(false)
+const usePlatformDefault = computed(() => !props.platform && source.value === 'platform_default')
+const showForm = computed(() => !usePlatformDefault.value || editPersonal.value)
+const title = props.platform
+  ? `平台默认${props.embedding ? '嵌入' : '聊天'}模型`
+  : `${props.embedding ? '嵌入' : '聊天'}模型配置`
+const capabilities = computed(() => {
+  const model = platformDefault.value
+  if (!model) return []
+  return [
+    model.context_tokens && `${model.context_tokens} Token 上下文`,
+    props.embedding ? model.dimensions && `${model.dimensions} 维` : model.max_tokens && `${model.max_tokens} Token 输出`,
+    props.embedding ? model.multimodal_enabled && '支持图片嵌入' : model.vision_enabled && '支持图片输入',
+    !props.embedding && model.audio_enabled && '支持音频输入',
+  ].filter(Boolean)
+})
+const defaults = {
   reasoning_effort: null as Effort | null,
-  provider: 'openai',
+  provider: props.embedding ? 'siliconflow' : 'openai',
   api_format: 'openai',
   base_url: '',
-  model: '',
+  model: props.embedding ? 'BAAI/bge-m3' : '',
   api_key: '',
   max_tokens: 1024,
-  context_tokens: 128000,
+  context_tokens: props.embedding ? 8192 : 128000,
   compression_ratio: 0.6,
   vision_enabled: false,
   audio_enabled: false,
@@ -74,7 +94,8 @@ const form = reactive({
   context_enabled: true,
   multimodal_enabled: false,
   use_chat_key: false
-})
+}
+const form = reactive({ ...defaults })
 watch(
   () => [form.provider, form.api_format, form.model],
   ([provider, api_format, model], _, cleanup) => {
@@ -100,7 +121,13 @@ watch(
     })
   }
 )
-let savedTarget: SavedConfig = {}
+const savedTarget = ref<SavedConfig>({})
+const keyConfigured = computed(() => {
+  const saved = savedTarget.value
+  return !!saved.key_configured && saved.provider === form.provider &&
+    saved.base_url?.replace(/\/$/, '') === form.base_url.replace(/\/$/, '') &&
+    (props.embedding || saved.api_format === form.api_format)
+})
 const groups = computed(() => {
   const values = new Map<string, Model[]>()
   for (const item of options.value) {
@@ -122,7 +149,10 @@ const capabilityKnown = computed(() => {
           (props.embedding && m.embedding_source === 'official_model'))))
   )
 })
-const endpoint = props.embedding ? '/me/embedding-settings' : '/me/model-settings'
+const endpoint = props.platform
+  ? `/admin/model-defaults/${props.embedding ? 'embedding' : 'llm'}`
+  : props.embedding ? '/me/embedding-settings' : '/me/model-settings'
+const optionsEndpoint = props.platform || props.embedding ? endpoint + '/options' : '/me/model-options'
 function configuration() {
   if (props.embedding)
     return {
@@ -152,15 +182,16 @@ function configuration() {
 }
 function setSaved(value: Saved) {
   const config = value.config || value.model_config || {}
-  savedTarget = { ...config }
-  Object.assign(
-    form,
-    props.embedding ? { provider: 'siliconflow', model: 'BAAI/bge-m3', context_tokens: 8192 } : {},
-    config,
-    { api_key: '', use_chat_key: false }
-  )
-  keyConfigured.value = !!config.key_configured
+  source.value = value.source ?? (config.key_configured ? 'custom' : 'unconfigured')
+  platformDefault.value = value.platform_default ?? (usePlatformDefault.value ? config : null)
+  editPersonal.value = false
+  savedTarget.value = usePlatformDefault.value ? {} : config
+  Object.assign(form, defaults, savedTarget.value, { api_key: '', use_chat_key: false })
+  if (!form.base_url) form.base_url = providers.value.find(p => p.id === form.provider)?.base_url || ''
   updated.value = value.updated_at
+  generation++
+  options.value = []
+  notice.value = ''
 }
 function changeProvider() {
   generation++
@@ -172,32 +203,27 @@ function changeProvider() {
   form.model = ''
   form.reasoning_effort = null
   options.value = []
-  keyConfigured.value = false
 }
 let generation = 0
 async function discover() {
   const ticket = ++generation
-  const sameTarget =
-    keyConfigured.value &&
-    savedTarget.provider === form.provider &&
-    (savedTarget.base_url || '').replace(/\/$/, '') === form.base_url.replace(/\/$/, '') &&
-    (props.embedding || savedTarget.api_format === form.api_format)
-  if (!form.base_url || (!form.api_key && !form.use_chat_key && !sameTarget)) {
+  if (!form.base_url || (!form.api_key && !form.use_chat_key && !keyConfigured.value)) {
     notice.value = '填写对应地址的 Key 后读取模型目录。'
     return
   }
   notice.value = '正在读取可用模型…'
   try {
+    const draft = configuration()
     const result = await request<{ models: Model[]; notice: string }>(
-      props.embedding ? endpoint + '/options' : '/me/model-options',
+      optionsEndpoint,
       'POST',
-      configuration()
+      props.embedding && !draft.model ? { ...draft, model: undefined } : draft
     )
     if (ticket !== generation) return
     options.value = result.models
     const current = result.models.find((item) => item.id === form.model)
     if (current && capabilityKnown.value) applyModel(current, false)
-    notice.value = `获取 ${result.models.length} 个模型。${result.notice}`
+    notice.value = `获取 ${result.models.length} 个模型。${result.notice || ''}`
   } catch (e) {
     if (ticket === generation) {
       notice.value = e instanceof Error ? e.message : '模型目录读取失败'
@@ -225,6 +251,7 @@ function selectModel(event: Event) {
   if (item) applyModel(item, true)
 }
 async function save() {
+  if (!ready.value || busy.value || confirmBusy.value) return
   if (!props.embedding && selectedModel.value?.chat_compatible === false) {
     ElMessage.error('该模型不支持当前文本聊天接口')
     return
@@ -243,6 +270,34 @@ async function save() {
     busy.value = false
   }
 }
+async function clearSettings() {
+  if (!ready.value || busy.value) return
+  busy.value = true
+  try {
+    const query = updated.value ? '?' + new URLSearchParams({ updated_at: updated.value }) : ''
+    setSaved(await request<Saved>(endpoint + query, 'DELETE'))
+    ElMessage.success(props.platform ? '默认模型已停用' : '已切换为平台默认模型')
+  } catch (e) {
+    notifyError(e)
+  } finally {
+    busy.value = false
+  }
+}
+async function disableDefault() {
+  if (busy.value || confirmBusy.value) return
+  confirmBusy.value = true
+  try {
+    const result = await ElMessageBox.confirm(
+      '停用后，使用此默认模型的账号将失去这项模型能力。', title,
+      { confirmButtonText: '停用', cancelButtonText: '取消', type: 'warning' }
+    )
+    if (result === 'confirm') await clearSettings()
+  } catch (e) {
+    if (e !== 'cancel' && e !== 'close') notifyError(e)
+  } finally {
+    confirmBusy.value = false
+  }
+}
 async function load() {
   loadFailed.value = false
   try {
@@ -256,8 +311,6 @@ async function load() {
         )
       : catalog
     setSaved(saved)
-    if (!form.base_url)
-      form.base_url = providers.value.find((p) => p.id === form.provider)?.base_url || ''
     ready.value = true
     if (keyConfigured.value) void discover()
   } catch (e) {
@@ -269,13 +322,32 @@ onMounted(load)
 </script>
 <template>
   <section class="card">
-    <h2 :data-guide-target="embedding ? undefined : 'models'">
-      {{ embedding ? '嵌入模型配置' : '聊天模型配置' }}
-    </h2>
-    <p class="sub">保存前会发送少量测试请求，可能产生费用；校验失败保留原配置。</p>
+    <h2 :data-guide-target="embedding || platform ? undefined : 'models'">{{ title }}</h2>
+    <p v-if="platform && !embedding && ready" class="sub" role="status">
+      {{ savedTarget.key_configured ? '平台 AIP 服务使用此聊天模型，并在模型不可用时提供固定指引。' : '平台 AIP 服务当前提供固定指引。配置默认聊天模型后可使用自然语言服务。' }}
+    </p>
     <el-button v-if="loadFailed" @click="load">重新读取配置</el-button>
-    <form @submit.prevent="save">
-      <fieldset :disabled="!ready || busy">
+    <p v-else-if="!ready" class="sub" role="status">正在读取模型配置…</p>
+    <div v-if="ready && !platform" class="model-source">
+      <p class="sub" role="status">
+        <template v-if="usePlatformDefault">
+          正在使用平台默认模型 <strong>{{ platformDefault?.model }}</strong>
+          <span v-if="capabilities.length"> · {{ capabilities.join(' · ') }}</span>
+        </template>
+        <template v-else-if="source === 'custom'">正在使用自定义模型 <strong>{{ savedTarget.model }}</strong></template>
+        <template v-else>平台暂未提供默认模型。你可以保存自定义配置。</template>
+      </p>
+      <el-button v-if="usePlatformDefault" :disabled="busy" :aria-expanded="editPersonal" @click="editPersonal = !editPersonal">
+        {{ editPersonal ? '收起自定义表单' : '自定义模型' }}
+      </el-button>
+      <el-button v-else-if="source === 'custom' && platformDefault?.model" :disabled="busy" @click="clearSettings">
+        使用平台默认模型
+      </el-button>
+      <span v-if="source === 'custom' && platformDefault?.model" class="sub">{{ platformDefault.model }}</span>
+    </div>
+    <form v-if="ready && showForm" @submit.prevent="save">
+      <p class="sub">保存前会发送少量测试请求，可能产生费用；校验失败保留原配置。</p>
+      <fieldset :disabled="busy || confirmBusy">
         <div class="formgrid">
           <label class="field"
             >模型平台<select class="form-control" v-model="form.provider" @change="changeProvider">
@@ -327,7 +399,7 @@ onMounted(load)
                 options = [];
                 discover()
               "
-            />复用同平台同地址聊天 Key</label
+            />{{ platform ? '复用同平台同地址的默认聊天 Key' : '复用本人同平台同地址的自定义聊天 Key' }}</label
           ><label class="field"
             >可用模型<select class="form-control" :value="form.model" @change="selectModel">
               <option value="">手动填写模型 ID</option>
@@ -438,12 +510,19 @@ onMounted(load)
         </div>
       </fieldset>
       <div class="actions model-save-actions">
-        <el-button type="primary" native-type="submit" :disabled="!ready" :loading="busy"
-          >保存{{ embedding ? '嵌入' : '模型' }}配置</el-button
-        ><span class="sub model-saved-at" role="status">{{
-          updated ? '上次保存于 ' + date(updated) : '尚未配置'
+        <el-button type="primary" native-type="submit" :disabled="confirmBusy" :loading="busy"
+          >保存{{ embedding ? '嵌入' : '模型' }}配置</el-button>
+        <el-button v-if="platform && savedTarget.key_configured" :disabled="busy || confirmBusy" @click="disableDefault">停用默认模型</el-button>
+        <span class="sub model-saved-at" role="status">{{
+          updated ? '上次保存于 ' + date(updated) : showForm && usePlatformDefault ? '保存后切换为自定义模型' : '尚未配置'
         }}</span>
       </div>
     </form>
   </section>
 </template>
+
+<style scoped>
+.model-source { margin-block: 0.75rem; }
+.model-source .el-button + .sub { margin-inline-start: 0.5rem; overflow-wrap: anywhere; }
+.model-source strong { overflow-wrap: anywhere; }
+</style>

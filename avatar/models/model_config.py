@@ -72,6 +72,8 @@ class SecretVault:
                 existing = db.execute("SELECT 1 FROM model_settings WHERE model_config LIKE '%encrypted_key%' LIMIT 1").fetchone()
                 if not existing and db.execute("SELECT 1 WHERE to_regclass(format('%I.embedding_settings',current_schema())) IS NOT NULL").fetchone():
                     existing=db.execute("SELECT 1 FROM embedding_settings WHERE config LIKE '%encrypted_key%' LIMIT 1").fetchone()
+                if not existing and db.execute("SELECT 1 WHERE to_regclass(format('%I.platform_model_defaults',current_schema())) IS NOT NULL").fetchone():
+                    existing = db.execute("SELECT 1 FROM platform_model_defaults WHERE config::jsonb->>'encrypted_key'<>'' LIMIT 1").fetchone()
             if existing:
                 raise RuntimeError("模型加密主密钥缺失，请恢复 data/model-secrets.key，禁止生成新密钥覆盖")
             try:
@@ -129,6 +131,10 @@ class SecretVault:
 # 职责：检查提交审核或模型调用所需配置是否齐全。
 # 输入：config 为已解析模型配置，要求模型、根地址和 encrypted_key 均非空。
 # 结果与约束：检查通过无返回值；缺项返回 422，本方法不验证上游 Key 权限或余额。
+def complete(config):
+    return all(config.get(k) for k in ("model", "base_url", "encrypted_key"))
+
+
 def require_complete(config):
-    if not all(config.get(k) for k in ("model", "base_url", "encrypted_key")):
+    if not complete(config):
         raise HTTPException(422, "请配置模型平台、模型名称、API 地址和 API Key 后提交审核")

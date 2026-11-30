@@ -313,7 +313,7 @@ def build_acs(content, user_id, base_url, aic='', modified=None):
 # 职责：读取管理员保存的服务地址，提供统一候选生成配置。
 # 输入：db 为已有连接，默认值使用本系统实际对外地址。
 # 结果与约束：不根据浏览器 Host 拼接部署地址，不访问 Registry、CA 或目标 URL。
-def public_base_url(db):
+def public_base_url(db, *, fallback=None):
     import json
     row = db.execute("SELECT value FROM settings WHERE key='public_url'").fetchone()
-    return (json.loads(row[0]) if row else '') or public_url()
+    return (json.loads(row[0]) if row else '') or (public_url() if fallback is None else fallback)

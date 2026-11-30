@@ -1,0 +1,102 @@
+<script setup lang="ts">
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import { request, notifyError } from '../../api/client'
+import { usePolling } from '../../composables/usePolling'
+import { useSessionStore } from '../../stores/session'
+import { date } from '../../utils/format'
+
+interface PlatformCert {certificate:{id:string;aic:string;generation:number;issuer:string;expires_at:string}|null;renewal:{state?:string;updated_at?:string}}
+const cert=ref<PlatformCert|null>(null), certError=ref(''), certBusy=ref(false)
+const certStates:Record<string,string>={queued:'已排队',running:'正在续签',done:'新证书已核验',changed:'证书已更换',unconfirmed:'续签结果待核对，请先刷新证书详情'}
+interface Registration {enabled:boolean;phase:string;registration_id?:string;aic?:string;aip?:{endpoint?:string;serving?:boolean};updated_at?:string;message?:string;reason?:string;personal_registration_mode?:string}
+const session=useSessionStore(), registration=ref<Registration|null>(null), registrationError=ref(''), checking=ref(false)
+const settings=ref<Record<string,string>>({}), mode=ref(''), busy=ref(false), active=ref(true)
+const phases:Record<string,string>={initial:'尚未提交',pending_review:'等待 Registry 人工审核',approved:'审核通过，正在签发证书',active:'身份与证书就绪',blocked:'流程受阻',rejected:'申请被拒绝'}
+const urls:Record<string,string>={registry_url:'Registry 注册中心 URL',certificate_authority_url:'CA 证书颁发机构 URL',registry_entity_mtls_url:'实体注册 mTLS URL（可选）',public_url:'系统对外访问 URL'}
+let disposed=false
+const renewing=()=>['queued','running'].includes(cert.value?.renewal?.state || '')
+
+async function reg(manual=false, signal?: AbortSignal){
+  if(!session.user?.is_root||checking.value)return
+  checking.value=true
+  try {
+    const value=await request<Registration>('/admin/system/registration'+(manual?'/refresh':''),manual?'POST':'GET', undefined, signal)
+    if(!disposed && !signal?.aborted){registration.value=value;registrationError.value=''}
+  }catch(e){if(!disposed && !signal?.aborted)registrationError.value=e instanceof Error?e.message:'注册状态读取失败'}finally{checking.value=false}
+}
+async function certificate(renew=false, signal?: AbortSignal){
+  if(certBusy.value)return
+  certBusy.value=true
+  try{
+    if(renew && cert.value?.certificate){
+      await request('/admin/system/certificate/'+encodeURIComponent(cert.value.certificate.id)+'/renew','POST')
+    }
+    const value=await request<PlatformCert>('/admin/system/certificate','GET',undefined,signal)
+    if(!disposed && !signal?.aborted){cert.value=value;certError.value=''}
+  }catch(e){if(!disposed && !signal?.aborted)certError.value=e instanceof Error?e.message:'平台证书操作失败'}
+  finally{if(!disposed)certBusy.value=false}
+}
+async function loadSettings(){
+  try{
+    const data=await request<{settings:Record<string,string>;environment?:{registration_mode?:string};mode?:string}>('/admin/settings')
+    if(disposed)return
+    settings.value=Object.fromEntries(Object.keys(urls).map(key=>[key,data.settings[key]||'']))
+    mode.value=data.environment?.registration_mode||data.mode||'未配置'
+  }catch(e){if(!disposed)notifyError(e)}
+}
+async function save(){
+  if(busy.value || !mode.value)return
+  busy.value=true
+  try{
+    await request('/admin/settings','PUT',settings.value)
+    if(!disposed)ElMessage.success('配置已保存')
+  }catch(e){if(!disposed)notifyError(e)}finally{busy.value=false}
+}
+onMounted(loadSettings)
+onActivated(()=>{active.value=true})
+onDeactivated(()=>{active.value=false})
+usePolling(async signal => {
+  await Promise.all([
+    reg(false, signal),
+    !cert.value || renewing() ? certificate(false, signal) : undefined,
+  ])
+}, () => 5000, { enabled: () => active.value && (!!session.user?.is_root || !cert.value || renewing()) })
+onBeforeUnmount(() => { disposed = true })
+</script>
+
+<template>
+  <section v-if="session.user?.is_root" class="card"><div class="cardhead"><h2>管理系统与个人实体注册</h2><button class="button small" :disabled="checking" @click="reg(true)">立即检查</button></div>
+    <p class="sub">注册审核每小时检查一次，正式证书每 30 分钟检查一次。管理系统提供协议端点，个人分身独立维护身份与证书。</p>
+    <p v-if="registrationError" class="notice error" role="alert">{{ registrationError }}</p>
+    <div v-if="registration" role="status">
+      <section>
+        <h3>管理系统服务</h3>
+        <dl class="kv"><dt>自动注册</dt><dd>{{ registration.enabled?'已启用':'未启用' }}</dd><dt>注册阶段</dt><dd>{{ phases[registration.phase] || registration.phase }}</dd>
+          <dt>注册记录</dt><dd>{{ registration.registration_id || '尚未取得' }}</dd><dt>系统 AIC</dt><dd>{{ registration.aic || '由 Registry 分配' }}</dd>
+          <dt>管理平台端点</dt><dd>{{ registration.aip?.endpoint || '尚未配置' }}</dd><dt>AIP 接入</dt><dd>{{ registration.aip?.serving?'正在监听':'尚未接入' }}</dd>
+          <dt>最近检查</dt><dd>{{ registration.updated_at?date(registration.updated_at):'尚未运行' }}</dd></dl>
+        <p v-if="registration.message" class="sub">{{ registration.message }}</p><p v-if="registration.reason" class="notice">审核原因：{{ registration.reason }}</p>
+      </section>
+      <p class="sub">{{ registration.personal_registration_mode==='acps-direct'?'个人实体由本人填写技能，平台审核后提交 Registry，审核通过后签发证书。':'当前使用 Demo 注册器。' }}</p>
+      <a class="button small" href="/api/system/acs" target="_blank" rel="noopener">管理系统 ACS</a>
+    </div>
+  </section>
+  <section class="card"><div class="cardhead"><h2>注册与证书服务</h2><span class="tag">{{ mode }}</span></div>
+    <p class="notice">此处 URL 用于业务设置。正式 ATR 身份配置由服务器管理。</p>
+    <form @submit.prevent="save"><div class="formgrid"><label v-for="(label,key) in urls" :key="key" class="field">{{ label }}<input placeholder=" " class="form-control" v-model="settings[key]" type="url" maxlength="500"></label></div><button class="button primary" :disabled="busy || !mode">保存配置</button></form>
+  </section>
+  <section class="card">
+    <div class="cardhead"><h2>平台证书</h2><div>
+      <button class="button small" :disabled="certBusy" @click="certificate()">刷新状态</button>
+      <button class="button small" :disabled="certBusy || !cert?.certificate || renewing()" @click="certificate(true)">立即续签</button>
+    </div></div>
+    <p v-if="certError" class="notice error" role="alert">{{ certError }}</p>
+    <dl v-if="cert?.certificate" class="kv">
+      <dt>系统 AIC</dt><dd>{{ cert.certificate.aic }}</dd><dt>签发者</dt><dd>{{ cert.certificate.issuer }}</dd>
+      <dt>客户端指纹</dt><dd>{{ cert.certificate.id }}</dd><dt>证书代次</dt><dd>{{ cert.certificate.generation }}</dd>
+      <dt>最早到期时间</dt><dd>{{ date(cert.certificate.expires_at) }}</dd>
+    </dl><p v-else-if="cert" class="sub">暂无可核验的平台证书。</p>
+    <p v-if="cert?.renewal?.state" class="sub" role="status">{{ certStates[cert.renewal.state] }} · {{ date(cert.renewal.updated_at || '') }}</p>
+  </section>
+</template>

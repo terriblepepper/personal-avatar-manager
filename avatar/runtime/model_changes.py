@@ -8,7 +8,7 @@ def model_changed(db, owner, previous, current, *, embedding=False, embedding_ke
     if embedding:
         changed = index_identity(previous) != index_identity(current)
         visual = bool(previous.get('multimodal_enabled')) != bool(current.get('multimodal_enabled'))
-        if embedding_key_changed or any(current.get(key) != previous.get(key) for key in current if key != 'encrypted_key'):
+        if embedding_key_changed or changed:
             invalidate(db, owner, force=visual)
         if changed:
             schedule(db, owner, embedding=True)

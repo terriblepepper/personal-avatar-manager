@@ -7,6 +7,22 @@ from fastapi import HTTPException
 from avatar.models.client import ModelClient
 
 
+def test_platform_default_needs_original_vault_key(pg_database):
+    from avatar.core.db import dump, now
+    from avatar.models.model_config import SecretVault
+
+    vault = SecretVault(pg_database.data_dir, pg_database)
+    with pg_database.connect(write=True) as db:
+        db.execute("INSERT INTO platform_model_defaults VALUES('llm',?,?)",
+                   (dump({'model': 'test', 'base_url': 'https://example.test/v1',
+                          'encrypted_key': vault.encrypt('fixture-secret')}), now()))
+    key_file = pg_database.data_dir / 'model-secrets.key'
+    key_file.unlink()
+    with pytest.raises(RuntimeError, match='主密钥缺失'):
+        SecretVault(pg_database.data_dir, pg_database)
+    assert not key_file.exists()
+
+
 @pytest.mark.parametrize('fmt', ['openai', 'anthropic', 'gemini'])
 def test_native_tool_protocol_replays_calls_and_results(fmt):
     from avatar.models.client import parse_response

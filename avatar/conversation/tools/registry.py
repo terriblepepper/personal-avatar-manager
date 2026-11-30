@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from avatar.core.db import dump, now
 from avatar.models.effort import levels
 from avatar.models.embedding import EmbeddingSettings
+from avatar.models.model_settings import ModelSettingsService
 
 TOOL_CATALOG = {
     'python': {'name': 'Python 沙箱', 'description': '计算、分析数据、绘制图表、处理选中文件并生成下载文件。支持 NumPy、pandas、Matplotlib、Pillow 和 pypdf。', 'default': False},
@@ -51,8 +52,7 @@ class ConversationTools:
 
     def effort(self, user_id, conversation_id, *, selected=...):
         with self.settings_session(user_id,conversation_id,write=selected is not ...) as (db,row):
-            model = db.execute('SELECT model_config FROM model_settings WHERE user_id=?', (user_id,)).fetchone()
-            config = json.loads(model[0]) if model else {}
+            config = ModelSettingsService.current(db, user_id)
             available = levels(config)
             saved = json.loads(row['tools_config'])
             if selected is not ...:

@@ -150,7 +150,7 @@ onBeforeUnmount(() => { listeners.abort(); resolveTarget?.(false); changes.disco
         <p id="guide-detail">{{ limited ? '你正在使用资料管理入口。先完善个人资料，再准备分身需要的文件和模型。' : '在这里，你可以把自己的资料、知识和表达习惯交给个人分身，再与它对话。' }}</p>
         <ol class="guide-start">
           <li><strong>填写个人资料</strong><span>选择身份，保存草稿，准备好后提交分身申请。</span></li>
-          <li><strong>准备资料与模型</strong><span>上传可引用的文件，配置回答问题所用的模型。</span></li>
+          <li><strong>准备资料与模型</strong><span>上传可引用的文件。平台提供默认模型时可直接使用，也可以配置自己的模型。</span></li>
           <li v-if="!limited"><strong>开始第一次对话</strong><span>让分身根据资料回答问题，也可以用 Soul 调整它的表达方式。</span></li>
         </ol>
       </template>
