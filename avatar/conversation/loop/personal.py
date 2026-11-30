@@ -18,12 +18,11 @@ STYLE_FIELDS = ('soul', 'soul_version')
 
 def source_snapshot(db, user_id, parent_id, owner, aic):
     row = db.execute("""SELECT a.last_modified_at, a.identity_status, md5(a.profile) AS profile,
-        b.id AS soul, md5(b.document) AS soul_version, md5(m.model_config) AS model,
-        md5(e.config) AS embedding FROM avatar_records a JOIN users u ON u.id=a.user_id
+        b.id AS soul, md5(b.document) AS soul_version, models.llm_checksum AS model,
+        models.embedding_checksum AS embedding FROM avatar_records a JOIN users u ON u.id=a.user_id
         LEFT JOIN active_souls s ON s.user_id=a.user_id
         LEFT JOIN soul_builds b ON b.id=s.build_id AND b.user_id=a.user_id AND b.status='approved'
-        LEFT JOIN model_settings m ON m.user_id=a.user_id
-        LEFT JOIN embedding_settings e ON e.user_id=a.user_id
+        JOIN avatar_model_sources models ON models.user_id=a.user_id
         WHERE a.user_id=? AND a.aic=? AND u.account_status='active'""",(owner,aic)).fetchone()
     parent = db.execute("""SELECT c.tools_config FROM chat_conversations c JOIN users u ON u.id=c.user_id
         WHERE c.id=? AND c.user_id=? AND u.account_status='active'""",(parent_id,user_id)).fetchone()
@@ -70,9 +69,9 @@ def source_guard(user_id,parent_id,binding,sources):
     stamp=None
     def check(db, *, full=False):
         nonlocal stamp
-        # Tuple revisions cover direct updates too. The common path reads no file bodies or JSON payloads.
+        # Tuple revisions cover direct updates. The common path skips hashing full source content.
         row=db.execute("""SELECT a.xmin::text,u.account_status,t.account_status,p.tools_config,p.skills_updated_at,
-            m.xmin::text,e.xmin::text,s.xmin::text,b.xmin::text,pinned.xmin::text,ac.updated_at,sc.updated_at,
+            models.llm_row_version,models.embedding_row_version,s.xmin::text,b.xmin::text,pinned.xmin::text,ac.updated_at,sc.updated_at,
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM attachments WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(path||':'||xmin::text,0)) FROM material_folders WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM agent_skills WHERE user_id=a.user_id),
@@ -83,7 +82,7 @@ def source_guard(user_id,parent_id,binding,sources):
             FROM chat_conversations p JOIN users u ON u.id=p.user_id
             JOIN chat_conversations child ON child.id=? AND child.user_id=u.id AND (child.id=p.id OR child.parent_id=p.id)
             JOIN avatar_records a ON a.user_id=? AND a.aic=? JOIN users t ON t.id=a.user_id
-            LEFT JOIN model_settings m ON m.user_id=a.user_id LEFT JOIN embedding_settings e ON e.user_id=a.user_id
+            JOIN avatar_model_sources models ON models.user_id=a.user_id
             LEFT JOIN active_souls s ON s.user_id=a.user_id
             LEFT JOIN soul_builds b ON b.id=s.build_id AND b.user_id=a.user_id AND b.status='approved'
             LEFT JOIN soul_builds pinned ON pinned.id=? AND pinned.user_id=a.user_id

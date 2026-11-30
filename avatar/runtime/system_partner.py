@@ -8,7 +8,7 @@ from avatar.protocols.transport.diagnostics import RpcDiagnostics
 
 # 职责：按新版 Direct Partner 契约接收真实传输认证后的管理命令。
 # 输入：AipContext 携带 TLS peer 和已接纳本地身份，command 是框架验证的 TaskCommand。
-# 结果与约束：目录查询直接返回公开结果，其他管理请求返回 Web URL；持久任务状态支持 get/complete/cancel，不调用模型。
+# 结果与约束：目录查询仅使用公开资料，后台模型任务支持 get/continue/complete/cancel。
 class SystemPartnerHandler(BaseDirectPartnerComponent):
     name = 'system-management-partner'
 
@@ -24,9 +24,14 @@ class SystemPartnerHandler(BaseDirectPartnerComponent):
         self.diagnostics = None
 
     async def _teardown(self,ctx):
-        if self.diagnostics is not None:
-            await run_blocking(self.diagnostics.close)
-        await super()._teardown(ctx)
+        try:
+            await super()._teardown(ctx)
+        finally:
+            try:
+                await self.tasks.close()
+            finally:
+                if self.diagnostics is not None:
+                    await run_blocking(self.diagnostics.close)
 
     # 职责：在 Partner 激活时初始化系统专用任务存储。
     # 输入：ctx 是框架激活上下文。
@@ -49,7 +54,7 @@ class SystemPartnerHandler(BaseDirectPartnerComponent):
             except Exception:raise DirectRpcError({'code':-32003,'message':'当前证书状态未能核验，请稍后重试'}) from None
         try:
             await run_blocking(self.diagnostics.write, event='request',peer_aic=context.peer_aic,request=command,header_names=list(context.headers))
-            result = await run_blocking(self.tasks.handle, command, context, self.management)
+            result = await self.tasks.dispatch(command, context, self.management)
             await run_blocking(self.diagnostics.write, event='response',peer_aic=context.peer_aic,response=result)
             return result
         except ManagementTaskError as exc:

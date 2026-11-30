@@ -37,6 +37,44 @@ describe('migrated settings contracts', () => {
     expect(call?.[2]).toMatchObject({updated_at:'version-1',model_config_input:{api_key:null}})
   })
 
+  it('switches from the platform default to a personal model and restores the default', async () => {
+    const fallback = { model: 'shared-chat', vision_enabled: true, key_configured: true }
+    const inherited = { source: 'platform_default', model_config: fallback, platform_default: fallback, updated_at: null }
+    request.mockImplementation(async (path: string, method?: string) => {
+      if (path === '/model-providers') return [{ id: 'openai', name: 'OpenAI', base_url: 'https://example.com/v1', api_format: 'openai', models: [] }]
+      if (path === '/me/model-settings' && method === 'PUT') return {
+        source: 'custom', model_config: { provider: 'openai', model: 'my-chat', key_configured: true },
+        platform_default: fallback, updated_at: 'revision-1',
+      }
+      if (path.startsWith('/me/model-settings')) return inherited
+      return []
+    })
+    const wrapper = mount(ModelForm)
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('shared-chat')
+      expect(wrapper.text()).toContain('支持图片输入')
+      expect(wrapper.find('input[type=password]').exists()).toBe(false)
+      expect(request.mock.calls.some(([path]) => path === '/me/model-options')).toBe(false)
+      await wrapper.findAll('button').find(button => button.text() === '自定义模型')!.trigger('click')
+      expect(wrapper.get<HTMLInputElement>('input[type=password]').element.value).toBe('')
+      const model = wrapper.findAll('label').find(label => label.text() === '模型 ID')!.get('input')
+      expect(model.element.value).toBe('')
+      await model.setValue('my-chat')
+      await wrapper.get('input[type=password]').setValue('personal-key')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(request).toHaveBeenCalledWith('/me/model-settings', 'PUT', {
+        updated_at: null, model_config_input: expect.objectContaining({ model: 'my-chat', api_key: 'personal-key' }),
+      })
+      await wrapper.findAll('button').find(button => button.text() === '使用平台默认模型')!.trigger('click')
+      await flushPromises()
+      expect(request).toHaveBeenCalledWith('/me/model-settings?updated_at=revision-1', 'DELETE')
+      expect(wrapper.text()).toContain('shared-chat')
+      expect(wrapper.find('input[type=password]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('shows installed skills in read-only mode', async () => {
     request.mockResolvedValueOnce([{id:'id-1',name:'test',description:'desc',updated_at:'now',manifest:[]}])
     const wrapper=mount(SkillsView); await flushPromises()

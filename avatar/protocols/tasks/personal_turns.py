@@ -44,10 +44,9 @@ def public_result(document):
 
 def source_revision(db, owner, aic):
     row = db.execute("""SELECT a.last_modified_at,md5(a.profile),md5(a.acs_document),c.updated_at,k.updated_at,
-        s.build_id,m.updated_at,e.updated_at FROM avatar_records a JOIN users u ON u.id=a.user_id
+        s.build_id,models.llm_revision,models.embedding_revision FROM avatar_records a JOIN users u ON u.id=a.user_id
         LEFT JOIN attachment_collections c ON c.user_id=a.user_id LEFT JOIN agent_skill_collections k ON k.user_id=a.user_id
-        LEFT JOIN active_souls s ON s.user_id=a.user_id LEFT JOIN model_settings m ON m.user_id=a.user_id
-        LEFT JOIN embedding_settings e ON e.user_id=a.user_id
+        LEFT JOIN active_souls s ON s.user_id=a.user_id JOIN avatar_model_sources models ON models.user_id=a.user_id
         WHERE a.user_id=? AND a.aic=? AND a.identity_status='active' AND u.account_status='active'""",
         (owner, aic)).fetchone()
     if not row:

@@ -13,6 +13,7 @@ from avatar.rag.invalidation import index_status
 import avatar.accounts.auth as auth
 from avatar.models.model_config import catalog
 from avatar.models.schemas import ModelConfigInput
+from avatar.core.revisions import ModifiedAt
 
 
 router = APIRouter()
@@ -49,10 +50,9 @@ async def save_model_settings(body: ModelSettingsRequest, request: Request, user
     service=request.app.state.service
     def prepare():
         with service.database.connect() as db:
-            row=db.execute('SELECT updated_at FROM model_settings WHERE user_id=?',(user['id'],)).fetchone()
-            baseline=row[0] if row else None
+            previous, baseline = service.models.explicit(db, user['id'])
             if body.updated_at is not None and body.updated_at!=baseline:raise HTTPException(409,'模型配置已变化，请刷新后重新保存')
-            config=service.vault.resolve(body.model_config_input,service.models.current(db,user['id']))
+            config=service.vault.resolve(body.model_config_input,previous)
         return baseline,config
     baseline,config=await asyncio.to_thread(prepare)
     await verify_api(request.app.state.chat.model_client,config,service.vault)
@@ -64,13 +64,19 @@ async def save_model_settings(body: ModelSettingsRequest, request: Request, user
     return await asyncio.to_thread(index_status, service.database, user['id'], saved)
 
 
+@router.delete('/me/model-settings')
+def use_default(request: Request, updated_at: ModifiedAt | None = None, user=Depends(auth.current_user)):
+    models = request.app.state.service.models
+    return index_status(models.database, user['id'], models.use_default(user, updated_at))
+
+
 # 职责：根据本人输入的 Base URL/Key 读取模型目录，不保存设置、不使用其他账户密钥。
 # 结果与约束：只有平台、格式、地址与已存配置一致才沿用空白 Key；网络请求复用生成客户端防护。
 @router.post('/me/model-options')
 async def own_model_options(body: ModelConfigInput, request: Request, user=Depends(auth.current_user)):
     service=request.app.state.service
     def prepare():
-        with service.database.connect() as db:previous=service.models.current(db,user['id'])
+        with service.database.connect() as db:previous,_=service.models.explicit(db,user['id'])
         return service.vault.resolve(body,previous)
     config=await asyncio.to_thread(prepare)
     if not config.get('encrypted_key'):raise HTTPException(422,'请填写此 Base URL 对应的 API Key 后获取模型')

@@ -194,8 +194,10 @@ class AvatarChat:
                 overview['_run_sources']=source_snapshot(db,user['id'],run_parent,row['user_id'],row['aic'])
             agent=self.service.decode_agent(row)
             overview['agent']=agent
-            config=self.service.models.current(db,row['user_id'])
-            agent['model_config']=public_config(config)
+            config, custom = self.service.models.resolve_current(db, row['user_id'])
+            agent['model_config'] = public_config(config)
+            if not custom:
+                agent['model_config'].pop('base_url', None)
             files_date=db.execute('SELECT updated_at FROM attachment_collections WHERE user_id=?',(row['user_id'],)).fetchone()
             agent['last_modified_at']=max(agent['last_modified_at'],files_date['updated_at'] if files_date else '')
             private_access=bool(private_access and row['user_id']==user['id'])

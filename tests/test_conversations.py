@@ -142,6 +142,56 @@ def test_changed_configuration_fails_without_calling_model(context,jobs):
     assert saved['state']=='failed' and '模型配置已改变' in saved['error']
 
 
+@pytest.mark.parametrize('custom', [False, True])
+def test_platform_model_change_revalidates_queued_and_paused_runs(provisioned_context, custom):
+    from avatar.conversation.jobs.pipeline import capture_authorization, validate_versions
+    from avatar.conversation.loop.personal import source_guard, source_snapshot
+    from avatar.core.db import dump
+    from avatar.protocols.tasks.personal_turns import source_revision
+
+    app, client, admin = provisioned_context
+    overview = client.get('/api/me').json()
+    owner, aic = overview['agent']['user_id'], overview['agent']['aic']
+    cid = client.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
+    binding = {'owner': owner, 'aic': aic, 'session_id': cid}
+    default = {'provider': 'custom', 'api_format': 'openai', 'base_url': 'https://models.example/v1',
+               'model': 'default-chat', 'encrypted_key': app.state.service.vault.encrypt('fixture-key')}
+    with app.state.database.connect(write=True) as db:
+        if not custom:
+            db.execute('DELETE FROM model_settings WHERE user_id=?', (owner,))
+            db.execute('DELETE FROM embedding_settings WHERE user_id=?', (owner,))
+        db.execute("INSERT INTO platform_model_defaults(kind,config,updated_at) VALUES('llm',?,'initial')", (dump(default),))
+        db.execute("INSERT INTO platform_model_defaults(kind,config,updated_at) VALUES('embedding',?,'initial')",
+                   (dump({**default, 'model': 'default-embedding', 'dimensions': 64}),))
+        versions = capture_authorization(db, owner, request(cid, 'pending'))
+        sources = source_snapshot(db, owner, cid, owner, aic)
+        guard = source_guard(owner, cid, binding, sources)
+        guard(db)
+        protocol_revision = source_revision(db, owner, aic)
+
+    effort = client.get(f'/api/conversations/{cid}/reasoning-effort').json()
+    expected_model = 'test-model' if custom else 'default-chat'
+    assert effort['model'] == expected_model
+    assert bool(effort['levels']) is not custom
+    detail = admin.get(f'/api/admin/agents/{owner}/detail').json()['model_config']
+    listed = admin.get('/api/records/agents?scope=admin').json()['items'][0]['model_config']
+    assert detail == listed
+    assert listed['model'] == expected_model
+    assert ('base_url' in listed) is custom
+    with app.state.database.connect(write=True) as db:
+        db.execute("UPDATE platform_model_defaults SET config=?,updated_at='revised' WHERE kind='embedding'",
+                   (dump({**default, 'model': 'updated-embedding', 'dimensions': 64}),))
+        assert (protocol_revision == source_revision(db, owner, aic)) is custom
+        if custom:
+            validate_versions(db, owner, versions)
+            guard(db)
+        else:
+            with pytest.raises(HTTPException, match='排队期间模型配置已改变'):
+                validate_versions(db, owner, versions)
+            with pytest.raises(HTTPException, match='原任务资料、文件或工具授权已改变'):
+                guard(db)
+
+
 def test_real_runtime_releases_session_before_title_work(context,monkeypatch):
     import asyncio
     from avatar.conversation.jobs.runner import GenerationRunner

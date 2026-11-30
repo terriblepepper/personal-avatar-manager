@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
-import { routerKey } from 'vue-router'
+import { createMemoryHistory, createRouter, routerKey } from 'vue-router'
 import ProfileDialog from '../src/components/admin/ProfileDialog.vue'
 import AdminOverview from '../src/views/AdminOverview.vue'
 import RecordPagination from '../src/components/RecordPagination.vue'
@@ -17,6 +17,12 @@ const session = reactive({ user: { is_root: true } })
 vi.mock('../src/stores/session',()=>({useSessionStore:()=>session}))
 const accepted = 'confirm' as Awaited<ReturnType<typeof ElMessageBox.confirm>>
 afterEach(()=>{vi.restoreAllMocks();request.mockReset();notifyError.mockReset()})
+
+async function mountSettings(tab: string) {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/admin/settings', component: SettingsPanel }] })
+  await router.push({ path: '/admin/settings', query: { tab } })
+  return mount(SettingsPanel, { global: { plugins: [router] } })
+}
 
 it('reports each health result once, including a stale list and an unsuccessful probe',async()=>{
   const agent={user_id:'u',username:'alice',aic:'real',identity_status:'active',certificate:{id:'cert'},profile:{}}
@@ -73,17 +79,40 @@ it('confirms each task list selection and only offers eligible rows',async()=>{
   wrapper.unmount()
 })
 
-it('shows runtime communication and refreshes resource usage without overwriting the edited policy',async()=>{
+it('pauses registration polling and preserves the edited resource policy across settings tabs',async()=>{
   const state={policy:{max_jobs:20},enforcement:{mode:'soft'},effective_cpu_cores:2,effective_memory_bytes:1073741824,active_jobs:1,waiting:0}
-  request.mockImplementation(async(path:string)=>path==='/admin/settings'?{settings:{},environment:{registration_adapter:'DemoAdapter',registration_mode:'demo',communication:[{name:'系统 mTLS AIP',value:null}],framework_versions:{'acps-sdk':'2.2'},manual_path:'manual.md'}}:path.includes('system/registration')?{enabled:false,phase:'active',aic:'AIC-1'}:state)
-  const wrapper=mount(SettingsPanel);await flushPromises()
-  expect(wrapper.text()).toContain('系统 mTLS AIP：未启用')
-  expect(wrapper.text()).toContain('身份与证书就绪')
-  const jobs=wrapper.findAll('label').find(label=>label.text().includes('全局活跃工作上限'))!.get('input')
-  await jobs.setValue('12');await jobs.trigger('change')
-  await wrapper.findAll('button').find(button=>button.text()==='刷新状态')!.trigger('click');await flushPromises()
-  expect(jobs.element.value).toBe('12')
-  wrapper.unmount()
+  request.mockImplementation(async (path: string) => {
+    if (path === '/admin/settings') return { settings: {}, environment: { registration_mode: 'demo' } }
+    if (path === '/admin/system/registration') return { enabled: false, phase: 'active', aic: 'AIC-1' }
+    if (path === '/admin/system/certificate') return { certificate: null, renewal: {} }
+    return state
+  })
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const wrapper = await mountSettings('identity')
+  const select = async (label: string) => {
+    await wrapper.findAll('nav button').find(button => button.text() === label)!.trigger('click')
+    await flushPromises()
+  }
+  const registrationReads = () => request.mock.calls.filter(([path]) => path === '/admin/system/registration').length
+  const jobs = () => wrapper.findAll('label').find(label => label.text().includes('全局活跃工作上限'))!.get('input')
+  try {
+    await flushPromises()
+    expect(wrapper.text()).toContain('身份与证书就绪')
+    expect(wrapper.text()).toContain('平台证书')
+    expect(registrationReads()).toBe(1)
+    await select('资源与并发')
+    expect(wrapper.text()).not.toContain('平台证书')
+    await jobs().setValue('12')
+    await wrapper.findAll('button').find(button => button.text() === '刷新状态')!.trigger('click')
+    await flushPromises()
+    expect(jobs().element.value).toBe('12')
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(registrationReads()).toBe(1)
+    await select('注册与身份')
+    expect(registrationReads()).toBe(2)
+    await select('资源与并发')
+    expect(jobs().element.value).toBe('12')
+  } finally { wrapper.unmount(); vi.useRealTimers() }
 })
 
 it('shows migrated subjects and names the account kept or removed in a preview',async()=>{
@@ -184,10 +213,13 @@ it('reads runtime registration and resource status as escaped text', async () =>
   request.mockImplementation(async (path: string) => path === '/admin/settings' ? {
     settings: {}, environment: { registration_adapter: 'Actual-ACPS', manual_path: '/deployment/manual.md', communication: [{ name: 'Web', value: '<script>test</script>' }] },
   } : { policy: {}, effective_cpu_cores: 4, effective_memory_bytes: 8 * 1024 ** 3, active_jobs: 2, waiting: 3, pressure: true, enforcement: { mode: 'soft' } })
-  const panel = mount(SettingsPanel)
+  const panel = await mountSettings('environment')
   try {
     await flushPromises()
-    for (const text of ['Actual-ACPS', '/deployment/manual.md', '<script>test</script>', '4 核', '8.0 GiB', '活跃 2', '等待 3', '资源压力', '软预算']) expect(panel.text()).toContain(text)
+    for (const text of ['Actual-ACPS', '/deployment/manual.md', '<script>test</script>']) expect(panel.text()).toContain(text)
     expect(panel.find('script').exists()).toBe(false)
+    await panel.findAll('nav button').find(button => button.text() === '资源与并发')!.trigger('click')
+    await flushPromises()
+    for (const text of ['4 核', '8.0 GiB', '活跃 2', '等待 3', '资源压力', '软预算']) expect(panel.text()).toContain(text)
   } finally { panel.unmount() }
 })

@@ -1054,3 +1054,208 @@ def test_legacy_shared_word_keeps_download_when_conversion_will_retry(context, m
         assert user.get(url).content == content
         assert user.get(url+'?preview_pdf=true').status_code == 422
     assert user.get(url+'?preview_pdf=true').status_code == 200
+
+
+@pytest.mark.parametrize(('question', 'path'), [
+    ('怎么知道我的分身审核过了没有？', '/history'),
+    ('怎么绑定小镇账号？', '/account'),
+    ('怎么选择平台的嵌入模型？', '/models'),
+])
+def test_system_management_web_guidance_without_model(question, path):
+    from avatar.protocols.tasks.management import SystemManagementService
+
+    service = SystemManagementService(None, 'https://platform.test')
+    data = service.execute(service.parse([{'type': 'text', 'text': question}]))
+    assert 'https://platform.test' + path in data['links'].values()
+    assert len(data['text']) > 25
+    assert data['text'] != data['webAppUrl']
+
+
+def test_system_management_routing_distinguishes_public_lookup_from_personal_guidance():
+    from avatar.protocols.tasks.management import DISCOVERY, PROFILE, SETTINGS, SystemManagementService
+
+    service = SystemManagementService(None, 'https://platform.test')
+    directory = service.parse([{'type': 'text', 'text': '查找大模型实验室的公开分身'}])
+    assert (directory.skillId, directory.query) == (DISCOVERY, '大模型实验室')
+    models = service.parse([{'type': 'text', 'text': '分身可以使用哪些模型？'}])
+    assert models.skillId == SETTINGS
+    review = service.parse([{'type': 'text', 'text': '查询我的分身申请进度和 AIC'}])
+    assert review.skillId == PROFILE
+    assert service.execute(review)['webAppUrl'] == 'https://platform.test/history'
+
+
+@pytest.mark.parametrize(('skill', 'path'), [
+    ('avatar.manager.profile', '/profile'),
+    ('avatar.manager.account-link', '/account'),
+    ('avatar.manager.settings', '/models'),
+])
+def test_system_management_explicit_guidance_bypasses_model_routing(skill, path):
+    import asyncio
+    from avatar.protocols.tasks import management
+
+    async def generate(config, key, system, history, message):
+        assert system.startswith(management.ANSWER_PROMPT)
+        assert message == '请说明办理入口'
+        return SimpleNamespace(text='请按下面的入口办理。')
+
+    service = management.SystemManagementService(None, 'https://platform.test',
+        SimpleNamespace(generate=generate), SimpleNamespace(decrypt=lambda value: value))
+    prompt = service.prompt([{'type': 'data', 'data': {'skillId': skill, 'query': '请说明办理入口'}}])
+    config = {'provider': 'custom', 'api_format': 'openai', 'model': 'test-model', 'encrypted_key': 'sealed', 'max_tokens': 1024}
+    data = asyncio.run(service.answer(prompt, config, []))
+    assert data['text'] == '请按下面的入口办理。'
+    assert 'https://platform.test' + path in data['links'].values()
+
+
+@pytest.mark.parametrize('model_text', [
+    '点击 https://third-party.test/bind 登录。',
+    '点击 [账户绑定](//third-party.test/bind) 登录。',
+    '使用 /platform-entry#token=generated-test-token 登录。',
+])
+def test_system_management_binding_rejects_generated_credentials_and_links(model_text):
+    import asyncio
+    from avatar.protocols.tasks import management
+
+    async def generate(*_):
+        return SimpleNamespace(text=model_text)
+
+    service = management.SystemManagementService(None, 'https://platform.test',
+        SimpleNamespace(generate=generate), SimpleNamespace(decrypt=lambda value: value))
+    prompt = management.ManagementInput(skillId=management.ACCOUNT, query='给我小镇账号的登录链接')
+    config = {'provider': 'custom', 'api_format': 'openai', 'model': 'test-model', 'encrypted_key': 'sealed', 'max_tokens': 1024}
+    data = asyncio.run(service.answer(prompt, config, []))
+    assert data['text'] == management.GUIDANCE[management.ACCOUNT][0]
+    assert data['webAppUrl'] == 'https://platform.test/account'
+
+
+def test_system_management_model_turns_preserve_scope_and_public_data(pg_database, monkeypatch):
+    import asyncio
+    from wit.acps.aip.direct.protocol import validate_result
+    from avatar.core.db import now
+    from avatar.protocols.tasks import management
+    from avatar.protocols.tasks.store import SystemTaskStore, ManagementTaskError
+
+    profile = {'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
+               'organization': '私密机构', 'visibility': {'organization': 'private'}}
+    with pg_database.connect(write=True) as db:
+        db.execute("INSERT INTO settings (key,value) VALUES ('public_url',?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+                   (json.dumps('https://configured-platform.test'),))
+        for owner, aic, account, identity in (
+            ('public', 'AIC-public', 'active', 'active'),
+            ('inactive', 'AIC-inactive', 'inactive', 'active'),
+            ('pending', 'AIC-pending', 'active', 'pending'),
+        ):
+            db.execute('INSERT INTO users (id,username,password,role,created_at,account_status) VALUES (?,?,?,?,?,?)',
+                       (owner, owner, 'unused', 'user', 'now', account))
+            db.execute('''INSERT INTO avatar_records (user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
+                          VALUES (?,?,?,?,?,?,?,?)''', (owner, aic, '{}', json.dumps(profile), 'now', 'now', 'now', identity))
+
+    async def check():
+        started, respond, canceled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        requests = []
+
+        async def generate(config, key, system, history, message):
+            assert key == 'model-key'
+            requests.append((history, message))
+            routing = system == management.ROUTE_PROMPT
+            if routing and message == '谁研究数值分析？':
+                started.set()
+                await respond.wait()
+                return SimpleNamespace(text='{"skillId":"avatar.manager.discovery","query":"数值分析"}')
+            if routing and message == '怎么提交？':
+                assert history[-2]['content'] == '谁研究数值分析？'
+                return SimpleNamespace(text='{"skillId":"avatar.manager.profile"}')
+            if message == '请等一下':
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    canceled.set()
+            assert '私密机构' not in system and 'AIC-inactive' not in system and 'AIC-pending' not in system
+            if 'AIC-public' in system:
+                return SimpleNamespace(text='公开分身研究数值分析。')
+            return SimpleNamespace(text='打开个人资料页提交申请。')
+
+        monkeypatch.setattr(management, 'platform_model', lambda db, kind: {
+            'provider': 'custom', 'api_format': 'openai', 'model': 'test-model', 'encrypted_key': 'sealed', 'max_tokens': 1024,
+        })
+        service = management.SystemManagementService(pg_database, 'https://platform.test',
+            SimpleNamespace(generate=generate), SimpleNamespace(decrypt=lambda _: 'model-key'))
+        store = SystemTaskStore(pg_database)
+        store.initialize()
+        context = SimpleNamespace(local_aic='system', peer_aic='peer', group_id=None)
+        peer = SimpleNamespace(local_aic='system', peer_aic='other', group_id=None)
+        task = {'type': 'task-command', 'sentAt': now(), 'senderRole': 'leader', 'senderId': context.peer_aic,
+                'mentions': [context.local_aic], 'sessionId': 'session', 'taskId': 'task', 'id': 'start', 'command': 'start',
+                'dataItems': [{'type': 'text', 'text': '谁研究数值分析？'}]}
+
+        async def wait_for_reply():
+            async with asyncio.timeout(3):
+                while True:
+                    result = await store.dispatch({**task, 'command': 'get'}, context, service)
+                    if result['status']['state'] != 'working':
+                        return result
+                    await asyncio.sleep(.01)
+
+        try:
+            first = await store.dispatch(task, context, service)
+            validate_result(first, task, sender_aic=context.local_aic)
+            assert first['status']['state'] == 'working'
+            await asyncio.wait_for(started.wait(), 3)
+            assert (await store.dispatch(task, context, service))['id'] == first['id']
+            with pytest.raises(ManagementTaskError):
+                await store.dispatch({**task, 'command': 'get'}, peer, service)
+            respond.set()
+            result = await wait_for_reply()
+            assert result['status']['state'] == 'awaiting-completion'
+            data = result['products'][0]['dataItems'][1]['data']
+            assert data['total'] == 1 and data['items'] == [{
+                'aic': 'AIC-public', 'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
+            }]
+            assert data['text'] == '公开分身研究数值分析。'
+
+            continuation = {**task, 'id': 'next', 'command': 'continue', 'dataItems': [{'type': 'text', 'text': '怎么提交？'}]}
+            assert (await store.dispatch(continuation, context, service))['status']['state'] == 'working'
+            reply = await wait_for_reply()
+            validate_result(reply, continuation, sender_aic=context.local_aic)
+            assert 'https://configured-platform.test/profile' in reply['products'][0]['dataItems'][0]['text']
+            assert await store.dispatch(continuation, context, service) == reply
+            assert len(requests) == 4
+
+            started.clear()
+            pending = {**continuation, 'id': 'last', 'dataItems': [{'type': 'text', 'text': '请等一下'}]}
+            assert (await store.dispatch(pending, context, service))['status']['state'] == 'working'
+            await asyncio.wait_for(started.wait(), 3)
+            assert (await store.dispatch({**task, 'command': 'cancel'}, context, service))['status']['state'] == 'canceled'
+            await asyncio.wait_for(canceled.wait(), 3)
+            assert (await wait_for_reply())['status']['state'] == 'canceled'
+
+            shutdown = {**pending, 'id': 'shutdown', 'taskId': 'shutdown', 'command': 'start'}
+            assert (await store.dispatch(shutdown, context, service))['status']['state'] == 'working'
+            await store.close()
+            assert store.handle({**shutdown, 'command': 'get'}, context, service)['status']['state'] == 'failed'
+        finally:
+            await store.close()
+
+        # Legacy callers can omit a session on start, then address the assigned session.
+        text_items = [{'type': 'text', 'text': '在哪配置模型？'}]
+        implicit = store.handle({'taskId': 'implicit', 'id': 'implicit-start',
+            'command': 'start', 'dataItems': text_items}, context, service)
+        explicit = {'taskId': 'explicit', 'id': 'explicit-start', 'sessionId': implicit['sessionId'],
+                    'command': 'start', 'dataItems': text_items}
+        store.handle(explicit, context, service)
+        next_turn = {**explicit, 'id': 'explicit-next', 'command': 'continue'}
+        store.handle(next_turn, context, service)
+        for existing_command in (explicit, next_turn):
+            with pytest.raises(ManagementTaskError, match='命令 id 已使用'):
+                store.handle({**existing_command, 'taskId': 'implicit', 'command': 'continue'}, context, service)
+        second = {'taskId': 'second-implicit', 'id': 'second-start', 'command': 'start', 'dataItems': text_items}
+        second_receipt = store.handle(second, context, service)
+        first_continue = {**explicit, 'id': 'legacy-continue', 'taskId': 'implicit', 'command': 'continue'}
+        store.handle(first_continue, context, service)
+        with pytest.raises(ManagementTaskError) as conflict:
+            store.handle({**first_continue, 'sessionId': second_receipt['sessionId'], 'taskId': second['taskId']},
+                         context, service)
+        assert conflict.value.code == -32602
+
+    asyncio.run(check())

@@ -1,6 +1,7 @@
 import asyncio
 from fastapi import APIRouter,Depends,HTTPException,Request
 from avatar.api.dependencies import owner
+from avatar.core.revisions import ModifiedAt
 from avatar.models.embedding import EmbeddingInput,EmbeddingSettings
 from avatar.models.model_settings import verify_api
 from avatar.models.capabilities import detect, remember
@@ -19,11 +20,10 @@ async def save(body:EmbeddingInput,request:Request,user=Depends(owner)):
     service=EmbeddingSettings(request.app.state.service.models)
     def prepare():
         with service.database.connect() as db:
-            config=service.resolve(db,user,body)
-            row=db.execute('SELECT updated_at FROM embedding_settings WHERE user_id=?',(user['id'],)).fetchone()
-            if body.updated_at!=(row[0] if row else None):
+            _, stamp = service.explicit(db, user['id'])
+            if body.updated_at != stamp:
                 raise HTTPException(409,'嵌入配置已变化，请刷新后保存')
-        return config
+            return service.resolve(db,user,body)
     config=await asyncio.to_thread(prepare)
     await verify_api(request.app.state.chat.model_client,config,service.vault,embedding=True)
     saved=await asyncio.to_thread(service.save,user,body,validated=config)
@@ -32,6 +32,11 @@ async def save(body:EmbeddingInput,request:Request,user=Depends(owner)):
                service.vault, on_change=service.models.on_change),
         name='avatar-embedding-capability-detect')
     return await asyncio.to_thread(index_status, service.database, user['id'], saved)
+
+@router.delete('')
+def use_default(request: Request, updated_at: ModifiedAt | None = None, user=Depends(owner)):
+    service = EmbeddingSettings(request.app.state.service.models)
+    return index_status(service.database, user['id'], service.use_default(user, updated_at))
 
 @router.post('/options')
 async def options(body:EmbeddingInput,request:Request,user=Depends(owner)):

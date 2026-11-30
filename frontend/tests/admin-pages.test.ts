@@ -25,6 +25,58 @@ it('renders the overview when the optional admin page parameter is empty', async
   view.unmount()
 })
 
+it('opens the selected settings category and saves a platform model through the admin API', async () => {
+  request.mockImplementation(async (path: string, method?: string) => {
+    if (path === '/admin/settings') return { settings: {}, environment: { registration_adapter: 'Demo adapter' } }
+    if (path === '/model-providers') return [{ id: 'custom', name: '自定义平台', base_url: '', api_format: 'openai', models: [] }]
+    if (path === '/admin/model-defaults/llm' && method === 'PUT') return {
+      source: 'platform_default', model_config: { provider: 'custom', model: 'platform-chat', key_configured: true }, updated_at: '2026-11-30',
+    }
+    if (path === '/admin/model-defaults/llm/options') return {
+      models: [{ id: 'platform-chat', context_tokens: 32000, vision: true }], notice: '',
+    }
+    if (path === '/admin/model-defaults/embedding/options') return { models: [{ id: 'platform-embed' }], notice: '' }
+    return { source: 'unconfigured', updated_at: null }
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/admin/:page?', component: AdminView }] })
+  await router.push('/admin/settings?tab=environment')
+  const view = mount(AdminView, { global: { plugins: [createPinia(), router] } })
+  try {
+    await flushPromises()
+    expect(view.get('[aria-current=page]').text()).toBe('环境信息')
+    expect(view.text()).toContain('Demo adapter')
+    expect(request.mock.calls.map(([path]) => path)).toEqual(['/admin/settings'])
+    await view.findAll('nav button').find(button => button.text() === '默认模型')!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.tab).toBe('models')
+    expect(view.text()).not.toContain('Demo adapter')
+    const chat = view.findAll('section').find(section => section.get('h2').text() === '平台默认聊天模型')!
+    await chat.get('select').setValue('custom')
+    await chat.findAll('label').find(label => label.text() === 'API 根地址')!.get('input').setValue('https://example.com/v1')
+    await chat.get('input[type=password]').setValue('example-key')
+    await chat.findAll('button').find(button => button.text() === '刷新可用模型')!.trigger('click')
+    await flushPromises()
+    expect(request).toHaveBeenCalledWith('/admin/model-defaults/llm/options', 'POST', expect.objectContaining({ model: '' }))
+    await chat.findAll('select').find(select => select.text().includes('手动填写模型 ID'))!.setValue('platform-chat')
+    await chat.get('form').trigger('submit')
+    await flushPromises()
+    expect(request).toHaveBeenCalledWith('/admin/model-defaults/llm', 'PUT', {
+      updated_at: null, model_config_input: expect.objectContaining({ model: 'platform-chat', api_key: 'example-key', context_tokens: 32000, vision_enabled: true }),
+    })
+    expect(chat.get<HTMLInputElement>('input[type=password]').element.value).toBe('')
+    expect(chat.text()).toContain('停用默认模型')
+    const embedding = view.findAll('section').find(section => section.get('h2').text() === '平台默认嵌入模型')!
+    await embedding.get('select').setValue('custom')
+    await embedding.findAll('label').find(label => label.text() === 'API 根地址')!.get('input').setValue('https://example.com/v1')
+    await embedding.get('input[type=checkbox]').setValue(true)
+    await flushPromises()
+    const catalogRequest = request.mock.calls.find(([path]) => path === '/admin/model-defaults/embedding/options')
+    expect(catalogRequest?.slice(1)).toEqual(['POST', expect.objectContaining({ use_chat_key: true })])
+    expect(JSON.parse(JSON.stringify(catalogRequest?.[2]))).not.toHaveProperty('model')
+    expect(embedding.findAll('select').some(select => select.text().includes('platform-embed'))).toBe(true)
+  } finally { view.unmount() }
+})
+
 it('refreshes the visible admin sidebar and drops its late badge after an account switch', async () => {
   const pinia = createPinia(), session = useSessionStore(pinia)
   const admin: User = {id:'a',username:'admin',profile_name:'管理员甲',role:'admin',person_type:'teacher',account_status:'active'}

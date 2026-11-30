@@ -2,7 +2,6 @@
 from fastapi import HTTPException
 from pathlib import Path
 import json
-import hashlib
 from contextlib import contextmanager
 from avatar.core.execution import current_generation, authorization, execution_guard
 from avatar.skills.policy import require_skills_enabled
@@ -23,21 +22,24 @@ def generation_scope(job,database=None):
 def capture_authorization(db,user_id,body):
     files=[row['id'] for row in db.execute('SELECT id FROM chat_files WHERE user_id=? AND conversation_id=? AND referenced=1',(user_id,body.conversation_id))]
     materials=[row['id'] for row in db.execute("SELECT id FROM attachments WHERE user_id=? OR (visibility='public' AND saved_at IS NOT NULL)",(user_id,))]
-    versions={}
-    for table,column in (('model_settings','model_config'),('embedding_settings','config')):
-        row=db.execute(f'SELECT {column} FROM {table} WHERE user_id=?',(user_id,)).fetchone()
-        versions[table]=hashlib.sha256((row[0] if row else '{}').encode()).hexdigest()
+    versions = _model_versions(db, user_id)
     conversation = db.execute('SELECT tools_config FROM chat_conversations WHERE id=? AND user_id=?',
                               (body.conversation_id,user_id)).fetchone()
     effort = json.loads(conversation[0]).get('reasoning_effort') if conversation else None
     return dict(skills={},files=files,materials=materials,versions=versions,reasoning_effort=effort)
 
 
+def _model_versions(db, user_id):
+    row = db.execute('''SELECT llm_job_version AS model_settings, embedding_job_version AS embedding_settings
+        FROM avatar_model_sources WHERE user_id=?''', (user_id,)).fetchone()
+    return dict(row) if row else {}
+
+
 def validate_versions(db,user_id,scope):
-    for table,column in (('model_settings','model_config'),('embedding_settings','config')):
-        row=db.execute(f'SELECT {column} FROM {table} WHERE user_id=?',(user_id,)).fetchone()
-        expected=scope.get('versions',{}).get(table)
-        if expected and expected!=hashlib.sha256((row[0] if row else '{}').encode()).hexdigest():
+    recorded = scope.get('versions', {})
+    current = _model_versions(db, user_id)
+    for key in ('model_settings', 'embedding_settings'):
+        if recorded.get(key) and current.get(key) != recorded[key]:
             raise HTTPException(409,'排队期间模型配置已改变，请重新发起请求')
 
 

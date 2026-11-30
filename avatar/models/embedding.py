@@ -11,7 +11,8 @@ from typing import Literal
 from avatar.models.schemas import ModelConfigInput
 from avatar.core.db import dump,event,now
 from avatar.models.capabilities import automatic
-from avatar.models.model_config import provider_base_url
+from avatar.models.model_config import complete, provider_base_url
+from avatar.models import platform_defaults
 from avatar.core.revisions import next_modified_at
 from avatar.core.tokens import estimate
 
@@ -42,51 +43,101 @@ class EmbeddingSettings:
     def __init__(self,models):self.models=models;self.database=models.database;self.vault=models.vault
 
     @staticmethod
-    def current(db,user_id):
-        row=db.execute('SELECT config FROM embedding_settings WHERE user_id=?',(user_id,)).fetchone()
-        return automatic(db,user_id,json.loads(row[0]),embedding=True) if row else {}
+    def explicit(db, user_id):
+        row = db.execute('SELECT config,updated_at FROM embedding_settings WHERE user_id=?', (user_id,)).fetchone()
+        return (json.loads(row[0]), row[1]) if row else ({}, None)
+
+    @staticmethod
+    def current(db, user_id):
+        config, _, default = platform_defaults.account_configs(db, 'embedding', user_id)
+        if complete(config):
+            return automatic(db, user_id, config, embedding=True)
+        return default
 
     @staticmethod
     def configured(db,user_id):
-        row = db.execute("SELECT NULLIF(config::jsonb->>'encrypted_key', '') IS NOT NULL FROM embedding_settings WHERE user_id=?", (user_id,)).fetchone()
+        row = db.execute('SELECT embedding_configured FROM avatar_model_sources WHERE user_id=?', (user_id,)).fetchone()
         return bool(row and row[0])
 
-    def get(self,user_id):
-        with self.database.connect() as db:
-            row=db.execute('SELECT config,updated_at FROM embedding_settings WHERE user_id=?',(user_id,)).fetchone()
-            config=automatic(db,user_id,json.loads(row[0]),embedding=True) if row else {}
-        return {'config':{k:v for k,v in config.items() if k not in ('encrypted_key','input_modalities')}|{'key_configured':bool(config.get('encrypted_key'))},'updated_at':row[1] if row else None}
+    def get(self, user_id, db=None):
+        if db is None:
+            with self.database.connect() as db:
+                return self.get(user_id, db)
+        config, stamp, default = platform_defaults.account_configs(db, 'embedding', user_id)
+        return platform_defaults.user_view('embedding', automatic(db, user_id, config, embedding=True), stamp, default)
 
     def resolve(self,db,user,body):
-        old=self.current(db,user['id'])
-        config={'provider':body.provider,'api_format':'openai','base_url':provider_base_url(body.provider,body.base_url),'model':body.model,'dimensions':body.dimensions,
-            'context_tokens':body.context_tokens or embedding_window({'model':body.model}),'context_enabled':body.context_enabled,'multimodal_enabled':body.multimodal_enabled}
-        if body.provider=='siliconflow' and 'Qwen3' in body.model and body.context_enabled and config['context_tokens']>32768:raise HTTPException(422,'所选 Qwen3 嵌入模型上下文上限为 32768 Token（32K）')
-        if not config['base_url']:raise HTTPException(422,'请填写嵌入 API 根地址')
-        if 'multimodal_enabled' not in body.model_fields_set and all(config[k]==old.get(k) for k in ('provider','base_url','model')):
-            config['multimodal_enabled']=old.get('multimodal_enabled',False)
-        key=body.api_key.get_secret_value() if body.api_key else ''
-        if key:config['encrypted_key']=self.vault.encrypt(key)
-        elif body.use_chat_key:
-            chat=self.models.current(db,user['id'])
-            if any(config[k]!=chat.get(k) for k in ('provider','api_format','base_url')) or not chat.get('encrypted_key'):
-                raise HTTPException(422,'只能明确复用同平台、同格式、同地址的已保存聊天 Key')
-            config['encrypted_key']=chat['encrypted_key']
-        else:config['encrypted_key']=old.get('encrypted_key','') if all(config[k]==old.get(k) for k in ('provider','api_format','base_url')) else ''
-        if not config['encrypted_key']:raise HTTPException(422,'请填写嵌入 Key 或选择复用同地址的聊天 Key')
+        old, _ = self.explicit(db, user['id'])
+        chat, _ = self.models.explicit(db, user['id']) if body.use_chat_key else ({}, None)
+        config = resolve_config(self.vault, body, old, chat)
         return automatic(db,user['id'],config,embedding=True)
 
     def save(self,user,body,*,validated=None):
-        with self.database.connect(write=True, account_scope=user['id']) as db:
-            previous=db.execute('SELECT config,updated_at FROM embedding_settings WHERE user_id=?',(user['id'],)).fetchone()
-            if body.updated_at!=(previous[1] if previous else None):raise HTTPException(409,'嵌入配置已变化，请刷新后保存')
+        owner = user['id']
+        with self.database.connect(write=True, account_scope=owner) as db:
+            explicit, stamp = self.explicit(db, owner)
+            if body.updated_at != stamp:
+                raise HTTPException(409,'嵌入配置已变化，请刷新后保存')
             config=validated if validated is not None else self.resolve(db,user,body)
-            stamp=next_modified_at(previous[1] if previous else '')
-            db.execute('INSERT INTO embedding_settings VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at',(user['id'],dump(config),stamp))
-            self.models.on_change(db, user['id'], json.loads(previous[0]) if previous else {}, config,
-                                  embedding=True, embedding_key_changed=bool(body.api_key) or previous is None)
-            event(db,user['id'],user['username'],'保存嵌入模型配置',actor_id=user['id'])
-        return self.get(user['id'])
+            if body.use_chat_key and not body.api_key:
+                chat, _ = self.models.explicit(db, owner)
+                check_chat_key(config, chat)
+            previous = automatic(db, owner, explicit, embedding=True) if complete(explicit) else platform_defaults.current(db, 'embedding')
+            updated = next_modified_at(stamp or '')
+            db.execute('INSERT INTO embedding_settings VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at',(owner,dump(config),updated))
+            self.changed(db, owner, previous, config)
+            event(db, owner, user['username'], '保存嵌入模型配置', actor_id=owner)
+        return self.get(owner)
+
+    def use_default(self, user, expected=None):
+        owner = user['id']
+        with self.database.connect(write=True, account_scope=owner) as db:
+            explicit, stamp = self.explicit(db, owner)
+            if expected is not None and stamp != expected:
+                raise HTTPException(409, '嵌入配置已变化，请刷新后重试')
+            if stamp:
+                db.execute('DELETE FROM embedding_settings WHERE user_id=?', (owner,))
+                if complete(explicit):
+                    self.changed(db, owner, automatic(db, owner, explicit, embedding=True),
+                                 platform_defaults.current(db, 'embedding'))
+                event(db, owner, user['username'], '恢复平台默认嵌入模型', actor_id=owner)
+            return self.get(owner, db)
+
+    def changed(self, db, owner, previous, config):
+        self.models.on_change(db, owner, previous, config, embedding=True,
+                              embedding_key_changed=previous.get('encrypted_key') != config.get('encrypted_key'))
+
+
+def check_chat_key(config, chat):
+    if any(config[key] != chat.get(key) for key in ('provider', 'api_format', 'base_url', 'encrypted_key')):
+        raise HTTPException(409, '聊天 Key 已变化，请刷新后重试')
+
+
+def resolve_config(vault, body, old, chat):
+    config = {'provider': body.provider, 'api_format': 'openai',
+              'base_url': provider_base_url(body.provider, body.base_url), 'model': body.model,
+              'dimensions': body.dimensions, 'context_tokens': body.context_tokens or embedding_window({'model': body.model}),
+              'context_enabled': body.context_enabled, 'multimodal_enabled': body.multimodal_enabled}
+    if body.provider == 'siliconflow' and 'Qwen3' in body.model and body.context_enabled and config['context_tokens'] > 32768:
+        raise HTTPException(422, '所选 Qwen3 嵌入模型上下文上限为 32768 Token（32K）')
+    if not config['base_url']:
+        raise HTTPException(422, '请填写嵌入 API 根地址')
+    target = ('provider', 'api_format', 'base_url')
+    same_target = all(config[key] == old.get(key) for key in target)
+    if 'multimodal_enabled' not in body.model_fields_set and same_target and config['model'] == old.get('model'):
+        config['multimodal_enabled'] = old.get('multimodal_enabled', False)
+    key = body.api_key.get_secret_value() if body.api_key else ''
+    if key:
+        config['encrypted_key'] = vault.encrypt(key)
+    elif body.use_chat_key:
+        if not complete(chat) or any(config[key] != chat.get(key) for key in target):
+            raise HTTPException(422, '只能明确复用同平台、同格式、同地址的已保存聊天 Key')
+        config['encrypted_key'] = chat['encrypted_key']
+    elif same_target:
+        config['encrypted_key'] = old.get('encrypted_key', '')
+    if not config.get('encrypted_key'):
+        raise HTTPException(422, '请填写嵌入 Key 或选择复用同地址的聊天 Key')
+    return config
 
 
 def index_identity(config):

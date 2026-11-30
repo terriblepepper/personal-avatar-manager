@@ -18,7 +18,7 @@ const headings: Record<string, [string, string]> = {
   agents: ['分身管理', '查看分身生效资料、稳定身份和证书。'],
   jobs: ['创建任务', '查看创建与证书任务，立即检查等待中的请求，重试失败任务。'],
   history: ['审核与审计', '处理分身创建、资料更新和分身 Soul 审核。'],
-  settings: ['平台设置', '查看管理系统与个人实体注册状态。'],
+  settings: ['平台设置', '管理默认模型、注册与证书服务，以及检索和索引资源。'],
   question_bank: ['Soul 分类题库', '维护用于分身表达风格问答的分类题目。'],
 }
 const heading = computed(() => headings[['reviews','accounts'].includes(page.value) ? 'history' : page.value])
