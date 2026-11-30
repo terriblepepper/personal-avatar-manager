@@ -5,6 +5,8 @@ import base64
 from PIL import Image,ImageOps,UnidentifiedImageError
 from fastapi import HTTPException
 
+MAX_JPEG_BYTES = 1024**2
+
 
 # 职责：统一聊天上传和个人资料图片的视觉编码，限制像素、尺寸和输出体积，剥离原 EXIF。
 # 输入：source 为已完成归属校验的路径或二进制流；动图仅处理首帧。
@@ -17,9 +19,9 @@ def jpeg_bytes(source):
                 if image.width*image.height>16000000:raise ValueError()
                 image.seek(0);image=ImageOps.exif_transpose(image).convert('RGB');image.thumbnail((1600,1600))
                 result=io.BytesIO();image.save(result,format='JPEG',quality=85)
-                if result.tell()>1024*1024:
+                if result.tell()>MAX_JPEG_BYTES:
                     image.thumbnail((1024,1024));result=io.BytesIO();image.save(result,format='JPEG',quality=75)
-                if result.tell()>1024*1024:raise ValueError()
+                if result.tell()>MAX_JPEG_BYTES:raise ValueError()
                 return result.getvalue()
     except (ValueError,OSError,UnidentifiedImageError,Image.DecompressionBombError,Image.DecompressionBombWarning):
         raise HTTPException(415,'图片损坏或超过视觉处理限制，请缩小后重新上传') from None

@@ -297,7 +297,8 @@ class FileRag:
                 reason = 'PDF 已加密，仅索引文件名和资料说明' if encrypted else '仅文件名和资料说明，正文未解析'
                 rows.append({'page':None,'text':label+'\n['+reason+']','modality':'text'})
             if extension == '.pdf' and not encrypted:
-                await self._document_images(row, path, vector, embedding, model, rows, coverage)
+                await self._document_images(row, path, vector, embedding, model, rows, coverage,
+                                            empty_pages=extracted.get('empty_pages', ()))
         # 每个输入均服从当前窗口；元信息过长也分片，不静默丢弃说明。
         bounded=[];width=max(128,embedding_window(embedding)-128)
         for item in rows:
@@ -308,10 +309,11 @@ class FileRag:
         if len(rows)>2000:raise HTTPException(413,'文件索引超过 2000 个分片，请拆分资料后上传')
         return rows,','.join(dict.fromkeys(coverage))
 
-    async def _document_images(self, row, path, vector, embedding, model, rows, coverage):
+    async def _document_images(self, row, path, vector, embedding, model, rows, coverage, *, empty_pages):
         direct = bool(embedding.get('multimodal_enabled'))
         vision = bool(model.get('vision_enabled'))
-        async with aclosing(traverse(path, vector=vector, size=2400 if direct else 1600)) as visuals:
+        force_pages = empty_pages if direct or vision else ()
+        async with aclosing(traverse(path, vector=vector, size=2400 if direct else 1600, force_pages=force_pages)) as visuals:
             while True:
                 batch = []
                 for _ in range(3):
@@ -324,7 +326,7 @@ class FileRag:
                 extra = len(batch) * (int(direct) + int(vision) or 1)
                 if len(rows) + extra > 2000:
                     raise HTTPException(413,'文档文字和图片超过 2000 个分片，请拆分文档；未作为完整索引')
-                descriptions = await self._describe_batch(row, batch, model, bounded_jpeg=not direct) if vision else []
+                descriptions = await self._describe_batch(row, batch, model, bounded_jpeg=True) if vision else []
                 for index, item in enumerate(batch):
                     if direct:
                         rows.append({'page':item['page'], 'text':item['label'], 'modality':'image',

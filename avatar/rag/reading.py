@@ -2,7 +2,6 @@
 import base64
 from dataclasses import dataclass, field
 from io import BytesIO
-from contextlib import aclosing
 from pathlib import Path
 import subprocess
 from fastapi import HTTPException
@@ -11,9 +10,8 @@ from typing import Literal
 from avatar.files.parsing.text_worker import read_original
 from avatar.core.execution import run_blocking
 from avatar.core.text_budget import AgentText
-from avatar.files.parsing.document_images import traverse
 from avatar.files.parsing.images import jpeg_bytes
-from avatar.files.word_pdfs import WORD_SUFFIXES, read_word_pdf
+from avatar.files.word_pdfs import WORD_SUFFIXES
 from avatar.files.parsing.media_commands import command, probe
 
 
@@ -63,48 +61,35 @@ async def read_original_tool(path, filename, media_type, request, *, vision, aud
             if not vision:
                 raise ValueError('当前模型不支持图片输入，未读取原图')
             return {'coverage':'首帧图像', 'complete':True, 'next':None}, [_image(await run_blocking(jpeg_bytes, path))], []
-        vector = True
-        if extension in WORD_SUFFIXES:
-            path, vector = await run_blocking(read_word_pdf, path, extension)
-            extension = '.pdf'
+        pdf = extension == '.pdf' or extension in WORD_SUFFIXES
         end = None if request.mode == 'full' else request.end
         if request.mode == 'pages' and end is None:
             end = request.start
-        batch_end = min(end or request.start + 15, request.start + 15) if extension == '.pdf' else end
+        batch_end = min(end or request.start + 15, request.start + 15) if pdf else end
         query = request.query if request.mode == 'search' else ''
         result = await run_blocking(read_original, path, extension, start=request.start, end=batch_end,
-                                    offset=request.offset, query=query, limit=12000)
+                                    offset=request.offset, query=query, limit=12000,
+                                    page_image='auto' if pdf and vision else None)
         if result.get('error'):
             raise ValueError(result['error'])
-        if extension == '.pdf':
+        if pdf:
             total = result['total_pages']
             if not result['next'] and result['requested_end'] < min(end or total, total):
                 result.update(complete=False, next={'start':result['requested_end']+1, 'offset':0})
-            await _pdf_observation(path, request, result, images, vision=vision, vector=vector)
+            if image := result.pop('image_input', None):
+                images.append(image)
+            if request.mode == 'search':
+                result['warning'] = '仅搜索 PDF 正文文字，图像中的文字不参与匹配。'
+            elif not vision:
+                result['warning'] = '仅取得 PDF 正文，当前模型无法读取图片或图表。'
+            elif result['requested_end'] > request.start:
+                result['warning'] = '本次最多附带起始页画面，其他页仅读取正文；可按页查看画面。'
     except FileNotFoundError:
         raise HTTPException(404, '资料文件已不存在') from None
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         message = str(error) if isinstance(error, ValueError) else '原件解析失败或超时'
         raise HTTPException(422, message) from None
     return result, images, []
-
-
-async def _pdf_observation(path, request, result, images, *, vision, vector):
-
-    if request.mode == 'search':
-        result['warning'] = '仅搜索 PDF 正文文字，图像中的文字不参与匹配。'
-        return
-    if not vision:
-        result['warning'] = '仅取得 PDF 正文，当前模型无法读取图片或图表。'
-        return
-    if request.offset == 0:
-        async with aclosing(traverse(path, {request.start}, vector=vector)) as visuals:
-            item = await anext(visuals, None)
-        if item:
-            images.append(_image(item['data']))
-            result['image_page'] = request.start
-    if result['requested_end'] > request.start:
-        result['warning'] = '本次最多附带起始页画面，其他页仅读取正文；可按页查看画面。'
 
 
 def _media_segment(path, request, *, vision, audio):

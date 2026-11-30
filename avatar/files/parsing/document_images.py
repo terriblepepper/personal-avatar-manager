@@ -13,17 +13,17 @@ from xml.etree import ElementTree
 from fastapi import HTTPException
 from avatar.core import config
 from avatar.core.performance import measure
-from avatar.files.parsing.images import jpeg_bytes
+from avatar.files.parsing.images import MAX_JPEG_BYTES, jpeg_bytes
 
 RASTER = ('.png', '.jpg', '.jpeg', '.gif', '.bmp', '.tif', '.tiff', '.webp')
 
 
 def pdf_image(path,page):
-    return _bounded_page(_render_page(path, page, 1600), 1600)
+    return _bounded_page(_render_page(path, page, 1600))
 
 
-def _bounded_page(data, size):
-    if size == 1600 and len(data) > 1024**2:
+def _bounded_page(data):
+    if len(data) > MAX_JPEG_BYTES:
         return jpeg_bytes(io.BytesIO(data))
     return data
 
@@ -129,6 +129,10 @@ def _visual_content(content, resources, reader, vector, seen):
                     return True
         if not vector:
             continue
+        if op in (b'm', b'l', b're') and not all(isinstance(value, (int, float)) for value in args):
+            if op != b're':
+                point = None
+            continue
         if op == b'm' and len(args) == 2:
             shaped |= turns >= 2 and len(directions) == 2
             point, last_axis, turns = tuple(args), None, 0
@@ -165,9 +169,12 @@ def _visual_content(content, resources, reader, vector, seen):
     return False
 
 
-def pdf_visual_pages(reader, *, vector=True, pages=None):
+def pdf_visual_pages(reader, *, vector=True, pages=None, force_pages=()):
     for index in range(1, len(reader.pages)+1) if pages is None else sorted(pages):
         if not 1 <= index <= len(reader.pages):
+            continue
+        if index in force_pages:
+            yield index
             continue
         page = reader.pages[index-1]
         content = page.get_contents()
@@ -185,6 +192,8 @@ def _jpeg_pages(data):
             raise ValueError('PDF 页面渲染结果无效')
         pos += 2
         while True:
+            while data[pos:pos+2] == b'\xff\xff':
+                pos += 1
             if pos+4 > len(data) or data[pos] != 0xff:
                 raise ValueError('PDF 页面渲染结果不完整')
             marker = data[pos+1]
@@ -205,21 +214,21 @@ def _render_pages(path, numbers, size):
     for _, group in groupby(enumerate(numbers), key=lambda pair: pair[1]-pair[0]):
         while batch := [page for _, page in islice(group, 4)]:
             if len(batch) == 1:
-                yield batch[0], _bounded_page(_render_page(path, batch[0], size), size)
+                yield batch[0], _bounded_page(_render_page(path, batch[0], size))
                 continue
             completed = subprocess.run(['pdftoppm', '-f', str(batch[0]), '-l', str(batch[-1]),
                                         '-scale-to', str(size), '-jpeg', '-jpegopt', 'progressive=n', str(path)],
                                        stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30*len(batch))
             for number, data in zip(batch, _jpeg_pages(completed.stdout), strict=True):
-                yield number, _bounded_page(data, size)
+                yield number, _bounded_page(data)
 
 
-def pdf_images(path, pages=None, *, vector=True, size=1600):
+def pdf_images(path, pages=None, *, vector=True, size=1600, force_pages=()):
     from pypdf import PdfReader
     reader = PdfReader(path, strict=False)
     if reader.is_encrypted:
         raise ValueError('PDF 已加密，无法解析图片')
-    numbers = pdf_visual_pages(reader, vector=vector, pages=pages)
+    numbers = pdf_visual_pages(reader, vector=vector, pages=pages, force_pages=force_pages)
     for number, data in _render_pages(path, numbers, size):
         # A full page preserves charts and layout even if an embedded bitmap cannot be decoded.
         yield {'id':f'page-{number}', 'page':number, 'label':f'第 {number} 页完整画面（含图表、矢量图及布局）', 'data':data}
@@ -254,7 +263,7 @@ def needs_word_render(xml):
     return False
 
 
-async def traverse(path, pages=None, *, vector=True, size=1600):
+async def traverse(path, *, vector=True, size=1600, force_pages=()):
     import asyncio
     import base64
     import json
@@ -262,7 +271,8 @@ async def traverse(path, pages=None, *, vector=True, size=1600):
     with measure('document_image_process_start'):
         process = await asyncio.create_subprocess_exec(
             sys.executable, '-m', 'avatar.files.parsing.document_images', str(path),
-            json.dumps(sorted(pages) if pages is not None else None), *([] if vector else ['--images-only']), *(['--embedding-size'] if size==2400 else []),
+            'null', *([] if vector else ['--images-only']), *(['--embedding-size'] if size==2400 else []),
+            *(['--force-pages', json.dumps(sorted(force_pages))] if force_pages else []),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
             stdin=asyncio.subprocess.DEVNULL, cwd=config.ROOT, limit=16*1024*1024, start_new_session=True,
         )
@@ -296,10 +306,11 @@ def main():
     resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
     try:
         pages = json.loads(sys.argv[2])
+        force_pages = set(json.loads(sys.argv[sys.argv.index('--force-pages')+1])) if '--force-pages' in sys.argv else set()
         collected = []
         size = 0
         for item in pdf_images(Path(sys.argv[1]), set(pages) if pages is not None else None, vector='--images-only' not in sys.argv,
-                               size=2400 if '--embedding-size' in sys.argv else 1600):
+                               size=2400 if '--embedding-size' in sys.argv else 1600, force_pages=force_pages):
             value = {**item, 'data':base64.b64encode(item['data']).decode()}
             if '--collect' in sys.argv:
                 size += len(value['data'])

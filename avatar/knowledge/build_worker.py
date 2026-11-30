@@ -97,9 +97,9 @@ class SoulBuildWorker:
             cache=self.chat.rag.cache
             metadata={'id':identifier,'filename':asset['filename'],'caption':caption}
             if pdf:
-                config={**config,'max_tokens':min(config.get('max_tokens',1024),768)}
                 budget=max(64,input_budget(config)-160)
-                summary_key=fingerprint(['pdf-summary-v1',asset['sha256'],caption,budget,config['max_tokens']])
+                summary_key=fingerprint(['pdf-summary-v2',asset['sha256'],caption,budget,
+                                         config.get('max_tokens',1024),config.get('reasoning_effort')])
                 saved=await run_blocking(cache.get,row['user_id'],'soul_pdf_summary',target,summary_key)
                 if saved is not None:
                     return {**metadata,**saved['note']},[saved['summary']]
