@@ -105,7 +105,9 @@ class SoulBuildService:
             if row['origin']!='import':
                 require_complete(self.chat.service.models.current(db,user['id']))
             require_embedding(EmbeddingSettings.current(db,user['id']))
-            db.execute("UPDATE soul_builds SET status='queued',error='',stage='等待重试，保留已完成问答',updated_at=? WHERE id=? AND status='failed'",(now(),identifier))
+            stage = '等待重试导入与重建索引' if row['origin']=='import' else '等待重试，保留已完成问答'
+            db.execute("UPDATE soul_builds SET status='queued',error='',stage=?,updated_at=? WHERE id=? AND status='failed'",
+                       (stage,now(),identifier))
             event(db,user['id'],user['username'],'开始构建 soul',identifier,actor_id=user['id'])
         return {'id':identifier,'status':'queued'}
 

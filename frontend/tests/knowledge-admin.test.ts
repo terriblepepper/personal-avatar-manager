@@ -256,16 +256,41 @@ it('ignores a memory removal checkbox that was checked and cleared', async () =>
 })
 
 it('exports only the selected Soul and uploads a ZIP for review', async () => {
+  const { notifyError } = await import('../src/api/client')
   const { default: SoulTransfer } = await import('../src/components/knowledge/SoulTransfer.vue')
   request.mockResolvedValue({ status:'queued', imported_assets:1, reused_assets:0, memory_nodes:2 })
+  const fetchZip = vi.fn()
+    .mockResolvedValueOnce(new Response(JSON.stringify({ detail:'Soul 包超过大小上限' }), { status:413 }))
+    .mockResolvedValueOnce(new Response('zip', { headers:{
+      'Content-Type':'application/zip',
+      'Content-Disposition':"attachment; filename*=UTF-8''soul-%E6%B5%8B%E8%AF%95.zip"
+    } }))
+  vi.stubGlobal('fetch',fetchZip)
+  class DownloadURL extends URL {
+    static createObjectURL = vi.fn(()=>'blob:test-soul')
+    static revokeObjectURL = vi.fn()
+  }
+  vi.stubGlobal('URL',DownloadURL)
+  let filename=''
+  const click=vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function(this: HTMLAnchorElement) {
+    filename=this.download
+  })
   const wrapper = mount(SoulTransfer, {
     props: { blocked:false, exportBuild:{ ...build,status:'approved' } },
     global: { stubs: { AppDialog: { props:['modelValue'], template:'<section v-if="modelValue"><slot/><slot name="footer"/></section>' } } }
   })
   try {
-    expect(wrapper.get('a[download]').attributes('href')).toContain('build_id=b1&include_assets=true')
+    const download = () => wrapper.findAll('button').find(button => button.text()==='下载 ZIP 包')!
+    await download().trigger('click')
+    await flushPromises()
+    expect(fetchZip).toHaveBeenNthCalledWith(1,'/api/me/knowledge/export?build_id=b1&include_assets=true',expect.any(Object))
+    expect(notifyError).toHaveBeenCalledWith(expect.objectContaining({message:'Soul 包超过大小上限'}))
+    expect(click).not.toHaveBeenCalled()
     await wrapper.get('input[type=checkbox]').setValue(false)
-    expect(wrapper.get('a[download]').attributes('href')).toContain('include_assets=false')
+    await download().trigger('click')
+    await flushPromises()
+    expect(fetchZip).toHaveBeenNthCalledWith(2,'/api/me/knowledge/export?build_id=b1&include_assets=false',expect.any(Object))
+    expect(filename).toBe('soul-测试.zip')
     await wrapper.findAll('button').find(button => button.text() === '导入 Soul')!.trigger('click')
     const input = wrapper.get<HTMLInputElement>('input[type=file]')
     Object.defineProperty(input.element,'files',{value:[new File(['zip'],'soul.zip')]})
@@ -275,7 +300,11 @@ it('exports only the selected Soul and uploads a ZIP for review', async () => {
     const body = request.mock.calls.find(([path]) => path === '/me/knowledge/import')?.[2] as FormData
     expect((body.get('file') as File).name).toBe('soul.zip')
     expect(wrapper.emitted('imported')).toHaveLength(1)
-  } finally { wrapper.unmount() }
+  } finally {
+    wrapper.unmount()
+    click.mockRestore()
+    vi.unstubAllGlobals()
+  }
 })
 
 
@@ -301,5 +330,28 @@ it('keeps the refine prompt and asset selection independent of the create form',
       asset_ids:['first'],prompt:'微调提示'
     }))
     expect(creation.element.value).toBe('新建提示')
+  } finally { wrapper.unmount() }
+})
+
+
+it('shows loading while an expanded Soul draft is fetched', async () => {
+  const { default: KnowledgeView } = await import('../src/views/KnowledgeView.vue')
+  let resolveDetail!: (value: Build) => void
+  const detail = new Promise<Build>(resolve => { resolveDetail=resolve })
+  request.mockImplementation(async (path: string) => {
+    if (path === '/me/knowledge') return { assets:[],builds:[build],model:{model:'test'} }
+    return path.endsWith('/builds/b1') ? detail : { items:[] }
+  })
+  const wrapper=mount(KnowledgeView,{global:{stubs:{AssetLibrary:true,MemoryEditor:true,QuestionnaireDialog:true,AppDialog:true}}})
+  try {
+    await flushPromises()
+    const history=wrapper.get<HTMLDetailsElement>('.soul-build-details')
+    history.element.open=true
+    await history.trigger('toggle')
+    expect(history.get('[role=status]').text()).toBe('加载中…')
+    resolveDetail({...build,document:{...build.document,voice:'已加载的草案'}})
+    await flushPromises()
+    expect(history.find('[role=status]').exists()).toBe(false)
+    expect(history.text()).toContain('已加载的草案')
   } finally { wrapper.unmount() }
 })

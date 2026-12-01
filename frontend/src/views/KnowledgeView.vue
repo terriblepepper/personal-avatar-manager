@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useConfirmation } from '../composables/useConfirmation'
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowReactive, watch } from 'vue'
 import { ElButton, ElCheckbox, ElInput, ElOption, ElSelect } from 'element-plus'
 import AppDialog from '../components/AppDialog.vue'
 import { ApiError, request, notifyError } from '../api/client'
@@ -79,7 +79,7 @@ const importBlocked = computed(() =>
 )
 const historyDetails = ref<Record<string, Build>>({})
 const expanded = ref<Record<string, boolean>>({})
-const detailRequests = new Map<string, AbortController>()
+const detailRequests = shallowReactive(new Map<string, AbortController>())
 
 function toggleDetail(event: Event, item: Build) {
   const open = (event.currentTarget as HTMLDetailsElement).open
@@ -498,22 +498,23 @@ onBeforeUnmount(() => {
         <p v-if="item.error || item.reason" class="notice">{{ item.error || item.reason }}</p>
         <details class="compact-disclosure soul-build-details" @toggle="toggleDetail($event, item)">
           <summary><AppIcon name="chevron" :size="14" />查看草案与问答</summary>
-          <template v-if="expanded[item.id] && historyDetails[item.id]">
-          <div class="soul-document">
-            <section
-              v-for="(label, key) in labels"
-              v-show="historyDetails[item.id]?.document[key]"
-              :key="key"
-              class="soul-section"
-            >
-              <h4>{{ label }}</h4>
-              <MarkdownContent :source="historyDetails[item.id]?.document[key] || ''" :diagrams="false" />
-            </section>
-          </div>
-          <div v-for="(turn, i) in historyDetails[item.id]?.interview" :key="i" class="soul-interview-turn">
-            <p class="soul-question">{{ turn.question }}</p>
-            <p class="soul-answer">{{ turn.answer }}</p>
-          </div>
+          <p v-if="expanded[item.id] && detailRequests.has(item.id)" class="sub" role="status">加载中…</p>
+          <template v-else-if="expanded[item.id] && historyDetails[item.id]">
+            <div class="soul-document">
+              <section
+                v-for="(label, key) in labels"
+                v-show="historyDetails[item.id]?.document[key]"
+                :key="key"
+                class="soul-section"
+              >
+                <h4>{{ label }}</h4>
+                <MarkdownContent :source="historyDetails[item.id]?.document[key] || ''" :diagrams="false" />
+              </section>
+            </div>
+            <div v-for="(turn, i) in historyDetails[item.id]?.interview" :key="i" class="soul-interview-turn">
+              <p class="soul-question">{{ turn.question }}</p>
+              <p class="soul-answer">{{ turn.answer }}</p>
+            </div>
           </template>
         </details>
         <div
