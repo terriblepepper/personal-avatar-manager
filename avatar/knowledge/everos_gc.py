@@ -44,9 +44,9 @@ def reclaim(memory, user_id, candidates):
                     continue
                 for table in ('everos_vectors','everos_vector_stage','everos_queue'):
                     db.execute(f'DELETE FROM {table} WHERE owner_hash=? AND project_id=?',(owner,project))
-                for directory in (target,state):
-                    if directory.is_dir():
-                        shutil.rmtree(directory)
+            for directory in (target,state):
+                if directory.is_dir():
+                    shutil.rmtree(directory)
         finally:
             if descriptor is not None:
                 os.close(descriptor)

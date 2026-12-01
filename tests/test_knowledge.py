@@ -1051,7 +1051,7 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
     from fastapi.testclient import TestClient
     from avatar.core.db import dump, now
     from avatar.knowledge.soul_document import FIELDS
-    from tests.support import login
+    from tests.support import login, word_document
 
     app, source, admin = context
     source_id = source.get('/api/auth/me').json()['user']['id']
@@ -1060,6 +1060,10 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
     source_asset = source.post('/api/me/knowledge/assets', files={'file':('shared.txt',b'portable example','text/plain')}).raise_for_status().json()
     extra = source.post('/api/me/knowledge/assets',files={'file':('new.txt',b'new source material','text/plain')},
                         data={'relative_path':'资料/new.txt','caption':'素材说明'}).raise_for_status().json()
+    word = word_document('跨服 Word 预览')
+    document_asset = source.post('/api/me/knowledge/assets',
+        files={'file':('sample.docx',word,'application/vnd.openxmlformats-officedocument.wordprocessingml.document')},
+        data={'relative_path':'源目录/sample.docx'}).raise_for_status().json()
     doc = dict.fromkeys(FIELDS,'') | {'voice':'先给结论'}
     with TestClient(app) as target:
         credentials = {'username':'target','password':'anotherpassword123','student_id':'20260002',
@@ -1069,15 +1073,20 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         target_id = target.get('/api/auth/me').json()['user']['id']
         target.put('/api/me/embedding-settings',json={'provider':'siliconflow','model':'BAAI/bge-m3',
             'dimensions':128,'api_key':'other-embedding-key'}).raise_for_status()
-        target_asset = target.post('/api/me/knowledge/assets',files={'file':('existing.txt',b'portable example','text/plain')}).raise_for_status().json()
+        target_asset = target.post('/api/me/knowledge/assets',files={'file':('existing.txt',b'portable example','text/plain')},
+            data={'relative_path':'资料/existing.txt'}).raise_for_status().json()
+        conflict = target.post('/api/me/knowledge/assets',files={'file':('new.txt',b'target keeps this','text/plain')},
+            data={'relative_path':'资料/new.txt'}).raise_for_status().json()
         with state.database.connect(write=True) as db:
+            db.execute("UPDATE knowledge_folders SET caption='目标目录说明' WHERE user_id=? AND path='资料'",(target_id,))
+            db.execute("UPDATE knowledge_folders SET caption='源目录说明' WHERE user_id=? AND path='源目录'",(source_id,))
             for owner in (source_id,target_id):
                 db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                     VALUES(?,?,'{}',?,?,?,?)""",(owner,owner,dump({'avatar_name':'目标分身' if owner==target_id else '源分身'}),stamp,stamp,stamp))
             db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,
                 status,stage,created_at,updated_at,document,notes)
                 VALUES('source-build',?,'api_key=test-credential',?,?,?,'approved','',?,?,?,?)""",
-                (source_id,dump([source_asset['id'],extra['id'],'missing']),dump({'avatar_name':'源分身'}),stamp,stamp,stamp,dump(doc),
+                (source_id,dump([source_asset['id'],extra['id'],document_asset['id'],'missing']),dump({'avatar_name':'源分身'}),stamp,stamp,stamp,dump(doc),
                  dump([{'id':'missing','filename':'removed.txt','coverage':'原件已删除'}])))
             db.execute("INSERT INTO active_souls VALUES(?,'source-build')",(source_id,))
         owner, root = state.knowledge.memory.scope(source_id)
@@ -1095,7 +1104,7 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         with ZipFile(io.BytesIO(exported.content)) as bundle:
             manifest = json.loads(bundle.read('manifest.json'))
             persisted = b''.join(bundle.read(name) for name in bundle.namelist() if name.endswith('.json'))
-            assert manifest['missing_assets']==['removed.txt'] and manifest['asset_count']==2
+            assert manifest['missing_assets']==['removed.txt'] and manifest['asset_count']==3
             assert not any(value.encode() in persisted for value in (source_id,owner,'source-session','test-credential'))
             assert 'memory/profile.json' in bundle.namelist()
         assert target.get('/api/me/knowledge/export?build_id=source-build').status_code==404
@@ -1105,12 +1114,22 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         with monkeypatch.context() as limits:
             limits.setattr(portability,'MAX_ASSET',max(target_asset['size'],extra['size']))
             assert target.post('/api/me/knowledge/import',files={'file':('soul.zip',exported.content)}).status_code==413
-        assert len(target.get('/api/me/knowledge').json()['assets'])==1
+        assert len(target.get('/api/me/knowledge').json()['assets'])==2
         response = target.post('/api/me/knowledge/import',files={'file':('soul.zip',exported.content,'application/zip')})
         result = response.raise_for_status().json()
-        assert result=={'id':result['id'],'status':'queued','imported_assets':1,'reused_assets':1,'memory_nodes':1}
+        assert result=={'id':result['id'],'status':'queued','imported_assets':2,'reused_assets':1,'memory_nodes':1}
         build_id = result['id']
-        assert target.get('/api/me/knowledge').json()['active_build_id'] is None
+        overview = target.get('/api/me/knowledge').raise_for_status().json()
+        assert overview['active_build_id'] is None
+        by_hash = {asset['sha256']:asset for asset in overview['assets']}
+        renamed = by_hash[extra['sha256']]
+        assert renamed['relative_path']=='资料/new (导入-1).txt'
+        assert renamed['filename']=='new (导入-1).txt'
+        assert target.get('/api/me/knowledge/assets/'+conflict['id']).raise_for_status().content==b'target keeps this'
+        word_id = by_hash[document_asset['sha256']]['id']
+        preview = target.get('/api/me/knowledge/assets/'+word_id,params={'preview_pdf':True}).raise_for_status()
+        assert preview.content.startswith(b'%PDF-')
+        assert target.get('/api/me/knowledge/assets/'+word_id).raise_for_status().content==word
         assert target.get('/api/me/knowledge/export', params={'build_id':build_id}).status_code==409
         assert target.post('/api/me/knowledge/import',files={'file':('soul.zip',exported.content)}).status_code==409
 
@@ -1132,10 +1151,11 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         failed = target.get('/api/me/knowledge/builds/'+build_id).raise_for_status().json()
         assert failed['status']=='failed' and '模拟嵌入暂时失败' in failed['error']
         assert target.post('/api/me/knowledge/builds/'+build_id+'/retry').raise_for_status().json()['id']==build_id
+        assert target.get('/api/me/knowledge/builds/'+build_id).raise_for_status().json()['stage']=='等待重试导入与重建索引'
         assert asyncio.run(state.soul_builds.once(build_id,user_id=target_id))
         revision = target.get('/api/me/knowledge/builds/'+build_id).raise_for_status().json()
         assert revision['status']=='pending',revision['error']
-        assert revision['document']==doc and len(revision['asset_ids'])==2 and target_asset['id'] in revision['asset_ids']
+        assert revision['document']==doc and len(revision['asset_ids'])==3 and target_asset['id'] in revision['asset_ids']
         details = admin.get('/api/admin/review-queue/soul/'+build_id).raise_for_status().json()
         assert details['origin']=='import' and any(item['caption']=='素材说明' for item in details['assets'])
         target_owner,_ = state.knowledge.memory.scope(target_id)
@@ -1147,6 +1167,16 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         update = {'items':[{'kind':'soul','id':build_id}],'approve':True}
         admin.post('/api/admin/review-queue/batch',json=update).raise_for_status()
         assert target.get('/api/me/knowledge').json()['active_build_id']==build_id
+        with state.database.connect() as db:
+            captions = json.loads(db.execute('SELECT asset_captions FROM soul_builds WHERE id=?',(build_id,)).fetchone()[0])
+        assert '目标目录说明' in captions[target_asset['id']] and '目标目录说明' in captions[renamed['id']]
+        assert '源目录说明' in captions[word_id]
+        approved = target.get('/api/me/knowledge/builds/'+build_id).raise_for_status().json()
+        refined = target.post('/api/me/knowledge/builds/'+build_id+'/refine',json={
+            'revision':approved['updated_at'],'document':{**doc,'voice':'先说明结论'},'asset_ids':revision['asset_ids']
+        }).raise_for_status().json()
+        assert refined['status']=='ready'
+        target.post('/api/me/knowledge/builds/'+refined['id']+'/cancel').raise_for_status()
         rebuild = target.post('/api/me/knowledge/rebuild').raise_for_status().json()['id']
         assert asyncio.run(state.soul_builds.once(rebuild,user_id=target_id))
         assert target.get('/api/me/knowledge').json()['active_build_id']==rebuild
@@ -1217,3 +1247,85 @@ def test_explicit_asset_selection_and_long_owned_style_samples(context):
         samples = json.loads(db.execute('SELECT samples FROM style_learning_runs WHERE build_id=?',(queued['id'],)).fetchone()[0])
         assert len(samples)==1 and samples[0]['conversation_id']=='root' and len(samples[0]['text'])==40000
         assert db.execute('SELECT count(*) FROM style_learning_settings WHERE user_id=?',(uid,)).fetchone()[0]==2
+
+
+
+def test_soul_export_preserves_full_questionnaire_and_old_markdown(context):
+    import io
+    from zipfile import ZipFile
+
+    from everos.core.persistence.memory_root import MemoryRoot
+    from everos.infra.persistence.markdown import EpisodeWriter
+    from avatar.core.db import dump, now
+    from avatar.knowledge.soul_document import FIELDS
+
+    app, client, _ = context
+    user = client.get('/api/auth/me').json()['user']
+    uid = user['id']
+    knowledge = app.state.knowledge
+    stamp = now()
+    assets = [client.post('/api/me/knowledge/assets',
+        files={'file':(f'AVATAR_MEDIA_{label}.txt',f'sample {label}'.encode(),'text/plain')}).raise_for_status().json()['id']
+        for label in ('one','two')]
+    turns = [{'kind':'interview' if index<150 else 'followup','question':f'第 {index+1} 题','answer':'简短作答'}
+             for index in range(155)]
+    doc = dict.fromkeys(FIELDS,'') | {'voice':'清楚表达'}
+    with app.state.database.connect(write=True,account_scope=uid) as db:
+        db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,
+            stage,created_at,updated_at,document,interview,interview_rounds)
+            VALUES('long-interview',?,'',?,'{}',?,'approved','',?,?,?,?,5)""",
+            (uid,dump(assets),stamp,stamp,stamp,dump(doc),dump(turns)))
+        db.execute("INSERT INTO active_souls VALUES(?,'long-interview')",(uid,))
+    owner,root = knowledge.memory.scope(uid)
+    project = knowledge.memory.project({'id':'long-interview','origin':'build'})
+    content = '开头\n\n### 沟通细节\n保留此段正文\n<!-- 普通注释 -->'
+    asyncio.run(EpisodeWriter(MemoryRoot(root)).append_entry(owner,inline={'timestamp':stamp},
+        sections={'Subject':'沟通','Summary':'结论先行','Content':content},
+        app_id='avatar-soul',project_id=project))
+    exported = client.get('/api/me/knowledge/export').raise_for_status()
+    with ZipFile(io.BytesIO(exported.content)) as bundle:
+        soul=json.loads(bundle.read('soul.json'))
+        assert soul['interview']==turns
+        episodes=json.loads(bundle.read('memory/episodes.json'))
+        assert episodes[0]['content']==content.replace('### 沟通','#### 沟通')
+        assets=json.loads(bundle.read('assets/index.json'))
+        assert len({asset['relative_path'] for asset in assets})==2
+        assert all(asset['relative_path'].endswith('.txt') and 'AVATAR_MEDIA_' not in asset['relative_path'] for asset in assets)
+    with app.state.database.connect(write=True,account_scope=uid) as db:
+        db.execute("UPDATE soul_builds SET observations=? WHERE id='long-interview'",(dump(['历史观察']*513),))
+    rejected=client.get('/api/me/knowledge/export')
+    assert rejected.status_code==413
+    assert '观察' in rejected.json()['detail']
+
+
+def test_soul_project_gc_keeps_disk_on_failed_commit(tmp_path):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from avatar.knowledge.everos_gc import reclaim
+
+    owner='a'*64
+    project='build-'+'b'*32
+    target=tmp_path/'avatar-soul'/project/'users'/owner
+    state=tmp_path/'.avatar-worker'/owner/project
+    target.mkdir(parents=True)
+    state.mkdir(parents=True)
+    (state/'.lock').touch()
+    committed=False
+
+    @contextmanager
+    def connect(*,write,account_scope):
+        assert write and account_scope=='account'
+        yield SimpleNamespace(execute=lambda *_:[])
+        assert target.is_dir() and state.is_dir()
+        if not committed:
+            raise OSError('simulated commit failure')
+
+    memory=SimpleNamespace(scope=lambda _: (owner,tmp_path),
+        knowledge=SimpleNamespace(database=SimpleNamespace(connect=connect)))
+    with pytest.raises(OSError,match='simulated commit failure'):
+        reclaim(memory,'account',{project})
+    assert target.is_dir() and state.is_dir()
+    committed=True
+    reclaim(memory,'account',{project})
+    assert not target.exists() and not state.exists()

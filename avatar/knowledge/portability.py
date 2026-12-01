@@ -14,7 +14,7 @@ from typing import Annotated, Literal
 from zipfile import BadZipFile, ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from avatar.core.config import application_version
 from avatar.core.db import dump, event, now
@@ -31,6 +31,8 @@ from avatar.models.embedding import EmbeddingSettings, require_embedding
 MIB = 1024**2
 MAX_SOUL_PACKAGE = 512 * MIB
 MAX_ENTRIES = 500
+MAX_INTERVIEW = 200
+MAX_OBSERVATIONS = 512
 MAX_EXPANDED = 1024 * MIB
 JSON_LIMITS = {'manifest.json':MIB,'soul.json':2*MIB,'memory/episodes.json':20*MIB,
                'memory/profile.json':2*MIB,'assets/index.json':2*MIB}
@@ -40,6 +42,9 @@ SHA256 = Annotated[str, Field(pattern=r'^[a-f0-9]{64}$')]
 Text200 = Annotated[str, Field(max_length=200)]
 Text2000 = Annotated[str, Field(max_length=2000)]
 Text4000 = Annotated[str, Field(max_length=4000)]
+_MEMORY_HEADINGS = re.compile(r'^###\s+(.+?)\s*$', re.MULTILINE)
+_MEMORY_SECTIONS = {'Subject','Summary','Content'}
+_ENTRY_MARKER = re.compile(r'<!--\s*/?entry:')
 
 
 class PackageValue(BaseModel):
@@ -56,7 +61,7 @@ class Note(PackageValue):
 
 
 class Answer(PackageValue):
-    kind: Literal['interview','clarification'] = 'interview'
+    kind: Literal['interview','followup','clarification'] = 'interview'
     question: Text2000 = ''
     answer: Text4000
 
@@ -70,8 +75,8 @@ class Soul(PackageValue):
     prompt: str = Field(max_length=20000)
     interview_rounds: Literal[0,3,5]
     notes: list[Note] = Field(max_length=MAX_ENTRIES)
-    observations: list[Text4000] = Field(max_length=512)
-    interview: list[Answer] = Field(max_length=100)
+    observations: list[Text4000] = Field(max_length=MAX_OBSERVATIONS)
+    interview: list[Answer] = Field(max_length=MAX_INTERVIEW)
     source_meta: SourceMeta
 
     @model_validator(mode='after')
@@ -95,10 +100,17 @@ class Episode(PackageValue):
     def check_episode(self):
         date.fromisoformat(self.group)
         datetime.fromisoformat(self.timestamp)
-        if any('<!--' in value or re.search(r'(?m)^###\s',value) or '\x00' in value
-               for value in (self.subject,self.summary,self.content)):
-            raise ValueError('Invalid memory Markdown')
         return self
+
+    @field_validator('subject','summary','content',mode='before')
+    @classmethod
+    def normalize_markdown(cls, value):
+        if not isinstance(value,str):
+            return value
+        if (_ENTRY_MARKER.search(value) or '\x00' in value
+                or any(heading.strip() in _MEMORY_SECTIONS for heading in _MEMORY_HEADINGS.findall(value))):
+            raise ValueError('Invalid memory Markdown')
+        return _MEMORY_HEADINGS.sub(lambda heading:'#'+heading[0],value)
 
 
 class Profile(ProfileInit):
@@ -304,12 +316,50 @@ def _redact(text, *identifiers):
     return _PRIVATE_TEXT.sub('[已脱敏]',text)
 
 
+def _unique_asset_path(path, taken):
+    if not taken(path):
+        return path
+    parent, separator, filename = path.rpartition('/')
+    prefix = parent+separator
+    name = Path(filename)
+    budget = min(200,1024-len(prefix))
+    for index in range(1,MAX_ENTRIES+1):
+        tail = f' (导入-{index}){name.suffix}'
+        room = budget-len(tail)
+        if room < 1:
+            break
+        candidate = prefix+name.stem[:room]+tail
+        if not taken(candidate):
+            return candidate
+    raise HTTPException(409,f'无法为 Soul 素材分配可用路径：{path}')
+
+
+def _episode_sections(entry):
+    from everos.core.persistence.markdown.entries import parse_structured_entry
+
+    sections = set()
+
+    def heading(match):
+        name = match[1].strip()
+        if name not in _MEMORY_SECTIONS:
+            return '#'+match[0]
+        if name in sections:
+            raise ValueError('Duplicate memory section')
+        sections.add(name)
+        return match[0]
+
+    # EverOS already split each H3 in entry.sections. Recover subheadings from the raw body.
+    body = _MEMORY_HEADINGS.sub(heading,entry.body)
+    return entry.sections if body==entry.body else parse_structured_entry(body).sections
+
+
 def _export_memory(directory, owner, redact):
     episodes = []
     for path, _, entry in read_episodes(directory,owner):
         group = path.stem.removeprefix('episode-')
-        episodes.append(Episode(group=group,subject=redact(entry.sections.get('Subject',''))[:200],
-            summary=redact(entry.sections.get('Summary',''))[:2000],content=redact(entry.sections.get('Content',''))[:8000],
+        sections = _episode_sections(entry)
+        episodes.append(Episode(group=group,subject=redact(sections.get('Subject',''))[:200],
+            summary=redact(sections.get('Summary',''))[:2000],content=redact(sections.get('Content',''))[:8000],
             timestamp=str(entry.inline.get('timestamp') or group+'T00:00:00+00:00')).model_dump())
         if len(episodes) > 1000:
             raise HTTPException(413,'记忆条数超过 1000，无法完整导出')
@@ -347,6 +397,8 @@ def export_package(knowledge,user,build_id,include_assets):
         episodes,profile = _export_memory(directory,owner,redact)
     except (OSError,ValueError,KeyError,TypeError):
         raise HTTPException(409,'已有记忆不符合 Soul 包格式，无法完整导出') from None
+    if len(row['notes']) > MAX_ENTRIES or len(row['observations']) > MAX_OBSERVATIONS:
+        raise HTTPException(413,'历史说明或风格观察数量超过 Soul 包上限')
     file = tempfile.NamedTemporaryFile(prefix='avatar-soul-',suffix='.zip',delete=False)
     output = Path(file.name)
     file.close()
@@ -354,6 +406,7 @@ def export_package(knowledge,user,build_id,include_assets):
         with ZipFile(output,'w',compression=ZIP_DEFLATED,compresslevel=3) as bundle:
             files = []
             assets, missing, mapped = [], [], {}
+            exported_paths = set()
             total = 0
 
             def write_json(name, value):
@@ -393,8 +446,10 @@ def export_package(knowledge,user,build_id,include_assets):
                     folders = (asset['relative_path'] or asset['filename']).split('/')[:-1]
                     safe_folders = [redact(folder) for folder in folders]
                     name = Path(asset['filename'])
-                    filename = redact(name.stem)+name.suffix
-                    relative_path = '/'.join([*safe_folders,filename])
+                    relative_path = _unique_asset_path('/'.join([*safe_folders,redact(name.stem)+name.suffix]),
+                                                       exported_paths.__contains__)
+                    exported_paths.add(relative_path)
+                    filename = relative_path.rsplit('/',1)[-1]
                     folder_captions = [
                         {'path':'/'.join(safe_folders[:i]),'description':redact(captions['/'.join(folders[:i])])[:2000]}
                         for i in range(1,len(folders)+1) if captions.get('/'.join(folders[:i]))]
@@ -434,6 +489,9 @@ def export_package(knowledge,user,build_id,include_assets):
             event(db,uid,user['username'],'导出分身 soul',build_id,actor_id=uid)
         name = re.sub(r'[^\w-]+','-',title).strip('-')[:48] or 'avatar'
         return output, f'soul-{name}-{datetime.now(timezone.utc):%Y%m%d}.zip'
+    except ValidationError:
+        output.unlink(missing_ok=True)
+        raise HTTPException(409,'已保存的 Soul 问答或素材数据不符合导出格式') from None
     except BaseException:
         output.unlink(missing_ok=True)
         raise
@@ -454,23 +512,42 @@ def import_package(knowledge,user,upload):
                 profile = knowledge.admit(db,uid)
                 require_embedding(EmbeddingSettings.current(db,uid))
                 total = db.execute("SELECT coalesce(sum(size),0) FROM knowledge_assets WHERE user_id=? AND source_attachment_id=''",(uid,)).fetchone()[0]
-                mapped, captions = {}, {}
+                mapped = {}
+                paths_in_use = set()
+
+                def path_taken(relative_path):
+                    if relative_path in paths_in_use:
+                        return True
+                    try:
+                        ensure_filename_available(db,uid,relative_path,table='knowledge_folders')
+                    except HTTPException as error:
+                        if error.status_code != 409:
+                            raise
+                        paths_in_use.add(relative_path)
+                        return True
+                    return False
+
                 reused = 0
                 for asset,ext,mime,kind in assets:
-                    existing = db.execute('SELECT id,caption FROM knowledge_assets WHERE user_id=? AND sha256=?',(uid,asset.sha256)).fetchone()
+                    existing = db.execute('SELECT id FROM knowledge_assets WHERE user_id=? AND sha256=?',(uid,asset.sha256)).fetchone()
                     if existing:
                         if not knowledge.directory.available(uid,existing['id'],asset.size):
                             raise HTTPException(409,'目标账户的同内容素材缺失，请清理后重试')
                         mapped[asset.export_id] = existing['id']
-                        captions[existing['id']] = existing['caption']
                         reused += 1
                         continue
                     total += asset.size
                     if total > MAX_ASSET:
                         raise HTTPException(413,'Soul 独立素材总大小不能超过 10 GiB')
-                    relative_path = asset.relative_path
-                    ensure_filename_available(db,uid,relative_path,table='knowledge_folders')
-                    ensure_folders(db,uid,relative_path.rpartition('/')[0],table='knowledge_folders')
+                    relative_path = _unique_asset_path(asset.relative_path,path_taken)
+                    filename = relative_path.rsplit('/',1)[-1]
+                    parent = relative_path.rpartition('/')[0]
+                    try:
+                        ensure_folders(db,uid,parent,table='knowledge_folders')
+                    except HTTPException as error:
+                        if error.status_code != 409:
+                            raise
+                        raise HTTPException(409,f'Soul 素材的目标目录与已有文件冲突：{parent}') from None
                     for item in asset.folder_captions:
                         db.execute("UPDATE knowledge_folders SET caption=? WHERE user_id=? AND path=? AND caption=''",
                                    (item.description,uid,item.path))
@@ -480,9 +557,11 @@ def import_package(knowledge,user,upload):
                         write_original(path,data,extension=ext)
                     paths.append(path)
                     db.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at,relative_path,source_attachment_id)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,'')""",(target_id,uid,asset.filename,mime,asset.size,asset.sha256,kind,asset.caption,now(),relative_path))
+                        VALUES(?,?,?,?,?,?,?,?,?,?,'')""",(target_id,uid,filename,mime,asset.size,asset.sha256,kind,asset.caption,now(),relative_path))
                     mapped[asset.export_id] = target_id
-                    captions[target_id] = asset.caption
+                    paths_in_use.add(relative_path)
+                asset_ids = list(mapped.values())
+                captions = knowledge.captions(db,uid,asset_ids)
                 if paths:
                     changed(db,uid,analyse=False)
                 tree = {'project':project}
@@ -510,7 +589,7 @@ def import_package(knowledge,user,upload):
                 db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,asset_captions,profile_snapshot,profile_revision,status,stage,
                     created_at,updated_at,document,notes,observations,interview,interview_rounds,phase,progress,origin,memory_tree)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?,'import',?)""",
-                    (identifier,uid,soul.prompt,dump(list(mapped.values())),dump(captions),profile['profile'],profile['last_modified_at'],
+                    (identifier,uid,soul.prompt,dump(asset_ids),dump(captions),profile['profile'],profile['last_modified_at'],
                      status,stage,stamp,stamp,dump(soul.document),dump(notes),dump(soul.observations),
                      dump([item.model_dump() for item in soul.interview]),soul.interview_rounds,0 if has_memory else 100,dump(tree)))
                 event(db,uid,user['username'],'导入分身 soul',identifier,actor_id=uid)
