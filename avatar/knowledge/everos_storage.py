@@ -74,6 +74,7 @@ MIGRATIONS = (
     "ALTER TABLE everos_vectors ADD COLUMN IF NOT EXISTS subject_embedding REAL[]",
     "ALTER TABLE everos_vectors ADD COLUMN IF NOT EXISTS tokens TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE everos_vectors ALTER COLUMN embedding DROP NOT NULL",
+    "CREATE INDEX IF NOT EXISTS everos_vectors_keyword ON everos_vectors USING gin (to_tsvector('simple',tokens))",
     "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS entry_id TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS md_path TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS content_sha256 TEXT NOT NULL DEFAULT ''",
@@ -106,30 +107,33 @@ def _stamp():
     return datetime.now(timezone.utc).isoformat()
 
 
-def _next_lsn(conn,owner_hash,index_signature):
-    row=conn.execute('SELECT coalesce(max(lsn),0)+1 FROM everos_queue WHERE owner_hash=? AND index_signature=?',(owner_hash,index_signature)).fetchone()
-    return int(row[0])
-
-
 def queue_upsert(conn,scope,project,rows):
-    owner_hash,index_signature=_scope(scope);stamp=time.time();changed=0
-    for row in rows:
-        change_type=str(row.get('change_type','modified'))
-        lsn=_next_lsn(conn,owner_hash,index_signature)
-        result=conn.execute("""INSERT INTO everos_queue(owner_hash,index_signature,project_id,md_path,kind,change_type,lsn,mtime,status,retryable,retry_count,error,first_seen_at,last_changed_at,last_attempt_at,lease_until,updated_at)
-          VALUES(?,?,?,?,?,?,?,?, 'pending',NULL,0,'',?,?,NULL,0,?)
-          ON CONFLICT(owner_hash,index_signature,project_id,md_path) DO UPDATE SET
-            kind=excluded.kind,change_type=excluded.change_type,lsn=excluded.lsn,mtime=excluded.mtime,
-            status='pending',retryable=NULL,retry_count=0,error='',last_changed_at=excluded.last_changed_at,
-            last_attempt_at=NULL,lease_until=0,updated_at=excluded.updated_at
-          WHERE everos_queue.mtime IS DISTINCT FROM excluded.mtime
-             OR everos_queue.change_type IS DISTINCT FROM excluded.change_type""",
-          (owner_hash,index_signature,project,row['md_path'],row['kind'],change_type,lsn,float(row.get('mtime',0)),_stamp(),_stamp(),stamp))
-        changed+=max(0,int(result.rowcount or 0))
-    return changed
+    if not rows:
+        return 0
+    owner_hash,index_signature=_scope(scope)
+    entries={row['md_path']:{'md_path':row['md_path'],'kind':row['kind'],
+        'change_type':row.get('change_type','modified'),'mtime':float(row.get('mtime',0))} for row in rows}
+    stamp=_stamp()
+    result=conn.execute("""WITH mark AS (
+        SELECT coalesce(max(lsn),0) AS lsn FROM everos_queue WHERE owner_hash=? AND index_signature=?
+      ), incoming AS (
+        SELECT item,ordinality FROM jsonb_array_elements(CAST(? AS jsonb)) WITH ORDINALITY AS x(item,ordinality)
+      ) INSERT INTO everos_queue(owner_hash,index_signature,project_id,md_path,kind,change_type,lsn,mtime,status,retryable,retry_count,error,
+                                first_seen_at,last_changed_at,last_attempt_at,lease_until,updated_at)
+      SELECT ?,?,?,item->>'md_path',item->>'kind',item->>'change_type',mark.lsn+ordinality,
+             (item->>'mtime')::double precision,'pending',NULL,0,'',?,?,NULL,0,?
+      FROM incoming CROSS JOIN mark
+      ON CONFLICT(owner_hash,index_signature,project_id,md_path) DO UPDATE SET
+        kind=excluded.kind,change_type=excluded.change_type,lsn=excluded.lsn,mtime=excluded.mtime,
+        status='pending',retryable=NULL,retry_count=0,error='',last_changed_at=excluded.last_changed_at,
+        last_attempt_at=NULL,lease_until=0,updated_at=excluded.updated_at
+      WHERE everos_queue.mtime IS DISTINCT FROM excluded.mtime
+         OR everos_queue.change_type IS DISTINCT FROM excluded.change_type""",
+      (owner_hash,index_signature,json.dumps(list(entries.values())),owner_hash,index_signature,project,stamp,stamp,time.time()))
+    return result.rowcount
 
 
-def queue_sync(conn,scope,project,rows):
+def queue_sync(conn,scope,project,rows,*,resume=False):
     owner_hash,index_signature=_scope(scope);current={row['md_path'] for row in rows};changed=queue_upsert(conn,scope,project,rows)
     existing=conn.execute("""SELECT md_path,kind FROM everos_queue
       WHERE owner_hash=? AND index_signature=? AND project_id=? AND change_type!='deleted'""",
@@ -139,6 +143,9 @@ def queue_sync(conn,scope,project,rows):
     conn.execute("""UPDATE everos_queue SET status='pending',error='',lease_until=0,updated_at=?
       WHERE owner_hash=? AND index_signature=? AND project_id=? AND status='failed' AND retryable=TRUE""",
       (time.time(),owner_hash,index_signature,project))
+    if resume:
+        conn.execute('''UPDATE everos_queue SET status='pending',lease_until=0 WHERE owner_hash=?
+            AND index_signature=? AND project_id=? AND status='processing' ''',(owner_hash,index_signature,project))
     return changed
 
 
@@ -181,11 +188,10 @@ def queue_claim(conn,scope,project,limit=50):
 
 def queue_complete(conn,scope,project,rows):
     owner_hash,index_signature=_scope(scope);stamp=time.time()
-    for row in rows:
-        conn.execute("""UPDATE everos_queue SET status=?,retryable=CAST(? AS boolean),retry_count=?,error=?,lease_until=0,updated_at=?
-          WHERE owner_hash=? AND index_signature=? AND project_id=? AND md_path=?""",
-          (row.get('status','done'),_retryable(row.get('retryable')),int(row.get('retry_count',0)),str(row.get('error',''))[:1000],stamp,
-           owner_hash,index_signature,project,row['md_path']))
+    conn.executemany("""UPDATE everos_queue SET status=?,retryable=CAST(? AS boolean),retry_count=?,error=?,lease_until=0,updated_at=?
+      WHERE owner_hash=? AND index_signature=? AND project_id=? AND md_path=?""",
+      [(row.get('status','done'),_retryable(row.get('retryable')),int(row.get('retry_count',0)),str(row.get('error',''))[:1000],stamp,
+        owner_hash,index_signature,project,row['md_path']) for row in rows])
 
 
 def _embedding(value):
@@ -210,14 +216,15 @@ def _sha256(payload):
 def archive_rows(conn,scope,table,rows,source_schema=''):
     owner_hash,index_signature=_scope(scope)
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,62}',table):raise ValueError('Invalid archive table')
+    values=[]
     for row in rows:
-        record_id=str(row['source_row_id']);payload=json.dumps(row.get('row_data',{}),ensure_ascii=False,sort_keys=True)
-        digest=row.get('digest') or _sha256(payload.encode())
-        conn.execute("""INSERT INTO everos_archive_rows(owner_hash,index_signature,source_table,source_row_id,row_data,source_schema,digest)
-          VALUES(?,?,?,?,CAST(? AS jsonb),?,?)
-          ON CONFLICT(owner_hash,index_signature,source_table,source_row_id) DO UPDATE SET
-            row_data=excluded.row_data,source_schema=excluded.source_schema,digest=excluded.digest""",
-          (owner_hash,index_signature,table,record_id,payload,source_schema,digest))
+        payload=json.dumps(row.get('row_data',{}),ensure_ascii=False,sort_keys=True)
+        values.append((owner_hash,index_signature,table,str(row['source_row_id']),payload,source_schema,
+                       row.get('digest') or _sha256(payload.encode())))
+    conn.executemany("""INSERT INTO everos_archive_rows(owner_hash,index_signature,source_table,source_row_id,row_data,source_schema,digest)
+      VALUES(?,?,?,?,CAST(? AS jsonb),?,?)
+      ON CONFLICT(owner_hash,index_signature,source_table,source_row_id) DO UPDATE SET
+        row_data=excluded.row_data,source_schema=excluded.source_schema,digest=excluded.digest""",values)
     return len(rows)
 
 
@@ -278,11 +285,9 @@ def copy_vectors(conn,scope,source,target):
 def upsert_file_vectors(conn,scope,project,md_path,records):
     owner_hash,index_signature=_scope(scope);stamp=time.time()
     conn.execute('DELETE FROM everos_vectors WHERE owner_hash=? AND index_signature=? AND project_id=? AND md_path=?',(owner_hash,index_signature,project,md_path))
-    for record in records:
-        values=_record_values(record)
-        conn.execute("""INSERT INTO everos_vectors(owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]),?)""",
-          (owner_hash,index_signature,project,*values,stamp))
+    conn.executemany("""INSERT INTO everos_vectors(owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]),?)""",
+      [(owner_hash,index_signature,project,*_record_values(record),stamp) for record in records])
     return len(records)
 
 
@@ -301,11 +306,9 @@ def vector_begin(conn,scope,project,generation):
 def vector_chunk(conn,scope,project,generation,records):
     owner_hash,index_signature=_scope(scope)
     if not re.fullmatch(r'[a-f0-9]{32}',generation):raise ValueError('Invalid vector generation')
-    for record in records:
-        values=_record_values(record)
-        conn.execute("""INSERT INTO everos_vector_stage(owner_hash,index_signature,project_id,generation,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]))""",
-          (owner_hash,index_signature,project,generation,*values))
+    conn.executemany("""INSERT INTO everos_vector_stage(owner_hash,index_signature,project_id,generation,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]))""",
+      [(owner_hash,index_signature,project,generation,*_record_values(record)) for record in records])
     return len(records)
 
 
@@ -387,9 +390,12 @@ def search_vectors(conn,scope,project,query,method='keyword',embedding=None,limi
     if method=='vector' and not use_vectors:return []
     columns='kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata'
     if use_vectors:columns+=',embedding,subject_embedding'
-    sql=f'SELECT {columns} FROM everos_vectors WHERE owner_hash=%s AND index_signature=%s AND project_id=%s'
-    if not include_profile:sql+=" AND kind!='user_profile'"
+    where='WHERE owner_hash=%s AND index_signature=%s AND project_id=%s'
+    if not include_profile:where+=" AND kind!='user_profile'"
+    params=(owner_hash,index_signature,project)
     terms=set(query_tokens) if query_tokens else _tokens(query)
+    prefilter=method=='keyword' and bool(terms) and all(re.fullmatch(r'[a-z0-9一-龥]{1,64}',term) for term in terms)
+    sql=f'SELECT {columns} FROM everos_vectors {where}'
     query_vector=np.asarray(embedding,dtype=np.float64) if use_vectors else None
     order=lambda item:(-item[0],item[1])
     document_frequency=Counter()
@@ -397,7 +403,13 @@ def search_vectors(conn,scope,project,query,method='keyword',embedding=None,limi
     matches=[];vector=[]
     # A server cursor keeps one PG snapshot and transfers at most one vector batch at a time.
     with conn.raw.cursor(name='everos_search',row_factory=dict_row,binary=True) as cursor:
-        cursor.execute(sql,(owner_hash,index_signature,project))
+        if prefilter:
+            stats="SELECT count(*),coalesce(sum(cardinality(string_to_array(tokens,' '))),0) FROM everos_vectors "
+            with conn.raw.cursor() as read:
+                total,length_sum=read.execute(stats+where+" AND tokens!=''",params).fetchone()
+            sql+=" AND (tokens='' OR to_tsvector('simple',tokens) @@ to_tsquery('simple',%s))"
+            params=(*params,' | '.join(sorted(terms)))
+        cursor.execute(sql,params)
         while rows:=cursor.fetchmany(64):
             if use_vectors:
                 dense=_dense_scores(rows,query_vector)
@@ -408,7 +420,8 @@ def search_vectors(conn,scope,project,query,method='keyword',embedding=None,limi
             for row in rows:
                 tokens=row['tokens'].split() or _tokens(' '.join((row['title'],row['summary'],row['content'])))
                 length=len(tokens)
-                total+=1;length_sum+=length
+                if not prefilter or not row['tokens']:
+                    total+=1;length_sum+=length
                 counts=Counter(token for token in tokens if token in terms)
                 if counts:
                     document_frequency.update(counts.keys())

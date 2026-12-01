@@ -2,7 +2,7 @@
 import { useConfirmation } from '../../composables/useConfirmation'
 import { fileSizeMB, quotaSummary, type StorageQuota } from '../../utils/format'
 import { SOUL_ACCEPT, supportsSoulAsset, previewKind } from '../../utils/fileFormats'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElButton, ElCheckbox, ElInput, ElMessage, ElMessageBox } from 'element-plus'
 import AppDialog from '../AppDialog.vue'
 import { request, notifyError } from '../../api/client'
@@ -10,11 +10,25 @@ import AppIcon from '../AppIcon.vue'
 import MaterialTypeIcon from '../MaterialTypeIcon.vue'
 import RecordPagination from '../RecordPagination.vue'
 import FilePreview from '../FilePreview.vue'
-import type { Asset } from './types'
+import type { Asset, KnowledgeFolders } from './types'
 const confirmAction = useConfirmation()
-const props=defineProps<{assets:Asset[];selected:string[];quota?:StorageQuota}>()
+const props=defineProps<{assets:Asset[];selected:string[];quota?:StorageQuota;directory?:KnowledgeFolders}>()
 const emit=defineEmits<{refresh:[]; 'update:selected':[value:string[]]}>()
-const folder=ref(''), folders=ref<string[]>([]), captions=ref<Record<string,string>>({}), caption=ref(''), selectedFiles=ref<string[]>([]), selectedFolders=ref<string[]>([]), search=ref(''), inspected=ref<Asset|null>(null), preview=ref<Asset|null>(null), importOpen=ref(false), materials=ref<Asset[]>([]), imports=ref<string[]>([]), busy=ref(false), offset=ref(0)
+const folder=ref(''), caption=ref(''), selectedFiles=ref<string[]>([]), selectedFolders=ref<string[]>([])
+const search=ref(''), inspected=ref<Asset|null>(null), preview=ref<Asset|null>(null)
+const importOpen=ref(false), materials=ref<Asset[]>([]), imports=ref<string[]>([]), busy=ref(false), offset=ref(0)
+const folders=computed(()=>props.directory?.items ?? [])
+const captions=computed(()=>props.directory?.captions ?? {})
+watch(()=>props.assets, assets => {
+  const ids=new Set(assets.map(asset=>asset.id))
+  selectedFiles.value=selectedFiles.value.filter(id=>ids.has(id))
+})
+watch(folders, paths => {
+  const available=new Set(paths)
+  selectedFolders.value=selectedFolders.value.filter(path=>available.has(path))
+  if (folder.value && !available.has(folder.value)) openFolder('')
+})
+watch(()=>captions.value[folder.value]||'', value=>{caption.value=value})
 const visible=computed(()=>props.assets.filter(a=> search.value ? `${a.relative_path||a.filename} ${a.caption}`.toLowerCase().includes(search.value.toLowerCase()) : (a.relative_path||a.filename).split('/').slice(0,-1).join('/')===folder.value))
 const children=computed(()=>search.value ? [] : folders.value.filter(p=>p.split('/').slice(0,-1).join('/')===folder.value))
 const entries=computed(()=>[
@@ -25,28 +39,34 @@ const page=computed(()=>entries.value.slice(offset.value,offset.value+10))
 watch(folder,()=>{caption.value=captions.value[folder.value]||'';offset.value=0})
 watch(()=>entries.value.length,total=>{offset.value=Math.min(offset.value,Math.max(0,Math.ceil(total/10)-1)*10)})
 function openFolder(path: string) { folder.value=path; search.value=''; offset.value=0 }
-async function loadFolders(){try{const value=await request<{items:string[];captions:Record<string,string>}>('/me/knowledge/folders');folders.value=value.items;captions.value=value.captions||{};caption.value=captions.value[folder.value]||''}catch(e){notifyError(e)}}
-async function act(path:string,method:string,body:unknown){if(busy.value)return false;busy.value=true;try{await request(path,method,body);await loadFolders();emit('refresh');return true}catch(e){notifyError(e);return false}finally{busy.value=false}}
+async function act(path:string,method:string,body:unknown){if(busy.value)return false;busy.value=true;try{await request(path,method,body);emit('refresh');return true}catch(e){notifyError(e);return false}finally{busy.value=false}}
 async function upload(event:Event){
   const input=event.target as HTMLInputElement, files=Array.from(input.files||[])
-  if(!files.length)return
+  if(busy.value || !files.length)return
   if (!files.some(file => supportsSoulAsset(file.name))) {
     input.value = ''
     ElMessage.error('请选择图片或 PDF、MD、TXT、DOC、DOCX 文档')
     return
   }
   const batch=Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')
-  let skipped=0, completed=0; busy.value=true
+  let skipped=0, completed=0, failed=0; busy.value=true
   try {
     for(const file of files){
       if (!supportsSoulAsset(file.name)) { skipped++; continue }
       const form=new FormData();form.append('file',file);form.append('relative_path',[folder.value,file.webkitRelativePath||file.name].filter(Boolean).join('/'))
-      await request('/me/knowledge/assets','POST',form,undefined,null,{'X-Upload-Batch':batch})
-      completed++
+      try {
+        await request('/me/knowledge/assets','POST',form,undefined,null,{'X-Upload-Batch':batch})
+        completed++
+      } catch(error) {
+        failed++
+        notifyError(error)
+      }
     }
-  } catch(e){notifyError(e)} finally {
-    try{await request(`/me/upload-batches/${batch}/complete`,'POST',{kind:'soul',selected:files.length,skipped})}catch(e){notifyError(e)}
-    await loadFolders();emit('refresh');busy.value=false;input.value='';if(completed)ElMessage.success(skipped ? `已上传 ${completed} 个文件，跳过 ${skipped} 个不支持的文件` : `已上传 ${completed} 个文件`)
+  } finally {
+    try{await request(`/me/upload-batches/${batch}/complete`,'POST',{kind:'soul',selected:completed+failed+skipped,skipped})}catch(e){notifyError(e)}
+    emit('refresh');busy.value=false;input.value=''
+    if (failed && completed) ElMessage.warning('已上传 '+completed+' 个文件，失败 '+failed+' 个')
+    else if(completed)ElMessage.success(skipped ? `已上传 ${completed} 个文件，跳过 ${skipped} 个不支持的文件` : `已上传 ${completed} 个文件`)
   }
 }
 async function saveCaption(){if(inspected.value && await act(`/me/knowledge/assets/${encodeURIComponent(inspected.value.id)}`,'PATCH',{caption:inspected.value.caption}))inspected.value=null}
@@ -121,13 +141,11 @@ async function importFiles() {
     notifyError(e)
   } finally {
     if (count) {
-      await loadFolders()
       emit('refresh')
     }
     busy.value = false
   }
 }
-onMounted(loadFolders)
 </script>
 <template>
   <section class="soul-library">
@@ -192,7 +210,7 @@ onMounted(loadFolders)
                   </span>
                 </button>
               </td>
-              <td><input type="checkbox" :checked="selected.includes(entry.asset.id)" :disabled="!supportsSoulAsset(entry.asset.filename)" :aria-label="'用于构建 '+entry.asset.filename" @change="emit('update:selected',($event.target as HTMLInputElement).checked ? [...selected,entry.asset.id] : selected.filter(id=>id!==entry.asset.id))"></td>
+              <td><input type="checkbox" :checked="selected.includes(entry.asset.id)" :disabled="!supportsSoulAsset(entry.asset.filename)" :aria-label="'用于构建 '+entry.asset.filename" @change="emit('update:selected',($event.target as HTMLInputElement).checked ? [...new Set([...selected,entry.asset.id])] : selected.filter(id=>id!==entry.asset.id))"></td>
               <td><div class="soul-asset-actions"><button v-if="previewKind(entry.asset.filename)" type="button" class="button small" @click="preview=entry.asset">预览</button><a class="button small" :href="entry.asset.download_url || `/api/me/knowledge/assets/${encodeURIComponent(entry.asset.id)}`" target="_blank" rel="noopener">下载</a><button type="button" class="button small" @click="rename('',entry.asset)">重命名</button></div></td>
             </template>
           </tr>

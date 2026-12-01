@@ -13,6 +13,8 @@ import { supportsSoulAsset } from '../utils/fileFormats'
 import QuestionnaireDialog from '../components/knowledge/QuestionnaireDialog.vue'
 import MemoryEditor from '../components/knowledge/MemoryEditor.vue'
 import { usePolling } from '../composables/usePolling'
+import SoulTransfer from '../components/knowledge/SoulTransfer.vue'
+import { SOUL_DOCUMENT_LABELS as labels, SOUL_ORIGIN_LABELS } from '../components/knowledge/labels'
 import type { Build, Knowledge } from '../components/knowledge/types'
 const confirmAction = useConfirmation()
 const data = ref<Knowledge | null>(null),
@@ -68,14 +70,38 @@ watch(
 )
 const responses = ref<Record<string, { answer: string; revision: string }>>({}),
   draft = ref<Record<string, string>>({})
-const labels: Record<string, string> = {
-  voice: '语气与声音表达',
-  personality: '互动风格',
-  expression: '措辞与表达习惯',
-  appearance: '形象呈现偏好',
-  boundaries: '表达边界',
-  examples: '表达示例',
-  uncertainties: '待确认事项'
+const editPrompt = ref('')
+const editAssets = ref<string[]>([])
+const exportBuild = ref<Build | null>(null)
+const importBlocked = computed(() =>
+  busy.value || !data.value || data.value.builds.some(item => ['queued','running','waiting_user','ready','pending'].includes(item.status)) ||
+  isRunning(data.value?.learning?.status)
+)
+const historyDetails = ref<Record<string, Build>>({})
+const expanded = ref<Record<string, boolean>>({})
+const detailRequests = new Map<string, AbortController>()
+
+function toggleDetail(event: Event, item: Build) {
+  const open = (event.currentTarget as HTMLDetailsElement).open
+  expanded.value[item.id] = open
+  if (open) void loadDetail(item)
+  else detailRequests.get(item.id)?.abort()
+}
+async function loadDetail(item: Build) {
+  if (historyDetails.value[item.id]?.updated_at === item.updated_at) return
+  detailRequests.get(item.id)?.abort()
+  const controller = new AbortController()
+  detailRequests.set(item.id, controller)
+  try {
+    const detail = await request<Build>(
+      '/me/knowledge/builds/' + encodeURIComponent(item.id), 'GET', undefined, controller.signal
+    )
+    if (!controller.signal.aborted) historyDetails.value[item.id] = detail
+  } catch (error) {
+    if (!controller.signal.aborted) notifyError(error)
+  } finally {
+    if (detailRequests.get(item.id) === controller) detailRequests.delete(item.id)
+  }
 }
 const active = computed(() =>
   data.value?.builds.find((item) => item.id === data.value?.active_build_id)
@@ -105,6 +131,10 @@ async function readWorkspace(signal: AbortSignal) {
     const result = await request<Knowledge>('/me/knowledge', 'GET', undefined, signal)
     if (signal.aborted) return
     data.value = result
+    for (const item of result.builds) {
+      if (expanded.value[item.id] && historyDetails.value[item.id]?.updated_at !== item.updated_at &&
+          !detailRequests.has(item.id)) void loadDetail(item)
+    }
     const ids = result.assets.filter((asset) => supportsSoulAsset(asset.filename)).map((asset) => asset.id)
     const available = new Set(ids)
     selected.value = [
@@ -146,7 +176,12 @@ async function readWorkspace(signal: AbortSignal) {
       autoShown.clear()
       responses.value = {}
       draft.value = {}
-      prompt.value = ''
+      prompt.value = editPrompt.value = ''
+      editAssets.value = []
+      historyDetails.value = {}
+      expanded.value = {}
+      exportBuild.value = null
+      detailRequests.forEach(controller => controller.abort())
     }
     notifyError(error)
   }
@@ -190,7 +225,10 @@ async function build() {
   if (editable.value && !rebuilding.value) {
     editing.value = editable.value
     draft.value = { ...editable.value.document }
-    prompt.value = editable.value.prompt
+    editPrompt.value = editable.value.prompt
+    editAssets.value = editable.value.asset_ids.filter(id =>
+      data.value?.assets.some(asset => asset.id === id && supportsSoulAsset(asset.filename))
+    )
     return
   }
   const input = () => ({
@@ -223,9 +261,8 @@ async function refine() {
     await act(`/me/knowledge/builds/${encodeURIComponent(editing.value.id)}/refine`, 'POST', {
       revision: editing.value.updated_at,
       document: draft.value,
-      prompt: prompt.value,
-      asset_ids:
-        data.value?.assets.filter((a) => supportsSoulAsset(a.filename)).map((a) => a.id) || []
+      prompt: editPrompt.value,
+      asset_ids: editAssets.value
     })
   )
     editing.value = null
@@ -256,6 +293,7 @@ function remove(path: string, message: string, method = 'DELETE', target?: Build
 }
 onBeforeUnmount(() => {
   disposed = true
+  detailRequests.forEach(controller => controller.abort())
 })
 </script>
 <template>
@@ -269,7 +307,7 @@ onBeforeUnmount(() => {
     <p v-else-if="data?.folders?.pending" class="sub">
       新增素材已排队，将在当前构建完成后增量完善。
     </p>
-    <p v-if="data?.learning">风格学习：{{ data.learning.status }} {{ data.learning.error }}</p>
+    <p v-if="data?.learning">风格学习：{{ data.learning.status ? buildStatus(data.learning.status) : '暂无记录' }} {{ data.learning.error }}</p>
     <ElButton v-if="data?.learning?.status === 'failed'" @click="retryLearning"
       >重试风格学习</ElButton
     >
@@ -334,7 +372,9 @@ onBeforeUnmount(() => {
           title="沿用已获批的原输入，重构完成自动生效"
           @click="act('/me/knowledge/rebuild')"
           >重构 Soul</ElButton
-        ><ElButton v-if="active" @click="rebuilding = !rebuilding">{{
+        ><ElButton v-if="active" @click="exportBuild = active">导出 Soul</ElButton>
+        <SoulTransfer v-model:export-build="exportBuild" :blocked="importBlocked" @imported="reload" />
+        <ElButton v-if="active" @click="rebuilding = !rebuilding">{{
           rebuilding ? '取消重新创建' : '重新创建 Soul'
         }}</ElButton
         ><ElButton v-if="active" @click="remove('/me/knowledge/active', '停用当前 Soul？')"
@@ -347,6 +387,7 @@ onBeforeUnmount(() => {
       v-model:selected="selected"
       :assets="data.assets"
       :quota="data.quota"
+      :directory="data.folders"
       @refresh="reload"
     />
     <section class="soul-build-history">
@@ -372,6 +413,7 @@ onBeforeUnmount(() => {
           <div class="soul-build-status">
             <span class="tag" :class="item.status">{{ buildStatus(item.status) }}</span>
             <span v-if="item.id === data?.active_build_id" class="tag">当前生效</span>
+            <span v-if="SOUL_ORIGIN_LABELS[item.origin]" class="tag">{{ SOUL_ORIGIN_LABELS[item.origin] }}</span>
             <time class="sub">{{ date(item.created_at) }}</time>
           </div>
           <div class="soul-build-progress">
@@ -387,6 +429,8 @@ onBeforeUnmount(() => {
             >
           </div>
           <div class="soul-build-actions">
+            <button v-if="item.status === 'approved' && item.id !== active?.id" class="button small"
+              type="button" @click="exportBuild = item">导出 Soul</button>
             <button
               v-if="
                 item.status === 'waiting_user' &&
@@ -452,23 +496,25 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <p v-if="item.error || item.reason" class="notice">{{ item.error || item.reason }}</p>
-        <details class="compact-disclosure soul-build-details">
+        <details class="compact-disclosure soul-build-details" @toggle="toggleDetail($event, item)">
           <summary><AppIcon name="chevron" :size="14" />查看草案与问答</summary>
+          <template v-if="expanded[item.id] && historyDetails[item.id]">
           <div class="soul-document">
             <section
               v-for="(label, key) in labels"
-              v-show="item.document?.[key]"
+              v-show="historyDetails[item.id]?.document[key]"
               :key="key"
               class="soul-section"
             >
               <h4>{{ label }}</h4>
-              <MarkdownContent :source="item.document?.[key] || ''" :diagrams="false" />
+              <MarkdownContent :source="historyDetails[item.id]?.document[key] || ''" :diagrams="false" />
             </section>
           </div>
-          <div v-for="(turn, i) in item.interview" :key="i" class="soul-interview-turn">
+          <div v-for="(turn, i) in historyDetails[item.id]?.interview" :key="i" class="soul-interview-turn">
             <p class="soul-question">{{ turn.question }}</p>
             <p class="soul-answer">{{ turn.answer }}</p>
           </div>
+          </template>
         </details>
         <div
           v-if="
@@ -476,6 +522,7 @@ onBeforeUnmount(() => {
             (!item.question_plan?.length || item.phase === 'followup')
           "
         >
+          <p v-if="item.interview.at(-1)?.question" class="soul-question">{{ item.interview.at(-1)?.question }}</p>
           <ElInput
             :model-value="responses[item.id]?.answer || ''"
             type="textarea"
@@ -512,8 +559,14 @@ onBeforeUnmount(() => {
       @submitted="reload"
     /><AppDialog :model-value="!!editing" title="完善当前 Soul" @close="editing = null"
       ><label class="field"
-        >塑造提示<ElInput placeholder=" " v-model="prompt" type="textarea" /></label
-      ><label v-for="(label, key) in labels" :key="key" class="field"
+        >塑造提示<ElInput placeholder=" " v-model="editPrompt" type="textarea" maxlength="20000" /></label
+      ><label class="field">
+        用于构建的素材
+        <ElSelect v-model="editAssets" multiple filterable clearable>
+          <ElOption v-for="asset in data?.assets.filter(item => supportsSoulAsset(item.filename))"
+            :key="asset.id" :label="asset.relative_path || asset.filename" :value="asset.id" />
+        </ElSelect>
+      </label><label v-for="(label, key) in labels" :key="key" class="field"
         >{{ label
         }}<ElInput placeholder=" " v-model="draft[key]" type="textarea" maxlength="4000" /></label
       ><template #footer

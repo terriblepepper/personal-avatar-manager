@@ -220,7 +220,19 @@ class SoulBuildWorker:
                 if not rebased:return True
                 row,config,embedding=rebased
                 require_embedding(embedding)
-                await model_refresh.rebuild(self,row,config,self.chat.service.vault.decrypt(config['encrypted_key']),embedding)
+                key = ''
+                if row['memory_tree']['refresh']['visual'] and model_refresh.visual_identity(config):
+                    require_complete(config)
+                    key = self.chat.service.vault.decrypt(config['encrypted_key'])
+                await model_refresh.rebuild(self,row,config,key,embedding)
+                return True
+            if row['origin']=='import':
+                require_embedding(embedding)
+                self.percent,self.stage=50,'正在写入 EverOS 记忆并重建向量索引'
+                async with self.chat.rag.work.slot(row['user_id']):
+                    path = await self.memory.import_memory(row,embedding,worker=self)
+                if await run_blocking(self.finish_import,row,embedding):
+                    await run_blocking(path.unlink,missing_ok=True)
                 return True
             require_complete(config);require_embedding(embedding);key=self.chat.service.vault.decrypt(config['encrypted_key'])
             if row['origin']=='learning':
@@ -356,6 +368,18 @@ class SoulBuildWorker:
             await run_blocking(self._fail,row,'学习失败' if row['origin']=='learning' else '构建失败',detail[:1000],row['origin']!='learning')
         return True
 
+    def finish_import(self,row,embedding):
+        uid = row['user_id']
+        with self.database.connect(write=True,account_scope=uid) as db:
+            if model_refresh.target(EmbeddingSettings.current(db,uid)) != model_refresh.target(embedding):
+                raise HTTPException(409,'导入期间嵌入模型已变化，请重试构建')
+            if not db.execute('''UPDATE soul_builds SET status='pending',phase='draft',progress=100,
+                stage='导入完成，等待管理员审核',memory_tree=?,updated_at=? WHERE id=? AND user_id=? AND status='running' ''',
+                (dump({'project':self.memory.project(row)}),now(),row['id'],uid)).rowcount:
+                return False
+            event(db,uid,'system','soul 构建完成，等待审核',row['id'])
+            return True
+
     def _fail(self,row,stage,detail,notify=False):
         with self.database.connect(write=True,account_scope=row['user_id']) as db:
             changed=db.execute("UPDATE soul_builds SET status='failed',stage=?,error=?,updated_at=? WHERE id=? AND status='running'",(stage,detail,now(),row['id'])).rowcount
@@ -378,8 +402,12 @@ class SoulBuildWorker:
                 WHERE rank=1 ORDER BY created_at LIMIT ?""",(owners,capacity)).fetchall()
 
     async def run(self):
+        import time
+        from avatar.knowledge.everos_gc import collect
+
         await run_blocking(self._recover)
         pending={}
+        next_cleanup=0.0
         try:
             while True:
                 latch = begin_work(self.database, 'soul')
@@ -392,6 +420,9 @@ class SoulBuildWorker:
                         _log_failure(identifier,error)
                         await run_blocking(self._fail,{'id':identifier,'user_id':owner},'构建失败','构建执行异常，结果未确认；不会自动重发收费请求')
                 try:
+                    if time.monotonic() >= next_cleanup:
+                        next_cleanup=time.monotonic()+3600
+                        await run_blocking(collect,self.memory)
                     await run_blocking(self.learning.schedule)
                     resources=self.chat.rag.resources
                     capacity=min(resources.policy.soul_concurrency,resources.current_jobs)-len(pending)

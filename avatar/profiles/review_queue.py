@@ -21,7 +21,7 @@ SOURCE="""SELECT 'profile' AS kind,s.id,s.user_id,u.username,
  UNION ALL SELECT 'soul',b.id,b.user_id,u.username,
  COALESCE((b.profile_snapshot::jsonb->>'name'),''),COALESCE((b.profile_snapshot::jsonb->>'avatar_name'),''),
  b.created_at,b.status,b.reason,b.reviewed_at,'soul',b.profile_revision
- FROM soul_builds b JOIN users u ON u.id=b.user_id WHERE b.status IN ('pending','approved','rejected')"""
+ FROM soul_builds b JOIN users u ON u.id=b.user_id WHERE b.status IN ('pending','approved','rejected') AND b.origin NOT IN ('learning','model_refresh')"""
 
 
 # 所有审核查询及变更均再次核验管理员；整批任一失败则回滚审核、任务和审计。

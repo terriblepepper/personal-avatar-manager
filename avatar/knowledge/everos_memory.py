@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -16,6 +17,7 @@ from avatar.core.execution import run_blocking
 from avatar.models.usage import record_usage
 from avatar.core.postgres import PostgresDatabase
 from avatar.knowledge import everos_storage
+from avatar.knowledge.memory_files import project_directory, tree_nodes
 from avatar.core.user_storage import user_root
 from avatar.files.parsing.images import image_input
 from avatar.knowledge.model_refresh import target
@@ -43,14 +45,12 @@ class EverOSMemory:
                 active=db.execute('SELECT build_id FROM active_souls WHERE user_id=?',(user_id,)).fetchone()
                 row=db.execute('SELECT * FROM soul_builds WHERE user_id=? AND id=?',(user_id,identifier)).fetchone() if identifier else db.execute('SELECT b.* FROM active_souls a JOIN soul_builds b ON b.id=a.build_id AND b.user_id=a.user_id WHERE a.user_id=?',(user_id,)).fetchone()
             owner,root=self.scope(user_id)
-            return active,row,owner,str(root.resolve())
-        active,row,owner,root=await run_blocking(current_build)
-        if identifier and not row:raise HTTPException(404,'soul 修订记录不存在')
-        if not row:return {'build_id':None,'revision':'','nodes':[]}
-        row=dict(row)
-        payload={'operation':'tree','root':root,'owner':owner,'project':self.project(row),'dimensions':1024,'embedding_model':'keyword-only','embedding_enabled':False}
-        result=await self.request(payload,user_id=user_id)
-        return {'build_id':row['id'],'active_build_id':active[0] if active else '', 'revision':hashlib.sha256(dump(result['nodes']).encode()).hexdigest(),'nodes':result['nodes']}
+            if identifier and not row:raise HTTPException(404,'soul 修订记录不存在')
+            if not row:return {'build_id':None,'revision':'','nodes':[]}
+            nodes = tree_nodes(project_directory(root,owner,self.project(dict(row))),owner)
+            return {'build_id':row['id'],'active_build_id':active[0] if active else '',
+                    'revision':hashlib.sha256(dump(nodes).encode()).hexdigest(),'nodes':nodes}
+        return await run_blocking(current_build)
 
     async def compile(self,row,config,key,evidence,*,worker):
         payload,embedding,fingerprint,media_inputs=await run_blocking(self._prepare_compile,row,config,evidence)
@@ -58,6 +58,20 @@ class EverOSMemory:
             context=row['memory_context']
             return json.loads(context) if isinstance(context,str) else context
         return await self.request(payload,row,config,key,embedding,fingerprint,media_inputs,worker=worker)
+
+    async def import_memory(self,row,embedding,*,worker):
+        owner,root = self.scope(row['user_id'])
+        receipt = row['memory_tree']['import']
+        identity = {name:embedding.get(name) for name in
+                    ('provider','base_url','model','dimensions','context_tokens','context_enabled','multimodal_enabled')}
+        signature = hashlib.sha256(dump(identity).encode()).hexdigest()[:24]
+        payload = {'operation':'import_memory','root':str(root.resolve()),'owner':owner,
+                   'project':self.project(row),'source_id':receipt['digest'],'embedding_enabled':True,
+                   'embedding_model':embedding['model'],'dimensions':embedding['dimensions'],
+                   'index_signature':signature,'evidence':{}}
+        fingerprint = hashlib.sha256(dump([receipt['digest'],signature]).encode()).hexdigest()
+        await self.request(payload,row,embedding=embedding,fingerprint=fingerprint,worker=worker)
+        return root.resolve()/'.avatar-worker'/owner/self.project(row)/'import.json'
 
     def _prepare_compile(self,row,config,evidence):
         k=self.knowledge
@@ -89,15 +103,15 @@ class EverOSMemory:
             with k.database.connect() as db:
                 sources="id IN (SELECT value FROM json_each(?))"
                 params=[row['user_id'],dump(row.get('asset_ids',[]))]
-                if not refresh:
-                    sources+=" OR id IN (SELECT a.value FROM soul_builds b,json_each(b.asset_ids) a WHERE b.user_id=? AND b.status='approved')"
-                    params.append(row['user_id'])
+                if base and not row.get('rebuild') and not refresh:
+                    sources+=" OR id IN (SELECT value FROM json_each(?))"
+                    params.append(base['asset_ids'])
                 assets=[dict(asset) for asset in db.execute(
                     "SELECT * FROM knowledge_assets WHERE user_id=? AND mime LIKE 'image/%' AND ("+sources+")",params)]
             for asset in assets:
                 marker='AVATAR_MEDIA_'+asset['id'].replace('-','')
                 if k.directory.available(row['user_id'],asset['id']):
-                    media_inputs[marker]=image_input(k.directory.new(row['user_id'],asset['id']+'.blob'))
+                    media_inputs[marker]=k.directory.new(row['user_id'],asset['id']+'.blob')
                     if asset['id'] in row.get('asset_ids',[]) and (not refresh or refresh['embedding']):
                         caption=row.get('asset_captions',{}).get(asset['id'],asset['caption']) if refresh else asset['caption']
                         media.append({'marker':marker,'filename':asset['filename'],'caption':caption})
@@ -120,7 +134,7 @@ class EverOSMemory:
                 if not matches or any(item['memory_fingerprint'] for item in matches):
                     raise HTTPException(409,'记忆源目录缺失，请恢复已确认的源项目')
                 source=''
-                if refresh:
+                if refresh and refresh['visual']:
                     new_evidence={'prompt':row['prompt'],'observations':row['observations'],
                                   'answers':row['interview'],'source_assets':row['asset_ids'],
                                   'draft_style':row['document'],**new_evidence}
@@ -160,7 +174,7 @@ class EverOSMemory:
         write=operation not in ('existing_vectors','has_episode_vectors','search','profile')
         with database.connect(write=write,account_scope=user_id if write else None) as db:
             if operation=='queue_upsert':return {'upserted':everos_storage.queue_upsert(db,scope,project,payload.get('rows',[]))}
-            if operation=='queue_sync':return {'queued':everos_storage.queue_sync(db,scope,project,payload.get('rows',[]))}
+            if operation=='queue_sync':return {'queued':everos_storage.queue_sync(db,scope,project,payload.get('rows',[]),resume=payload.get('resume',False))}
             if operation=='queue_claim':return {'rows':everos_storage.queue_claim(db,scope,project,payload.get('limit',50))}
             if operation=='queue_complete':everos_storage.queue_complete(db,scope,project,payload.get('rows',[]));return {'completed':True}
             if operation=='existing_vectors':return {'rows':everos_storage.existing_vectors(db,scope,project,payload.get('md_path'))}
@@ -208,13 +222,22 @@ class EverOSMemory:
         env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LANG': 'C.UTF-8'}
         if row is None and payload.get('operation') == 'tree':
             env['OPENBLAS_NUM_THREADS'] = '1'  # Markdown projection needs no BLAS team.
-        process=await asyncio.create_subprocess_exec(str(python),'-I',str(ROOT/'tools/everos/worker.py'),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL,limit=2*1024*1024,env=env)
+        process=await asyncio.create_subprocess_exec(str(python),'-I',str(ROOT/'tools/everos/worker.py'),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.PIPE,limit=2*1024*1024,env=env)
+        async def collect_stderr():
+            tail = b''
+            while chunk := await process.stderr.read(8192):
+                tail = (tail + chunk)[-8192:]
+            return tail
+
+        stderr = asyncio.create_task(collect_stderr())
         async def send(value):
             process.stdin.write((dump(value)+'\n').encode());await process.stdin.drain()
         kind='startup'
+        completed=False
         try:
             async with asyncio.timeout(30 if row is None else 600):
                 await send(payload);seen=set();vectors_cache={};calls=0
+                call_limit = 1001 if payload.get('operation')=='import_memory' else 64
                 while line:=await process.stdout.readline():
                     message=json.loads(line);kind=message.get('type')
                     if kind=='error':
@@ -234,6 +257,7 @@ class EverOSMemory:
                                     changed=db.execute("UPDATE soul_builds SET memory_context=?,memory_fingerprint=? WHERE id=? AND user_id=? AND status='running'",(dump(result),fingerprint,row['id'],uid)).rowcount
                                     if not changed:raise asyncio.CancelledError()
                             await run_blocking(save_result)
+                        completed=True
                         return result
                     if kind not in ('llm','profile','embed','pg'):raise HTTPException(502,'EverOS 记忆生成或索引失败，未修改当前 soul')
                     if kind=='pg':
@@ -245,7 +269,7 @@ class EverOSMemory:
                         await send({'result':vectors_cache[signature]})
                         continue
                     calls+=1
-                    if signature in seen or calls>64:raise HTTPException(502,'EverOS 请求重复或超过预算，已停止；未自动重试')
+                    if signature in seen or calls>call_limit:raise HTTPException(502,'EverOS 请求重复或超过预算，已停止；未自动重试')
                     seen.add(signature);await run_blocking(worker.progress,row['id'],worker.percent,worker.stage,user_id=uid)
                     if kind=='profile':
                         prompt='你是 EverOS 分层风格画像整理器。使用原生 ProfileExtractor 的 INIT/UPDATE/COMPACT JSON 协议，不自行更改协议。只从安全风格观察维护长期表达习惯：结合情境保留有条件的表达，不将暂时情绪当作永久人格，不因语气不同删除情境记忆。explicit_info 必须为空；implicit_traits 的每项及 operations 中 add/update 的 data 只包含 traits，其值符合以下 Schema。UPDATE 每次最多返回 12 个必要操作，不重复未变化内容；使用 type=implicit_traits、action=add/update/delete/none、index、data，冲突合并由原生算法执行。已审核的本人记忆修正优先。禁止保存身份、事实、原话或其他字段。Schema：'+dump(StyleTraits.model_json_schema())
@@ -284,13 +308,19 @@ class EverOSMemory:
                         if not embedding:raise HTTPException(409,'尚未配置嵌入模型')
                         inputs=[]
                         for text in message['texts']:
-                            matches=[value for marker,value in (media_inputs or {}).items() if marker in text]
-                            inputs.append(matches[0] if len(matches)==1 else text)
+                            markers = set(re.findall(r'AVATAR_MEDIA_[A-Za-z0-9_]+', text))
+                            matches = [media_inputs[marker] for marker in markers if media_inputs and marker in media_inputs]
+                            value = await run_blocking(image_input,matches[0]) if len(matches)==1 else text
+                            inputs.append(value)
                         async def generate(batch):
                             vectors,usage=await embed(k.chat.model_client,embedding,k.chat.service.vault.decrypt(embedding['encrypted_key']),batch,retry_uncertain=False)
                             await run_blocking(record_usage,k.database,uid,embedding,usage,'soul_embedding')
                             return vectors
                         vectors=await k.chat.rag.cache.vectors(row['user_id'],embedding,inputs,generate,kind='soul_vector')
+                        if len(vectors_cache) >= 32:
+                            oldest = next(iter(vectors_cache))
+                            seen.discard(oldest)
+                            vectors_cache.pop(oldest)
                         vectors_cache[signature]=vectors
                         await run_blocking(worker.progress,row['id'],worker.percent,worker.stage,user_id=uid)
                         await send({'result':vectors})
@@ -302,3 +332,9 @@ class EverOSMemory:
         finally:
             if process.returncode is None:
                 process.kill();await process.wait()
+            tail = await stderr
+            if tail and not completed:
+                frames = re.findall(r'File "[^"\n]*/([\w.-]+)", line (\d+)',tail.decode(errors='replace'))
+                logging.getLogger(__name__).warning('EverOS worker exit=%s stage=%s frames=%s',
+                    process.returncode, kind if kind in ('startup','error','done','llm','profile','embed','pg') else 'protocol',
+                    frames[-12:])

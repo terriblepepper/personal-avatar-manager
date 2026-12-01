@@ -3,6 +3,7 @@ import { useConfirmation } from '../../composables/useConfirmation'
 import RecordPagination from '../RecordPagination.vue'
 import DocumentFields from '../DocumentFields.vue'
 import ProfileSnapshot from './ProfileSnapshot.vue'
+import { SOUL_DOCUMENT_LABELS, SOUL_ORIGIN_LABELS } from '../knowledge/labels'
 import { date, statusLabel } from '../../utils/format'
 import { computed, onMounted, ref } from 'vue'
 import { ElButton, ElCheckbox, ElInput, ElMessage } from 'element-plus'
@@ -99,7 +100,7 @@ const assets = computed(() => {
   )
     return []
   return detail.value.assets.filter(
-    (item: unknown): item is { id: string; filename: string } =>
+    (item: unknown): item is { id: string; filename: string; caption?: string } =>
       !!item &&
       typeof item === 'object' &&
       'id' in item &&
@@ -381,10 +382,11 @@ onMounted(load)
         审核 Soul 的语气、措辞和表达边界；不得包含私人事实、凭据或越权指令。
       </p>
       <template v-if="selectedRow?.kind === 'soul'"
-        ><h3>塑造提示</h3>
+        ><p class="sub">来源：{{ SOUL_ORIGIN_LABELS[String(record.origin)] || '创建' }}</p>
+        <h3>塑造提示</h3>
         <p class="prewrap">{{ record.prompt }}</p>
         <section v-for="[key, value] in entries(record.document)" :key="key" class="soul-section">
-          <h3>{{ key }}</h3>
+          <h3>{{ SOUL_DOCUMENT_LABELS[key] || key }}</h3>
           <MarkdownContent
             v-if="typeof value === 'string'"
             :source="value"
@@ -440,7 +442,8 @@ onMounted(load)
           </p>
           <template v-for="asset in assets" :key="asset.id">
             <ElButton v-if="previewKind(asset.filename)" @click="preview = asset">查看原料 · {{ asset.filename }}</ElButton>
-            <a v-else class="button small" :href="asset.url" :download="asset.filename">下载原料 · {{ asset.filename }}</a>
+            <a class="button small" :href="asset.url" :download="asset.filename">下载原料 · {{ asset.filename }}</a>
+            <p v-if="asset.caption" class="sub prewrap">{{ asset.caption }}</p>
           </template>
         </details></template
       ><ProfileSnapshot

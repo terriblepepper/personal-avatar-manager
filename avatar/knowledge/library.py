@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 from fastapi import HTTPException
 from avatar.core.db import now,event
-from avatar.files.library.folders import ensure_filename_available,validate_path,validate_name,ensure_folders,with_folder_caption
+from avatar.files.library.folders import ensure_filename_available,validate_path,validate_name,ensure_folders,with_folder_captions
 from avatar.files.library.batch import BatchRequest
 from avatar.knowledge.media import supports_asset
 
@@ -20,11 +20,13 @@ def changed(db,user_id,*,analyse=True):
     return stamp
 
 
-def folders(k,user_id):
-    with k.database.connect() as db:
-        rows=db.execute('SELECT path,caption FROM knowledge_folders WHERE user_id=? ORDER BY path',(user_id,)).fetchall()
-        stamp=db.execute('SELECT updated_at FROM knowledge_collections WHERE user_id=?',(user_id,)).fetchone()
-        pending=db.execute("""SELECT error,NOT EXISTS(SELECT 1 FROM soul_builds WHERE user_id=? AND
+def folders(k,user_id,db=None):
+    if db is None:
+        with k.database.connect() as conn:
+            return folders(k,user_id,conn)
+    rows=db.execute('SELECT path,caption FROM knowledge_folders WHERE user_id=? ORDER BY path',(user_id,)).fetchall()
+    stamp=db.execute('SELECT updated_at FROM knowledge_collections WHERE user_id=?',(user_id,)).fetchone()
+    pending=db.execute("""SELECT error,NOT EXISTS(SELECT 1 FROM soul_builds WHERE user_id=? AND
             status IN ('waiting_user','ready','pending')) AS runnable FROM knowledge_asset_updates WHERE user_id=?""",
             (user_id,user_id)).fetchone()
     return {'items':[r['path'] for r in rows],'captions':{r['path']:r['caption'] for r in rows},'updated_at':stamp[0] if stamp else '',
@@ -32,8 +34,9 @@ def folders(k,user_id):
 
 
 def result(k,user_id):
-    with k.database.connect() as db:files=[dict(r) for r in db.execute('SELECT * FROM knowledge_assets WHERE user_id=? ORDER BY created_at DESC',(user_id,))]
-    tree=folders(k,user_id)
+    with k.database.connect() as db:
+        files=[dict(r) for r in db.execute('SELECT * FROM knowledge_assets WHERE user_id=? ORDER BY created_at DESC',(user_id,))]
+        tree=folders(k,user_id,db)
     return {**tree,'files':files,'last_modified_at':tree['updated_at']}
 
 
@@ -104,7 +107,7 @@ def sync_assets(k):
         with k.database.connect() as db:
             active=db.execute('SELECT b.* FROM active_souls a JOIN soul_builds b ON b.id=a.build_id AND b.user_id=a.user_id WHERE a.user_id=?',(uid,)).fetchone()
             assets=[dict(r) for r in db.execute('SELECT * FROM knowledge_assets WHERE user_id=? ORDER BY created_at,id',(uid,)) if supports_asset(r['filename'])] if active else []
-            captions={r['id']:with_folder_caption(db,r,table='knowledge_folders')['caption'] for r in assets}
+            captions={r['id']:r['caption'] for r in with_folder_captions(db,assets,uid,table='knowledge_folders')}
         if not active:
             with k.database.connect(write=True,account_scope=uid) as db:
                 db.execute('DELETE FROM knowledge_asset_updates WHERE user_id=? AND revision=?',token)

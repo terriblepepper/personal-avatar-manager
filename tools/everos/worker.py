@@ -113,7 +113,7 @@ async def memory_tree(root,owner,project,edits=()):
     changes={item['id']:item for item in edits};matched=set()
     for path in sorted(directory.glob('episode-*.md')):
         if path.is_symlink() or not path.resolve().is_relative_to(directory.resolve()):raise ValueError('Invalid memory path')
-        if path.stat().st_size>2*1024*1024:raise ValueError('Memory file exceeds budget')
+        if path.stat().st_size>20*1024*1024:raise ValueError('Memory file exceeds budget')
         parsed=await MarkdownReader.read(path);body=parsed.body;deprecated=parsed.frontmatter.get('deprecated_entries',{})
         for entry in reversed(parsed.entries):
             identifier=hashlib.sha256((path.name+'#'+entry.id).encode()).hexdigest();structured=entry.as_structured();sections=structured.sections;change=changes.get(identifier)
@@ -127,7 +127,7 @@ async def memory_tree(root,owner,project,edits=()):
             if entry.id not in deprecated:nodes.append({'id':identifier,'entry_id':entry.id,'group':path.stem.removeprefix('episode-'),'title':sections.get('Subject',entry.id),'summary':sections.get('Summary',''),'content':sections.get('Content','')})
         if any(hashlib.sha256((path.name+'#'+entry.id).encode()).hexdigest() in changes for entry in parsed.entries):updates['episodes/'+path.name]=dump_frontmatter({**parsed.frontmatter,'deprecated_entries':deprecated})+body
     if matched!=set(changes):raise ValueError('Unknown memory node')
-    if len(nodes)>1000 or len(json.dumps(nodes,ensure_ascii=False))>2*1024*1024:raise ValueError('Memory tree exceeds budget')
+    if len(nodes)>1000 or len(json.dumps(nodes,ensure_ascii=False).encode())>20*1024*1024:raise ValueError('Memory tree exceeds budget')
     if updates:files.publish(updates)
     return sorted(nodes,key=lambda item:(item['group'],item['id']),reverse=True)
 
@@ -151,7 +151,7 @@ async def seed_tree(root,owner,source,target):
     changed=any(checked(root,path).exists() and path.relative_to(target_files.directory) not in names for path in existing_paths)
     for path in paths:
         checked(root,path)
-        if not path.is_file() or path.stat().st_size>2*1024*1024:raise ValueError('Invalid memory source')
+        if not path.is_file() or path.stat().st_size>20*1024*1024:raise ValueError('Invalid memory source')
         content=path.read_text()
         if path.suffix=='.json':manifest_data(json.loads(content))
         else:
@@ -208,7 +208,8 @@ async def _records_for_path(files,owner,project,md_path,profile_reader,tokenizer
         profile=await profile_reader.read(owner,schema=UserProfileFrontmatter,app_id='avatar-soul',project_id=project)
         return [_profile_record(owner,project,profile)] if profile else []
     path=checked(files.root,files.directory/md_path);parsed=await MarkdownReader.read(path)
-    return [_episode_record(owner,project,md_path,entry,tokenizer) for entry in parsed.entries]
+    deprecated = parsed.frontmatter.get('deprecated_entries',{})
+    return [_episode_record(owner,project,md_path,entry,tokenizer) for entry in parsed.entries if entry.id not in deprecated]
 
 
 EPISODE_VECTOR_FIELDS = (('content','embedding'),('title','subject_embedding'))
@@ -235,8 +236,7 @@ def _reuse_embeddings(records,existing,embedding_enabled):
         else:
             if same_record:
                 record['embedding']=old.get('embedding');record['subject_embedding']=old.get('subject_embedding')
-            missing=embedding_enabled and (record.get('embedding') is None or
-                                            record.get('title') and record.get('subject_embedding') is None)
+            missing = False
         if not same_record or missing or any(record.get(vector)!=old.get(vector) for _,vector in EPISODE_VECTOR_FIELDS):
             changed.append(record)
     return changed,to_embed
@@ -292,7 +292,10 @@ async def compile_memory(payload,root,files):
         return await rpc('pg',operation=operation,owner=payload['owner'],index_signature=payload['index_signature'],project=payload['project'],**values)
     await pg('ensure');index_scope=checked(root,root.root/'.avatar-worker')
     async with storage_lock(index_scope):
-        root.ensure();await seed_tree(root,payload['owner'],payload.get('source_project'),payload['project']);await memory_tree(root,payload['owner'],payload['project'],payload.get('edits',[]))
+        root.ensure()
+        await seed_tree(root,payload['owner'],payload.get('source_project'),payload['project'])
+        if payload.get('edits'):
+            await memory_tree(root,payload['owner'],payload['project'],payload['edits'])
     if payload.get('source_project') and payload['source_project']!=payload['project'] and not payload.get('reindex_only'):
         await pg('copy_vectors',source=payload['source_project'])
     directory=root.users_dir('avatar-soul',payload['project'])/payload['owner']/'episodes';directory.mkdir(parents=True,exist_ok=True)
@@ -319,6 +322,33 @@ async def compile_memory(payload,root,files):
             episode=await EpisodeExtractor(llm=llm).aextract(cell,sender_id=None);sections={'Subject':episode.subject,'Summary':getattr(episode,'summary',episode.episode[:200]),'Content':episode.episode};files.save_result(payload,sections,'episode')
         extraction_key=None;await remember(sections,delta)
     from everos.infra.persistence.markdown import ProfileReader,ProfileWriter,UserProfileFrontmatter
+    if payload.get('operation') == 'import_memory':
+        from everos.infra.persistence.markdown import EpisodeWriter
+
+        source = checked(root,files.state/'import.json').read_text(encoding='utf-8')
+        if hashlib.sha256(source.encode()).hexdigest() != payload['source_id']:
+            raise ValueError('Imported memory checksum mismatch')
+        imported = json.loads(source)
+        groups = {}
+        for episode in imported['episodes']:
+            groups.setdefault(episode['group'],[]).append((
+                {'owner_id':payload['owner'],'session_id':session,'timestamp':episode['timestamp'],
+                 'parent_type':'memcell','parent_id':session,'sender_ids':[payload['owner']]},
+                {'Subject':episode['subject'],'Summary':episode['summary'],'Content':episode['content']}))
+        account = {'app_id':'avatar-soul','project_id':payload['project']}
+        for group,entries in groups.items():
+            marker = 'import:'+session+':'+group
+            if marker not in processed:
+                next_processed = sorted(processed | {marker})
+                state = {**saved,'processed':next_processed}
+                await EpisodeWriter(root,writer=journal_writer(state)).append_entries(
+                    payload['owner'],entries,date=datetime.fromisoformat(group).date(),**account)
+                processed.add(marker)
+                saved.update(state)
+        if imported['profile'] and saved.get('profile_signature') != session:
+            front = UserProfileFrontmatter(id='profile_'+payload['owner'],user_id=payload['owner'],**imported['profile'])
+            saved['profile_signature'] = session
+            await ProfileWriter(root,writer=journal_writer(saved)).write(payload['owner'],frontmatter=front,body=front.summary,**account)
     profile_reader=ProfileReader(root);profile=await profile_reader.read(payload['owner'],schema=UserProfileFrontmatter,app_id='avatar-soul',project_id=payload['project'])
     if profile and payload.get('edits') and not await memory_tree(root,payload['owner'],payload['project']):
         saved.update(profile_signature='',profile_edits='');files.publish({'.remove-profile':'','episodes/.avatar-sources.json':json.dumps(saved)});profile=None;profile_signature=''
@@ -341,21 +371,33 @@ async def compile_memory(payload,root,files):
     profile_path=files.directory/'user.md'
     if profile_path.is_file():queue_rows.append({'md_path':'user.md','kind':'user_profile','mtime':profile_path.stat().st_mtime})
     async with storage_lock(index_scope):
-        await pg('queue_sync',rows=queue_rows);failures=[];processed_any=True
+        await pg('queue_sync',rows=queue_rows,**({'resume':True} if payload.get('operation')=='import_memory' else {}))
+        failures=[];processed_any=True
         while processed_any:
             claimed=(await pg('queue_claim',limit=500))['rows'];processed_any=bool(claimed)
+            completed=[]
             for row in claimed:
                 try:
                     if row['change_type']=='deleted':await pg('delete_file',md_path=row['md_path'])
                     else:
                         records=await _records_for_path(files,payload['owner'],payload['project'],row['md_path'],profile_reader,tokenizer);existing=(await pg('existing_vectors',md_path=row['md_path']))['rows'];changed,to_embed=_reuse_embeddings(records,existing,bool(payload.get('embedding_enabled')));await _embed_records(embedder,to_embed,bool(payload.get('embedding_enabled')))
-                        if changed:
-                            generation=uuid.uuid4().hex;await pg('vector_begin',generation=generation)
-                            for start in range(0,len(records),8):await pg('vector_chunk',generation=generation,records=records[start:start+8])
-                            await pg('vector_commit_file',generation=generation,md_path=row['md_path'])
-                    await pg('queue_complete',rows=[{'md_path':row['md_path'],'status':'done'}])
+                        if changed or len(records)!=len(existing):
+                            if len(json.dumps(records,ensure_ascii=False).encode()) <= 1024**2:
+                                await pg('upsert_file',md_path=row['md_path'],records=records)
+                            else:
+                                generation=uuid.uuid4().hex
+                                await pg('vector_begin',generation=generation)
+                                for start in range(0,len(records),8):
+                                    await pg('vector_chunk',generation=generation,records=records[start:start+8])
+                                await pg('vector_commit_file',generation=generation,md_path=row['md_path'])
+                    completed.append({'md_path':row['md_path'],'status':'done'})
                 except Exception as error:
-                    retryable=not isinstance(error,(ValueError,KeyError,TypeError));failures.append(type(error).__name__);await pg('queue_complete',rows=[{'md_path':row['md_path'],'status':'failed','retryable':retryable,'retry_count':int(row.get('retry_count',0))+1,'error':type(error).__name__}])
+                    retryable=not isinstance(error,(ValueError,KeyError,TypeError))
+                    failures.append(type(error).__name__)
+                    completed.append({'md_path':row['md_path'],'status':'failed','retryable':retryable,
+                                      'retry_count':int(row.get('retry_count',0))+1,'error':type(error).__name__})
+            if completed:
+                await pg('queue_complete',rows=completed)
         if failures:raise RuntimeError('EverOS index incomplete: '+','.join(sorted(set(failures))))
     payload['_stage']='search'
     query='本人表达风格、语气、措辞、句式、习惯和最新修正'

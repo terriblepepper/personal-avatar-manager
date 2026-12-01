@@ -112,7 +112,12 @@ def _word_has_visuals(path, extension):
 async def visual_assets(service,row,model):
     notes={item['id']:item for item in row['notes'] if item.get('id')}
     for identifier in row['asset_ids']:
-        asset=await run_blocking(service.asset,row['user_id'],identifier)
+        try:
+            asset = await run_blocking(service.asset, row['user_id'], identifier)
+        except HTTPException as error:
+            if error.status_code != 404:
+                raise
+            continue
         if asset['mime'].startswith('image/'):
             yield identifier
             continue

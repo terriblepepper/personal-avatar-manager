@@ -26,22 +26,52 @@ class KnowledgeService(SoulBuildService):
         self.delete_asset=assets.delete_asset
         self.batch=assets.batch
 
+    @staticmethod
+    def project_build(row):
+        import json
+
+        item = dict(row)
+        for key, fallback in (('asset_ids','[]'),('document','{}'),('interview','[]'),('question_plan','[]'),('bank_answers','{}')):
+            item[key] = json.loads(item.get(key) or fallback)
+        if item['question_plan'] and not item['bank_answers']:
+            item['bank_answers'] = {
+                turn['id']:{'choice':turn.get('choice','E'),'other':turn.get('other',turn['answer']) if turn.get('choice','E')=='E' else ''}
+                for turn in item['interview'] if turn['kind']=='interview' and turn.get('id') and turn.get('answer') is not None
+            }
+        return item
+
+    def build_detail(self,user_id,identifier):
+        from fastapi import HTTPException
+
+        with self.database.connect() as db:
+            row = db.execute("""SELECT id,status,origin,prompt,updated_at,created_at,stage,progress,error,reason,phase,
+                asset_ids,interview_rounds,document,interview,question_plan,bank_answers FROM soul_builds
+                WHERE user_id=? AND id=?""",(user_id,identifier)).fetchone()
+        if not row:
+            raise HTTPException(404,'构建记录不存在')
+        return self.project_build(row)
+
     def view(self,user_id):
         with self.database.connect() as db:
             assets=[dict(r) for r in db.execute('SELECT * FROM knowledge_assets WHERE user_id=? ORDER BY created_at DESC',(user_id,))]
-            builds=[self.decode(r) for r in db.execute("SELECT * FROM soul_builds WHERE user_id=? AND origin!='learning' ORDER BY created_at DESC LIMIT 100",(user_id,))]
             active=db.execute('SELECT build_id FROM active_souls WHERE user_id=?',(user_id,)).fetchone()
-            if active and not any(item['id']==active[0] for item in builds):
-                builds.append(self.decode(db.execute('SELECT * FROM soul_builds WHERE id=? AND user_id=?',(active[0],user_id)).fetchone()))
+            active_id=active[0] if active else None
+            builds=[self.project_build(r) for r in db.execute("""
+                SELECT id,status,origin,prompt,updated_at,created_at,stage,progress,error,reason,phase,asset_ids,interview_rounds,
+                    CASE WHEN id=? OR status IN ('ready','pending') THEN document END AS document,
+                    CASE WHEN status='waiting_user' THEN interview END AS interview,
+                    CASE WHEN status='waiting_user' THEN question_plan END AS question_plan,
+                    CASE WHEN status='waiting_user' THEN bank_answers END AS bank_answers
+                FROM soul_builds WHERE user_id=? AND (origin!='learning' OR id=?)
+                ORDER BY id IS NOT DISTINCT FROM ? DESC,created_at DESC,id LIMIT 100""",(active_id,user_id,active_id,active_id))]
+            builds.sort(key=lambda row:row['created_at'],reverse=True)
             learned=db.execute('SELECT updated_at FROM style_learning_memory WHERE user_id=?',(user_id,)).fetchone()
             learning=db.execute("SELECT id,status,stage,error,updated_at FROM soul_builds WHERE user_id=? AND origin='learning' ORDER BY created_at DESC LIMIT 1",(user_id,)).fetchone()
             categories=[{'id':r['id'],'name':r['name'],'count':r['available']} for r in self.bank.categories(db) if r['active']]
             previous=db.execute("SELECT prompt FROM soul_builds WHERE user_id=? AND origin NOT IN ('learning','model_refresh') ORDER BY created_at DESC LIMIT 1",(user_id,)).fetchone()
-        for item in builds:
-            if item['question_plan'] and not item['bank_answers']:
-                item['bank_answers']={turn['id']:{'choice':turn.get('choice','E'),'other':turn.get('other',turn['answer']) if turn.get('choice','E')=='E' else ''}
-                    for turn in item['interview'] if turn['kind']=='interview' and turn.get('id') and turn.get('answer') is not None}
-            for key in ('profile_snapshot','observations','interview_observations','asset_captions'):item.pop(key,None)
+            tree=folders(self,user_id,db)
+            model=self.chat.service.models.get(user_id,db)['model_config']
         return {'quota':{'used_bytes':sum(r['size'] for r in assets if not r['source_attachment_id']),'limit_bytes':MAX_ASSET},
-                'folders':folders(self,user_id),'learning':{**(dict(learning) if learning else {}),'learned_at':learned[0] if learned else None},'soul_id':user_id,'assets':assets,'builds':builds,'active_build_id':active[0] if active else None,'question_categories':categories,'last_prompt':previous[0] if previous else '',
-                'model':self.chat.service.models.get(user_id)['model_config']}
+                'folders':tree,'learning':{**(dict(learning) if learning else {}),'learned_at':learned[0] if learned else None},
+                'soul_id':user_id,'assets':assets,'builds':builds,'active_build_id':active_id,'question_categories':categories,
+                'last_prompt':previous[0] if previous else '', 'model':model}

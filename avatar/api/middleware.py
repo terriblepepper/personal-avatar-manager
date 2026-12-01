@@ -12,6 +12,7 @@ from avatar.core.text_budget import TEXT_BYTES
 from avatar.files.library.attachments import MAX_STORED_SIZE
 from avatar.files.uploads import validation
 from avatar.knowledge.media import MAX_ASSET
+from avatar.knowledge.portability import MAX_SOUL_PACKAGE
 from avatar.skills.policy import MAX_UPLOAD
 
 
@@ -61,6 +62,8 @@ def streaming_upload_limit(method, path):
             return MAX_STORED_SIZE
         if path == '/api/me/knowledge/assets':
             return MAX_ASSET + 65536
+        if path == '/api/me/knowledge/import':
+            return MAX_SOUL_PACKAGE + 65536
         if re.fullmatch(r'/api/conversations/[^/]+/files', path):
             return validation.MAX_CHAT_UPLOAD + 65536
     return None

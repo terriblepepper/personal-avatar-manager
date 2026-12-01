@@ -81,8 +81,8 @@ class StyleLearning:
     def queue(self,user,identifier=None,automatic=False,day=None,conversation_ids=None):
         day=day or datetime.now(timezone.utc).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
         with self.database.connect(write=True,account_scope=user['id']) as db:
-            if identifier:self.conversation(db,user['id'],identifier)
-            for cid in conversation_ids or ():self.conversation(db,user['id'],cid)
+            selected = list(dict.fromkeys(conversation_ids or ([identifier] if identifier else [])))
+            for cid in selected:self.conversation(db,user['id'],cid)
             parent=self.active_build(db,user['id'])
             if not parent:
                 if automatic:return {'queued':False,'reason':'no_active_soul'}
@@ -91,21 +91,24 @@ class StyleLearning:
             if db.execute("SELECT 1 FROM soul_builds WHERE user_id=? AND origin IN ('learning','model_refresh') AND status IN ('queued','running')",(user['id'],)).fetchone():
                 if automatic:return {'queued':False,'reason':'running'}
                 raise HTTPException(409,'请等待当前风格学习或索引重构完成')
-            if identifier:
-                db.execute('INSERT OR IGNORE INTO style_learning_settings VALUES(?,?,0,0,?)',(identifier,user['id'],now()))
+            if selected:
+                stamp = now()
+                db.executemany('INSERT OR IGNORE INTO style_learning_settings VALUES(?,?,0,0,?)',
+                               [(cid,user['id'],stamp) for cid in selected])
             clauses=['c.user_id=?','s.user_id=c.user_id',"c.caller_id=c.user_id", "c.platform='web'",'c.parent_id IS NULL',"c.channel IN ('avatar','assistant')",
-                "m.user_id=c.user_id","m.role='user'","m.channel IN ('avatar','assistant')",'m.id>s.last_message_id',"(m.task_event::jsonb->>'kind') IS NULL"]
+                "m.user_id=c.user_id","m.role='user'","m.channel IN ('avatar','assistant')",'m.id>s.last_message_id',"(m.task_event::jsonb->>'kind') IS NULL","m.content ~ '[^[:space:]]'"]
             args=[user['id']]
             if automatic:clauses.append('s.enabled=1')
             elif conversation_ids:clauses.append('c.id IN (SELECT value FROM json_each(?))');args.append(dump(conversation_ids))
             else:clauses.append('c.id=?');args.append(identifier)
-            rows=db.execute("SELECT m.id,m.content,c.id AS conversation_id FROM style_learning_settings s JOIN chat_conversations c ON c.id=s.conversation_id JOIN chat_messages m ON (m.conversation_id=c.id OR m.conversation_id IN (SELECT child.id FROM chat_conversations child WHERE child.parent_id=c.id AND child.user_id=c.user_id AND child.channel IN ('avatar','assistant'))) WHERE "+' AND '.join(clauses)+' ORDER BY m.id LIMIT 200',args).fetchall()
+            rows=db.execute("SELECT m.id,m.content,c.id AS conversation_id FROM style_learning_settings s JOIN chat_conversations c ON c.id=s.conversation_id JOIN chat_messages m ON (m.conversation_id=c.id OR m.conversation_id IN (SELECT child.id FROM chat_conversations child WHERE child.parent_id=c.id AND child.user_id=c.user_id AND child.caller_id=c.user_id AND child.platform='web' AND child.channel IN ('avatar','assistant'))) WHERE "+' AND '.join(clauses)+' ORDER BY m.id LIMIT 200',args).fetchall()
             samples=[];sources={};size=0
             for row in rows:
                 if not row['content'].strip():continue
-                if size+len(row['content'])>40000:break
-                samples.append({'conversation_id':row['conversation_id'],'message_id':row['id'],'text':row['content']})
-                sources[row['conversation_id']]=row['id'];size+=len(row['content'])
+                if samples and size+len(row['content'])>40000:break
+                text = row['content'][:40000]
+                samples.append({'conversation_id':row['conversation_id'],'message_id':row['id'],'text':text})
+                sources[row['conversation_id']]=row['id'];size+=len(text)
             if not samples:return {'queued':False,'reason':'no_new_messages'}
             account=db.execute('SELECT account_status FROM users WHERE id=?',(user['id'],)).fetchone()
             profile=db.execute('SELECT profile,last_modified_at FROM avatar_records WHERE user_id=?',(user['id'],)).fetchone()
@@ -158,9 +161,10 @@ class StyleLearning:
         parent,run,samples,previous,active=await run_blocking(self._inputs,row)
         observations=[];chunks=[];chunk=[];size=0
         for sample in samples:
-            text=sample['text']
-            if chunk and size+len(text)>8000:chunks.append(chunk);chunk=[];size=0
-            chunk.append(text);size+=len(text)
+            for start in range(0,len(sample['text']),8000):
+                text=sample['text'][start:start+8000]
+                if chunk and size+len(text)>8000:chunks.append(chunk);chunk=[];size=0
+                chunk.append(text);size+=len(text)
         if chunk:chunks.append(chunk)
         for index,chunk in enumerate(chunks):
             k.percent,k.stage=10+int(index/max(1,len(chunks))*65),'学习本人表达 '+str(index+1)+'/'+str(len(chunks))

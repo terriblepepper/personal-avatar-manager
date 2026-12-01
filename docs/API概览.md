@@ -186,6 +186,14 @@
 - `GET /memory-tree`
 - `POST /learning/retry`
 
+
+**Soul 跨服迁移**
+
+- \`GET /builds/{id}\` 返回本人的构建详情。概览仅携带列表字段和当前操作所需数据。
+- \`GET /export?build_id=…&include_assets=true\` 下载 Schema v1 ZIP。默认导出当前生效版本。指定版本须属于本人且已审核通过。缺失素材写入清单。
+- \`POST /import\` 接收 multipart 字段 \`file\`，ZIP 最多 512 MiB，须通过本人会话与 CSRF 校验。成功返回 202，含 \`id\`、\`status\`、\`imported_assets\`、\`reused_assets\`、\`memory_nodes\`。
+- \`queued\` 表示等待用目标账户嵌入模型重建索引，\`pending\` 表示等待人工审核。索引失败可使用原构建重试，退回保留当前生效版本。
+
 ## 图形与索引
 
 - `POST /api/diagrams/image`、`POST /api/diagrams/icons`

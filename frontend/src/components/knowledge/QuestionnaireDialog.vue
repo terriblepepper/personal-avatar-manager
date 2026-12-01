@@ -12,8 +12,15 @@ const saving = ref(false)
 let timer: ReturnType<typeof setTimeout> | undefined
 let queue = Promise.resolve(true)
 let generation = 0
-let finished = false
-watch(() => props.build, item => { if (item) { generation++; finished = false; revision.value = item.updated_at; answers.value = Object.fromEntries(Object.entries(item.bank_answers || {}).map(([id,value])=>[id,{...value}])) } }, { immediate: true })
+watch(() => props.build, item => {
+  clearTimeout(timer)
+  generation++
+  saving.value = false
+  if (item) {
+    revision.value = item.updated_at
+    answers.value = Object.fromEntries(Object.entries(item.bank_answers || {}).map(([id,value])=>[id,{...value}]))
+  }
+}, { immediate: true })
 function save(submit: boolean) {
   clearTimeout(timer)
   const item = props.build
@@ -27,19 +34,22 @@ function save(submit: boolean) {
       const result = await request<{revision:string}>(`/me/knowledge/builds/${encodeURIComponent(item.id)}/questionnaire`, 'POST', { answers:payload, revision:revision.value, submit })
       if (current !== generation) return false
       revision.value = result.revision
-      if (submit) { finished = true; ElMessage.success('题库已完成'); emit('submitted'); emit('close') }
+      if (submit) { ElMessage.success('题库已完成'); emit('submitted'); emit('close') }
       return true
-    } catch (error) { notifyError(error); return false } finally { saving.value = false }
+    } catch (error) {
+      if (current === generation) notifyError(error)
+      return false
+    } finally { if (current === generation) saving.value = false }
   })
   return queue
 }
 function changed() { clearTimeout(timer); timer = setTimeout(() => { void save(false) }, 800) }
-async function close() { if (await save(false)) { finished=true; emit('close') } }
+async function close() { if (await save(false)) emit('close') }
 async function submit() {
   if (!props.build || props.build.question_plan.some(q => !answers.value[q.id]?.choice || (answers.value[q.id]?.choice === 'E' && !answers.value[q.id]?.other?.trim()))) { ElMessage.warning('请完成所有题目'); return }
   await save(true)
 }
-onBeforeUnmount(() => { clearTimeout(timer); if (props.build && !finished) void save(false) })
+onBeforeUnmount(() => { clearTimeout(timer); generation++ })
 </script>
 <template>
   <AppDialog :model-value="!!build" title="分身风格题库" :close-on-click-modal="false" :before-close="close">
