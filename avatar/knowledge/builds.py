@@ -6,12 +6,12 @@ import uuid
 from fastapi import HTTPException
 from avatar.accounts.auth import require_admin
 from avatar.core.db import dump, event, now
-from avatar.knowledge import model_refresh
+from avatar.knowledge import everos_gc, model_refresh
 from avatar.knowledge.media import require_asset_format, supports_asset
 from avatar.knowledge.soul_document import FIELDS, decode_build
 from avatar.models.model_config import require_complete
 from avatar.models.embedding import EmbeddingSettings, require_embedding
-from avatar.files.library.folders import with_folder_caption
+from avatar.files.library.folders import with_folder_captions
 
 
 CHOICES={'A':'完全符合','B':'比较符合','C':'比较不符合','D':'完全不符合','E':'其他'}
@@ -25,28 +25,40 @@ class SoulBuildService:
 
     decode=staticmethod(decode_build)
 
+    @staticmethod
+    def admit(db, user_id):
+        profile = db.execute('SELECT a.profile,a.last_modified_at FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE a.user_id=? AND u.account_status=?',
+                             (user_id, 'active')).fetchone()
+        if not profile:
+            raise HTTPException(409,'请先完成个人资料审核并创建分身')
+        if db.execute("SELECT 1 FROM soul_builds WHERE user_id=? AND status IN ('queued','running','waiting_user','ready','pending')",(user_id,)).fetchone():
+            raise HTTPException(409,'已有进行中的构建，请继续问答、提交审核或先取消')
+        if db.execute("SELECT COUNT(*) FROM soul_builds WHERE user_id=? AND origin NOT IN ('learning','model_refresh')",(user_id,)).fetchone()[0]>=100:
+            raise HTTPException(409,'构建记录已达 100 项，请先删除不需要的历史记录')
+        return profile
+
+    @staticmethod
+    def captions(db, user_id, identifiers):
+        rows = db.execute('SELECT * FROM knowledge_assets WHERE user_id=? AND id=ANY(?::text[])',
+                          (user_id, identifiers)).fetchall() if identifiers else []
+        if len(rows) != len(identifiers):
+            raise HTTPException(404,'知识库素材不存在')
+        for row in rows:
+            require_asset_format(row['filename'])
+        return {row['id']:row['caption'] for row in with_folder_captions(db,rows,user_id,table='knowledge_folders')}
+
     def create(self,user,prompt,asset_ids,interview_rounds=3,conversation_ids=(),rebuild=False):
         if interview_rounds not in (0,3,5):raise HTTPException(422,'每类题量只能选择 3 或 5 道')
         with self.database.connect(write=True,account_scope=user['id']) as db:
-            if asset_ids:
+            if asset_ids is not None:
                 identifiers = list(dict.fromkeys(asset_ids))
             else:
                 rows = db.execute('SELECT id,filename FROM knowledge_assets WHERE user_id=? ORDER BY created_at,id',(user['id'],))
                 identifiers = [row['id'] for row in rows if supports_asset(row['filename'])]
             if not prompt.strip() and not identifiers and not interview_rounds and not conversation_ids:
                 raise HTTPException(422,'请填写塑造提示、选择知识库素材或本人聊天')
-            account=db.execute('SELECT account_status FROM users WHERE id=?',(user['id'],)).fetchone()
-            profile=db.execute('SELECT profile,last_modified_at FROM avatar_records WHERE user_id=?',(user['id'],)).fetchone()
-            if not account or account[0]!='active' or not profile:raise HTTPException(409,'请先完成个人资料审核并创建分身')
-            if db.execute("SELECT 1 FROM soul_builds WHERE user_id=? AND status IN ('queued','running','waiting_user','ready','pending')",(user['id'],)).fetchone():
-                raise HTTPException(409,'已有进行中的构建，请继续问答、提交审核或先取消')
-            if db.execute("SELECT COUNT(*) FROM soul_builds WHERE user_id=? AND origin NOT IN ('learning','model_refresh')",(user['id'],)).fetchone()[0]>=100:
-                raise HTTPException(409,'构建记录已达 100 项，请先删除不需要的历史记录')
-            captions = {}
-            for identifier in identifiers:
-                asset = self.assets.asset(user['id'],identifier,db)
-                require_asset_format(asset['filename'])
-                captions[identifier] = with_folder_caption(db,asset,table='knowledge_folders')['caption']
+            profile = self.admit(db, user['id'])
+            captions = self.captions(db, user['id'], identifiers)
             require_complete(self.chat.service.models.current(db,user['id']))
             require_embedding(EmbeddingSettings.current(db,user['id']))
             plan=self.bank.draw(db,interview_rounds) if interview_rounds else []
@@ -90,7 +102,8 @@ class SoulBuildService:
             if not profile or profile['account_status']!='active':raise HTTPException(409,'请先完成个人资料审核并创建分身')
             if json.loads(profile['profile'])!=json.loads(row['profile_snapshot']):raise HTTPException(409,'个人资料已改变，请重新创建 soul；原问答记录仍保留')
             for asset in json.loads(row['asset_ids']):require_asset_format(self.assets.asset(user['id'],asset,db)['filename'])
-            require_complete(self.chat.service.models.current(db,user['id']))
+            if row['origin']!='import':
+                require_complete(self.chat.service.models.current(db,user['id']))
             require_embedding(EmbeddingSettings.current(db,user['id']))
             db.execute("UPDATE soul_builds SET status='queued',error='',stage='等待重试，保留已完成问答',updated_at=? WHERE id=? AND status='failed'",(now(),identifier))
             event(db,user['id'],user['username'],'开始构建 soul',identifier,actor_id=user['id'])
@@ -135,7 +148,7 @@ class SoulBuildService:
         with self.database.connect(write=True,account_scope=user['id']) as db:
             row=db.execute('SELECT * FROM soul_builds WHERE id=? AND user_id=?',(identifier,user['id'])).fetchone()
             if not row:raise HTTPException(404,'构建记录不存在')
-            if row['status'] not in ('waiting_user','ready','pending') or row['updated_at']!=revision:
+            if row['origin']=='import' or row['status'] not in ('waiting_user','ready','pending') or row['updated_at']!=revision:
                 raise HTTPException(409,'问题或构建状态已更新，请刷新后再提交')
             row=self.decode(row);interview=row['interview']
             if len(interview)>=max(16,len(row['question_plan'])+row['followup_rounds']+12) or sum(len(item.get('answer') or '') for item in interview)+len(answer)>120000:
@@ -164,7 +177,7 @@ class SoulBuildService:
             event(db,user['id'],user['username'],'soul 构建完成，等待审核',identifier,actor_id=user['id'])
         return {'id':identifier,'status':'pending'}
 
-    def refine(self,user,identifier,document,revision,asset_ids=(),prompt=None,memory_edits=(),tree_snapshot=None):
+    def refine(self,user,identifier,document,revision,asset_ids=None,prompt=None,memory_edits=(),tree_snapshot=None):
         document={**document,'uncertainties':''}
         if set(document)!=set(FIELDS) or not document['voice'].strip() or any(len(value)>4000 for value in document.values()) or sum(map(len,document.values()))>12000:
             raise HTTPException(422,'请保留完整 soul 字段，语气不能为空；单项最多 4000 字、总计最多 12000 字')
@@ -173,23 +186,24 @@ class SoulBuildService:
             if not record:raise HTTPException(404,'构建记录不存在')
             if record['status'] not in ('ready','pending','approved','rejected') or record['updated_at']!=revision:
                 raise HTTPException(409,'soul 状态已更新，请刷新后再修改')
-            source=self.decode(record);requested=list(dict.fromkeys(asset_ids));old=source['asset_ids']
-            available = {item['id'] for item in db.execute('SELECT id,filename FROM knowledge_assets WHERE user_id=?',(user['id'],))
-                         if supports_asset(item['filename'])}
-            retained = [asset for asset in old if asset in available]
-            captions = {asset:caption for asset,caption in source['asset_captions'].items() if asset in available}
-            for asset_id in requested:
-                asset = self.assets.asset(user['id'],asset_id,db)
-                require_asset_format(asset['filename'])
-                captions[asset_id] = with_folder_caption(db,asset,table='knowledge_folders')['caption']
-            changed_captions=any(captions.get(asset)!=source['asset_captions'].get(asset) for asset in requested if asset in old)
-            additions=[asset for asset in requested if asset not in old]
-            assets=[*retained,*additions]
+            source=self.decode(record);old=source['asset_ids']
+            if asset_ids is None:
+                available = {item['id'] for item in db.execute(
+                    'SELECT id,filename FROM knowledge_assets WHERE user_id=? AND id=ANY(?::text[])',
+                    (user['id'], old)) if supports_asset(item['filename'])}
+                assets = [asset for asset in old if asset in available]
+                captions = {asset:source['asset_captions'][asset] for asset in assets if asset in source['asset_captions']}
+            else:
+                assets = list(dict.fromkeys(asset_ids))
+                captions = self.captions(db,user['id'],assets)
+            removed = set(old) - set(assets)
+            changed_captions = any(captions.get(asset)!=source['asset_captions'].get(asset) for asset in assets if asset in old)
+            additions = set(assets) - set(old)
             instructions=record['prompt'] if prompt is None else prompt.strip()
             active=db.execute('SELECT build_id FROM active_souls WHERE user_id=?',(user['id'],)).fetchone()
             if record['status']=='approved' and (not active or active[0]!=record['id']):raise HTTPException(409,'请从当前 soul 的“继续完善”入口进行微调')
             if memory_edits and (not tree_snapshot or tree_snapshot.get('active_build_id','')!=(active[0] if active else '')):raise HTTPException(409,'生效记忆已更新，请重新打开后修订')
-            regenerate=bool(additions or changed_captions or instructions!=record['prompt'] or memory_edits)
+            regenerate=bool(additions or removed or changed_captions or instructions!=record['prompt'] or memory_edits)
             if regenerate:
                 require_complete(self.chat.service.models.current(db,user['id']))
                 require_embedding(EmbeddingSettings.current(db,user['id']))
@@ -198,7 +212,7 @@ class SoulBuildService:
             updates={'asset_ids':dump(assets),'asset_captions':dump(captions),'prompt':instructions,'status':status,'phase':'analysis' if regenerate else 'draft',
                 'origin':'refine','progress':0 if regenerate else 100,'stage':stage,'document':dump(document),
                 'reviewer':None,'reviewed_at':None,'reason':'','error':'','updated_at':stamp,'rebuild':0}
-            if changed_captions or (regenerate and any(asset not in available for asset in old)):
+            if changed_captions or removed:
                 updates.update(notes='[]',observations='[]')
             if record['status'] in ('approved','rejected'):
                 if db.execute("SELECT 1 FROM soul_builds WHERE user_id=? AND status IN ('queued','running','waiting_user','ready','pending')",(user['id'],)).fetchone():raise HTTPException(409,'已有进行中的修订，请先处理该修订')
@@ -221,17 +235,20 @@ class SoulBuildService:
 
     def delete_build(self,user,identifier):
         with self.database.connect(write=True,account_scope=user['id']) as db:
-            row=db.execute('SELECT status FROM soul_builds WHERE id=? AND user_id=?',(identifier,user['id'])).fetchone()
+            row=db.execute('SELECT id,status,origin,memory_tree FROM soul_builds WHERE id=? AND user_id=?',(identifier,user['id'])).fetchone()
             if not row:raise HTTPException(404,'构建记录不存在')
-            if row[0] in ('queued','running','waiting_user','ready','pending') or db.execute('SELECT 1 FROM active_souls WHERE build_id=?',(identifier,)).fetchone():
+            if row['status'] in ('queued','running','waiting_user','ready','pending') or db.execute('SELECT 1 FROM active_souls WHERE build_id=?',(identifier,)).fetchone():
                 raise HTTPException(409,'请先取消构建或停用当前 soul 后再删除')
+            db.execute('DELETE FROM style_learning_runs WHERE build_id=? AND user_id=?',(identifier,user['id']))
             db.execute('DELETE FROM soul_builds WHERE id=?',(identifier,))
+        everos_gc.after_delete(self.memory,user['id'],[row])
         return {'deleted':True}
 
     def delete_all_builds(self,user):
         with self.database.connect(write=True,account_scope=user['id']) as db:
-            count=db.execute("DELETE FROM soul_builds WHERE user_id=? AND origin!='learning' AND status NOT IN ('queued','running','waiting_user','ready','pending') AND NOT EXISTS(SELECT 1 FROM active_souls a WHERE a.build_id=soul_builds.id)",(user['id'],)).rowcount
-        return {'deleted':count}
+            rows=db.execute("DELETE FROM soul_builds WHERE user_id=? AND origin!='learning' AND status NOT IN ('queued','running','waiting_user','ready','pending') AND NOT EXISTS(SELECT 1 FROM active_souls a WHERE a.build_id=soul_builds.id) RETURNING id,origin,memory_tree",(user['id'],)).fetchall()
+        everos_gc.after_delete(self.memory,user['id'],rows)
+        return {'deleted':len(rows)}
 
     def disable(self,user):
         with self.database.connect(write=True,account_scope=user['id']) as db:

@@ -40,7 +40,11 @@ function reset(id:string){const original=originals.value.find(node=>node.id===id
 async function save() {
   const base = snapshot.value
   if (!tree.value || !base || base.id !== props.build.id || stale.value || loading.value) return
-  const edits = tree.value.nodes.filter((node, i) => JSON.stringify(node) !== JSON.stringify(originals.value[i])).map(({id,title,summary,content,deleted}) => ({id,title,summary,content,deleted:!!deleted}))
+  const edits = tree.value.nodes.filter((node, i) => {
+    const original = originals.value[i]
+    return node.title !== original.title || node.summary !== original.summary ||
+      node.content !== original.content || Boolean(node.deleted) !== Boolean(original.deleted)
+  }).map(({id,title,summary,content,deleted}) => ({id,title,summary,content,deleted:!!deleted}))
   if (!edits.length) { ElMessage.info('尚未修改记忆节点'); return }
   loading.value = true
   try {

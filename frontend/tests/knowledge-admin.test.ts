@@ -235,3 +235,71 @@ it('keeps a follow-up answer attached to the question revision where it was draf
     expect(answer.element.value).toBe('')
   } finally { wrapper.unmount(); vi.useRealTimers() }
 })
+
+
+it('ignores a memory removal checkbox that was checked and cleared', async () => {
+  request.mockImplementation(async (path: string) => path.endsWith('/memory-tree')
+    ? { revision:'tree-v1', nodes:[{id:'a'.repeat(64),group:'day',title:'old',summary:'',content:'content'}] }
+    : {})
+  const wrapper = mount(MemoryEditor, { props: { build } })
+  try {
+    const details = wrapper.get<HTMLDetailsElement>('details')
+    details.element.open = true
+    await details.trigger('toggle')
+    await flushPromises()
+    const deleted = wrapper.get('input[type=checkbox]')
+    await deleted.setValue(true)
+    await deleted.setValue(false)
+    await wrapper.findAll('button').find(button => button.text().includes('保存记忆修订'))!.trigger('click')
+    expect(request.mock.calls.every(([path]) => !path.endsWith('/refine'))).toBe(true)
+  } finally { wrapper.unmount() }
+})
+
+it('exports only the selected Soul and uploads a ZIP for review', async () => {
+  const { default: SoulTransfer } = await import('../src/components/knowledge/SoulTransfer.vue')
+  request.mockResolvedValue({ status:'queued', imported_assets:1, reused_assets:0, memory_nodes:2 })
+  const wrapper = mount(SoulTransfer, {
+    props: { blocked:false, exportBuild:{ ...build,status:'approved' } },
+    global: { stubs: { AppDialog: { props:['modelValue'], template:'<section v-if="modelValue"><slot/><slot name="footer"/></section>' } } }
+  })
+  try {
+    expect(wrapper.get('a[download]').attributes('href')).toContain('build_id=b1&include_assets=true')
+    await wrapper.get('input[type=checkbox]').setValue(false)
+    expect(wrapper.get('a[download]').attributes('href')).toContain('include_assets=false')
+    await wrapper.findAll('button').find(button => button.text() === '导入 Soul')!.trigger('click')
+    const input = wrapper.get<HTMLInputElement>('input[type=file]')
+    Object.defineProperty(input.element,'files',{value:[new File(['zip'],'soul.zip')]})
+    await input.trigger('change')
+    await wrapper.findAll('button').find(button => button.text() === '上传并导入')!.trigger('click')
+    await flushPromises()
+    const body = request.mock.calls.find(([path]) => path === '/me/knowledge/import')?.[2] as FormData
+    expect((body.get('file') as File).name).toBe('soul.zip')
+    expect(wrapper.emitted('imported')).toHaveLength(1)
+  } finally { wrapper.unmount() }
+})
+
+
+it('keeps the refine prompt and asset selection independent of the create form', async () => {
+  const { default: KnowledgeView } = await import('../src/views/KnowledgeView.vue')
+  request.mockImplementation(async (path: string) => path === '/me/knowledge'
+    ? { assets:[{id:'first',filename:'first.txt'},{id:'extra',filename:'extra.txt'}],
+        builds:[{...build,prompt:'原提示',asset_ids:['first']}],active_build_id:null,model:{model:'test'} }
+    : { items:[] })
+  const wrapper = mount(KnowledgeView, {
+    global: { stubs:{AssetLibrary:true,MemoryEditor:true,QuestionnaireDialog:true,
+      AppDialog:{props:['modelValue'],template:'<section v-if="modelValue" data-test="dialog"><slot/><slot name="footer"/></section>'}} }
+  })
+  try {
+    await flushPromises()
+    const creation = wrapper.get('textarea')
+    await creation.setValue('新建提示')
+    await wrapper.findAll('button').find(button => button.text()==='继续完善 Soul')!.trigger('click')
+    await wrapper.get('[data-test="dialog"] textarea').setValue('微调提示')
+    await wrapper.findAll('button').find(button => button.text()==='保存微调')!.trigger('click')
+    await flushPromises()
+    expect(request).toHaveBeenCalledWith('/me/knowledge/builds/b1/refine','POST',expect.objectContaining({
+      asset_ids:['first'],prompt:'微调提示'
+    }))
+    expect(creation.element.value).toBe('新建提示')
+  } finally { wrapper.unmount() }
+})

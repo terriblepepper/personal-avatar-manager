@@ -4,7 +4,7 @@ from fastapi.responses import FileResponse
 from avatar.api.file_previews import word_pdf
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.formparsers import MultiPartException
-from avatar.api.multipart import UploadParser
+from avatar.api.multipart import FileTooLarge, UploadParser
 from avatar.api.dependencies import owner
 from avatar.knowledge.media import SOUL_FORMATS, supports_asset
 from avatar.files.uploads.batches import batch_id
@@ -13,6 +13,8 @@ import re
 import asyncio
 from avatar.files.uploads.buffer import upload_buffer
 from avatar.knowledge.library import folder, folders, rename
+from avatar.knowledge.portability import MAX_SOUL_PACKAGE, export_package, import_package
+from avatar.core.execution import run_blocking
 
 router=APIRouter(prefix='/api/me/knowledge',tags=['知识库与 soul'])
 
@@ -20,7 +22,7 @@ router=APIRouter(prefix='/api/me/knowledge',tags=['知识库与 soul'])
 class BuildRequest(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
     prompt:str=Field(default='',max_length=20000)
-    asset_ids:list[str]=Field(default_factory=list)
+    asset_ids:list[str]|None=None
     interview_rounds:int=Field(default=3,ge=0,le=6,strict=True)
     conversation_ids:list[str]=Field(default_factory=list,max_length=20)
     rebuild:bool=Field(default=False,strict=True)
@@ -29,6 +31,49 @@ class BuildRequest(BaseModel):
 @router.get('')
 def overview(request:Request,user=Depends(owner)):
     return request.app.state.knowledge.view(user['id'])
+
+
+class SoulZipResponse(FileResponse):
+    async def __call__(self, scope, receive, send):
+        from pathlib import Path
+
+        try:
+            await super().__call__(scope,receive,send)
+        finally:
+            await run_blocking(Path(self.path).unlink,missing_ok=True)
+
+
+@router.get('/export')
+def export_soul(request:Request,build_id:str|None=None,include_assets:bool=True,user=Depends(owner)):
+    path,name = export_package(request.app.state.knowledge,user,build_id,include_assets)
+    return SoulZipResponse(path,media_type='application/zip',filename=name,
+                           headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
+
+
+@router.post('/import',status_code=202)
+async def import_soul(request:Request,user=Depends(owner)):
+    def file_limit(filename):
+        if not filename.lower().endswith('.zip'):
+            raise UnsupportedAsset('请选择 Soul ZIP 包')
+        return MAX_SOUL_PACKAGE
+
+    try:
+        form = await UploadParser(request.headers,request.stream(),max_fields=0,file_limit=file_limit).parse()
+    except UnsupportedAsset as error:
+        raise HTTPException(415,str(error)) from None
+    except MultiPartException as error:
+        if isinstance(error,FileTooLarge) or str(error)=='请求内容过大':
+            raise HTTPException(413,'Soul 包不能超过 512 MiB') from None
+        raise HTTPException(422,'请上传一个 Soul ZIP 包') from None
+    try:
+        asset = form.get('file')
+        if not hasattr(asset,'file'):
+            raise HTTPException(422,'请上传一个 Soul ZIP 包')
+        knowledge = request.app.state.knowledge
+        async with knowledge.upload_lock:
+            return await run_blocking(import_package,knowledge,user,asset.file)
+    finally:
+        await form.close()
 
 
 class UnsupportedAsset(MultiPartException):
@@ -111,6 +156,11 @@ async def memory_tree(request:Request,user=Depends(owner)):
     return await request.app.state.knowledge.memory.tree(user['id'])
 
 
+@router.get('/builds/{identifier}')
+def build_detail(identifier:str,request:Request,user=Depends(owner)):
+    return request.app.state.knowledge.build_detail(user['id'],identifier)
+
+
 @router.get('/builds/{identifier}/memory-tree')
 async def revision_memory_tree(identifier:str,request:Request,user=Depends(owner)):
     return await request.app.state.knowledge.memory.tree(user['id'],identifier)
@@ -154,7 +204,7 @@ class RefineRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
     revision:str=Field(min_length=1,max_length=80)
     document:dict[str,str]=Field(min_length=7,max_length=7)
-    asset_ids:list[str]=Field(default_factory=list)
+    asset_ids:list[str]|None=None
     prompt:str|None=Field(default=None,max_length=20000)
     memory_edits:list[MemoryEdit]=Field(default_factory=list,max_length=100)
     memory_revision:str|None=Field(default=None,max_length=64)
