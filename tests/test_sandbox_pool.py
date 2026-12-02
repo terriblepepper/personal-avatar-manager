@@ -245,3 +245,34 @@ def test_optional_refill_yields_to_hit_but_cold_miss_wakes_it():
         finally:
             await pool.aclose()
     asyncio.run(check())
+
+
+def test_only_completed_leases_can_wait_briefly_for_reaping(monkeypatch):
+    async def check():
+        import avatar.sandbox.pool as module
+        monkeypatch.setattr(module, 'SUCCESS_REAP_GRACE', .08)
+        runtime = Runtime()
+        pool = runtime.pool(minimum=2, maximum=2)
+        budget = SandboxBudget()
+        await pool.start()
+        try:
+            await until(lambda: len(pool.ready) == 2)
+            a = await pool.acquire('a', '1', budget, 60)
+            pool.discard(a, completed=True)
+            assert a not in pool.leases.values() and a not in runtime.destroyed
+            b = await pool.acquire('b', '2', budget, 60)
+            assert a is not b
+            pool.discard(b, completed=True)
+            await until(lambda: a in runtime.destroyed and b in runtime.destroyed)
+            c = await pool.acquire('c', '3', budget, 60)
+            pool.discard(c, completed=True)
+            await until(lambda: c in runtime.destroyed)
+            urgent = await pool.acquire('d', '4', budget, 60)
+            runtime.pressure = True
+            pool.discard(urgent, completed=True)
+            await asyncio.sleep(0)
+            assert urgent in runtime.destroyed
+        finally:
+            await pool.aclose()
+        assert all(runtime.destroyed.count(x[0]) == 1 for x in runtime.created)
+    asyncio.run(check())

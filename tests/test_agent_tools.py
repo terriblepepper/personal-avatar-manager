@@ -217,6 +217,12 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
     settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_api_key='fixture', sandbox_pool_enabled=False)
     backend = sdk.OpenSandboxBackend(settings)
     sent, boxes, events = [], [], []
+    disposed = []
+    discard = backend.pool.discard
+    def observe_discard(box, *, completed=False):
+        disposed.append(completed)
+        return discard(box, completed=completed)
+    monkeypatch.setattr(backend.pool, 'discard', observe_discard)
     staging_users = []
     user_workspace = sdk.user_workspace
     def stage(root, user):
@@ -361,6 +367,7 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         with pytest.raises(httpx.HTTPStatusError):
             await backend._control_put(probe,'avatar-lease',json={})
         await backend.aclose()
+        assert disposed == [True] + [False] * 9
         assert len(boxes) == 10 and all(box.kill.await_count == box.close.await_count == 1 for box in boxes)
 
     asyncio.run(check())

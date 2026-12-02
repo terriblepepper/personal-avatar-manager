@@ -171,7 +171,7 @@ def test_unknown_sandbox_preserves_context_and_usage():
     assert [r['tool_call_id'] for r in rows]==['clock','bash','skipped']
     assert [r['is_error'] for r in rows]==[False,True,True]
     assert attempts==['run_bash']
-    config['_close_sandbox_session'].assert_awaited_once()
+    config['_close_sandbox_session'].assert_awaited_once_with(completed=False)
 
 
 def test_draft_continues_after_four_productive_truncations_without_phantom_text():
@@ -605,7 +605,8 @@ def test_react_recovery_republishes_held_question_without_model_call():
 
 
 def test_sandbox_run_keeps_only_its_own_workspace_and_replays_bash_receipts():
-    from avatar.core.execution import current_tool_call
+    from unittest.mock import Mock
+    from avatar.core.execution import AgentNeedsInput, current_tool_call
     from avatar.conversation.loop.store import MemoryRunStore
     from avatar.conversation.tools.reply_artifacts import reply_with_artifacts
     from avatar.sandbox.tool import AtomicSandbox, BashArguments, PythonArguments
@@ -631,8 +632,9 @@ def test_sandbox_run_keeps_only_its_own_workspace_and_replays_bash_receipts():
             self.calls.append(('python', script))
             return {'status': 'success', 'stdout': ['42'], 'files': []}
 
-        async def aclose(self):
+        async def aclose(self, *, completed=True):
             self.closed = True
+            self.completed = completed
 
     async def open_session(owner, run_id):
         assert owner == 'visitor' and run_id
@@ -657,11 +659,18 @@ def test_sandbox_run_keeps_only_its_own_workspace_and_replays_bash_receipts():
             assert (await runtime.execute(PythonArguments(code='print(42)')))['stdout'] == '42'
             assert len(leases) == 1 and len(leases[0].calls) == 2
             await runtime.aclose()
-            assert leases[0].closed
+            assert leases[0].closed and leases[0].completed
             current_tool_call.set((1, 'first', True))
             recovered = tool()
             assert await recovered.execute(action) == receipt and len(leases) == 1
             await recovered.aclose()
+            failed = tool()
+            await failed.restore()
+            failed.journal.confirm = Mock(side_effect=OSError('durability error'))
+            current_tool_call.set((2, 'interrupted', False))
+            with pytest.raises(AgentNeedsInput, match='回执未能确认'):
+                await failed.execute(BashArguments(command='pwd'))
+            assert leases[-1].closed and not leases[-1].completed
         finally:
             current_tool_call.reset(token)
         events = [{'group': 'sandbox', 'input': {'command': action.command}}]

@@ -397,6 +397,7 @@ print(int(np.arange(4).sum()))
 Path('outputs/probe.txt').write_bytes(Path('inputs/check.txt').read_bytes())
 """
         session = await self.open_session('runtime-check', uuid4().hex)
+        healthy = False
         try:
             await session.sync_inputs({'check.py': source, 'inputs/check.txt': b'avatar'})
             result = await session.run_python('check.py', [])
@@ -405,9 +406,10 @@ Path('outputs/probe.txt').write_bytes(Path('inputs/check.txt').read_bytes())
             shell = await session.run_bash('cat outputs/probe.txt')
             if shell['stdout'] != ['avatar'] or shell['files']:
                 raise SandboxExecutionError('跨步骤命令沙箱与增量交付自检失败')
+            healthy = True
             return {'status': 'ready'}
         finally:
-            await session.aclose()
+            await session.aclose(completed=healthy)
 
     async def aclose(self):
         self.closed = True
@@ -432,6 +434,7 @@ class RunSession:
         self.policy = policy
         self.ttl = ttl
         self.expires = box._avatar_expires
+        self.confirmed = False
         self.workspace = partial(user_workspace, backend.settings.sandbox_data_dir, user_id)
         identity = lease_labels(user_id, run_id)
         self.code_headers = {'Content-Type': 'application/octet-stream',
@@ -450,6 +453,7 @@ class RunSession:
             raise SandboxUnavailable()
         if self.operation is not None:
             raise SandboxExecutionError('当前沙箱步骤尚未结束')
+        self.confirmed = False
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
             await self.aclose()
             raise ValueError('沙箱超时须为正数')
@@ -550,6 +554,7 @@ class RunSession:
         if authorize:
             await run_blocking(authorize)
         self.outputs = current
+        self.confirmed = True
         return dict(status='success', stdout=stdout, stderr=stderr, error='', files=files)
 
     async def run_python(self, script, args, *, timeout=None, authorize=None):
@@ -573,15 +578,17 @@ class RunSession:
                 await self.box.files.write_files([WriteEntry(path=path, mode=400, data=command.encode())])
             return await self._result(['bash-report', workdir, path, nonce], nonce, authorize)
 
-    async def aclose(self):
+    async def aclose(self, *, completed=True):
         if self.closed:
             return
         self.closed = True
+        completed = (completed and self.confirmed and self.operation is None and not self.backend.closed
+                     and not asyncio.current_task().cancelling() and self.expires > monotonic())
         try:
             if self.operation is not None and self.operation is not asyncio.current_task():
                 self.operation.cancel()
                 await finish_on_cancel(self.idle.wait())
         finally:
             self.backend.sessions.discard(self)
-            self.backend.pool.discard(self.box)
+            self.backend.pool.discard(self.box, completed=completed)
             await self.slots.__aexit__(None, None, None)

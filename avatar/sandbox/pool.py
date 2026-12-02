@@ -12,6 +12,7 @@ from avatar.sandbox.backend import SandboxUnavailable
 
 
 log = logging.getLogger(__name__)
+SUCCESS_REAP_GRACE = 2.
 
 
 class AsyncSandboxReaper:
@@ -19,10 +20,24 @@ class AsyncSandboxReaper:
         self.destroy = destroy
         self.queue = deque()
         self.workers = set()
+        self.timer = None
+
+    def postpone(self, box):
+        if self.workers or self.queue:
+            self.enqueue(box)
+            return
+        self.queue.append(box)
+        self.timer = asyncio.get_running_loop().call_later(SUCCESS_REAP_GRACE, self.expedite)
 
     def enqueue(self, box):
         self.queue.append(box)
-        if len(self.workers) < 4:
+        self.expedite()
+
+    def expedite(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+        for _ in range(min(len(self.queue), 4 - len(self.workers))):
             worker = asyncio.create_task(self._drain(), name='avatar-sandbox-reaper')
             self.workers.add(worker)
 
@@ -38,6 +53,7 @@ class AsyncSandboxReaper:
             self.workers.discard(asyncio.current_task())
 
     async def join(self):
+        self.expedite()
         while self.workers:
             await asyncio.gather(*self.workers)
 
@@ -98,6 +114,7 @@ class SandboxWarmPool:
             self.fingerprint = fingerprint
             while self.ready:
                 self.reaper.enqueue(self.ready.popleft().box)
+            self.reaper.expedite()
             self.retry_at = self.refill_after = 0.
             self.failures = 0
         self.policy = policy
@@ -116,17 +133,19 @@ class SandboxWarmPool:
             last.peak = max(last.peak, count)
             last.misses += int(missed)
 
+    def _under_pressure(self):
+        try:
+            return bool(self.pressure and self.pressure())
+        except Exception:
+            log.warning('主机压力采样不可用，暂停补充沙箱', exc_info=True)
+            return True
+
     def _target(self, now):
         cutoff = self._bucket(now) - 60
         while self.demand and self.demand[0].bucket <= cutoff:
             self.demand.popleft()
-        if self.pressure:
-            try:
-                if self.pressure():
-                    return 0
-            except Exception:
-                log.warning('主机压力采样不可用，暂停补充沙箱', exc_info=True)
-                return 0
+        if self._under_pressure():
+            return 0
         peak = max((d.peak for d in self.demand), default=0)
         misses = sum(d.misses for d in self.demand)
         return min(self.maximum, max(self.minimum, math.ceil(peak * 1.5) + misses))
@@ -165,12 +184,14 @@ class SandboxWarmPool:
             now = monotonic()
             self._expire(now)
             target = self._target(now)
+            if not target and self.reaper.timer is not None:
+                self.reaper.expedite()
             while len(self.ready) > target:
                 self.reaper.enqueue(self.ready.popleft().box)
             needed = min(target - len(self.ready) - len(self.refills), 4 - len(self.refills))
             if now >= self.refill_after:
                 self.refill_after = 0.
-            if not self.refill_after and now >= self.retry_at:
+            if not self.refill_after and self.reaper.timer is None and now >= self.retry_at:
                 for _ in range(needed):
                     worker = asyncio.create_task(self._refill(self.policy, self.fingerprint),
                                                  name='avatar-sandbox-refill')
@@ -199,6 +220,7 @@ class SandboxWarmPool:
                 self.hits -= 1
                 self.misses += 1
                 self.refill_after = 0.
+                self.reaper.expedite()
                 self._record_demand(monotonic(), True)
                 self.changed.set()
                 box = await self.create(policy, ttl, user_id, run_id)
@@ -229,6 +251,7 @@ class SandboxWarmPool:
             # Give the hit its first disk writes before background Docker creates contend for I/O.
             if warm is None:
                 self.refill_after = 0.
+                self.reaper.expedite()
             elif not self.refill_after:
                 self.refill_after = now + .75
             self._record_demand(now, warm is None)
@@ -247,8 +270,13 @@ class SandboxWarmPool:
             job.add_done_callback(self._abandon)
             raise
 
-    def discard(self, box):
-        if self.leases.pop(id(box), None) is not None:
+    def discard(self, box, *, completed=False):
+        if self.leases.pop(id(box), None) is None:
+            return
+        if (completed and not self.closed and self.maintainer is not None and not self._under_pressure()
+                and getattr(box, '_avatar_expires', math.inf) > monotonic() + SUCCESS_REAP_GRACE):
+            self.reaper.postpone(box)
+        else:
             self.reaper.enqueue(box)
 
     async def _close(self):
@@ -264,6 +292,7 @@ class SandboxWarmPool:
     async def aclose(self):
         if self.closing is None:
             self.closed = True
+            self.reaper.expedite()
             self.changed.set()
             self.closing = asyncio.create_task(self._close())
         await asyncio.shield(self.closing)

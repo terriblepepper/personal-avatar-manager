@@ -53,10 +53,10 @@ class AtomicSandbox:
         self.lock = asyncio.Lock()
         self.sources = config.setdefault('_sandbox_sources', [])
 
-    async def aclose(self):
+    async def aclose(self, *, completed=True):
         session, self.session = self.session, None
         if session is not None:
-            await finish_on_cancel(session.aclose())
+            await finish_on_cancel(session.aclose(completed=completed))
 
     def arguments_schema(self, model=PythonArguments):
         schema = model.model_json_schema()
@@ -136,7 +136,7 @@ class AtomicSandbox:
             try:
                 return await self._execute(arguments)
             except BaseException:
-                await self.aclose()
+                await self.aclose(completed=False)
                 raise
 
     async def _execute(self, arguments):
@@ -234,10 +234,10 @@ class AtomicSandbox:
             else:
                 raise SandboxExecutionError('当前执行器未提供受限 Bash')
         except (SandboxExecutionError, ValueError) as exc:
-            await self.aclose()
+            await self.aclose(completed=False)
             result = {'status': 'error', 'error': str(exc)[:2000]}
         except (RuntimeError, OSError) as exc:
-            await self.aclose()
+            await self.aclose(completed=False)
             if self.journal:
                 raise AgentNeedsInput.from_context('沙箱操作未返回可确认的结果，已暂停等待核对', self.config) from exc
             result = {'status': 'error', 'error': str(exc)[:2000]}
@@ -248,6 +248,7 @@ class AtomicSandbox:
             message = '单次会话交付的生成文件合计不能超过 100 MiB' if self.scope[3] else '当前通道不支持保存生成文件'
             result = {'status': 'error', 'error': message}
             files = ()
+            await self.aclose(completed=False)
         files = [{**file, 'id': str(uuid4())} for file in files]
         record = {'name': label, 'status': result['status'], 'error': result.get('error', ''),
                   'outputs': [{'id': item['id'], 'filename': item['filename'],
