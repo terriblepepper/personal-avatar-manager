@@ -14,6 +14,7 @@ from avatar.conversation.loop.peer import PeerTurn, speaker as turn_speaker, wir
 from avatar.conversation.loop.store import RunStore
 from avatar.core.db import now,dump
 from avatar.core.execution import AgentNeedsInput, run_blocking, finish_on_cancel
+from avatar.protocols.tasks.peer_audit import PeerAudit
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.protocols.transport.endpoints import entity_oidc_identity
 
@@ -23,6 +24,7 @@ class PeerDialogueTasks:
     def __init__(self,dialogues,settings=None):
         self.dialogues=dialogues;self.database=dialogues.database;self.running={}
         self.scope_locks = WeakValueDictionary()
+        self.audits = PeerAudit(self.database)
         self.settings=settings or dialogues.transport.acps.runtime.settings
 
     def scope(self,command,context,user_id,db):
@@ -94,27 +96,46 @@ class PeerDialogueTasks:
         return PeerTurn.resume_safe(state,initial=not state)
 
     # start/continue 生成一方发言；command id 去重使网络重试不会重复调用模型。
-    async def handle(self,command,context,user_id):
+    async def handle(self,command,context,user_id,*,audit=None):
         operation = command.get('command')
-        if operation not in ('start','continue','get','complete','cancel'):
-            raise ManagementTaskError(-32602,'不支持的分身任务命令')
         key = (context.local_aic,context.peer_aic,command['id'])
         scope = (*key[:2],command['taskId'],command['sessionId'])
         async with self.scope_locks.setdefault(scope, asyncio.Lock()):
             # Once a command commits, schedule its generation or cancellation even if the RPC disconnects.
-            return await finish_on_cancel(self.handle_locked(command,context,user_id,operation,key,scope))
+            try:
+                if operation not in ('start','continue','get','complete','cancel'):
+                    raise ManagementTaskError(-32602,'不支持的分身任务命令')
+                return await finish_on_cancel(self.handle_locked(command,context,user_id,operation,key,scope,audit))
+            except ManagementTaskError:
+                if audit is not None:
+                    await audit(command,context,'rejected','rejected')
+                raise
 
-    async def handle_locked(self,command,context,user_id,operation,key,scope):
+    async def flush_audits(self, aic, audit):
+        await self.audits.flush(aic, audit)
+
+    async def retry_audits(self, instances):
+        await self.audits.retry(instances)
+
+    async def handle_locked(self,command,context,user_id,operation,key,scope,audit):
         if operation == 'get':
             result, task, resume = await run_blocking(self.read_command, command, context, user_id, scope, key, scope not in self.running)
+            if audit is not None:
+                await self.audits.flush(context.local_aic, audit, scope)
             if resume:
-                self.schedule(task, user_id, command, context, scope, resume)
+                if audit is not None:
+                    await run_blocking(self.audits.claim, resume)
+                self.schedule(task, user_id, command, context, scope, resume, audit)
         else:
-            result, task, fresh = await run_blocking(self.accept_command, command, context, user_id, scope, key, operation)
+            result, task, fresh = await run_blocking(self.accept_command, command, context, user_id, scope, key, operation, audit is not None)
             if fresh and operation == 'cancel' and (active := self.running.get(scope)):
                 active.cancel()
-            elif fresh and result['status']['state'] == 'working':
-                self.schedule(task, user_id, command, context, scope, key)
+            if audit is not None:
+                await self.audits.flush(context.local_aic, audit, scope)
+            if result['status']['state'] == 'working' and scope not in self.running:
+                launch = await run_blocking(self.audits.claim, key) if audit is not None else fresh
+                if launch:
+                    self.schedule(task, user_id, command, context, scope, key, audit)
         return result
 
     def read_command(self, command, context, user_id, scope, key, idle):
@@ -126,13 +147,14 @@ class PeerDialogueTasks:
             if (latest and latest['state'] == 'working' and idle
                     and task.get('status') == 'running' and task.get('id') and turn_speaker(task)==user_id
                     and latest['command_id']==wire_id(db,task,user_id)
-                    and PeerTurn.recoverable(self.dialogues.executor,db,task)):
+                    and (self.audits.unstarted(db, (*key[:2],latest['command_id']))
+                         or PeerTurn.recoverable(self.dialogues.executor,db,task))):
                 resume = (*key[:2],latest['command_id'])
         if not latest:
             raise ManagementTaskError(-32001,'该方向没有已受理的任务')
         return json.loads(latest['document']), task, resume
 
-    def accept_command(self, command, context, user_id, scope, key, operation):
+    def accept_command(self, command, context, user_id, scope, key, operation, audited):
         semantic = {field: command.get(field) for field in
                     ('command','taskId','sessionId','groupId','commandParams','dataItems','mentions')}
         digest = hashlib.sha256(json.dumps(semantic,sort_keys=True,separators=(',',':')).encode()).hexdigest()
@@ -176,11 +198,13 @@ class PeerDialogueTasks:
                            (command['id'],*key[:2],command['sessionId'],command['taskId'],state,dump(result)))
             db.execute('INSERT INTO agent_wire_receipts(local_aic,peer_aic,command_id,fingerprint,document) VALUES(?,?,?,?,?)',
                        (*key,digest,dump(result) if is_control else None))
+            if audited:
+                self.audits.enqueue(db, command, context, result['status']['state'])
         return result, task, True
 
-    def schedule(self,task,user_id,command,context,scope,key):
+    def schedule(self,task,user_id,command,context,scope,key,audit):
         task = {**task, '_wire_key':key}
-        pending=asyncio.create_task(self.generate(task,user_id,command,context,scope,key))
+        pending=asyncio.create_task(self.generate(task,user_id,command,context,scope,key,audit))
         self.running[scope]=pending
         def completed(job):
             if self.running.get(scope) is job:self.running.pop(scope,None)
@@ -192,26 +216,37 @@ class PeerDialogueTasks:
         if not task.cancelled() and task.exception():
             logging.getLogger(__name__).error('Peer generation cleanup failed',exc_info=task.exception())
 
-    async def stop(self):
-        tasks=tuple(self.running.values())
+    async def stop(self, aic=None, *, audit=None):
+        tasks=tuple(task for scope, task in self.running.items() if aic is None or scope[0] == aic)
         for task in tasks:task.cancel()
         await asyncio.gather(*tasks,return_exceptions=True)
 
-    def recover(self):
+        if aic is not None:
+            await run_blocking(self.recover, aic)
+            if audit is not None:
+                await self.flush_audits(aic, audit)
+
+    def recover(self, aic=None):
         with self.database.connect(write=True) as db:
-            for row in db.execute("SELECT * FROM agent_wire_results WHERE state='working'").fetchall():
+            query = "SELECT * FROM agent_wire_results WHERE state='working'"
+            rows = db.execute(query+' AND local_aic=?', (aic,)) if aic is not None else db.execute(query)
+            for row in rows.fetchall():
+                self.audits.track_existing(db, row)
                 linked = db.execute('SELECT * FROM agent_dialogues WHERE id=? AND session_id=?',(row['task_id'],row['session_id'])).fetchone()
                 if linked:
                     task = dict(linked)
+                    key = (row['local_aic'], row['peer_aic'], row['command_id'])
                     if (task['status'] in ('running','queued') and row['command_id']==wire_id(db,task,turn_speaker(task))
-                            and PeerTurn.recoverable(self.dialogues.executor,db,task)):
+                            and (self.audits.unstarted(db, key) or PeerTurn.recoverable(self.dialogues.executor,db,task))):
                         continue
                 result=json.loads(row['document'])
                 result.update(id=uuid.uuid4().hex,sentAt=now())
                 result['status']={'state':'failed','stateChangedAt':now(),'dataItems':[{'type':'text','text':'服务重启，原请求结果未确认；不会自动重发'}]}
                 db.execute("UPDATE agent_wire_results SET state='failed',document=? WHERE local_aic=? AND peer_aic=? AND command_id=? AND state='working'",(dump(result),row['local_aic'],row['peer_aic'],row['command_id']))
+                db.execute("UPDATE agent_wire_audits SET outcome='interrupted' WHERE local_aic=? AND peer_aic=? AND command_id=?",
+                           (row['local_aic'], row['peer_aic'], row['command_id']))
 
-    async def generate(self,task,user_id,command,context,scope,key):
+    async def generate(self,task,user_id,command,context,scope,key,audit):
         try:
             answer=await self.dialogues.executor.answer_peer(task,user_id)
             result=self.result(command,context,'awaiting-completion',answer.text,answer.usage,answer.task_action)
@@ -232,7 +267,10 @@ class PeerDialogueTasks:
             result['status']['dataItems']=[{'type':'data','data':{'peerReplyTimedOut':True}}]
         except Exception:
             result=self.result(command,context,'failed','接收方生成失败，请检查模型配置；未自动重新调用')
-        return await run_blocking(self.save_result, result, task, user_id, command, context, key)
+        result = await run_blocking(self.save_result, result, task, user_id, command, context, key)
+        if audit is not None:
+            await self.audits.flush(context.local_aic, audit, scope)
+        return result
 
     def save_result(self, result, task, user_id, command, context, key):
         with self.database.connect(write=True) as db:

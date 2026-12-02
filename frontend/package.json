@@ -1,7 +1,7 @@
 {
   "name": "personal-avatar-frontend",
   "private": true,
-  "version": "1.5.2",
+  "version": "1.5.5",
   "type": "module",
   "engines": {
     "node": ">=22.12.0"

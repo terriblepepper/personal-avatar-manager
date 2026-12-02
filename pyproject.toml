@@ -1,6 +1,6 @@
 [project]
 name = "personal-avatar-manager"
-version = "1.5.2"
+version = "1.5.5"
 description = "Personal avatar platform with Web UI and embeddable WitComponent"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
@@ -13,6 +13,10 @@ dependencies = [
     "httpcore>=1.0.9,<1.1",
     "cryptography>=48,<49",
     "wit==3.3.0",
+    "wit-acps-identity==1.2.0",
+    "wit-acps-amp==1.2.0",
+    "wit-acps-task-runtime==1.2.0",
+    "aiokafka>=0.12,<1",
     "acps-sdk==2.3.0",
     "pypdf>=7,<8",
     "pyjwt[crypto]>=2.10,<3",
@@ -60,6 +64,10 @@ environments = [
 ]
 
 [tool.uv.sources]
+wit-acps-identity = { path = "vendor/wheels/wit_acps_identity-1.2.0-py3-none-any.whl" }
+wit-acps-amp = { path = "vendor/wheels/wit_acps_amp-1.2.0-py3-none-any.whl" }
+wit-acps-task-runtime = { path = "vendor/wheels/wit_acps_task_runtime-1.2.0-py3-none-any.whl" }
+aiokafka = { path = "vendor/wheels/aiokafka-0.15.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl" }
 wit = [
     { path = "vendor/wheels/wit-3.3.0-2-cp312-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]

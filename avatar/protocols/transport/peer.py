@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from wit.acps.aip.base import AipContext
 from wit.acps.aip.direct import DIRECT_LEADER
 from wit.acps.identity import use_local_entity
+from wit_acps_task_runtime import TASK_RUNTIME
 from avatar.core.db import now
 from avatar.core.execution import AgentNeedsInput, run_blocking
 from avatar.protocols.transport.endpoints import entity_oidc_identity
@@ -38,18 +39,28 @@ class PeerAcpsTransport:
                 raise PeerEndpointUnavailable('证书平台状态校验限流（HTTP 429），正在等待恢复；本轮尚未发送') from None
             raise
 
-        command={'type':'task-command','id':command_id,'sentAt':now(),'senderRole':'leader','senderId':local[0],
+        command={'type':'task-command','id':command_id,'senderRole':'leader','senderId':local[0],
                  'mentions':[remote[0]],'command':operation,'taskId':job['id'],'sessionId':job['session_id'],
                  'dataItems':[{'type':'data','data':{'peerDialogueTask':job['id']}}] if operation in ('start','continue') else []}
         def requester():
-            with self.runtime.database.connect() as db:
-                return entity_oidc_identity(self.runtime.settings, leader_id, db=db)
-        owner = await run_blocking(requester)
+            with self.runtime.database.connect(write=True, account_scope=leader_id) as db:
+                owner = entity_oidc_identity(self.runtime.settings, leader_id, db=db)
+                # A lost RPC response must replay the exact wire document across sender restarts.
+                stamp = db.execute("""INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at)
+                    VALUES(?,?,?,?) ON CONFLICT(local_aic,peer_aic,command_id) DO UPDATE
+                    SET sent_at=agent_wire_command_times.sent_at RETURNING sent_at""",
+                    (local[0],remote[0],command_id,now())).fetchone()[0]
+                return owner, stamp
+        owner, command['sentAt'] = await run_blocking(requester)
         command['commandParams']={'requester':{'id':owner['keycloakSubject'],'issuer':owner['keycloakIssuer']}}
         context=AipContext(local_aic=local[0],peer_aic=remote[0])
         with use_local_entity(entity):
             method=getattr(local[1].context.get(DIRECT_LEADER),{'start':'start_task','continue':'continue_task','complete':'complete_task','cancel':'cancel_task','get':'get_task'}[operation])
-            return await method(command,context=context,endpoint=remote[3])
+            tracker = local[1].context.get(TASK_RUNTIME)
+            tracker.record_command(command, context)
+            result = await method(command,context=context,endpoint=remote[3])
+            tracker.record_result(result, context)
+            return result
 
     async def exchange(self,job,leader_id,partner_id):
         def command_scope():

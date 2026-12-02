@@ -59,5 +59,6 @@ def charge_visitor(db, owner, aic, scope_peer, visitor):
 
 def visitor_busy(db, aic, peer):
     return db.execute("""SELECT 1 FROM avatar_aip_tasks WHERE local_aic=? AND peer_aic=?
-        AND (document::jsonb->'status'->>'state')='working' AND deadline>? LIMIT 1""",
+        AND ((document::jsonb->'status'->>'state')='working' OR document::jsonb->'_wit'->>'writer' IS NOT NULL)
+        AND deadline>? LIMIT 1""",
         (aic,peer,time.time())).fetchone() is not None

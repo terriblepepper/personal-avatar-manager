@@ -28,7 +28,7 @@ def work_expired(document):
 
 
 def audit_outcome(document, run, reason, *, previous_run=None):
-    log.info('Personal AIP outcome taskId=%r sessionId=%r run_id=%s state=%s reason=%s',
+    log.debug('Personal AIP outcome taskId=%r sessionId=%r run_id=%s state=%s reason=%s',
              document['taskId'], document['sessionId'], run.get('run_id', previous_run),
              document['status']['state'], reason)
 
@@ -118,6 +118,20 @@ def current_in(db, rowid, writer, run):
     raise RunConflict('当前任务已结束或已被其他执行者接管')
 
 
+def renew_conversation(db, saved, owner, conversation_id, until):
+    if conversation_id:
+        if not db.execute('UPDATE chat_conversations SET lease_until=? WHERE id=? AND user_id=? AND lease_until<?',
+                          (until,conversation_id,owner,time.time())).rowcount:
+            raise HTTPException(409,'本会话上一条消息仍在处理，请等待完成')
+    elif saved.get('lease'):
+        conversation_id, previous = saved['lease']
+        if not db.execute('UPDATE chat_conversations SET lease_until=? WHERE id=? AND lease_until=?',
+                          (until,conversation_id,previous)).rowcount:
+            raise RunConflict('原任务的会话执行权已变更')
+    if conversation_id:
+        saved.update(lease=[conversation_id,until],claimed=True)
+
+
 def renew(database, rowid, writer, run, conversation_id=None, *, work_until):
     with database.connect(write=True, account_scope=run['owner']) as db:
         doc = current_in(db, rowid, writer, run)
@@ -125,17 +139,7 @@ def renew(database, rowid, writer, run, conversation_id=None, *, work_until):
         current = time.time()
         saved['work_until'] = work_until
         until = current+LEASE_SECONDS
-        if conversation_id:
-            if not db.execute('UPDATE chat_conversations SET lease_until=? WHERE id=? AND user_id=? AND lease_until<?',
-                              (until,conversation_id,run['owner'],current)).rowcount:
-                raise HTTPException(409,'本会话上一条消息仍在处理，请等待完成')
-        elif saved.get('lease'):
-            conversation_id, previous = saved['lease']
-            if not db.execute('UPDATE chat_conversations SET lease_until=? WHERE id=? AND lease_until=?',
-                              (until,conversation_id,previous)).rowcount:
-                raise RunConflict('原任务的会话执行权已变更')
-        if conversation_id:
-            saved.update(lease=[conversation_id,until],claimed=True)
+        renew_conversation(db, saved, run['owner'], conversation_id, until)
         db.execute('UPDATE avatar_aip_tasks SET document=?,deadline=? WHERE task_number=?',(dump(doc),until,rowid))
 
 # 职责：保存当前任务结果，保留并发取消或超时的终态。
