@@ -38,7 +38,6 @@ UTC_TIME = """CREATE OR REPLACE FUNCTION avatar_utc_time(value text) RETURNS tim
 
 INDEXES = (
     "chat_conversation_list ON chat_conversations(user_id,platform,channel,caller_id,updated_at DESC)",
-    "chat_message_page ON chat_messages(conversation_id,id)",
     "chat_generation_latest ON chat_generation_jobs(conversation_id,user_id,created_at DESC,queue_number DESC)",
     "peer_task_member_owner ON agent_task_members(user_id,hidden)",
     "peer_session_member_owner ON agent_session_members(user_id,hidden)",
@@ -72,7 +71,7 @@ FK_TABLES = """
 account_reviews active_souls agent_dialogue_controls agent_dialogue_messages agent_dialogues agent_intents
 agent_loop_runs agent_peer_auto_accept agent_peer_sessions agent_pending_inputs agent_request_receipts
 agent_session_members agent_task_files agent_task_members agent_task_memories audit_events avatar_aip_task_commands
-avatar_identity_changes avatar_identity_jobs chat_conversations chat_files chat_generation_jobs chat_messages
+avatar_identity_changes avatar_identity_jobs chat_conversations chat_files chat_generation_jobs chat_message_tables
 chat_pending chat_session_skills conversation_diagrams identity_migration_previews model_calls platform_bindings
 platform_entry_tokens profile_submissions rag_publications sessions soul_builds style_learning_runs style_learning_settings
 """.split()

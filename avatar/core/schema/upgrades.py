@@ -4,6 +4,7 @@ from avatar.core.dispatch_schema import install_dispatch
 from avatar.core.migrations.peer_states import migrate_peer_states
 from avatar.core.migrations.soul import clear_invalid_asset_sources
 from avatar.core.migrations.task_workspaces import install_task_workspaces
+from avatar.core.migrations.user_chat_messages import migrate_user_chat_messages
 
 
 def upgrade(connection):
@@ -67,11 +68,23 @@ def upgrade(connection):
     connection.execute("""ALTER TABLE chat_files ADD COLUMN IF NOT EXISTS source_animation_id
         TEXT REFERENCES attachments(id) ON DELETE CASCADE""")
     connection.execute("""CREATE TABLE IF NOT EXISTS chat_message_materials (
-        message_id BIGINT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+        message_id BIGINT NOT NULL,
         attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
         PRIMARY KEY(message_id,attachment_id))""")
     connection.execute("ALTER TABLE chat_message_materials ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0")
     connection.execute("CREATE INDEX IF NOT EXISTS chat_message_material_attachment ON chat_message_materials(attachment_id)")
+    connection.execute("""CREATE OR REPLACE FUNCTION avatar_trigger_chat_message_material_owner() RETURNS trigger
+        LANGUAGE plpgsql AS $avatar$
+        DECLARE attachment_owner text;
+        BEGIN
+            SELECT user_id INTO attachment_owner FROM attachments WHERE id=NEW.attachment_id FOR KEY SHARE;
+            IF NOT avatar_user_chat_message_exists(attachment_owner,NEW.message_id) THEN
+                RAISE EXCEPTION USING ERRCODE='23503', MESSAGE='chat message material owner mismatch';
+            END IF;
+            RETURN NEW;
+        END $avatar$""")
+    connection.execute("""CREATE OR REPLACE TRIGGER chat_message_material_owner BEFORE INSERT OR UPDATE OF message_id,attachment_id
+        ON chat_message_materials FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_message_material_owner()""")
     connection.execute("CREATE INDEX IF NOT EXISTS attachments_owner_hash ON attachments(user_id,sha256)")
 
     asset_source = connection.execute("""SELECT 1 FROM information_schema.columns
@@ -114,3 +127,5 @@ def upgrade(connection):
     install_dispatch(connection)
     connection.execute('''CREATE TABLE IF NOT EXISTS ops_metric_minutes (
         minute BIGINT PRIMARY KEY, metrics JSONB NOT NULL)''')
+
+    migrate_user_chat_messages(connection)

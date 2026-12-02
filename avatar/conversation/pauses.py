@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from avatar.conversation.jobs.pipeline import current_generation, validate_authorization
 from avatar.conversation.jobs.store import GenerationStore
 from avatar.conversation.pause_state import available_outputs, checked, pending, settle_run_usage, settlement_write
+from avatar.core.chat_messages import insert_message
 from avatar.core.db import dump, now
 from avatar.conversation.loop.personal import validate_sources_in, run_id_for
 from avatar.conversation.loop.store import RunStore
@@ -107,9 +108,9 @@ def pause(chat, user, request, work, parent, session, overview, error, previous,
             validate_authorization(db,job,lock=True)
         checked(db,user['id'],request)
         if request.message.strip() and request.agent_control != 'retry':
-            message_id=db.execute("""INSERT INTO chat_messages(user_id,channel,role,content,created_at,
-                profile_modified_at,conversation_id) VALUES(?,?,?,?,?,?,?)""",
-                (user['id'],session['channel'],'user',request.message,now(),owner.get('last_modified_at',''),session['id'])).lastrowid
+            message_id = insert_message(
+                db, user['id'], channel=session['channel'], role='user', content=request.message, created_at=now(),
+                profile_modified_at=owner.get('last_modified_at', ''), conversation_id=session['id'])
             for file_id in overview.get('_attachment_ids',[]):
                 db.execute('INSERT OR IGNORE INTO chat_file_usages(message_id,file_id) VALUES(?,?)',(message_id,file_id))
         run_id=run_id_for(job,previous,request)
@@ -159,9 +160,9 @@ def end_task(chat, user, parent, request):
 
 def end_paused_in(chat,db,user,parent,pause_id):
     reply='已结束本次任务。'
-    row=db.execute("""INSERT INTO chat_messages(user_id,channel,role,content,created_at,profile_modified_at,
-        conversation_id) VALUES(?,?,?,?,?,?,?)""",(user['id'],parent['channel'],'assistant',reply,now(),'',parent['id']))
-    files=finish(chat,db,user['id'],parent['id'],pause_id,row.lastrowid,ending=True)
+    message_id = insert_message(db, user['id'], channel=parent['channel'], role='assistant',
+                                content=reply, created_at=now(), conversation_id=parent['id'])
+    files=finish(chat,db,user['id'],parent['id'],pause_id,message_id,ending=True)
     db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),parent['id']))
     result={'reply':reply,'mode':'agent_control','conversation_id':parent['id'],'generated_files':files}
     update_waiters(db,user['id'],parent['id'],pause_id,'cancelled',result)

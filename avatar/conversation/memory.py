@@ -5,6 +5,7 @@ import logging
 import asyncio
 import json
 from contextlib import ExitStack
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.execution import run_blocking, check_execution_async, check_execution
 from avatar.core.tokens import estimate
 from avatar.models.limits import check_context, context_window, tool_budget
@@ -85,7 +86,10 @@ class ConversationMemory:
             db.execute('INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
                        (conversation_id,user_id,channel,target_aic,caller_id,platform,'默认会话' if default else title,now(),now()))
             if default and platform == 'web' and caller_id == user_id:
-                db.execute('UPDATE chat_messages SET conversation_id=? WHERE user_id=? AND channel=? AND conversation_id IS NULL', (conversation_id,user_id,channel))
+                table = existing_user_table(db, user_id)
+                if table is not None:
+                    message_query(db, table, 'UPDATE {messages} SET conversation_id=? WHERE channel=? AND conversation_id IS NULL',
+                                  (conversation_id,channel))
             row = db.execute('SELECT * FROM chat_conversations WHERE id=?', (conversation_id,)).fetchone()
             if platform=='web' and row['parent_id'] is None:
                 ConversationBlobs(self.database).workspace(user_id,conversation_id,create=True)
@@ -96,7 +100,17 @@ class ConversationMemory:
     # 结果与约束：按更新时间返回会话元数据及父子消息总数，排除摘要正文与租约；内部平台子会话不列为公共会话。
     def list(self, user_id, channel):
         with self.database.connect() as db:
-            rows = db.execute("SELECT c.*, (SELECT COUNT(*) FROM chat_messages m WHERE m.conversation_id=ANY(ARRAY(SELECT c.id UNION ALL SELECT id FROM chat_conversations WHERE parent_id=c.id)) AND (m.task_event::jsonb->>'kind') IS DISTINCT FROM 'superseded') message_count FROM chat_conversations c WHERE user_id=? AND channel=? AND platform='web' AND caller_id=? ORDER BY updated_at DESC", (user_id,channel,user_id)).fetchall()
+            table = existing_user_table(db, user_id)
+            if table is None:
+                rows = db.execute("""SELECT c.*,0 AS message_count FROM chat_conversations c
+                    WHERE user_id=? AND channel=? AND platform='web' AND caller_id=? ORDER BY updated_at DESC""",
+                    (user_id,channel,user_id)).fetchall()
+            else:
+                rows = message_query(db, table, """SELECT c.*, (SELECT COUNT(*) FROM {messages} m
+                    WHERE m.conversation_id=ANY(ARRAY(SELECT c.id UNION ALL SELECT id FROM chat_conversations WHERE parent_id=c.id))
+                    AND (m.task_event::jsonb->>'kind') IS DISTINCT FROM 'superseded') message_count
+                    FROM chat_conversations c WHERE user_id=? AND channel=? AND platform='web' AND caller_id=?
+                    ORDER BY updated_at DESC""", (user_id,channel,user_id)).fetchall()
         return [{k:v for k,v in dict(row).items() if k not in ('summary','lease_until')} for row in rows]
 
     # 职责：原子获取会话处理租约以阻止重叠回答。
@@ -141,10 +155,13 @@ class ConversationMemory:
                 rows=db.execute('SELECT * FROM chat_files WHERE conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=?)',(conversation_id,conversation_id)).fetchall()
                 files.enter_context(attachments.deleting(db,rows,workspaces=[(row['user_id'],conversation_id)] if row and not clear else ()))
                 db.execute('DELETE FROM agent_intents WHERE conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=?)',(conversation_id,conversation_id))
-                db.execute('DELETE FROM chat_messages WHERE conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=?)',(conversation_id,))
+                table = existing_user_table(db, row['user_id']) if row else None
+                if table is not None:
+                    message_query(db, table, """DELETE FROM {messages} WHERE conversation_id=?
+                        OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=?)""",
+                        (conversation_id,conversation_id))
                 db.execute('DELETE FROM chat_conversations WHERE parent_id=?',(conversation_id,))
                 db.execute('DELETE FROM conversation_diagrams WHERE conversation_id=?',(conversation_id,))
-                db.execute('DELETE FROM chat_messages WHERE conversation_id=?',(conversation_id,))
                 if clear:
                     if row:RunStore.clear_scope_in(db,row['user_id'],'chat',conversation_id)
                     db.execute("UPDATE chat_generation_jobs SET conversation_id=NULL,payload='{}',authorization='{}',state='cancelled',snapshot=? WHERE conversation_id=?",(dump({'done':False,'state':'cancelled','error':'会话记录已清空'}),conversation_id))
@@ -160,7 +177,12 @@ class ConversationMemory:
             session = dict(db.execute('SELECT * FROM chat_conversations WHERE id=?', (conversation_id,)).fetchone())
             summary = session['summary'] if session['summary_profile_modified_at'] == (context_revision or profile_modified_at) else ''
             through = session['summary_through'] if summary else 0
-            rows = db.execute('SELECT id,role,content,tool_events FROM chat_messages WHERE conversation_id=? AND profile_modified_at=? AND id>? ORDER BY id', (conversation_id,profile_modified_at,through)).fetchall()
+            table = existing_user_table(db, session['user_id'])
+            if table is None:
+                return summary, []
+            rows = message_query(db, table, """SELECT id,role,content,tool_events FROM {messages}
+                WHERE conversation_id=? AND profile_modified_at=? AND id>? ORDER BY id""",
+                (conversation_id,profile_modified_at,through)).fetchall()
         history = []
         for row in rows:
             item = dict(row)

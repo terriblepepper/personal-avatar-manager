@@ -8,6 +8,7 @@ import uuid
 from fastapi import HTTPException, Request
 from avatar.accounts.sessions import issue_session
 from avatar.accounts.roles import ADMIN_ROLES, can_view_ops
+from avatar.core.chat_messages import ensure_user_table
 from avatar.core.db import event, now, dump
 from avatar.accounts.schemas import normalize_email, normalize_phone
 from avatar.accounts.platform_binding import PlatformBindingService
@@ -43,6 +44,7 @@ def bootstrap(database, data_dir):
         if not db.execute("SELECT 1 FROM users WHERE is_root=1").fetchone():
             user_id = str(uuid.uuid4())
             db.execute("INSERT INTO users(id,username,password,role,created_at,is_root) VALUES(?,?,?,?,?,1)", (user_id, "admin", password_hash, "admin", now()))
+            ensure_user_table(db, user_id)
             modified = now()
             db.execute('INSERT INTO profile_records(user_id,draft,last_modified_at,updated_at) VALUES(?,?,?,?)', (user_id,dump({'person_type':'student','student_id':''}),modified,modified))
             path = data_dir / "initial-admin.txt"
@@ -65,6 +67,7 @@ def create_user(database, credentials):
             _check_contact_conflicts(db, credentials.email, credentials.phone, user_id, credentials.username)
             db.execute("INSERT INTO users(id,username,password,role,created_at,person_type,student_id,teacher_id,email,phone,onboarding_stage) VALUES(?,?,?,?,?,?,?,?,?,?,'welcome')",
                        (user_id, credentials.username, password_hash, "user", now(), credentials.person_type, credentials.student_id or None, None, credentials.email, credentials.phone or None))
+            ensure_user_table(db, user_id)
             modified = now()
             db.execute("INSERT INTO profile_records(user_id,draft,last_modified_at,updated_at) VALUES(?,?,?,?)", (user_id, dump({"person_type": credentials.person_type, "student_id": credentials.student_id, "name": credentials.name.strip(), "email": credentials.email, "phone": credentials.phone}), modified,modified))
             event(db, user_id, credentials.username, "账户注册", actor_id=user_id)

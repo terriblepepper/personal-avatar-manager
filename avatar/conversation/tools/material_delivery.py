@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from avatar.conversation.tools.material_search import MaterialDiscovery
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.text_budget import AgentText
 from avatar.files.library.delivery import SavedMaterials
 
@@ -46,8 +47,11 @@ DELIVERY_TOOLS = [
 
 def recent_deliveries(db, owner, conversation, directory):
     """Use only live originals to resolve references to previous deliveries."""
-    rows = db.execute("""SELECT a.id AS file_id,a.filename,a.size FROM chat_message_materials l
-        JOIN chat_messages m ON m.id=l.message_id JOIN attachments a ON a.id=l.attachment_id
+    table = existing_user_table(db, owner)
+    if table is None:
+        return []
+    rows = message_query(db, table, """SELECT a.id AS file_id,a.filename,a.size FROM chat_message_materials l
+        JOIN {messages} m ON m.id=l.message_id JOIN attachments a ON a.id=l.attachment_id
         WHERE m.user_id=? AND m.conversation_id=? AND a.user_id=m.user_id
         ORDER BY m.id DESC,l.position LIMIT 20""", (owner, conversation)).fetchall()
     return list({row['file_id']: {'file_id': row['file_id'], 'filename': row['filename']}

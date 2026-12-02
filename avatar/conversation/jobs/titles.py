@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.db import dump, now
 from avatar.core.execution import run_blocking
 from avatar.models.effort import with_chat_effort
@@ -27,7 +28,12 @@ async def generate_title(chat, user_id, conversation_id, message, reply):
     def save_title(title):
         with chat.service.database.connect(write=True, account_scope=user_id) as db:
             # Compare-and-set prevents an in-flight model call overwriting a manual rename or cleared session.
-            db.execute("UPDATE chat_conversations SET title=?,title_source='auto' WHERE id=? AND user_id=? AND title_source='pending' AND EXISTS(SELECT 1 FROM chat_messages WHERE conversation_id=?)", (title,conversation_id,user_id,conversation_id))
+            table = existing_user_table(db, user_id)
+            if table is not None:
+                message_query(db, table, """UPDATE chat_conversations SET title=?,title_source='auto'
+                    WHERE id=? AND user_id=? AND title_source='pending'
+                    AND EXISTS(SELECT 1 FROM {messages} WHERE conversation_id=?)""",
+                    (title,conversation_id,user_id,conversation_id))
 
     try:
         prepared = await run_blocking(settings)

@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from avatar.conversation.avatar_assistant import CatalogArguments, LIST_AVATARS, QueryArguments, normalized
+from avatar.core.chat_messages import existing_user_table, insert_message, message_query
 from avatar.core.db import dump, now
 from avatar.core.execution import call_with_retry, recoverable, run_blocking, authorization
 from avatar.core.text_budget import AgentText
@@ -91,9 +92,12 @@ class DialogueIntent:
             with self.dialogues.database.connect() as db:
                 if not db.execute("SELECT 1 FROM avatar_records WHERE user_id=? AND identity_status='active'", (uid,)).fetchone():
                     return None, []
-                rows = db.execute("""SELECT role,content FROM chat_messages WHERE user_id=? AND
-                    (conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=? AND user_id=?))
-                    ORDER BY id DESC LIMIT 12""", (uid, parent['id'], parent['id'], uid)).fetchall()
+                table = existing_user_table(db, uid)
+                rows = []
+                if table is not None:
+                    rows = message_query(db, table, """SELECT role,content FROM {messages} WHERE
+                        (conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=? AND user_id=?))
+                        ORDER BY id DESC LIMIT 12""", (parent['id'], parent['id'], uid)).fetchall()
                 return service.models.current(db, uid), [dict(row) for row in reversed(rows)]
 
         config, history = await run_blocking(load)
@@ -260,9 +264,15 @@ class DialogueIntent:
     def record_result(self, db, row, text,task_event=None):
         """用户授权/取消结果与状态变更原子保存，供后续回答和记忆压缩读取。"""
         avatar=db.execute('SELECT last_modified_at FROM avatar_records WHERE user_id=?',(row['user_id'],)).fetchone()
-        updated=row['message_id'] and db.execute("UPDATE chat_messages SET content=?,task_event=? WHERE id=? AND user_id=? AND conversation_id=? AND role='assistant'",(text,dump(task_event or {}),row['message_id'],row['user_id'],row['conversation_id'])).rowcount
+        table = existing_user_table(db, row['user_id']) if row['message_id'] else None
+        event = dump(task_event or {})
+        updated = table is not None and message_query(db, table, """UPDATE {messages} SET content=?,task_event=?
+            WHERE id=? AND conversation_id=? AND role='assistant'""",
+            (text,event,row['message_id'],row['conversation_id'])).rowcount
         if not updated:
-            db.execute('INSERT INTO chat_messages(user_id,channel,role,content,created_at,profile_modified_at,conversation_id,task_event) VALUES(?,?,?,?,?,?,?,?)',(row['user_id'],row['channel'],'assistant',text,now(),avatar['last_modified_at'] if avatar else '',row['conversation_id'],dump(task_event or {})))
+            insert_message(db, row['user_id'], channel=row['channel'], role='assistant', content=text, created_at=now(),
+                           profile_modified_at=avatar['last_modified_at'] if avatar else '',
+                           conversation_id=row['conversation_id'], task_event=event)
         db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),row['conversation_id']))
 
     def cancel(self, user, identifier):

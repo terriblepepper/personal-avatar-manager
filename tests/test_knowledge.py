@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 from everos.core.persistence import MemoryRoot
+
+from avatar.core.chat_messages import insert_message
 from tools.everos import worker
 
 
@@ -772,8 +774,8 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
         if operation == 'learn':
             db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
                        VALUES('owned',?,'assistant','soul-test-aic',?,'web','样本',?,?)""", (uid, uid, stamp, stamp))
-            learned_through = db.execute("""INSERT INTO chat_messages(user_id,channel,role,content,created_at,conversation_id)
-                                            VALUES(?,'assistant','user','好的，先讲结论。',?,'owned')""", (uid, stamp)).lastrowid
+            learned_through = insert_message(db, uid, channel='assistant', role='user',
+                                             content='好的，先讲结论。', created_at=stamp, conversation_id='owned')
         elif operation == 'sync':
             db.execute("INSERT INTO knowledge_asset_updates(user_id,revision,updated_at) VALUES(?,'r1','2000-01-01T00:00:00+00:00')",
                        (uid,))
@@ -1228,10 +1230,14 @@ def test_explicit_asset_selection_and_long_owned_style_samples(context):
                 created_at,updated_at,parent_id) VALUES(?,?,'assistant','test-avatar',?,?,?, ?,?,?)""",
                 (cid,uid,uid,platform,cid,stamp,stamp,parent))
         for cid,content in [('external','不可采样'),('root','长'*42000),('root2','后续本人消息')]:
-            db.execute("""INSERT INTO chat_messages(user_id,channel,role,content,created_at,conversation_id)
-                VALUES(?,'assistant','user',?,?,?)""",(uid,content,stamp,cid))
+            insert_message(db, uid, channel='assistant', role='user', content=content,
+                           created_at=stamp, conversation_id=cid)
     created = user.post('/api/me/knowledge/builds',
-        json={'asset_ids':[],'prompt':'用简短表达','interview_rounds':0}).raise_for_status().json()['id']
+        json={'asset_ids':[],'prompt':'用简短表达','interview_rounds':0,
+              'conversation_ids':['root2']}).raise_for_status().json()['id']
+    with app.state.database.connect() as db:
+        samples = json.loads(db.execute('SELECT chat_samples FROM soul_builds WHERE id=?',(created,)).fetchone()[0])
+        assert [(item['conversation_id'], item['text']) for item in samples] == [('root2', '后续本人消息')]
     overview = user.get('/api/me/knowledge').raise_for_status()
     assert len(overview.content) < 10000
     assert next(row for row in overview.json()['builds'] if row['id']==created)['asset_ids']==[]

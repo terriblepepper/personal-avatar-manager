@@ -5,7 +5,9 @@ from types import SimpleNamespace
 
 import psycopg
 import pytest
+from psycopg import sql
 
+from avatar.core.chat_messages import all_user_tables, table_identifier
 from avatar.core.db import Database
 from avatar.runtime.schema import install_schema
 from avatar.protocols.tasks.management import SystemManagementService
@@ -94,6 +96,130 @@ def test_existing_account_stays_out_of_first_run_on_upgrade(postgres_url):
         conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('legacy','legacy','x','user','x')")
         install_schema(conn)
         assert conn.execute("SELECT onboarding_stage FROM users WHERE id='legacy'").fetchone() == ('done',)
+
+
+def seed_legacy_chat_messages(conn):
+    install_schema(conn)
+    conn.execute("DELETE FROM data_migrations WHERE name='user-chat-message-tables-v1'")
+    conn.execute("""CREATE TABLE chat_messages (
+        id BIGINT PRIMARY KEY DEFAULT nextval('chat_messages_id_seq'), user_id TEXT REFERENCES users(id),
+        channel TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
+        profile_modified_at TEXT NOT NULL DEFAULT '', conversation_id TEXT REFERENCES chat_conversations(id),
+        responder_aic TEXT, responder_name TEXT, tool_events TEXT NOT NULL DEFAULT '[]',
+        used_skills TEXT NOT NULL DEFAULT '[]', task_event TEXT NOT NULL DEFAULT '{}')""")
+    conn.execute("ALTER SEQUENCE chat_messages_id_seq OWNED BY chat_messages.id")
+    conn.execute("DROP INDEX agent_intents_message, agent_task_memories_source_message")
+    for table, column, trigger, action in (
+        ('chat_file_usages', 'message_id', 'chat_file_usage_owner', 'CASCADE'),
+        ('chat_message_materials', 'message_id', 'chat_message_material_owner', 'CASCADE'),
+        ('chat_files', 'generated_message_id', 'chat_output_owner', 'SET NULL'),
+        ('agent_intents', 'message_id', 'agent_intent_message_owner', 'SET NULL'),
+        ('agent_task_memories', 'source_message_id', 'task_memory_message_owner', 'SET NULL'),
+    ):
+        conn.execute(f"ALTER TABLE {table} ADD CONSTRAINT legacy_ref FOREIGN KEY({column}) "
+                     f"REFERENCES chat_messages(id) ON DELETE {action}, DISABLE TRIGGER {trigger}")
+
+    conn.execute("""INSERT INTO users(id,username,password,role,created_at)
+        VALUES ('a','a','x','user','x'), ('b','b','x','user','x'), ('empty','empty','x','user','x')""")
+    conn.execute("""INSERT INTO chat_conversations(
+        id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at,parent_id)
+        VALUES ('a-root','a','assistant','','a','web','x','x','x',NULL),
+            ('a-child','a','assistant','','a','web','x','x','x','a-root'),
+            ('b-root','b','assistant','','b','web','x','x','x',NULL)""")
+    conn.execute("""INSERT INTO chat_messages(id,user_id,channel,role,content,created_at,conversation_id,tool_events)
+        VALUES (100,NULL,'assistant','user','question','x','a-child','[]'),
+            (200,'a','assistant','assistant','answer','x','a-child','[1]'),
+            (300,'b','assistant','assistant','other','x','b-root','[]')""")
+    conn.execute("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extraction_status,created_at)
+        VALUES ('material','a','x','x',0,'x','x','x')""")
+    conn.execute("""INSERT INTO chat_files(
+        id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at,generated_message_id)
+        VALUES ('file','a','a-root','x','x',0,'x','x',200)""")
+    conn.execute("INSERT INTO chat_file_usages VALUES (100,'file')")
+    conn.execute("INSERT INTO chat_message_materials(message_id,attachment_id,position) VALUES (200,'material',2)")
+    conn.execute("""INSERT INTO agent_intents(id,user_id,conversation_id,document,created_at,message_id)
+        VALUES ('intent','a','a-child','{}','x',200)""")
+    conn.execute("""INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,created_at,updated_at)
+        VALUES ('session','a','b','a','x','x')""")
+    conn.execute("""INSERT INTO agent_task_memories(user_id,session_id,task_id,content,created_at,source_message_id)
+        VALUES ('a','session','task','memory','x',200)""")
+
+
+@pytest.mark.parametrize('legacy_sequence', [10, 1000])
+def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_sequence):
+    with psycopg.connect(postgres_url) as conn:
+        seed_legacy_chat_messages(conn)
+        conn.execute("SELECT setval('chat_messages_id_seq',%s)", (legacy_sequence,))
+        install_schema(conn)
+        tables = dict(all_user_tables(conn))
+        assert tables.keys() == {'a', 'b', 'empty'}
+        a, b, empty = (table_identifier(tables[owner]) for owner in ('a', 'b', 'empty'))
+        expected = [(100, 'a', 'question', '[]'), (200, 'a', 'answer', '[1]')]
+        rows = sql.SQL('SELECT id,user_id,content,tool_events FROM {} ORDER BY id')
+        assert conn.execute(rows.format(a)).fetchall() == expected
+        assert conn.execute(rows.format(b)).fetchall() == [(300, 'b', 'other', '[]')]
+        assert conn.execute(rows.format(empty)).fetchall() == []
+        assert conn.execute("SELECT to_regclass('chat_messages')").fetchone() == (None,)
+        assert conn.execute("SELECT to_regclass('agent_intents_message'), "
+                            "to_regclass('agent_task_memories_source_message')").fetchone() == (
+                                'agent_intents_message', 'agent_task_memories_source_message')
+        assert conn.execute("SELECT count(*) FROM pg_constraint WHERE conname='legacy_ref' "
+                            "AND connamespace=current_schema()::regnamespace").fetchone() == (0,)
+
+        install_schema(conn)
+        assert conn.execute(rows.format(a)).fetchall() == expected
+        assert conn.execute("SELECT message_id,position FROM chat_message_materials").fetchone() == (200, 2)
+        assert conn.execute("""SELECT (SELECT message_id FROM chat_file_usages),
+            (SELECT generated_message_id FROM chat_files),
+            (SELECT message_id FROM agent_intents),
+            (SELECT source_message_id FROM agent_task_memories)""").fetchone() == (100, 200, 200, 200)
+        for invalid in (
+            "DELETE FROM chat_conversations WHERE id='a-child'",
+            "UPDATE chat_conversations SET user_id='b' WHERE id='a-child'",
+            "UPDATE chat_file_usages SET message_id=200",
+            "UPDATE chat_file_usages SET message_id=300",
+            "UPDATE chat_files SET generated_message_id=100",
+            "UPDATE chat_files SET generated_message_id=300",
+            """INSERT INTO chat_files(
+                id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at,generated_message_id)
+                VALUES ('bad','a','a-root','x','x',0,'x','x',300)""",
+            "UPDATE chat_message_materials SET message_id=300",
+            "UPDATE agent_intents SET message_id=300",
+            "UPDATE agent_task_memories SET source_message_id=300",
+            sql.SQL('UPDATE {} SET id=400 WHERE id=200').format(a),
+        ):
+            with pytest.raises(psycopg.IntegrityError), conn.transaction():
+                conn.execute(invalid)
+
+        new_id = conn.execute(sql.SQL("""INSERT INTO {}(user_id,channel,role,content,created_at,conversation_id)
+            VALUES ('b','assistant','user','new','x','b-root') RETURNING id""").format(b)).fetchone()[0]
+        assert new_id == max(300, legacy_sequence) + 1
+        conn.execute(sql.SQL('DELETE FROM {}').format(a))
+        assert not conn.execute("SELECT 1 FROM chat_file_usages").fetchone()
+        assert not conn.execute("SELECT 1 FROM chat_message_materials").fetchone()
+        assert conn.execute("""SELECT (SELECT generated_message_id FROM chat_files),
+            (SELECT message_id FROM agent_intents),
+            (SELECT source_message_id FROM agent_task_memories)""").fetchone() == (None, None, None)
+        conn.execute("DELETE FROM chat_conversations WHERE id='a-child'")
+
+
+def test_legacy_chat_message_migration_rejects_inconsistent_data(postgres_url):
+    with psycopg.connect(postgres_url) as conn:
+        seed_legacy_chat_messages(conn)
+        conn.execute("""INSERT INTO chat_messages(id,channel,role,content,created_at)
+            VALUES (400,'assistant','user','orphan','x')""")
+        with pytest.raises(RuntimeError, match='旧消息存在缺失或不匹配的归属'), conn.transaction():
+            install_schema(conn)
+        assert conn.execute("SELECT content FROM chat_messages WHERE id=400").fetchone() == ('orphan',)
+        conn.execute("DELETE FROM chat_messages WHERE id=400")
+        conn.execute("UPDATE agent_intents SET message_id=300")
+        with pytest.raises(RuntimeError, match='agent_intents'), conn.transaction():
+            install_schema(conn)
+        assert conn.execute("SELECT message_id FROM agent_intents").fetchone() == (300,)
+        assert conn.execute("SELECT user_id FROM chat_messages WHERE id=100").fetchone() == (None,)
+        assert conn.execute("SELECT last_value,is_called FROM chat_messages_id_seq").fetchone() == (1, False)
+        assert not conn.execute("SELECT * FROM chat_message_tables").fetchall()
+        assert not conn.execute("SELECT 1 FROM data_migrations WHERE name='user-chat-message-tables-v1'").fetchone()
 
 
 # postgres runtime

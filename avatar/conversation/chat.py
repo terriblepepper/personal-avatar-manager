@@ -7,6 +7,7 @@ from fastapi import HTTPException
 from avatar.conversation.tools.registry import ConversationTools
 from avatar.models.effort import with_chat_effort
 from avatar.conversation.schemas import ChatRequest
+from avatar.core.chat_messages import existing_user_table, insert_message, message_query
 from avatar.core.db import now, dump
 from avatar.models.model_config import require_complete, public_config
 from avatar.contracts.profile_fields import public_profile
@@ -96,7 +97,10 @@ class AvatarChat:
             raise
         with self.service.database.connect() as db:
             db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-            rows = db.execute("""SELECT * FROM (SELECT * FROM chat_messages WHERE user_id=?
+            table = existing_user_table(db, user_id)
+            if table is None:
+                return []
+            rows = message_query(db, table, """SELECT * FROM (SELECT * FROM {messages} WHERE user_id=?
                 AND conversation_id=ANY(ARRAY(SELECT ?::text UNION ALL SELECT id FROM chat_conversations
                     WHERE parent_id=? AND user_id=? AND caller_id=? AND platform='dingdang'))
                 AND (task_event::jsonb->>'kind') IS DISTINCT FROM 'superseded'
@@ -248,10 +252,13 @@ class AvatarChat:
         revision = self.owner_memory_revision(overview,session)
         summary = session['summary'] if session['summary_profile_modified_at'] == revision else ''
         through = session['summary_through'] if summary else 0
+        size = 0
         with self.service.database.connect() as db:
-            size = db.execute("""SELECT COALESCE(SUM((octet_length(content)+octet_length(tool_events)+2)/3 + 16),0)
-                FROM chat_messages WHERE conversation_id=? AND profile_modified_at=? AND id>?""",
-                (identifier,overview['agent']['last_modified_at'],through)).fetchone()[0]
+            table = existing_user_table(db, user['id'])
+            if table is not None:
+                size = message_query(db, table, """SELECT COALESCE(SUM((octet_length(content)+octet_length(tool_events)+2)/3 + 16),0)
+                    FROM {messages} WHERE conversation_id=? AND profile_modified_at=? AND id>?""",
+                    (identifier,overview['agent']['last_modified_at'],through)).fetchone()[0]
         return self.memory.usage(context[0],context[2],summary,int(size))
 
     async def compact(self,user,identifier,focus=''):
@@ -297,7 +304,10 @@ class AvatarChat:
 
         def recent_questions():
             with self.service.database.connect() as db:
-                return db.execute("""SELECT role,content FROM chat_messages
+                table = existing_user_table(db, session['user_id'])
+                if table is None:
+                    return []
+                return message_query(db, table, """SELECT role,content FROM {messages}
                     WHERE conversation_id=? AND role='user' ORDER BY id DESC LIMIT ?""",
                     (session['id'], self.memory.policy.recent_messages)).fetchall()
 
@@ -441,22 +451,25 @@ class AvatarChat:
             for role, content in [('user', request.message), ('assistant', reply)]:
                 if role == 'user' and (not content.strip() or request.agent_control == 'retry'):
                     continue
-                cursor=db.execute('INSERT INTO chat_messages(user_id,channel,role,content,created_at,profile_modified_at,conversation_id,responder_aic,responder_name) VALUES(?,?,?,?,?,?,?,?,?)',
-                           (user['id'], request.channel, role, content, now(), overview['agent']['last_modified_at'] if model or overview.get('_intent') else '',request.conversation_id,target['aic'] if target else None,target['name'] if target else None))
+                details = {}
+                if role == 'assistant':
+                    activity = [*overview.get('_prior_tool_events', ()), *overview.get('_tool_events', ())]
+                    details = {'used_skills': dump(overview.get('_used_skills', [])), 'tool_events': dump(activity)}
+                message_id = insert_message(
+                    db, user['id'], channel=request.channel, role=role, content=content, created_at=now(),
+                    profile_modified_at=overview['agent']['last_modified_at'] if model or overview.get('_intent') else '',
+                    conversation_id=request.conversation_id, responder_aic=target['aic'] if target else None,
+                    responder_name=target['name'] if target else None, **details)
                 if role=='user':
                     for file_id in dict.fromkeys(overview.get('_attachment_ids',request.attachment_ids)):
-                        db.execute('INSERT OR IGNORE INTO chat_file_usages(message_id,file_id) VALUES(?,?)',(cursor.lastrowid,file_id))
+                        db.execute('INSERT OR IGNORE INTO chat_file_usages(message_id,file_id) VALUES(?,?)',(message_id,file_id))
             outputs=overview.get('_generated_files',[])
             materials=overview.get('_material_outputs',())
-            if outputs:resources.enter_context(self.chat_files.storing_outputs(db,user['id'],overview.get('_parent_id',request.conversation_id),cursor.lastrowid,outputs))
-            used=overview.get('_used_skills',[])
-            db.execute('UPDATE chat_messages SET used_skills=? WHERE id=?',(dump(used),cursor.lastrowid))
-            activity = [*overview.get('_prior_tool_events', ()), *overview.get('_tool_events', ())]
-            db.execute('UPDATE chat_messages SET tool_events=? WHERE id=?',(dump(activity),cursor.lastrowid))
+            if outputs:resources.enter_context(self.chat_files.storing_outputs(db,user['id'],overview.get('_parent_id',request.conversation_id),message_id,outputs))
             if overview.get('_contact_draft'):
-                overview['_intent']=self.dialogues.intent.save_draft(db,user['id'],request.conversation_id,overview['_contact_draft'],cursor.lastrowid)
+                overview['_intent']=self.dialogues.intent.save_draft(db,user['id'],request.conversation_id,overview['_contact_draft'],message_id)
             elif overview.get('_intent'):
-                db.execute('UPDATE agent_intents SET message_id=? WHERE id=? AND user_id=?',(cursor.lastrowid,overview['_intent']['id'],user['id']))
+                db.execute('UPDATE agent_intents SET message_id=? WHERE id=? AND user_id=?',(message_id,overview['_intent']['id'],user['id']))
             if model:
                 # 访客发问也由目标分身所有人支付，因此计费归属不能简单使用当前登录用户。
                 config = overview['agent']['model_config']
@@ -464,8 +477,8 @@ class AvatarChat:
                            (overview['agent']['user_id'], config['provider'], config['model'], dump(usage), now(),caller_id or user['id'],request.conversation_id))
             generated=[{'id':item['id'],'filename':item['filename'],'origin':'generated','download_url':'/api/conversations/'+overview.get('_parent_id',request.conversation_id)+'/files/'+item['id']} for item in outputs]
             if materials:
-                generated += SavedMaterials(self.service.attachments,user['id']).attach(db,cursor.lastrowid,materials)
-            generated += pauses.finish(self,db,user['id'],overview.get('_parent_id',request.conversation_id),request.agent_pause_id,cursor.lastrowid)
+                generated += SavedMaterials(self.service.attachments,user['id']).attach(db,message_id,materials)
+            generated += pauses.finish(self,db,user['id'],overview.get('_parent_id',request.conversation_id),request.agent_pause_id,message_id)
             result={'reply':reply, 'profile_url':'/profile', 'mode':'model' if model else 'demo', 'usage':usage,'conversation_id':overview.get('_parent_id',request.conversation_id),'target':target,'dialogue_id':overview.get('_dialogue_id'),'intent':overview.get('_intent'),'used_skills':overview.get('_used_skills',[]),'notices':overview.get('_workflow_notices',[]),'generated_files':generated}
             pauses.update_waiters(db,user['id'],result['conversation_id'],request.agent_pause_id,'succeeded',result)
             if store:

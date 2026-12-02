@@ -15,9 +15,10 @@ from fastapi.testclient import TestClient
 from avatar.runtime.schema import install_schema
 from avatar.accounts.auth import issue_session
 from avatar.accounts.management import AccountManagement
+from avatar.core.chat_messages import message_query
 from avatar.core.db import now
 from avatar.accounts.schemas import Credentials
-from avatar.profiles.entity_lifecycle import EntityLifecycleService
+from avatar.profiles.entity_lifecycle import EntityLifecycleService, remap_identity
 from avatar.protocols.registration.base import RegistrationPending
 from avatar.protocols.registration.entity import entity_identity_paths
 from avatar.runtime.worker import ProvisionWorker
@@ -29,6 +30,14 @@ from tests.support import MODEL, PROFILE, approve, login, modified_at, submit
 
 def register_auth_user(client, **values):
     return client.post('/api/auth/register', json={'username': 'newstudent', 'password': 'password123', 'student_id': '20269999', 'email': 'new@example.com', **values})
+
+
+def assert_user_message_table(db, user_id):
+    table = 'chat_messages_u_' + hashlib.sha256(user_id.encode()).hexdigest()[:24]
+    mapping = db.execute('SELECT table_name, to_regclass(table_name) FROM chat_message_tables WHERE user_id=?',
+                         (user_id,)).fetchone()
+    assert mapping is not None and mapping[0] == mapping[1] == table
+    return table
 
 
 def test_registration_contacts_normalize_unique_and_optional_phone(context):
@@ -43,6 +52,8 @@ def test_registration_contacts_normalize_unique_and_optional_phone(context):
     login(new, 'new@example.com', 'password123')
     me = new.get('/api/auth/me').json()['user']
     assert me['email'] == 'new@example.com' and me['phone'] is None
+    with app.state.database.connect() as db:
+        assert_user_message_table(db, me['id'])
 
 @pytest.mark.parametrize('identifier', ['tester', ' TESTER@EXAMPLE.COM ', '13800000001', '+86 138-0000-0001'])
 def test_login_aliases_and_shared_throttle(context, identifier):
@@ -226,7 +237,10 @@ def test_root_and_cli_admin_can_manage_personal_profiles(context):
     assert root.put('/api/me/profile', json=body).status_code == 200
     with app.state.database.connect() as db:
         original_root = db.execute('SELECT id FROM users WHERE is_root=1').fetchone()[0]
+        assert_user_message_table(db, original_root)
     uid = create_admin(app.state.database, Credentials(username='local_admin', password='testpassword123'))
+    with app.state.database.connect() as db:
+        assert_user_message_table(db, uid)
     local = TestClient(app)
     login(local, 'local_admin', 'testpassword123')
     body['profile']['student_id'] = 'CLI-PERSONAL'
@@ -450,6 +464,8 @@ def test_oidc_new_account_keeps_its_own_onboarding_progress(context):
     claims = {'sub': 'guide-oidc', 'exp': time.time() + 600}
     token, csrf, account, _ = service.identify(claims, {})
     assert account['onboarding_stage'] == 'welcome'
+    with app.state.database.connect() as db:
+        assert_user_message_table(db, account['id'])
     client = TestClient(app)
     try:
         client.cookies.set('avatar_session', token)
@@ -1069,6 +1085,65 @@ def test_placeholder_migration_rejects_user_owned_cascade_rows(context):
         with pytest.raises(HTTPException) as failure:
             migration.require_empty(db, owner, summary)
         assert failure.value.status_code == 409
+
+
+def test_placeholder_migration_drops_only_its_empty_message_table(context):
+    import time
+    from avatar.accounts.identity_migration import IdentityMigrationService
+    from avatar.accounts.oidc import OidcService
+    from avatar.api.migration_routes import MigrationCommitRequest, MigrationPreviewRequest
+
+    app, user, root = context
+    database = app.state.database
+    migration = IdentityMigrationService(database, app.state.settings)
+    oidc = OidcService(database, app.state.settings)
+    target_id = identity(user)['id']
+    actor = identity(root)
+    subject = 'empty-message-table-placeholder'
+    _, _, account, _ = oidc.identify({'sub': subject, 'exp': time.time() + 600}, {})
+    source_id = account['id']
+    conversation = app.state.chat.memory.scope(source_id, 'assistant', 'unused')
+    with database.connect() as db:
+        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        source_table = assert_user_message_table(db, source_id)
+        summary = migration.summary(db, source_id)
+        assert summary['messages'] == 0
+        migration.require_empty(db, source_id, summary)
+        assert not db.execute('''SELECT 1 FROM pg_locks l
+            JOIN chat_message_tables t ON l.relation=to_regclass(t.table_name)
+            WHERE l.pid=pg_backend_pid() AND t.user_id<>?''', (source_id,)).fetchone()
+    plan = migration.preview(actor, MigrationPreviewRequest(
+        user_id=target_id, subject=subject, allow_empty_transfer=True))
+    result = migration.commit(actor, MigrationCommitRequest(
+        preview_token=plan['preview_token'], identity_verified=True, reason='回归测试'))
+    assert result['action'] == 'transfer_empty'
+    with database.connect() as db:
+        assert not db.execute('SELECT 1 FROM users WHERE id=?', (source_id,)).fetchone()
+        assert not db.execute('SELECT 1 FROM chat_conversations WHERE id=?', (conversation['id'],)).fetchone()
+        assert not db.execute('SELECT 1 FROM chat_message_tables WHERE user_id=?', (source_id,)).fetchone()
+        assert db.execute('SELECT to_regclass(?)', (source_table,)).fetchone()[0] is None
+        assert_user_message_table(db, target_id)
+
+
+def test_identity_remap_updates_messages_owned_by_another_account(context):
+    app, user, admin = context
+    responder = identity(admin)['id']
+    conversations = [app.state.chat.memory.scope(owner, 'assistant', 'old-aic')
+                     for owner in (identity(user)['id'], responder)]
+    with app.state.database.connect(write=True) as db:
+        messages = []
+        for conversation in conversations:
+            owner = conversation['user_id']
+            table = assert_user_message_table(db, owner)
+            message_id = message_query(db, table, '''
+                INSERT INTO {messages}(user_id,channel,role,content,created_at,conversation_id,responder_aic)
+                VALUES(?,'assistant','assistant','reply',?,?,'old-aic') RETURNING id
+            ''', (owner, now(), conversation['id'])).fetchone()[0]
+            messages.append((table, message_id))
+        remap_identity(db, responder, 'old-aic', 'new-aic')
+        for table, message_id in messages:
+            assert message_query(db, table, 'SELECT responder_aic FROM {messages} WHERE id=?',
+                                 (message_id,)).fetchone()[0] == 'new-aic'
 
 
 def test_chat_uses_one_reclaimable_lock_for_default_and_explicit_session(context):

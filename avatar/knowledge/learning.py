@@ -5,6 +5,7 @@ import uuid
 from datetime import datetime,timezone
 from zoneinfo import ZoneInfo
 from fastapi import HTTPException
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.execution import run_blocking
 from avatar.core.db import dump,event,now
 from avatar.models.model_config import require_complete
@@ -95,13 +96,21 @@ class StyleLearning:
                 stamp = now()
                 db.executemany('INSERT OR IGNORE INTO style_learning_settings VALUES(?,?,0,0,?)',
                                [(cid,user['id'],stamp) for cid in selected])
+            table = existing_user_table(db, user['id'])
+            if table is None:
+                return {'queued':False,'reason':'no_new_messages'}
             clauses=['c.user_id=?','s.user_id=c.user_id',"c.caller_id=c.user_id", "c.platform='web'",'c.parent_id IS NULL',"c.channel IN ('avatar','assistant')",
                 "m.user_id=c.user_id","m.role='user'","m.channel IN ('avatar','assistant')",'m.id>s.last_message_id',"(m.task_event::jsonb->>'kind') IS NULL","m.content ~ '[^[:space:]]'"]
             args=[user['id']]
             if automatic:clauses.append('s.enabled=1')
             elif conversation_ids:clauses.append('c.id IN (SELECT value FROM json_each(?))');args.append(dump(conversation_ids))
             else:clauses.append('c.id=?');args.append(identifier)
-            rows=db.execute("SELECT m.id,m.content,c.id AS conversation_id FROM style_learning_settings s JOIN chat_conversations c ON c.id=s.conversation_id JOIN chat_messages m ON (m.conversation_id=c.id OR m.conversation_id IN (SELECT child.id FROM chat_conversations child WHERE child.parent_id=c.id AND child.user_id=c.user_id AND child.caller_id=c.user_id AND child.platform='web' AND child.channel IN ('avatar','assistant'))) WHERE "+' AND '.join(clauses)+' ORDER BY m.id LIMIT 200',args).fetchall()
+            rows=message_query(db, table, """SELECT m.id,m.content,c.id AS conversation_id FROM style_learning_settings s
+                JOIN chat_conversations c ON c.id=s.conversation_id JOIN {messages} m
+                ON (m.conversation_id=c.id OR m.conversation_id IN (SELECT child.id FROM chat_conversations child
+                    WHERE child.parent_id=c.id AND child.user_id=c.user_id AND child.caller_id=c.user_id
+                    AND child.platform='web' AND child.channel IN ('avatar','assistant')))
+                WHERE """+' AND '.join(clauses)+' ORDER BY m.id LIMIT 200',args).fetchall()
             samples=[];sources={};size=0
             for row in rows:
                 if not row['content'].strip():continue

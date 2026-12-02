@@ -4,6 +4,7 @@ import json
 import pytest
 from fastapi import HTTPException
 from avatar.conversation.schemas import ChatRequest
+from avatar.core.chat_messages import existing_user_table, insert_message, message_query, table_name_for
 
 
 # Persistent generation identity and lifecycle; no external model requests
@@ -94,7 +95,46 @@ def test_history_commit_finishes_job_and_rejects_late_save(context):
     assert store.get(user['id'],'atomic')['done']
     with pytest.raises(HTTPException),generation_scope(job):app.state.chat.save(user,body,overview,'late')
     with app.state.database.connect() as db:
-        assert db.execute('SELECT count(*) FROM chat_messages WHERE conversation_id=?',(cid,)).fetchone()[0]==2
+        table = existing_user_table(db, user['id'])
+        assert message_query(db, table, 'SELECT count(*) FROM {messages} WHERE conversation_id=?', (cid,)).fetchone()[0] == 2
+
+
+
+def test_messages_are_physically_isolated_by_account(context):
+    import re
+    from psycopg.errors import CheckViolation, ForeignKeyViolation
+
+    app, first, second = context
+    users = [client.get('/api/auth/me').json()['user'] for client in (first, second)]
+    conversations = [client.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
+                     for client in (first, second)]
+    for user, cid in zip(users, conversations):
+        app.state.chat.save(user, request(cid, 'isolation', cid), {'agent': None}, 'saved')
+
+    database = app.state.database
+    with database.connect() as db:
+        assert db.execute("SELECT to_regclass('chat_messages')").fetchone()[0] is None
+        tables = {row['user_id']: row['table_name'] for row in
+                  db.execute('SELECT user_id,table_name FROM chat_message_tables')}
+        assert set(tables) == {user['id'] for user in users}
+        assert len(set(tables.values())) == 2
+
+    with database.connect() as db:
+        for user, cid in zip(users, conversations):
+            table = tables[user['id']]
+            assert table == table_name_for(user['id'])
+            assert re.fullmatch(r'chat_messages_u_[0-9a-f]{24}', table)
+            rows = message_query(db, table, 'SELECT user_id,conversation_id,content FROM {messages} ORDER BY id').fetchall()
+            assert [tuple(row) for row in rows] == [(user['id'], cid, cid), (user['id'], cid, 'saved')]
+
+    table = tables[users[0]['id']]
+    for user_id, cid, violation in (
+        (users[1]['id'], None, CheckViolation),
+        (users[0]['id'], conversations[1], ForeignKeyViolation),
+    ):
+        with pytest.raises(violation), database.connect(write=True) as db:
+            message_query(db, table, """INSERT INTO {messages}(user_id,conversation_id,channel,role,content,created_at)
+                VALUES(?,?,'assistant','user','foreign','')""", (user_id, cid))
 
 
 def test_clear_forgets_job_content_and_does_not_resurrect_it(context,jobs):
@@ -285,7 +325,8 @@ def test_revoked_generation_cannot_commit_history(context, jobs, revocation, sta
         app.state.chat.save(user, body, {'agent': None}, 'late')
     assert error.value.status_code == status and reason in error.value.detail
     with store.database.connect() as db:
-        assert db.execute('SELECT count(*) FROM chat_messages WHERE conversation_id=?', (cid,)).fetchone()[0] == 0
+        table = existing_user_table(db, user['id'])
+        assert message_query(db, table, 'SELECT count(*) FROM {messages} WHERE conversation_id=?', (cid,)).fetchone()[0] == 0
 
 
 def test_revoked_account_cannot_start_model_request(jobs,monkeypatch):
@@ -538,6 +579,7 @@ def test_context_reads_owner_overview_within_repeatable_read(provisioned_context
 
 
 def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context, monkeypatch):
+    from psycopg.errors import ForeignKeyViolation
     from avatar.core.db import dump, now
     from avatar.core.postgres import Connection
 
@@ -550,10 +592,12 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
             db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
                        objective,request_id,created_at,updated_at,status,error,retry_until)
                        VALUES(?,?,'a',?,'b','例',?,?,?,'failed',?,1)""",(task,source,peer,task,now(),now(),source))
-        for source, task in [(owner,'owned'),(owner,'owned'),(owner,'foreign'),(other,'foreign')]:
-            db.execute("""INSERT INTO chat_messages(user_id,conversation_id,channel,role,content,created_at,
-                       task_event) VALUES(?,?,'assistant','assistant','',?,?)""",
-                       (source,cid,now(),dump({'kind':'start','task_id':task})))
+        message_ids = [insert_message(db, owner, conversation_id=cid, channel='assistant', role='assistant',
+                                      content='', created_at=now(), task_event=dump({'kind':'start','task_id':task}))
+                       for task in ('owned', 'owned', 'foreign')]
+    with pytest.raises(ForeignKeyViolation), app.state.database.connect(write=True) as db:
+        insert_message(db, other, conversation_id=cid, channel='assistant', role='assistant',
+                       content='', created_at=now(), task_event=dump({'kind':'start','task_id':'foreign'}))
     from tests.support import upload_profile
     current=client.get('/api/auth/me').json()['user']
     data=b'history original'
@@ -561,8 +605,7 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     upload_profile(admin,'other-copy.txt',data)
     generated=asyncio.run(app.state.chat.chat_files.upload(current,cid,'answer.txt',data,origin='generated'))['file_id']
     with app.state.database.connect(write=True) as db:
-        db.execute("""UPDATE chat_files SET generated_message_id=(SELECT min(id) FROM chat_messages
-            WHERE conversation_id=? AND user_id=?) WHERE id=?""",(cid,owner,generated))
+        db.execute('UPDATE chat_files SET generated_message_id=? WHERE id=?', (message_ids[0],generated))
     original = Connection.execute
     task_queries = []
     def execute(db, sql, params=()):
