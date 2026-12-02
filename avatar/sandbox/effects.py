@@ -25,9 +25,9 @@ def file_versions(inputs, ids, resources=None, maximum=None):
         if scan := item.get('scan'):
             digest, size, _ = scan(maximum, False)
             if resources is not None:
-                def load(scan=scan, expected=digest, size=size):
+                def load(destination, scan=scan, expected=digest, size=size):
                     try:
-                        actual, _, data = scan(size, True)
+                        actual, _, data = scan(size, destination)
                     except HTTPException as exc:
                         if exc.status_code == 413:
                             raise HTTPException(409, '沙箱原件大小已改变') from exc

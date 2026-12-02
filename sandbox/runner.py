@@ -65,9 +65,12 @@ def exports():
 
 def guard(pids, expected):
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+    mounts = {parts[4]: parts[parts.index('-') + 1] for line in Path('/proc/self/mountinfo').read_text().splitlines()
+              if (parts := line.split())}
     if (os.getuid() == 0 or int(status['CapEff'], 16) or int(status['NoNewPrivs']) != 1
             or int(Path('/sys/fs/cgroup/pids.max').read_text()) > pids
-            or Path('/workspace').resolve() != Path('/dev/shm/workspace')
+            or mounts.get(str(Path('/workspace').resolve())) not in ('fuse.fuse2fs','ext4','xfs','btrfs')
+            or mounts.get('/dev/shm') == 'tmpfs'
             or capacity() != expected or not (os.statvfs('/').f_flag & os.ST_RDONLY)
             or any(os.stat(path).st_dev != os.stat('/workspace').st_dev for path in ('/tmp', '/var/tmp'))):
         raise RuntimeError('容器隔离配置无效')

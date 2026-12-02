@@ -71,6 +71,11 @@ def prepare_images(settings, config):
         present = subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL).returncode == 0
         if present:
+            if image == settings.sandbox_image:
+                user = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Config.User}}',
+                                                image], text=True).strip()
+                if user.split(':')[0] != str(os.getuid()):
+                    raise RuntimeError('沙箱镜像的 SANDBOX_UID 与服务账户不同，请按本机 UID 重建')
             continue
         if image != settings.sandbox_image:
             subprocess.run(['docker', 'pull', image], check=True)
@@ -89,7 +94,7 @@ def prepare_images(settings, config):
                             '--platform', 'manylinux_2_27_x86_64', '--platform', 'manylinux2014_x86_64',
                             '--platform', 'manylinux_2_17_x86_64', '-d', str(wheels),
                             '-r', str(ROOT / 'sandbox/requirements.txt')], check=True)
-            subprocess.run(['docker', 'build', '--network=none', '--build-context', f'wheels={wheels}',
+            subprocess.run(['docker', 'build', '--network=none', '--build-arg', f'SANDBOX_UID={os.getuid()}', '--build-context', f'wheels={wheels}',
                             '--build-context', f'cjk={fonts}', '-t', image, str(ROOT/'sandbox')], check=True)
 
 

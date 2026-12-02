@@ -20,7 +20,7 @@ class SandboxBudget(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
     cpu: float = Field(default=1, ge=.1, le=128)
     memory_mib: int = Field(default=512, ge=64, le=65536)
-    storage_mib: int = Field(default=64, ge=16, le=1024)
+    storage_mib: int = Field(default=5120, ge=16, le=65536)
     timeout_seconds: float = Field(default=60, ge=1, le=3600)
     concurrency: int = Field(default=4, ge=1, le=32)
     per_user: int = Field(default=1, ge=1, le=32)
@@ -31,8 +31,6 @@ class SandboxBudget(BaseModel):
 
     @model_validator(mode='after')
     def bounds(self):
-        if self.storage_mib > self.memory_mib:
-            raise ValueError('容器存储上限不能超过容器内存')
         if self.per_user > self.concurrency:
             raise ValueError('单账户并发不能超过沙箱全局并发')
         return self

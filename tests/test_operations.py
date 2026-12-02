@@ -415,7 +415,7 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     copy_release_dependencies(tmp_path)
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
     assert {f.name for f in (tmp_path / 'sandbox').iterdir()} == {
-        'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'server.py', 'requirements.txt'}
+        'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'server.py', 'disk.py', 'requirements.txt'}
     assert (tmp_path / 'scripts/prepare_sandbox.py').is_file()
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}

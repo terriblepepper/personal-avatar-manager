@@ -4,9 +4,9 @@ import hashlib
 import json
 import math
 import sys
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 from datetime import timedelta
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 from urllib.parse import urlsplit
 
@@ -17,6 +17,7 @@ from opensandbox.exceptions import SandboxApiException, SandboxError, SandboxExc
 from opensandbox.models import NetworkPolicy, WriteEntry
 from opensandbox.models.execd import ExecutionHandlers
 
+from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 from avatar.core.resource_budget import SandboxBudget
 from avatar.core.execution import run_blocking
 from avatar.sandbox.backend import SandboxExecutionError, SandboxUnavailable
@@ -27,7 +28,7 @@ from avatar.sandbox.limits import (MAX_ENTRIES, MIB, SandboxConcurrencyLimiter, 
 GUEST = '/workspace/'
 RUNNER = '/opt/avatar/runner.py'
 ENV = {'MPLBACKEND': 'Agg', 'MPLCONFIGDIR': '/tmp/matplotlib', 'HOME': '/tmp/sandbox-home',
-       'PYTHONDONTWRITEBYTECODE': '1', 'TMPDIR': '/dev/shm', 'OPENBLAS_NUM_THREADS': '1'}
+       'PYTHONDONTWRITEBYTECODE': '1', 'TMPDIR': '/tmp', 'OPENBLAS_NUM_THREADS': '1'}
 
 
 class BoundedStream(httpx.AsyncByteStream):
@@ -143,6 +144,8 @@ async def exported(box, work, maximum):
         total += size
         if total > maximum:
             raise SandboxExecutionError('沙箱生成文件总量超限')
+        if total > MAX_SOURCE_BYTES:
+            raise SandboxExecutionError('单次会话交付的生成文件合计不能超过 100 MiB')
         data = await download(box, GUEST+'outputs/'+name, work / str(index), size)
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             raise SandboxExecutionError('沙箱产物在读取中改变')
@@ -249,8 +252,8 @@ class OpenSandboxBackend:
                 if authorize:
                     await run_blocking(authorize)
                 remote = await fetch_inputs(https_inputs or [])
-                inputs = await run_blocking(collect_inputs, resources, remote, policy.storage_bytes)
                 with user_workspace(s.sandbox_data_dir, user_id) as work:
+                    inputs = await run_blocking(collect_inputs, resources, remote, policy.storage_bytes, work)
                     return await self._run(work, connection, inputs, script, args, seconds, authorize, policy)
         finally:
             self.tasks.discard(task)
@@ -261,10 +264,11 @@ class OpenSandboxBackend:
             s.sandbox_image, connection_config=connection, resource={
                 'cpu': f'{policy.cpu:g}', 'memory': f'{policy.memory_mib}Mi', 'ephemeral-storage': f'{policy.storage_mib}Mi'},
             env=ENV.copy(), network_policy=NetworkPolicy(default_action='deny', egress=[]),
-            metadata={'avatar-account': work.parent.name[:48], 'avatar-run': work.name.rstrip('_-')},
+            metadata={'avatar-account': work.parent.name[:48], 'avatar-account-suffix': work.parent.name[48:],
+                      'avatar-run': work.name.rstrip('_-')},
             timeout=timedelta(seconds=max(120, 2*timeout+s.sandbox_ready_timeout)),
             ready_timeout=timedelta(seconds=s.sandbox_ready_timeout),
-            entrypoint=['/bin/sh', '-ec', 'umask 077; mkdir -p /dev/shm/workspace/inputs /workspace/https '
+            entrypoint=['/bin/sh', '-ec', 'umask 077; mkdir -p /workspace/inputs /workspace/https '
                         '/workspace/outputs /workspace/_runtime /tmp/sandbox-home; exec sleep infinity'],
         ))
         try:
@@ -287,8 +291,11 @@ class OpenSandboxBackend:
                         raise SandboxExecutionError('控制端未落实容器存储配额')
                 except SandboxExecutionError as exc:
                     raise SandboxUnavailable() from exc
-                await box.files.write_files([WriteEntry(path=GUEST+name, data=body, mode=600)
-                                             for name, body in inputs.items()])
+                with ExitStack() as handles:
+                    entries = [WriteEntry(path=GUEST+name, mode=600,
+                                          data=handles.enter_context(body.open('rb')) if isinstance(body, Path) else body)
+                               for name, body in inputs.items()]
+                    await box.files.write_files(entries)
                 if authorize:
                     await run_blocking(authorize)
                 stdout, stderr = await command(box, ['/usr/local/bin/python', '-I', RUNNER, 'run', script, *args],
