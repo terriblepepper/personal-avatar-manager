@@ -90,6 +90,7 @@ def import_store(database, owner, path):
 
 
 def import_system(pg, scope, first, document, terminal):
+    document['_skill'] = (first.get('commandParams') or {}).get('skillId')
     result = pg.execute('''INSERT INTO system_management_tasks(
         local_aic,peer_aic,group_id,session_key,task_id,session_id,command_id,document,deadline,finished_at)
         VALUES(?,?,?,?,?,?,?,?,NULL,?) ON CONFLICT DO NOTHING RETURNING task_id''',

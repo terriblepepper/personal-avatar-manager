@@ -75,3 +75,55 @@ def test_imported_system_worker_is_fenced_and_legacy_rows_remain(pg_database):
         receipt = db.execute('SELECT response,pending_outcome FROM system_management_receipts').fetchone()
         assert json.loads(receipt['response']) == accepted
         assert receipt['pending_outcome'] == 'interrupted'
+
+
+def test_system_import_and_upgrade_preserve_original_skill(pg_database):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import pytest
+    from wit.acps.aip.direct import DirectRpcError
+
+    from avatar.protocols.tasks.management import SystemManagementService
+    from avatar.protocols.tasks.store import SystemTaskStore, initialize_system_tasks
+    from avatar.protocols.tasks.wit_migration import migrate_wit_tasks
+
+    wire = AipContext('system', 'peer')
+    skill = 'avatar.manager.settings'
+    start = dict(id='first', command='start', taskId='skills', sessionId='s', senderId='peer',
+                 sentAt=now(), commandParams={'skillId':skill})
+    document = dict(id='product', taskId='skills', sessionId='s', senderId='system', sentAt=now(),
+                    status={'state':'awaiting-completion'}, commandHistory=[start], products=[])
+    store = TaskStore(pg_database.data_dir/'system_identity'/'task-state')
+    with store.transaction():
+        store.put('task', task_key(start, wire), document)
+    store.close()
+
+    migrate_wit_tasks(pg_database)
+    with pg_database.connect(write=True) as db:
+        saved = json.loads(db.execute("SELECT document FROM system_management_tasks WHERE task_id='skills'").fetchone()[0])
+        assert saved.pop('_skill') == skill
+        db.execute("UPDATE system_management_tasks SET document=? WHERE task_id='skills'", (dump(saved),))
+    # Simulate an installation that had already applied the earlier import.
+    with pg_database.pool.connection() as raw:
+        initialize_system_tasks(raw)
+
+    async def check():
+        audit, authorization = AsyncMock(), AsyncMock()
+        runtime = SystemTaskStore(SystemManagementService(pg_database, 'https://example.invalid'),
+                                  'system', audit, authorization)
+        await runtime.open()
+        try:
+            continuation = {**start, 'id':'next', 'command':'continue',
+                            'dataItems':[{'type':'text','text':'继续配置'}]}
+            altered = {**continuation, 'commandParams':{'skillId':'avatar.manager.profile'}}
+            with pytest.raises(DirectRpcError) as refused:
+                await runtime.execute(altered, wire)
+            assert refused.value.error['code'] == -32009
+            accepted = await runtime.execute(continuation, wire)
+            assert accepted['status']['state'] == 'working'
+            await asyncio.gather(*runtime.workers.values())
+        finally:
+            await runtime.close()
+
+    asyncio.run(check())

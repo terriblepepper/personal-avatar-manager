@@ -306,10 +306,14 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
             result = await rpc(identity, identity, complete, visitor)
             assert result['result']['status']['state'] == 'completed'
             assert (await rpc(identity, identity, complete, visitor))['result'] == result['result']
+            invalid = command(identity, identity, 'personal-task', 'cancel')
+            rejected = await rpc(identity, identity, invalid, visitor)
+            assert rejected['error']['code'] == -32004
         finally:
             await runtime.stop()
         audits = records(identity, 'audit', question, token)
         assert set(signing_leaves(identity, audits)) == {identity.leaf}
+        assert [r['body']['phase'] for r in audits if r['body'].get('commandId') == invalid['id']] == ['rejected']
         assert any(r['body'].get('taskState') == 'awaiting-completion' for r in audits)
         access = records(identity, 'access', question, token)
         starts = [r['body'] for r in access if r.get('correlationId') == 'personal-task'

@@ -95,11 +95,25 @@ def record_result(database, owner_id, context, message):
 def prune_peer_command_times(database):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     with database.connect(write=True, account_scope='peer-command-retention') as db:
+        # Keep the current snapshot as a fence for any live or retained collaboration.
+        old = db.execute("""DELETE FROM agent_wire_delegated_results WHERE ctid IN (
+            SELECT r.ctid FROM agent_wire_delegated_results r
+            WHERE NOT r.is_latest AND r.document::jsonb->>'sentAt'<?
+            ORDER BY r.document::jsonb->>'sentAt' LIMIT 200 FOR UPDATE OF r SKIP LOCKED)""", (cutoff,)).rowcount
+        db.execute("""DELETE FROM agent_wire_delegated_results WHERE ctid IN (
+            SELECT r.ctid FROM agent_wire_delegated_results r
+            WHERE r.is_latest AND r.document::jsonb->>'sentAt'<?
+            AND r.document::jsonb#>>'{status,state}' IN ('completed','canceled','failed','rejected')
+            AND NOT EXISTS (SELECT 1 FROM agent_dialogues d WHERE d.id=r.task_id)
+            AND NOT EXISTS (SELECT 1 FROM agent_wire_delegated_results history
+                WHERE (history.local_aic,history.peer_aic,history.group_id,history.session_id,history.task_id)=
+                      (r.local_aic,r.peer_aic,r.group_id,r.session_id,r.task_id) AND NOT history.is_latest)
+            ORDER BY r.document::jsonb->>'sentAt' LIMIT ? FOR UPDATE OF r SKIP LOCKED)""", (cutoff,200-old))
         db.execute("""WITH expired AS (
             SELECT t.local_aic,t.peer_aic,t.command_id FROM agent_wire_command_times t
             WHERE t.sent_at<? AND NOT EXISTS (SELECT 1 FROM agent_dialogues d WHERE d.id=t.task_id)
             AND NOT EXISTS (SELECT 1 FROM agent_wire_delegated_results r WHERE r.is_latest AND
-                (r.local_aic,r.peer_aic,r.group_id,r.task_id)=(t.local_aic,t.peer_aic,'',t.task_id))
+                (r.local_aic,r.peer_aic,r.task_id)=(t.local_aic,t.peer_aic,t.task_id))
             AND NOT EXISTS (SELECT 1 FROM agent_wire_receipts r
                 WHERE (r.local_aic,r.peer_aic,r.command_id)=(t.peer_aic,t.local_aic,t.command_id))
             AND NOT EXISTS (SELECT 1 FROM agent_wire_results r

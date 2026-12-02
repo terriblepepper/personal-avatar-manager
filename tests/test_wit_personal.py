@@ -260,3 +260,47 @@ def test_omitted_session_alias_and_expired_receipt_retention(endpoint, monkeypat
             await send(service,owner,{**start,'sentAt':old})
         assert expired.value.code == -32001
     asyncio.run(run())
+
+
+def test_personal_intent_follows_business_validation_and_failed_audit_rolls_back(endpoint, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    service, owner = endpoint
+
+    async def answer(target, wire, session, *, commit, **kwargs):
+        with service.database.connect(write=True, account_scope=owner) as db:
+            commit(db, '完成')
+
+    monkeypatch.setattr(service, 'answer', answer)
+
+    async def check():
+        await send(service, owner, command('start'))
+        await asyncio.gather(*tuple(service.running))
+        await send(service, owner, command('complete'))
+        audit = AsyncMock()
+        with pytest.raises(ManagementTaskError) as invalid:
+            await send(service, owner, command('cancel'), audit=audit)
+        assert invalid.value.code == -32004
+        audit.assert_not_awaited()
+
+        with service.database.connect(write=True) as db:
+            db.execute('INSERT INTO town_access_limits(owner_id, visitor_daily_limit) VALUES(?,0)', (owner,))
+        start = command('start', taskId='another')
+        with pytest.raises(ManagementTaskError) as quota:
+            await send(service, owner, start, audit=audit)
+        assert quota.value.code == -32010
+        audit.assert_not_awaited()
+
+        with service.database.connect(write=True) as db:
+            db.execute('DELETE FROM town_access_limits WHERE owner_id=?', (owner,))
+        audit.side_effect = OSError('temporary audit failure')
+        with pytest.raises(OSError):
+            await send(service, owner, start, audit=audit)
+        with service.database.connect() as db:
+            assert db.execute("SELECT 1 FROM avatar_aip_tasks WHERE task_id='another'").fetchone() is None
+            assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE owner_id=?',
+                              (owner,)).fetchone()[0] == 1
+        assert (await send(service, owner, start))['status']['state'] == 'accepted'
+        await asyncio.gather(*tuple(service.running))
+
+    asyncio.run(check())

@@ -483,17 +483,30 @@ def test_system_runtime_rules_receipts_and_scope(pg_database):
                 with pytest.raises(DirectRpcError) as error:
                     await runtime.execute({**command, **update}, caller)
                 assert error.value.error['code'] == code
+            continuation = {**command, 'id':'next-rule', 'command':'continue'}
+            await runtime.execute(continuation, context)
+            await asyncio.gather(*runtime.workers.values())
+            history = await runtime.execute({**get, 'commandParams':{
+                'skillId':'avatar.manager.settings','includeStatusHistory':True}}, context)
+            assert [state['state'] for state in history['statusHistory']] == [
+                'accepted','working','awaiting-completion','working','awaiting-completion']
             complete = {**get, 'id': 'complete', 'command': 'complete'}
             closed = await runtime.execute(complete, context)
             assert closed['status']['state'] == 'completed'
             assert await runtime.execute(complete, context) == closed
+            late = {**closed, 'status':{'state':'failed'}, '_active':'next-rule'}
+            runtime._write_turn(('system','peer','','','rules'), late, 'failed')
+            assert (await runtime.execute(get, context))['status']['state'] == 'completed'
+            with pg_database.connect() as db:
+                assert db.execute("SELECT pending_outcome FROM system_management_receipts WHERE command_id='next-rule'").fetchone()[0] is None
+
             bad = {**command, 'id': 'invalid', 'taskId': 'invalid', 'dataItems': []}
             await runtime.execute(bad, context)
             await asyncio.gather(*runtime.workers.values())
             assert (await runtime.execute({**get, 'taskId': 'invalid'}, context))['status']['state'] == 'rejected'
             with pg_database.connect(write=True) as db:
                 assert db.execute('SELECT count(*) FROM system_management_tasks').fetchone()[0] == 2
-                assert db.execute('SELECT count(*) FROM system_management_receipts').fetchone()[0] == 3
+                assert db.execute('SELECT count(*) FROM system_management_receipts').fetchone()[0] == 4
                 db.execute("UPDATE system_management_tasks SET finished_at=CURRENT_TIMESTAMP-INTERVAL '31 days' WHERE task_id='rules'")
             await runtime.maintain()
             with pg_database.connect() as db:
