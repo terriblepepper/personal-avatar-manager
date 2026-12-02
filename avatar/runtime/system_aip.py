@@ -13,7 +13,8 @@ from avatar.protocols.identity.system import (
     SYSTEM_ENTITY_ID,
 )
 from avatar.protocols.tasks.management import SystemManagementService
-from avatar.runtime.system_partner import SystemPartnerHandler
+from avatar.runtime.system_partner import SystemPartnerHandler, SystemTaskRunnerComponent
+from avatar.protocols.transport.components import install_task_components, stop_entity_agent
 from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
 from avatar.protocols.identity.document import LocalEntityDirectory
@@ -35,12 +36,13 @@ def system_registration_config(data_dir):
 class SystemAipRuntime:
     # 职责：准备协议组件持有者，不打开端口、不创建注册任务。
     # 输入：settings 为配置，database 为已初始化的应用业务存储。
-    # 结果与约束：默认关闭，任务回执保存在业务数据库中。
+    # 结果与约束：默认关闭，组件按系统身份持久化协议任务。
     def __init__(self, settings, database, model_client=None, vault=None):
         self.settings = settings
         self.management = SystemManagementService(database, settings.oidc_public_url, model_client, vault)
         self.agent = None
         self.listener = None
+        self.directory = self.aic = None
         self.reason = 'disabled'
 
     # 职责：校验端点配置与证书身份，启动框架原生 TLS 监听和持久任务容器。
@@ -80,19 +82,22 @@ class SystemAipRuntime:
             listener = PassiveTlsListener(directory, local_aic=selected_aic,
                                                       bind_address=settings.system_aip_bind_address, bind_port=settings.system_aip_port,
                                                       max_connections=64, max_streams=1, request_timeout=15.0, max_body_bytes=65536)
-            agent.install(SystemPartnerHandler(self.management, paths.root,
-                                               admission_directory=directory,
+            install_task_components(agent, directory, selected_aic, paths.root, settings,
+                                    SystemTaskRunnerComponent(self.management),
+                                    sample_interval=settings.amp_sample_interval)
+            agent.install(SystemPartnerHandler(directory,
                                                server_name=parsed.hostname, base_path='/aip', public_endpoint=endpoint['url'],
                                                listener=listener), required=True)
             await agent.start()
             self.agent, self.listener = agent, agent.context.get(DIRECT_MTLS_SERVER)
+            self.directory, self.aic = directory, selected_aic
             self.reason = 'ready'
         except (asyncio.CancelledError, Exception) as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
             self.reason = 'stopped' if cancelled else 'identity_or_configuration_not_ready'
             if agent is not None:
                 try:
-                    await finish_on_cancel(agent.stop())
+                    await finish_on_cancel(stop_entity_agent(agent, directory, selected_aic))
                 except Exception as cleanup_error:
                     if cancelled:
                         raise exc from cleanup_error
@@ -106,9 +111,10 @@ class SystemAipRuntime:
     # 结果与约束：幂等关闭，不删除持久任务或正式证书，不影响 Web 会话数据。
     async def stop(self):
         if self.agent is not None:
-            await self.agent.stop()
+            await stop_entity_agent(self.agent, self.directory, self.aic)
             self.agent = None
             self.listener = None
+            self.directory = self.aic = None
         self.reason = 'stopped' if self.settings.system_aip_enabled else 'disabled'
 
     # 职责：返回可公开的协议就绪状态。

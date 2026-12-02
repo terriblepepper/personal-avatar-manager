@@ -20,7 +20,7 @@ def build(project, output, *formats):
 def copy_release_dependencies(staging):
     packages = {p['name']: p for p in tomllib.loads((ROOT / 'uv.lock').read_text())['package']}
     wheels = []
-    for name in ('redis', 'wit', 'acps-sdk'):
+    for name in ('redis', 'wit', 'acps-sdk', 'wit-acps-identity', 'wit-acps-amp', 'wit-acps-task-runtime', 'aiokafka'):
         wheel, = packages[name]['wheels']
         wheels.append(wheel)
     wheel, = [w for w in packages['confluent-kafka']['wheels']

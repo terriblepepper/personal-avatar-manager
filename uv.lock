@@ -67,6 +67,26 @@ wheels = [
 ]
 
 [[package]]
+name = "aiokafka"
+version = "0.15.0"
+source = { path = "vendor/wheels/aiokafka-0.15.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl" }
+wheels = [
+    { filename = "aiokafka-0.15.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f208274b4e4e852bad1763fd3c62884673021513f080b736a01c119d4792c63a" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cramjam", marker = "python_full_version < '3.14' and extra == 'zstd'" },
+    { name = "cramjam", marker = "extra == 'all'", specifier = ">=2.8.0" },
+    { name = "cramjam", marker = "extra == 'lz4'", specifier = ">=2.8.0" },
+    { name = "cramjam", marker = "extra == 'snappy'" },
+    { name = "gssapi", marker = "extra == 'all'" },
+    { name = "gssapi", marker = "extra == 'gssapi'" },
+    { name = "typing-extensions", marker = "python_full_version < '3.12'", specifier = ">=4.6.0" },
+]
+provides-extras = ["snappy", "lz4", "zstd", "gssapi", "all"]
+
+[[package]]
 name = "aiormq"
 version = "7.2.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1644,10 +1664,11 @@ wheels = [
 
 [[package]]
 name = "personal-avatar-manager"
-version = "1.5.2"
+version = "1.5.5"
 source = { editable = "." }
 dependencies = [
     { name = "acps-sdk" },
+    { name = "aiokafka" },
     { name = "confluent-kafka" },
     { name = "cryptography" },
     { name = "deno" },
@@ -1670,6 +1691,9 @@ dependencies = [
     { name = "unstructured" },
     { name = "uvicorn" },
     { name = "wit" },
+    { name = "wit-acps-amp" },
+    { name = "wit-acps-identity" },
+    { name = "wit-acps-task-runtime" },
 ]
 
 [package.dev-dependencies]
@@ -1684,6 +1708,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "acps-sdk", path = "vendor/wheels/acps_sdk-2.3.0-py3-none-any.whl" },
+    { name = "aiokafka", path = "vendor/wheels/aiokafka-0.15.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl" },
     { name = "confluent-kafka", specifier = ">=2.12,<3" },
     { name = "cryptography", specifier = ">=48,<49" },
     { name = "deno", specifier = ">=2.9.7" },
@@ -1707,6 +1732,9 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.30.0" },
     { name = "wit", marker = "platform_machine != 'x86_64' or sys_platform != 'linux'", specifier = "==3.3.0" },
     { name = "wit", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", path = "vendor/wheels/wit-3.3.0-2-cp312-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl" },
+    { name = "wit-acps-amp", path = "vendor/wheels/wit_acps_amp-1.2.0-py3-none-any.whl" },
+    { name = "wit-acps-identity", path = "vendor/wheels/wit_acps_identity-1.2.0-py3-none-any.whl" },
+    { name = "wit-acps-task-runtime", path = "vendor/wheels/wit_acps_task_runtime-1.2.0-py3-none-any.whl" },
 ]
 
 [package.metadata.requires-dev]
@@ -2972,6 +3000,70 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.22" },
     { name = "tomlkit", specifier = ">=0.13,<1" },
     { name = "uvicorn", specifier = ">=0.54,<0.55" },
+]
+
+[[package]]
+name = "wit-acps-amp"
+version = "1.2.0"
+source = { path = "vendor/wheels/wit_acps_amp-1.2.0-py3-none-any.whl" }
+dependencies = [
+    { name = "aiokafka" },
+    { name = "cryptography" },
+    { name = "jsonschema" },
+    { name = "wit" },
+    { name = "wit-acps-identity" },
+]
+wheels = [
+    { filename = "wit_acps_amp-1.2.0-py3-none-any.whl", hash = "sha256:2a4c482176513606c9eae13caacbd7868803967274bc497ce4624f1df2b8d3a3" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "aiokafka", specifier = ">=0.12,<1" },
+    { name = "cryptography", specifier = ">=48.0.1,<49" },
+    { name = "jsonschema", specifier = ">=4.26,<5" },
+    { name = "wit", specifier = ">=3.3.0,<4" },
+    { name = "wit-acps-identity", specifier = ">=1.1,<2" },
+]
+
+[[package]]
+name = "wit-acps-identity"
+version = "1.2.0"
+source = { path = "vendor/wheels/wit_acps_identity-1.2.0-py3-none-any.whl" }
+dependencies = [
+    { name = "jsonschema" },
+    { name = "wit" },
+]
+wheels = [
+    { filename = "wit_acps_identity-1.2.0-py3-none-any.whl", hash = "sha256:4723177af180bdab0ba85de42ae83e17ea4b33f27f55c3ef81fa42048874d387" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jsonschema", specifier = ">=4.26,<5" },
+    { name = "wit", specifier = ">=3.3.0,<4" },
+]
+
+[[package]]
+name = "wit-acps-task-runtime"
+version = "1.2.0"
+source = { path = "vendor/wheels/wit_acps_task_runtime-1.2.0-py3-none-any.whl" }
+dependencies = [
+    { name = "acps-sdk" },
+    { name = "jsonschema" },
+    { name = "wit" },
+    { name = "wit-acps-identity" },
+]
+wheels = [
+    { filename = "wit_acps_task_runtime-1.2.0-py3-none-any.whl", hash = "sha256:435220dd37c39318e6f8cb539a4268f3720d963edc624dc16986b3bb62d6d700" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "acps-sdk", specifier = ">=2.3.0,<2.4" },
+    { name = "jsonschema", specifier = ">=4.26,<5" },
+    { name = "wit", specifier = ">=3.3.0,<4" },
+    { name = "wit-acps-identity", specifier = ">=1.1,<2" },
 ]
 
 [[package]]

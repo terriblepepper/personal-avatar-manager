@@ -111,6 +111,8 @@ class Settings:
     trusted_proxies: tuple = field(default_factory=lambda: tuple(
         ipaddress.ip_network(item.strip(), strict=False)
         for item in os.getenv("AVATAR_TRUSTED_PROXIES", "").split(",") if item.strip()))
+    amp_sample_interval: float = 0
+    amp_kafka_brokers: tuple[str, ...] = ()
 
 
     # 职责：从环境变量构建启动配置。
@@ -148,4 +150,7 @@ class Settings:
                    require_database_url(os.getenv('DATABASE_URL')),
                    os.getenv('AVATAR_REDIS_SOCKET', '').strip(),
                    os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '').strip(),
-                   os.getenv('AVATAR_KAFKA_BOOTSTRAP', '').strip())
+                   os.getenv('AVATAR_KAFKA_BOOTSTRAP', '').strip(),
+                   amp_sample_interval=float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '0')),
+                   amp_kafka_brokers=tuple(value.strip() for value in
+                                           os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').split(',') if value.strip()))

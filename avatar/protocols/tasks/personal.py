@@ -158,6 +158,9 @@ class PersonalTaskService:
     # 结果与约束：长模型调用在事务外；重复命令不重复计费；continue 在原 taskId/session 下生成下一轮，不暴露其他 peer 或 session 的任务。
     async def handle(self, command, context, user_id, aic):
         result = await self._handle(command, context, user_id, aic)
+        return await self.present(command, result)
+
+    async def present(self, command, result):
         for product in result.get('products') or ():
             for index, item in enumerate(product.get('dataItems', ())):
                 if item.get('type') == 'text' and '引用来源' in item['text']:
@@ -168,17 +171,24 @@ class PersonalTaskService:
             return await run_blocking(self.files.with_html_body,result)
         return result
 
-    async def _handle(self, command, context, user_id, aic):
+    async def access(self, command, context, user_id, aic):
         target = await run_blocking(self.target, user_id, aic)
         headers={k.lower():v for k,v in getattr(context,'headers',{}).items()}
         public = headers.get('x-avatar-access')=='public' or not headers.get('authorization')
         if headers.get('x-avatar-access')!='public' and (command.get('dataItems') == [{'type':'data','data':{'peerDialogueTask':command.get('taskId')}}] or command.get('command') in ('get','complete','cancel') and await run_blocking(self.is_peer_task, command)):
             handler=getattr(self,'peer_dialogues',None)
             if handler is None:raise ManagementTaskError(-32009,'分身委派入口未启用')
-            return await handler.handle(command,context,user_id)
+            return target, None, handler
         principal = await self.public_authorization.authorize(context) if public else None
         if not public:
             await self.authorization.authorize(context, user_id)
+        return target, principal, None
+
+    async def _handle(self, command, context, user_id, aic):
+        target, principal, peer = await self.access(command, context, user_id, aic)
+        if peer is not None:
+            return await peer.handle(command, context, user_id)
+        public = principal is not None
         scope_peer = context.peer_aic + ('#guest:' if principal.get('anonymous') else '#public:') + principal['visitor_id'] if public else context.peer_aic
         operation = command.get('command')
         session = command.get('sessionId') or ''

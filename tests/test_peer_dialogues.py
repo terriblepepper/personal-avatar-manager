@@ -61,32 +61,47 @@ def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkey
     asyncio.run(check())
 
 
-def test_peer_sender_resolves_oidc_through_runtime_pool_off_loop(monkeypatch):
-    from contextlib import contextmanager, nullcontext
+def test_peer_sender_resolves_oidc_through_runtime_pool_off_loop(pg_database, tmp_path, monkeypatch):
+    from contextlib import nullcontext
     from threading import get_ident
+    from wit.acps.aip.base import AipContext
+    from wit_acps_task_runtime import TASK_RUNTIME, TaskRuntime, TaskStore
     from avatar.protocols.transport import peer
 
     event_thread = get_ident()
-    calls = []
-    @contextmanager
-    def connect():
+    def owner(settings, user_id, *, db):
         assert get_ident() != event_thread
-        calls.append('identity')
-        identity = {'subject':'subject','username':'owner','issuer':'issuer'}
-        yield SimpleNamespace(execute=lambda *args: SimpleNamespace(fetchone=lambda: identity))
-
-    rpc = AsyncMock(return_value={'status':{'state':'working'}})
-    leader = SimpleNamespace(context={peer.DIRECT_LEADER:SimpleNamespace(get_task=rpc)})
+        return {'keycloakSubject':'subject','keycloakIssuer':'issuer'}
+    monkeypatch.setattr(peer, 'entity_oidc_identity', owner)
+    monkeypatch.setattr(peer, 'use_local_entity', lambda entity: nullcontext())
+    result = dict(id='result', taskId='task', sessionId='session', status={'state':'working'})
+    rpc = AsyncMock(side_effect=[ConnectionError('lost response'), result])
+    services = {peer.DIRECT_LEADER:SimpleNamespace(get_task=rpc)}
     runtime = SimpleNamespace(
-        settings=SimpleNamespace(oidc_issuer='issuer'), database=SimpleNamespace(connect=connect),
-        instances={'leader':('L',leader,SimpleNamespace(serving=True),'local'),
+        settings=SimpleNamespace(), database=pg_database,
+        instances={'leader':('L', SimpleNamespace(context=services), SimpleNamespace(serving=True), 'local'),
                    'peer':('P',None,SimpleNamespace(serving=True),'remote')},
         directories={'leader':SimpleNamespace(select=AsyncMock(return_value=object()))})
-    monkeypatch.setattr(peer,'use_local_entity',lambda entity: nullcontext())
-    transport = PeerAcpsTransport(runtime)
-    result = asyncio.run(transport.send({'id':'task','session_id':'session'},'leader','peer','get','request'))
-    assert calls == ['identity'] and result['status']['state'] == 'working'
-    assert rpc.await_args.args[0]['commandParams']['requester'] == {'id':'subject','issuer':'issuer'}
+    job = {'id':'task','session_id':'session'}
+    for first in (True, False):
+        store = TaskStore(tmp_path/'leader')
+        try:
+            services[TASK_RUNTIME] = tracker = TaskRuntime(store)
+            send = PeerAcpsTransport(runtime).send(job,'leader','peer','get','request')
+            if first:
+                with pytest.raises(ConnectionError):
+                    asyncio.run(send)
+                assert len(store.items('delegated-command')) == 1
+            else:
+                assert asyncio.run(send) == result
+                assert tracker.delegated('task', AipContext(local_aic='L',peer_aic='P'), session_id='session') == result
+                with pytest.raises(ValueError, match='ID reused'):
+                    asyncio.run(PeerAcpsTransport(runtime).send(dict(job, id='different'),'leader','peer','get','request'))
+        finally:
+            store.close()
+    first, repeated = [call.args[0] for call in rpc.await_args_list]
+    assert first == repeated
+    assert first['commandParams']['requester'] == {'id':'subject','issuer':'issuer'}
 
 
 def test_peer_transport_polls_accepted_task_without_resending(context):
@@ -687,10 +702,11 @@ def test_control_receipt_survives_lost_response_and_late_generation(pg_database,
             return h
 
         h = handler()
+        audit = AsyncMock()
         def cmd(operation, identifier):
             return dict(id=identifier, taskId='T', sessionId='S', command=operation)
         async def send(operation, identifier):
-            return await h.handle(cmd(operation, identifier), wire, 'right')
+            return await h.handle(cmd(operation, identifier), wire, 'right', audit=audit)
 
         with pytest.raises(ManagementTaskError) as missing:
             await send(action, 'missing')
@@ -727,6 +743,72 @@ def test_control_receipt_survives_lost_response_and_late_generation(pg_database,
             await send('start', 'generation')
         assert (await send('get', 'read'))['status']['state'] == receipt['status']['state']
         assert attempts == [1]
+        generation = [(call.args[2], call.args[3] if len(call.args)>3 else None) for call in audit.await_args_list
+                      if call.args[0]['id']=='generation']
+        assert generation == [('intent',None), ('outcome','awaiting-completion' if action=='complete' else 'canceled'),
+                              ('rejected','rejected')]
+    asyncio.run(check())
+
+
+def test_peer_signed_outcomes_recover_without_repeating_business(pg_database):
+    from wit.acps.aip.base import AipContext
+    wire = AipContext(local_aic='receiver', peer_aic='sender')
+    command = dict(id='first', taskId='T', sessionId='S', command='start')
+    events = []
+    fail_outcome = True
+    async def audit(cmd, context, phase, state=None):
+        nonlocal fail_outcome
+        assert (context.local_aic, context.peer_aic) == ('receiver','sender')
+        if phase == 'outcome' and fail_outcome:
+            fail_outcome = False
+            raise OSError('unavailable')
+        events.append((cmd['id'], cmd['command'], phase, state))
+    def handler():
+        h = PeerDialogueTasks(SimpleNamespace(database=pg_database), SimpleNamespace())
+        h.scope = lambda *args: dict(user_id='right', next_speaker=0, status='running', message_prepared=True,
+                                     objective='private content', shared_content='')
+        return h
+    async def check():
+        h = handler()
+        with pytest.raises(OSError):
+            await h.handle(command, wire, 'right', audit=audit)
+        h = handler()
+        from wit_acps_task_runtime import TASK_AUDIT
+        agent = SimpleNamespace(context={TASK_AUDIT:audit})
+        await h.retry_audits({'right':('receiver',agent,None,None)})
+        assert (await h.handle(command, wire, 'right', audit=audit))['status']['state'] == 'awaiting-completion'
+        end = dict(command, id='end', command='complete')
+        assert (await h.handle(end, wire, 'right', audit=audit))['status']['state'] == 'completed'
+        assert (await h.handle(end, wire, 'right', audit=audit))['status']['state'] == 'completed'
+        with pytest.raises(ManagementTaskError):
+            await h.handle(dict(command, dataItems=[{}]), wire, 'right', audit=audit)
+    asyncio.run(check())
+    assert events == [('first','start','intent',None), ('first','start','outcome','awaiting-completion'),
+                      ('end','complete','intent',None), ('end','complete','outcome','completed'),
+                      ('first','start','rejected','rejected')]
+
+
+def test_peer_recovers_signed_intent_without_replaying_an_interrupted_model(pg_database):
+    wire = SimpleNamespace(local_aic='receiver', peer_aic='sender')
+    command = dict(id='first', taskId='T', sessionId='S', command='start')
+    async def check():
+        started = asyncio.Event()
+        async def answer(*args):
+            started.set()
+            await asyncio.Future()
+        h = PeerDialogueTasks(SimpleNamespace(database=pg_database, executor=SimpleNamespace(answer_peer=answer)), SimpleNamespace())
+        h.scope = lambda *args: dict(user_id='left', target_user_id='right', next_speaker=1, status='running')
+        with pytest.raises(OSError):
+            await h.handle(command, wire, 'right', audit=AsyncMock(side_effect=OSError('unavailable')))
+        assert not started.is_set()
+        audit = AsyncMock()
+        await h.flush_audits('receiver', audit)
+        await h.handle(command, wire, 'right', audit=audit)
+        await asyncio.wait_for(started.wait(), 1)
+        await h.stop('receiver', audit=audit)
+        assert (await h.handle(command, wire, 'right', audit=audit))['status']['state'] == 'failed'
+        assert [(call.args[0]['id'], *call.args[2:]) for call in audit.await_args_list] == [
+            ('first','intent'), ('first','outcome','interrupted')]
     asyncio.run(check())
 
 
@@ -1141,3 +1223,60 @@ def test_react_entry_checkpoints_keep_proofs_written_before_model(context, suppl
     progress = SimpleNamespace(deadline=lambda:time.time()+60, update=None, stream_state=None)
     outcome = asyncio.run(task_service.generate(scope,rowid,result,None,None,run,progress))
     assert outcome['status']['state'] == 'awaiting-input'
+
+
+def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_path):
+    from uuid import uuid4
+    from wit.acps.aip.base import AipContext
+    from wit_acps_task_runtime import TASK_RUNTIME
+    from avatar.core.config import Settings
+    from avatar.protocols.registration.entity import entity_identity_paths
+    from avatar.runtime.personal_aip import PersonalAipRuntime
+    from tests.test_wit_transport import Identity, issue, new_aic, records, signing_leaves
+
+    ca = issue('Ephemeral peer CA')
+    alice = Identity(entity_identity_paths(tmp_path,'alice'), new_aic(5), ca, 'alice')
+    bob = Identity(entity_identity_paths(tmp_path,'bob'), new_aic(6), ca, 'bob')
+    issuer = 'https://issuer.example.test'
+    settings = Settings(data_dir=tmp_path, entity_aip_enabled=True, oidc_issuer=issuer,
+                        entity_aip_port=min(alice.port,bob.port), entity_aip_port_end=max(alice.port,bob.port),
+                        system_aip_bind_address='127.0.0.1', system_aip_public_url='https://127.0.0.1:10000/aip/rpc')
+    payload, job = 'private-peer-message-'+uuid4().hex, dict(id='peer-task',session_id='session')
+    with pg_database.connect(write=True) as db:
+        for user, identity in [('alice',alice), ('bob',bob)]:
+            db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user','now')", (user,user))
+            db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                          VALUES(?,?,'{}','{}','now','now','now')""", (user,identity.aic))
+            db.execute('INSERT INTO oidc_identities(issuer,subject,user_id,username) VALUES(?,?,?,?)', (issuer,user,user,user))
+            db.execute('INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)', (user,identity.port))
+        db.execute("""INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,created_at,updated_at)
+                      VALUES('session','alice','bob','alice','now','now')""")
+        db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,objective,status,
+            request_id,created_at,updated_at,session_id,message_prepared,delivery_mode)
+            VALUES('peer-task','alice',?,'bob',?,?,'running','request','now','now','session',1,'message')""",
+            (alice.aic,bob.aic,payload))
+    chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
+    runtime = PersonalAipRuntime(settings, chat)
+    runtime.tasks.peer_dialogues = PeerDialogueTasks(SimpleNamespace(database=pg_database), settings)
+
+    async def check():
+        try:
+            await runtime.sync()
+            transport = PeerAcpsTransport(runtime)
+            initial = await transport.send(job,'bob','alice','start','start-id')
+            assert initial['products'][0]['dataItems'][0]['text'] == payload
+            assert await transport.send(job,'bob','alice','start','start-id') == initial
+            final = await transport.send(job,'bob','alice','complete','complete-id')
+            tracker = runtime.instances['bob'][1].context.get(TASK_RUNTIME)
+            assert tracker.delegated(job['id'], AipContext(bob.aic,alice.aic), session_id=job['session_id']) == final
+            assert final['status']['state'] == 'completed'
+        finally:
+            await runtime.stop()
+    asyncio.run(check())
+    audits = records(alice, 'audit', payload)
+    assert set(signing_leaves(alice, audits)) == {alice.leaf}
+    assert [(row['body']['commandId'],row['body']['phase']) for row in audits] == [
+        ('start-id','intent'), ('start-id','outcome'), ('complete-id','intent'), ('complete-id','outcome')]
+    for identity, direction in [(bob,'outbound'), (alice,'inbound')]:
+        access = records(identity, 'access', payload)
+        assert [r['body']['direction'] for r in access if r['correlationId']==job['id']] == [direction] * 3

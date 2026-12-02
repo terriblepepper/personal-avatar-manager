@@ -172,8 +172,9 @@ class TownFiles:
         if not row or expired_guest(row):
             return None
         document = json.loads(row['document'])
-        state = document['status']['state']
-        if state=='awaiting-completion':
+        if '_wit' in document:
+            deadline = row['deadline']
+        elif (state := document['status']['state'])=='awaiting-completion':
             deadline = row['deadline']
         elif state in ('working','awaiting-input'):
             deadline = document.get('_agent_resume',{}).get('work_until')

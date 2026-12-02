@@ -112,7 +112,7 @@ class LocalEntityDirectory:
             endpoint=endpoints[0]['url']
             material=IdentityMaterial(aic=aic,certificate=client['certificate'],private_key=client['private_key'],
                 trust_bundle=client['trust'],acs_fingerprint=fingerprint,
-                server_certificate=server['certificate'],server_private_key=server['private_key'])
+                server_certificate=server['certificate'],server_private_key=server['private_key'],acs=document)
             validate_certificate_material(aic=aic,client_certificate_pem=material.certificate.encode(),
                 client_private_key_pem=material.private_key.encode(),server_certificate_pem=material.server_certificate.encode(),
                 server_private_key_pem=material.server_private_key.encode(),trust_bundle_pem=material.trust_bundle.encode(),public_endpoint=endpoint)

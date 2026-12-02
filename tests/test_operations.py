@@ -415,7 +415,9 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
-    assert len(wheels) == 4
+    for distribution in ("wit_acps_identity", "wit_acps_amp", "wit_acps_task_runtime"):
+        assert f"{distribution}-1.2.0-py3-none-any.whl" in wheels
+    assert any(name.startswith("aiokafka-") and "cp314" in name for name in wheels)
     assert any(name.endswith("cp314-cp314-manylinux_2_28_x86_64.whl") for name in wheels)
     assert {f.name for f in (tmp_path / 'redis').iterdir()} == {'redis.conf', 'service.sh'}
     assert os.access(tmp_path / 'redis' / 'service.sh', os.X_OK)
@@ -423,6 +425,23 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     wheel, = (tmp_path / 'dependencies').glob('redis-*.whl')
     assert f'redis-{package["version"]}-' in wheel.name
     assert 'sha256:' + hashlib.sha256(wheel.read_bytes()).hexdigest() == package['wheels'][0]['hash']
+
+
+def test_amp_configuration_keeps_kafka_explicit(monkeypatch):
+    from avatar.core.config import Settings
+
+    monkeypatch.setenv('DATABASE_URL', 'postgresql:///avatar_test')
+    monkeypatch.setenv('AVATAR_KAFKA_BOOTSTRAP', 'dispatch.test:9092')
+    monkeypatch.delenv('AVATAR_AMP_KAFKA_BROKERS', raising=False)
+    monkeypatch.delenv('AVATAR_AMP_SAMPLE_INTERVAL', raising=False)
+    defaults = Settings.from_env()
+    assert defaults.amp_sample_interval == 0 and defaults.amp_kafka_brokers == ()
+
+    monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', ' logs.test:9092, , archive.test:9093 ')
+    monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '30')
+    configured = Settings.from_env()
+    assert configured.amp_sample_interval == 30
+    assert configured.amp_kafka_brokers == ('logs.test:9092', 'archive.test:9093')
 
 
 # frontend serving
@@ -442,7 +461,9 @@ def test_system_aip_partial_start_releases_agent(tmp_path,monkeypatch,failure):
     config=SimpleNamespace(mode='integrated',paths=SimpleNamespace(acs_path=acs))
     monkeypatch.setattr(module,'system_registration_config',lambda _:config)
     monkeypatch.setattr(module,'LocalEntityDirectory',Mock())
-    monkeypatch.setattr(module,'CachedEntityDirectory',Mock(return_value=SimpleNamespace(select=AsyncMock())))
+    from wit.acps.identity import IdentityMaterial, LocalEntity, current_local_entity
+    entity = LocalEntity('system', IdentityMaterial('system', 'leaf', 'key', 'trust', 'fingerprint'))
+    monkeypatch.setattr(module,'CachedEntityDirectory',Mock(return_value=SimpleNamespace(select=AsyncMock(return_value=entity))))
     monkeypatch.setattr(module,'PassiveTlsListener',Mock())
     monkeypatch.setattr(module,'SystemPartnerHandler',Mock())
 
@@ -455,6 +476,7 @@ def test_system_aip_partial_start_releases_agent(tmp_path,monkeypatch,failure):
                 await asyncio.Event().wait()
         async def stop():
             stopping.set()
+            assert current_local_entity() is entity
             await release.wait()
             if failure=='cancel_stop_error':
                 raise stop_error
@@ -1129,12 +1151,15 @@ def test_system_management_binding_rejects_generated_credentials_and_links(model
     assert data['webAppUrl'] == 'https://platform.test/account'
 
 
-def test_system_management_model_turns_preserve_scope_and_public_data(pg_database, monkeypatch):
+def test_system_management_model_turns_preserve_scope_and_public_data(pg_database, tmp_path, monkeypatch):
     import asyncio
     from wit.acps.aip.direct.protocol import validate_result
     from avatar.core.db import now
     from avatar.protocols.tasks import management
-    from avatar.protocols.tasks.store import SystemTaskStore, ManagementTaskError
+    from wit.acps.aip import AipContext
+    from wit_acps_task_runtime import TaskRuntime, TaskStore
+    from unittest.mock import AsyncMock
+    from avatar.runtime.system_partner import SystemTaskRunnerComponent
 
     profile = {'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
                'organization': '私密机构', 'visibility': {'organization': 'private'}}
@@ -1182,81 +1207,85 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
         })
         service = management.SystemManagementService(pg_database, 'https://platform.test',
             SimpleNamespace(generate=generate), SimpleNamespace(decrypt=lambda _: 'model-key'))
-        store = SystemTaskStore(pg_database)
-        store.initialize()
-        context = SimpleNamespace(local_aic='system', peer_aic='peer', group_id=None)
-        peer = SimpleNamespace(local_aic='system', peer_aic='other', group_id=None)
+        store = TaskStore(tmp_path / 'task-state')
+        audit = AsyncMock()
+        runner = SystemTaskRunnerComponent(service)
+        runtime = TaskRuntime(store, runner.run, audit=audit)
+        context = AipContext('system', 'peer')
         task = {'type': 'task-command', 'sentAt': now(), 'senderRole': 'leader', 'senderId': context.peer_aic,
                 'mentions': [context.local_aic], 'sessionId': 'session', 'taskId': 'task', 'id': 'start', 'command': 'start',
                 'dataItems': [{'type': 'text', 'text': '谁研究数值分析？'}]}
 
-        async def wait_for_reply():
-            async with asyncio.timeout(3):
-                while True:
-                    result = await store.dispatch({**task, 'command': 'get'}, context, service)
-                    if result['status']['state'] != 'working':
-                        return result
-                    await asyncio.sleep(.01)
+        async def get(task_id='task'):
+            return await runtime.execute({**task, 'command': 'get', 'taskId': task_id, 'id': 'get-' + task_id}, context)
 
         try:
-            first = await store.dispatch(task, context, service)
+            first = await runtime.execute(task, context)
             validate_result(first, task, sender_aic=context.local_aic)
-            assert first['status']['state'] == 'working'
+            assert first['status']['state'] == 'accepted'
             await asyncio.wait_for(started.wait(), 3)
-            assert (await store.dispatch(task, context, service))['id'] == first['id']
-            with pytest.raises(ManagementTaskError):
-                await store.dispatch({**task, 'command': 'get'}, peer, service)
+            assert (await get())['status']['state'] == 'working'
+            assert await runtime.execute(task, context) == first
             respond.set()
-            result = await wait_for_reply()
-            assert result['status']['state'] == 'awaiting-completion'
+            await asyncio.gather(*runtime.workers.values())
+            result = await get()
+            assert result['status']['state'] == 'awaiting-completion' and '_history' not in result
             data = result['products'][0]['dataItems'][1]['data']
             assert data['total'] == 1 and data['items'] == [{
                 'aic': 'AIC-public', 'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
             }]
             assert data['text'] == '公开分身研究数值分析。'
 
+            # Reopen the actual store with a fresh runner. The previous question and reply survive.
+            await runtime.close()
+            store.close()
+            store = TaskStore(tmp_path / 'task-state')
+            runner = SystemTaskRunnerComponent(service)
+            runtime = TaskRuntime(store, runner.run, audit=audit)
             continuation = {**task, 'id': 'next', 'command': 'continue', 'dataItems': [{'type': 'text', 'text': '怎么提交？'}]}
-            assert (await store.dispatch(continuation, context, service))['status']['state'] == 'working'
-            reply = await wait_for_reply()
+            accepted = await runtime.execute(continuation, context)
+            assert accepted['status']['state'] == 'working'
+            await asyncio.gather(*runtime.workers.values())
+            reply = await get()
             validate_result(reply, continuation, sender_aic=context.local_aic)
             assert 'https://configured-platform.test/profile' in reply['products'][0]['dataItems'][0]['text']
-            assert await store.dispatch(continuation, context, service) == reply
+            assert await runtime.execute(continuation, context) == accepted
             assert len(requests) == 4
+            assert requests[-1][0][-2:] == [
+                {'role': 'user', 'content': '谁研究数值分析？'},
+                {'role': 'assistant', 'content': '公开分身研究数值分析。'},
+            ]
 
             started.clear()
             pending = {**continuation, 'id': 'last', 'dataItems': [{'type': 'text', 'text': '请等一下'}]}
-            assert (await store.dispatch(pending, context, service))['status']['state'] == 'working'
+            await runtime.execute(pending, context)
             await asyncio.wait_for(started.wait(), 3)
-            assert (await store.dispatch({**task, 'command': 'cancel'}, context, service))['status']['state'] == 'canceled'
+            assert [row['role'] for row in requests[-1][0]] == ['user', 'assistant', 'user', 'assistant']
+            assert (await runtime.execute({**task, 'id': 'cancel', 'command': 'cancel'}, context))['status']['state'] == 'canceled'
             await asyncio.wait_for(canceled.wait(), 3)
-            assert (await wait_for_reply())['status']['state'] == 'canceled'
+            assert (await get())['status']['state'] == 'canceled'
 
+            async def fail(*args):
+                raise RuntimeError('private upstream error')
+
+            with monkeypatch.context() as replacement:
+                replacement.setattr(service, 'answer', fail)
+                await runtime.execute({**task, 'taskId': 'failure', 'id': 'failure'}, context)
+                await asyncio.gather(*runtime.workers.values())
+                failed = (await get('failure'))['status']
+                assert failed['state'] == 'failed'
+                assert failed['dataItems'] == [{'type': 'text', 'text': '本轮未能生成回复，请重新发起任务'}]
+
+            started.clear()
             shutdown = {**pending, 'id': 'shutdown', 'taskId': 'shutdown', 'command': 'start'}
-            assert (await store.dispatch(shutdown, context, service))['status']['state'] == 'working'
-            await store.close()
-            assert store.handle({**shutdown, 'command': 'get'}, context, service)['status']['state'] == 'failed'
+            await runtime.execute(shutdown, context)
+            await asyncio.wait_for(started.wait(), 3)
+            await runtime.close()
+            assert (await get('shutdown'))['status']['state'] == 'failed'
+            audit.assert_any_await(shutdown, context, 'outcome', 'interrupted')
+            assert list(store.items('audit-failure')) == []
         finally:
-            await store.close()
-
-        # Legacy callers can omit a session on start, then address the assigned session.
-        text_items = [{'type': 'text', 'text': '在哪配置模型？'}]
-        implicit = store.handle({'taskId': 'implicit', 'id': 'implicit-start',
-            'command': 'start', 'dataItems': text_items}, context, service)
-        explicit = {'taskId': 'explicit', 'id': 'explicit-start', 'sessionId': implicit['sessionId'],
-                    'command': 'start', 'dataItems': text_items}
-        store.handle(explicit, context, service)
-        next_turn = {**explicit, 'id': 'explicit-next', 'command': 'continue'}
-        store.handle(next_turn, context, service)
-        for existing_command in (explicit, next_turn):
-            with pytest.raises(ManagementTaskError, match='命令 id 已使用'):
-                store.handle({**existing_command, 'taskId': 'implicit', 'command': 'continue'}, context, service)
-        second = {'taskId': 'second-implicit', 'id': 'second-start', 'command': 'start', 'dataItems': text_items}
-        second_receipt = store.handle(second, context, service)
-        first_continue = {**explicit, 'id': 'legacy-continue', 'taskId': 'implicit', 'command': 'continue'}
-        store.handle(first_continue, context, service)
-        with pytest.raises(ManagementTaskError) as conflict:
-            store.handle({**first_continue, 'sessionId': second_receipt['sessionId'], 'taskId': second['taskId']},
-                         context, service)
-        assert conflict.value.code == -32602
+            await runtime.close()
+            store.close()
 
     asyncio.run(check())

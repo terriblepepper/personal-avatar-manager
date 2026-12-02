@@ -1,6 +1,5 @@
 """PostgreSQL 初始化、运行、隔离、协议存储及迁移。"""
 import json
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from types import SimpleNamespace
 
@@ -10,7 +9,6 @@ import pytest
 from avatar.core.db import Database
 from avatar.runtime.schema import install_schema
 from avatar.protocols.tasks.management import SystemManagementService
-from avatar.protocols.tasks.store import ManagementTaskError, SystemTaskStore
 # All test writes require a schema owned by the current test process
 
 def test_unsafe_test_database_is_rejected_before_connecting(monkeypatch, postgres_schema):
@@ -441,34 +439,114 @@ def test_rag_catalog_reads_are_bounded_and_recheck_permissions(pg_database, monk
     asyncio.run(stream_with_revocation(final_event=True))
 
 
-# 管理系统协议账本的 PostgreSQL 回执和离线迁移
+def test_system_runtime_rules_receipts_and_scope(pg_database, tmp_path):
+    import asyncio
+    from wit.acps.aip import AipContext
+    from wit.acps.aip.direct import DirectRpcError
+    from wit_acps_task_runtime import TaskRuntime, TaskStore
+    from wit_acps_task_runtime.authorization import AipAuthorization
+    from unittest.mock import AsyncMock
+    from avatar.protocols.identity.system import build_system_acs
+    from avatar.runtime.system_partner import SystemTaskRunnerComponent
 
-def test_pg_system_receipt_concurrency_scope_and_expiry(pg_database):
-    store = SystemTaskStore(pg_database)
-    store.initialize()
-    management = SystemManagementService(pg_database, 'https://example.invalid')
-    ctx = SimpleNamespace(local_aic='system',peer_aic='peer',group_id=None)
-    command = {'command':'start','taskId':'task','id':'cmd','dataItems':[{'type':'text','text':'列出分身'}]}
-    def call(**updates):
-        return store.handle({**command, **updates},ctx,management)
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        replies=list(pool.map(lambda _:call(),range(8)))
-    assert all(item==replies[0] for item in replies)
-    first=replies[0]
-    assert first['status']['state']=='awaiting-completion'
-    with pytest.raises(ManagementTaskError):
-        call(taskId='another')
-    with pytest.raises(ManagementTaskError):
-        store.handle({**command,'command':'get'},SimpleNamespace(local_aic='system',peer_aic='other',group_id=None),management)
-    closed=call(command='complete',sessionId=first['sessionId'])
-    assert closed['id']!=first['id'] and closed['status']['state']=='completed'
-    assert call(command='cancel')==closed
-    other=call(taskId='expires',id='another')
-    with pg_database.connect(write=True) as db:
-        db.execute("UPDATE system_management_tasks SET deadline=0 WHERE task_id='expires'")
-    expired=call(command='get',taskId='expires',sessionId=other['sessionId'])
-    assert expired['status']['state']=='failed'
-    assert call(command='complete',taskId='expires')==expired
+    service = SystemManagementService(pg_database, 'https://example.invalid')
+    runner = SystemTaskRunnerComponent(service)
+    acs = build_system_acs('https://example.invalid', 'https://example.invalid/aip/rpc')
+    directory = SimpleNamespace(select=AsyncMock(return_value=SimpleNamespace(
+        aic='system', material=SimpleNamespace(acs=acs))))
+    context = AipContext('system', 'peer')
+    command = {'type': 'task-command', 'senderRole': 'leader', 'sentAt': '2026-01-01T00:00:00Z',
+               'senderId': 'peer', 'command': 'start', 'taskId': 'rules', 'id': 'first',
+               'commandParams': {'skillId': 'avatar.manager.settings'},
+               'dataItems': [{'type': 'text', 'text': '在哪配置模型？'}]}
+
+    async def check():
+        store = TaskStore(tmp_path / 'task-state')
+        runtime = TaskRuntime(store, runner.run, authorization=AipAuthorization(directory=directory))
+        try:
+            replies = await asyncio.gather(*(runtime.execute(command, context) for _ in range(8)))
+            assert all(reply == replies[0] for reply in replies)
+            assert replies[0]['status']['state'] == 'accepted'
+            await asyncio.gather(*runtime.workers.values())
+            get = {**command, 'id': 'get', 'command': 'get'}
+            result = await runtime.execute(get, context)
+            assert result['status']['state'] == 'awaiting-completion'
+            data = result['products'][0]['dataItems'][1]['data']
+            assert data['links']['模型配置'].endswith('/models')
+            for update, caller, code in (
+                ({'taskId': 'different'}, context, -32602),
+                ({'dataItems': [{'type': 'text', 'text': '修改载荷'}]}, context, -32602),
+                ({'id': 'unknown-skill', 'commandParams': {'skillId': 'missing'}}, context, -32012),
+                ({'id': 'change', 'command': 'continue', 'commandParams': {'skillId': 'avatar.manager.profile'}}, context, -32009),
+                ({'id': 'session', 'command': 'get', 'sessionId': 'other', 'commandParams': {}}, context, -32001),
+                ({'id': 'peer', 'senderId': 'other', 'command': 'get', 'commandParams': {}}, AipContext('system', 'other'), -32001),
+            ):
+                with pytest.raises(DirectRpcError) as error:
+                    await runtime.execute({**command, **update}, caller)
+                assert error.value.error['code'] == code
+            complete = {**get, 'id': 'complete', 'command': 'complete'}
+            closed = await runtime.execute(complete, context)
+            assert closed['status']['state'] == 'completed'
+            assert await runtime.execute(complete, context) == closed
+            bad = {**command, 'id': 'invalid', 'taskId': 'invalid', 'dataItems': []}
+            await runtime.execute(bad, context)
+            await asyncio.gather(*runtime.workers.values())
+            assert (await runtime.execute({**get, 'taskId': 'invalid'}, context))['status']['state'] == 'rejected'
+        finally:
+            await runtime.close()
+            store.close()
+
+    asyncio.run(check())
+    with pg_database.connect() as db:
+        assert db.execute('SELECT count(*) FROM system_management_tasks').fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM system_management_continuations').fetchone()[0] == 0
+
+
+def test_system_task_runtime_recovers_interrupted_process(tmp_path):
+    import asyncio
+    import subprocess
+    import sys
+    from textwrap import dedent
+    from wit.acps.aip import AipContext
+    from wit_acps_task_runtime import TaskRuntime, TaskStore
+
+    command = {'type': 'task-command', 'senderRole': 'leader', 'senderId': 'peer',
+               'sentAt': '2026-01-01T00:00:00Z', 'command': 'start', 'taskId': 'crash',
+               'id': 'start', 'dataItems': [{'type': 'text', 'text': '如何申请？'}]}
+    root = tmp_path / 'task-state'
+    child = dedent("""
+        import asyncio, json, os, sys
+        from wit.acps.aip import AipContext
+        from wit_acps_task_runtime import TaskRuntime, TaskStore
+        from avatar.protocols.tasks.management import SystemManagementService
+        from avatar.runtime.system_partner import SystemTaskRunnerComponent
+
+        class InterruptedService(SystemManagementService):
+            def model(self):
+                return {'model': 'interrupted'}
+
+            async def answer(self, prompt, config, history):
+                os._exit(17)
+
+        async def main():
+            service = InterruptedService(None, 'https://example.invalid')
+            runtime = TaskRuntime(TaskStore(sys.argv[1]), SystemTaskRunnerComponent(service).run)
+            await runtime.execute(json.loads(sys.argv[2]), AipContext('system', 'peer'))
+            await asyncio.gather(*runtime.workers.values())
+
+        asyncio.run(main())
+    """)
+    process = subprocess.run([sys.executable, '-c', child, str(root), json.dumps(command)],
+                             capture_output=True, text=True, timeout=20)
+    assert process.returncode == 17, process.stderr
+    with closing(TaskStore(root)) as store:
+        assert store.items('task')[0][1]['status']['state'] == 'working'
+        runtime = TaskRuntime(store)
+        query = {**command, 'id': 'get', 'command': 'get'}
+        result = asyncio.run(runtime.execute(query, AipContext('system', 'peer')))
+        assert result['status']['state'] == 'failed'
+        assert len(result['products']) == 0
+        asyncio.run(runtime.close())
 
 
 # The application must reject missing PostgreSQL before touching identity files
