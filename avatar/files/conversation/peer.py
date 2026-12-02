@@ -10,6 +10,7 @@ from pathlib import Path
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from fastapi import HTTPException
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.db import now
 from avatar.files.conversation.resources import original_hashes, reference_count, PROMOTED_ID
 from avatar.files.uploads.validation import MAX_FILE
@@ -201,7 +202,9 @@ class PeerResources:
             stack.enter_context(self.files.deleting(db,rows,workspaces=[(owner,conversation)]))
             db.execute('DELETE FROM agent_intents WHERE user_id=? AND conversation_id=?',(owner,conversation))
             # Old task drafts can carry an archived chat message. Keep its content when the file scope goes away.
-            db.execute('UPDATE chat_messages SET conversation_id=NULL WHERE conversation_id=?',(conversation,))
+            table = existing_user_table(db, owner)
+            if table:
+                message_query(db, table, 'UPDATE {messages} SET conversation_id=NULL WHERE conversation_id=?', (conversation,))
             db.execute('DELETE FROM chat_conversations WHERE user_id=? AND id=?',(owner,conversation))
 
     def release_task_workspaces(self,db,stack,workspaces):

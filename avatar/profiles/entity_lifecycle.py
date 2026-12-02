@@ -11,6 +11,7 @@ import httpx
 from datetime import datetime
 from fastapi import HTTPException
 from wit.acps.identity.acs import AcsContractError
+from avatar.core.chat_messages import all_user_tables, message_query
 from avatar.core.db import now, dump, event
 from avatar.protocols.registration.entity import EntityRegistrationRunner, staged_entity_metadata
 from avatar.protocols.registration.maintenance import RENEWAL_SCAN_SECONDS, maintain_entity, remove_retired_identity
@@ -22,7 +23,8 @@ def remap_identity(db,user_id,old,new):
     """原件、聊天及 Soul 仍归属稳定 user_id，仅迁移协议寻址。"""
     db.execute('UPDATE chat_conversations SET target_aic=? WHERE target_aic=?', (new, old))
     db.execute('UPDATE chat_conversations SET selected_aic=? WHERE selected_aic=?', (new, old))
-    db.execute('UPDATE chat_messages SET responder_aic=? WHERE responder_aic=?', (new, old))
+    for _, table in all_user_tables(db):
+        message_query(db, table, 'UPDATE {messages} SET responder_aic=? WHERE responder_aic=?', (new, old))
     db.execute('UPDATE agent_dialogues SET own_aic=? WHERE user_id=?',(new,user_id))
     db.execute('UPDATE agent_dialogues SET target_aic=? WHERE target_user_id=?',(new,user_id))
     db.execute('UPDATE agent_dialogue_messages SET speaker_aic=? WHERE speaker_aic=?',(new,old))

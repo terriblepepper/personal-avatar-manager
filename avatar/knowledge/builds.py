@@ -5,6 +5,7 @@ import uuid
 
 from fastapi import HTTPException
 from avatar.accounts.auth import require_admin
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.db import dump, event, now
 from avatar.knowledge import everos_gc, model_refresh
 from avatar.knowledge.media import require_asset_format, supports_asset
@@ -63,9 +64,17 @@ class SoulBuildService:
             require_embedding(EmbeddingSettings.current(db,user['id']))
             plan=self.bank.draw(db,interview_rounds) if interview_rounds else []
             samples=[]
+            table = existing_user_table(db, user['id']) if conversation_ids else None
             for cid in dict.fromkeys(conversation_ids):
                 self.learning.conversation(db,user['id'],cid)
-                for message in db.execute("SELECT id,content FROM chat_messages WHERE user_id=? AND role='user' AND channel IN ('avatar','assistant') AND (conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=? AND user_id=? AND caller_id=? AND platform='web')) AND (task_event::jsonb->>'kind') IS NULL ORDER BY id LIMIT 201",(user['id'],cid,cid,user['id'],user['id'])):
+                if table is None:
+                    continue
+                for message in message_query(db, table, """SELECT id,content FROM {messages}
+                    WHERE user_id=? AND role='user' AND channel IN ('avatar','assistant')
+                    AND (conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations
+                        WHERE parent_id=? AND user_id=? AND caller_id=? AND platform='web'))
+                    AND (task_event::jsonb->>'kind') IS NULL ORDER BY id LIMIT 201""",
+                    (user['id'],cid,cid,user['id'],user['id'])):
                     if message['content'].strip():samples.append({'conversation_id':cid,'message_id':message['id'],'text':message['content']})
             if len(samples)>200 or sum(len(item['text']) for item in samples)>40000:raise HTTPException(422,'所选聊天最多 200 条本人气泡、40000 字，请减少所选会话')
             base=db.execute('SELECT b.id,b.document FROM active_souls a JOIN soul_builds b ON b.id=a.build_id WHERE a.user_id=?',(user['id'],)).fetchone()

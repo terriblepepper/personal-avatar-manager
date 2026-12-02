@@ -1,5 +1,11 @@
 """Collaboration tables, indexes and triggers."""
 
+MESSAGE_REFERENCE_INDEXES = (
+    """CREATE INDEX IF NOT EXISTS agent_intents_message ON agent_intents(user_id,message_id) WHERE message_id IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS agent_task_memories_source_message
+      ON agent_task_memories(user_id,source_message_id) WHERE source_message_id IS NOT NULL""",
+)
+
 STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS agent_activity_cursors (
       user_id TEXT PRIMARY KEY REFERENCES users(id), last_event BIGINT NOT NULL DEFAULT 0,
@@ -38,7 +44,7 @@ STATEMENTS = (
       usage TEXT NOT NULL, created_at TEXT NOT NULL, speaker_role TEXT NOT NULL DEFAULT 'agent', transport_mode TEXT NOT NULL DEFAULT '', task_action TEXT NOT NULL DEFAULT '', speaker_user_id TEXT REFERENCES users(id), state TEXT NOT NULL DEFAULT '', state_detail TEXT NOT NULL DEFAULT '', tool_activity TEXT NOT NULL DEFAULT '[]', UNIQUE(dialogue_id,turn))""",
     """CREATE TABLE IF NOT EXISTS agent_intents (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-      document TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', task_id TEXT, message_id BIGINT REFERENCES chat_messages(id) ON DELETE SET NULL)""",
+      document TEXT NOT NULL, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', task_id TEXT, message_id BIGINT)""",
     """CREATE TABLE IF NOT EXISTS agent_request_receipts (
       user_id TEXT NOT NULL REFERENCES users(id), scope TEXT NOT NULL, request_id TEXT NOT NULL,
       fingerprint TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
@@ -57,12 +63,31 @@ STATEMENTS = (
       PRIMARY KEY(task_id,user_id))""",
     """CREATE TABLE IF NOT EXISTS agent_task_memories (
       user_id TEXT NOT NULL REFERENCES users(id), session_id TEXT NOT NULL REFERENCES agent_peer_sessions(id) ON DELETE CASCADE,
-      task_id TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, source_message_id BIGINT REFERENCES chat_messages(id) ON DELETE SET NULL, PRIMARY KEY(user_id,task_id))""",
+      task_id TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL, source_message_id BIGINT, PRIMARY KEY(user_id,task_id))""",
     """CREATE TABLE IF NOT EXISTS agent_task_files (
       task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
       file_id TEXT NOT NULL REFERENCES chat_files(id) ON DELETE CASCADE,
       source_user_id TEXT NOT NULL REFERENCES users(id), message_id BIGINT REFERENCES agent_dialogue_messages(id) ON DELETE SET NULL,
       PRIMARY KEY(task_id,file_id))""",
+    *MESSAGE_REFERENCE_INDEXES,
+    """CREATE OR REPLACE FUNCTION avatar_trigger_agent_intent_message_owner() RETURNS trigger
+LANGUAGE plpgsql AS $avatar$ BEGIN
+    IF NEW.message_id IS NOT NULL AND NOT avatar_user_chat_message_exists(NEW.user_id,NEW.message_id) THEN
+        RAISE EXCEPTION USING ERRCODE='23503', MESSAGE='agent intent message owner mismatch';
+    END IF;
+    RETURN NEW;
+END $avatar$""",
+    """CREATE OR REPLACE TRIGGER agent_intent_message_owner BEFORE INSERT OR UPDATE OF user_id,message_id
+ON agent_intents FOR EACH ROW EXECUTE FUNCTION avatar_trigger_agent_intent_message_owner()""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_task_memory_message_owner() RETURNS trigger
+LANGUAGE plpgsql AS $avatar$ BEGIN
+    IF NEW.source_message_id IS NOT NULL AND NOT avatar_user_chat_message_exists(NEW.user_id,NEW.source_message_id) THEN
+        RAISE EXCEPTION USING ERRCODE='23503', MESSAGE='agent task memory message owner mismatch';
+    END IF;
+    RETURN NEW;
+END $avatar$""",
+    """CREATE OR REPLACE TRIGGER task_memory_message_owner BEFORE INSERT OR UPDATE OF user_id,source_message_id
+ON agent_task_memories FOR EACH ROW EXECUTE FUNCTION avatar_trigger_task_memory_message_owner()""",
     """CREATE INDEX IF NOT EXISTS agent_dialogues_participants ON agent_dialogues(user_id,target_user_id,created_at)""",
     """CREATE INDEX IF NOT EXISTS agent_dialogues_incoming ON agent_dialogues(target_user_id,created_at)""",
     """CREATE INDEX IF NOT EXISTS agent_dialogues_queue ON agent_dialogues(status,created_at,id)""",

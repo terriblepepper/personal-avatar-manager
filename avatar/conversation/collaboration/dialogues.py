@@ -6,6 +6,7 @@ from weakref import WeakValueDictionary
 from types import SimpleNamespace
 from contextlib import nullcontext, ExitStack
 from fastapi import HTTPException
+from avatar.core.chat_messages import existing_user_table, insert_message, message_query
 from avatar.core.db import now, dump
 from avatar.core.execution import run_blocking
 from avatar.models.effort import with_chat_effort
@@ -353,10 +354,15 @@ class AgentDialogues:
             maximum=db.execute('SELECT COALESCE(MAX(m.id),0) FROM agent_dialogue_messages m JOIN agent_dialogues d ON d.id=m.dialogue_id WHERE d.session_id=?',(identifier,)).fetchone()[0]
             db.execute("UPDATE agent_session_members SET hidden=?,cleared_through=?,summary='',summary_through=?,cleared_at=? WHERE session_id=? AND user_id=?",(int(hide),maximum,maximum,now(),identifier,user['id']))
             if hide:self.resources.release_shared(db,resources,'session',identifier)
-            sources=db.execute('SELECT source_message_id FROM agent_task_memories WHERE session_id=? AND user_id=?',(identifier,user['id'])).fetchall()
-            for source in sources:
-                db.execute("UPDATE chat_conversations SET summary='',summary_through=0 WHERE user_id=? AND id IN (SELECT conversation_id FROM chat_messages WHERE id=? AND user_id=?)",(user['id'],source['source_message_id'],user['id']))
-                db.execute('DELETE FROM chat_messages WHERE id=? AND user_id=?',(source['source_message_id'],user['id']))
+            table = existing_user_table(db, user['id'])
+            if table is not None:
+                sources = db.execute("""SELECT source_message_id FROM agent_task_memories
+                    WHERE session_id=? AND user_id=? AND source_message_id IS NOT NULL""", (identifier,user['id'])).fetchall()
+                for source in sources:
+                    message_query(db, table, """UPDATE chat_conversations SET summary='',summary_through=0
+                        WHERE user_id=? AND id IN (SELECT conversation_id FROM {messages} WHERE id=?)""",
+                        (user['id'],source['source_message_id']))
+                    message_query(db, table, 'DELETE FROM {messages} WHERE id=?', (source['source_message_id'],))
             db.execute('DELETE FROM agent_task_memories WHERE session_id=? AND user_id=?',(identifier,user['id']))
             db.execute("UPDATE agent_task_members SET summary='',summary_through=? WHERE user_id=? AND task_id IN (SELECT id FROM agent_dialogues WHERE session_id=? AND delivery_mode='message')",(maximum,user['id'],identifier))
         return {'cleared':True}
@@ -441,10 +447,14 @@ class AgentDialogues:
             source_message_id=None
             avatar=db.execute('SELECT aic,profile,last_modified_at FROM avatar_records WHERE user_id=?',(member['user_id'],)).fetchone()
             if destination and avatar:
-                source=db.execute("INSERT INTO chat_messages(user_id,channel,role,content,created_at,profile_modified_at,conversation_id,responder_aic,responder_name) VALUES(?,'assistant','assistant',?,?,?,?,?,?)",(member['user_id'],result_title+'：'+task['objective']+'\n\n'+content[:6000],now(),avatar['last_modified_at'],destination['id'],avatar['aic'],json.loads(avatar['profile']).get('avatar_name','我的分身')))
-                source_message_id=source.lastrowid
-                conclusion=messages[0]['content']
-                db.execute('UPDATE chat_messages SET task_event=? WHERE id=?',(dump({'kind':'end','task_id':identifier,'title':task['objective'],'mode':task['delivery_mode'],'state':'ended','reason':reason,'summary':conclusion}),source_message_id))
+                task_event = {'kind':'end','task_id':identifier,'title':task['objective'],'mode':task['delivery_mode'],
+                              'state':'ended','reason':reason,'summary':messages[0]['content']}
+                source_message_id = insert_message(
+                    db, member['user_id'], channel='assistant', role='assistant',
+                    content=result_title+'：'+task['objective']+'\n\n'+content[:6000], created_at=now(),
+                    profile_modified_at=avatar['last_modified_at'], conversation_id=destination['id'],
+                    responder_aic=avatar['aic'], responder_name=json.loads(avatar['profile']).get('avatar_name','我的分身'),
+                    task_event=dump(task_event))
                 db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),destination['id']))
             db.execute('INSERT OR REPLACE INTO agent_task_memories(user_id,session_id,task_id,content,created_at,source_message_id) VALUES(?,?,?,?,?,?)',(member['user_id'],task['session_id'],identifier,content[:6000],now(),source_message_id))
 

@@ -6,6 +6,7 @@ from psycopg import IntegrityError
 import time
 import uuid
 from fastapi import HTTPException
+from avatar.core.chat_messages import drop_user_table, existing_user_table, message_query
 from avatar.core.db import dump, event, now
 from avatar.accounts.management import AccountManagement
 
@@ -70,8 +71,10 @@ class IdentityMigrationService:
         result = {'account': dict(user), 'name': json.loads(p['draft']).get('name', '') if p else '',
                   'profile_modified_at': p['last_modified_at'] if p else None, 'profile_status': p['status'] if p else None,
                   'aic': agent['aic'] if agent else None, 'agent_modified_at': agent['last_modified_at'] if agent else None}
-        for key, table in [('submissions', 'profile_submissions'), ('files', 'attachments'), ('messages', 'chat_messages'), ('conversations', 'chat_conversations'), ('model_settings', 'model_settings'), ('model_calls', 'model_calls'), ('platform_bindings', 'platform_bindings'), ('account_reviews', 'account_reviews'), ('skills', 'agent_skills'), ('chat_files', 'chat_files')]:
+        for key, table in [('submissions', 'profile_submissions'), ('files', 'attachments'), ('conversations', 'chat_conversations'), ('model_settings', 'model_settings'), ('model_calls', 'model_calls'), ('platform_bindings', 'platform_bindings'), ('account_reviews', 'account_reviews'), ('skills', 'agent_skills'), ('chat_files', 'chat_files')]:
             result[key] = db.execute('SELECT count(*) FROM ' + table + ' WHERE user_id=?', (user_id,)).fetchone()[0]
+        table = existing_user_table(db, user_id)
+        result['messages'] = message_query(db, table, 'SELECT count(*) FROM {messages}').fetchone()[0] if table else 0
         for key, table in [('files_modified_at', 'attachment_collections'), ('model_modified_at', 'model_settings'), ('skills_modified_at', 'agent_skill_collections')]:
             row = db.execute('SELECT updated_at FROM ' + table + ' WHERE user_id=?', (user_id,)).fetchone()
             result[key] = row['updated_at'] if row else None
@@ -95,6 +98,7 @@ class IdentityMigrationService:
             raise HTTPException(409, '账号已有跨 issuer 的可信身份链接，不能清理为占位账号')
         if user['is_root'] or user['role'] != 'user' or not user['username'].startswith('kc_') or summary['aic'] or any(summary[k] for k in ('submissions', 'files', 'messages', 'model_settings', 'model_calls', 'platform_bindings', 'account_reviews', 'skills', 'chat_files', 'dialogues')) or summary['skills_modified_at']:
             raise HTTPException(409, '该 Keycloak 身份已有业务资料，不能自动合并；请保留两边数据并人工核对')
+        table = existing_user_table(db, user_id)
         for conversation in db.execute('SELECT * FROM chat_conversations WHERE user_id=?', (user_id,)):
             expected = str(uuid.uuid5(uuid.NAMESPACE_URL, 'avatar-default:' + dump([conversation['platform'], user_id, conversation['channel'], conversation['target_aic'], conversation['caller_id']])))
             if (conversation['id'] != expected or conversation['title'] != '默认会话' or conversation['platform'] != 'web'
@@ -103,7 +107,7 @@ class IdentityMigrationService:
                     or conversation['summary_profile_modified_at'] or conversation['lease_until']
                     or json.loads(conversation['tools_config']) or conversation['tools_updated_at']
                     or conversation['skills_updated_at'] or conversation['title_source'] == 'manual'
-                    or db.execute('SELECT 1 FROM chat_messages WHERE conversation_id=?', (conversation['id'],)).fetchone()
+                    or (table and message_query(db, table, 'SELECT 1 FROM {messages} WHERE conversation_id=?', (conversation['id'],)).fetchone())
                     or db.execute('SELECT 1 FROM chat_conversations WHERE parent_id=?', (conversation['id'],)).fetchone()):
                 raise HTTPException(409, '占位账号已有有效或自建会话，不能清理')
         p = db.execute('SELECT * FROM profile_records WHERE user_id=?', (user_id,)).fetchone()
@@ -121,13 +125,15 @@ class IdentityMigrationService:
             ('oidc_identities','user_id'), ('sessions','user_id'), ('login_devices','user_id'),
             ('profile_records','user_id'), ('chat_conversations','user_id'), ('attachment_collections','user_id'),
             ('audit_events','user_id'), ('audit_events','actor_id'), ('identity_migration_previews','user_id'),
+            ('chat_message_tables','user_id'),
         }
         checks = []
         for ref in db.execute("""SELECT t.relname AS tab,a.attname AS col,
                     format('SELECT 1 FROM %I.%I WHERE %I=', n.nspname,t.relname,a.attname) AS query
                 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
                 JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
-                WHERE t.relkind IN ('r','p') AND n.nspname=current_schema() AND (
+                WHERE t.relkind IN ('r','p') AND n.nspname=current_schema()
+                    AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
                     a.attname IN ('user_id','owner_id') OR EXISTS (
                         SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND c.contype='f'
                         AND c.confrelid='users'::regclass AND a.attnum=ANY(c.conkey)))"""):
@@ -227,6 +233,7 @@ class IdentityMigrationService:
                     db.execute('UPDATE audit_events SET user_id=? WHERE user_id=?', (target_id, source_id))
                     db.execute('UPDATE audit_events SET actor_id=? WHERE actor_id=?', (target_id, source_id))
                     db.execute('DELETE FROM identity_migration_previews WHERE user_id=?', (source_id,))
+                    drop_user_table(db, source_id)
                     db.execute('DELETE FROM users WHERE id=?', (source_id,))
                 elif plan['action'] == 'link_issuer':
                     db.execute('INSERT INTO oidc_identity_links(issuer,subject,user_id,evidence) VALUES(?,?,?,?)',(self.issuer,preview['subject'],target_id,body.reason))

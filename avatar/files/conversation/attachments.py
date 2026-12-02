@@ -8,6 +8,7 @@ import uuid
 from weakref import WeakValueDictionary
 from contextlib import contextmanager
 from fastapi import HTTPException
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.db import now
 from avatar.core.execution import finish_on_cancel
 from avatar.files.library.attachments import AttachmentService
@@ -88,7 +89,7 @@ class ChatFiles(ConversationResources):
         shared_rows=""" UNION ALL
             SELECT a.id,a.filename,left(a.caption,300),a.content_type,a.animation_metadata::jsonb->>'title',
                    'material','profile',links.stamp,a.size
-            FROM (SELECT l.attachment_id,max(m.created_at) AS stamp FROM chat_messages m
+            FROM (SELECT l.attachment_id,max(m.created_at) AS stamp FROM {messages} m
                   JOIN chat_message_materials l ON l.message_id=m.id WHERE m.user_id=? AND m.conversation_id=?
                   GROUP BY l.attachment_id) links
             JOIN attachments a ON a.id=links.attachment_id AND a.user_id=?"""
@@ -105,7 +106,9 @@ class ChatFiles(ConversationResources):
             if cursor<len(staged):
                 return {'items':items,'next_offset':cursor}
             while True:
-                rows=db.execute(sql,(*params,term,11,max(0,cursor-len(staged)))).fetchall()
+                page_params = (*params,term,11,max(0,cursor-len(staged)))
+                rows = (message_query(db, message_table, sql, page_params) if message_table
+                        else db.execute(sql, page_params)).fetchall()
                 for row in rows:
                     present = (self.attachments.directory.available(owner,row['id'],row['size']) if row['source']=='profile'
                                else self.directory.available_in(storage_owner,conversation,row['id'],row['size']))
@@ -119,11 +122,13 @@ class ChatFiles(ConversationResources):
         with self.database.connect() as db:
             storage_owner=self.session(db,owner,conversation)['user_id']
             params=(storage_owner,conversation)
-            if grants is None:
-                originals=chat_rows+shared_rows
+            originals=chat_rows
+            message_table = existing_user_table(db, owner) if grants is None else None
+            if message_table:
+                originals+=shared_rows
                 params+=owner,conversation,owner
-            else:
-                originals=chat_rows+""" AND EXISTS(SELECT 1 FROM jsonb_each_text(?::jsonb) g
+            if grants is not None:
+                originals+=""" AND EXISTS(SELECT 1 FROM jsonb_each_text(?::jsonb) g
                     WHERE g.key=chat_files.id AND g.value=chat_files.sha256)"""
                 params+=(json.dumps(grants(db)),)
             sql='WITH originals AS ('+originals+selection
@@ -318,10 +323,12 @@ class ChatFiles(ConversationResources):
             if any(not row['referenced'] or row['origin']=='attachment' for row in current):raise HTTPException(409,'文件引用已关闭，请刷新会话后重新发送')
             if persistent:
                 return [dict(row) for row in db.execute("SELECT * FROM chat_files WHERE user_id=? AND conversation_id=? AND referenced=1 AND origin!='attachment' AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP) ORDER BY created_at,id LIMIT 5",(user_id,parent)) if self.directory.available_in(user_id,row['conversation_id'],row['id'],row['size'])]
-            history=db.execute('''SELECT f.* FROM chat_files f WHERE f.user_id=? AND f.conversation_id=? AND (
-                EXISTS(SELECT 1 FROM chat_file_usages u JOIN chat_messages m ON m.id=u.message_id WHERE u.file_id=f.id AND m.conversation_id=?)
-                OR EXISTS(SELECT 1 FROM chat_messages m WHERE m.id=f.generated_message_id AND m.conversation_id=?))
-                AND f.referenced=1 AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP) ORDER BY f.created_at DESC LIMIT 5''',(user_id,parent,session['id'],session['id'])).fetchall()
+            table = existing_user_table(db, user_id)
+            history = message_query(db, table, '''SELECT f.* FROM chat_files f WHERE f.user_id=? AND f.conversation_id=? AND (
+                EXISTS(SELECT 1 FROM chat_file_usages u JOIN {messages} m ON m.id=u.message_id WHERE u.file_id=f.id AND m.conversation_id=?)
+                OR EXISTS(SELECT 1 FROM {messages} m WHERE m.id=f.generated_message_id AND m.conversation_id=?))
+                AND f.referenced=1 AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP) ORDER BY f.created_at DESC LIMIT 5''',
+                (user_id,parent,session['id'],session['id'])).fetchall() if table else []
         return (current+[dict(row) for row in history if row['id'] not in selected and self.directory.available_in(user_id,row['conversation_id'],row['id'],row['size'])])[:5]
 
     @contextmanager

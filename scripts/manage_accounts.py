@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from avatar.accounts.auth import hash_password
+from avatar.core.chat_messages import ensure_user_table
 from avatar.core.config import Settings
 from avatar.core.db import Database, event, now, dump
 from avatar.accounts.schemas import Credentials
@@ -24,6 +25,7 @@ def create_admin(database, credentials):
     with database.connect(write=True) as db:
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)",
                    (user_id, credentials.username, password_hash, "admin", now()))
+        ensure_user_table(db, user_id)
         event(db, user_id, "local-operator", "创建管理员账户", credentials.username)
         modified=now()
         db.execute('INSERT INTO profile_records(user_id,draft,last_modified_at,updated_at) VALUES(?,?,?,?)', (user_id,dump({'person_type':'student','student_id':''}),modified,modified))

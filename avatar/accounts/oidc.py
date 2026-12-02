@@ -15,6 +15,7 @@ import jwt
 from fastapi import HTTPException
 from avatar.core.http_pool import HttpTransportPool
 from avatar.accounts.sessions import issue_session
+from avatar.core.chat_messages import ensure_user_table
 from avatar.core.db import dump, event, now
 from avatar.accounts.login_devices import record_device
 from avatar.accounts.platform_binding import PlatformBindingService
@@ -208,6 +209,7 @@ class OidcService:
                     # 随机盐和随机摘要只占用不可用的本地凭据字段，不生成可用密码。
                     db.execute("INSERT INTO users(id,username,password,role,created_at,person_type,onboarding_stage) VALUES(?,?,?,?,?,?,'welcome')",
                                (user_id, username, secrets.token_hex(16) + '$' + secrets.token_hex(32), 'user', now(), person_type))
+                    ensure_user_table(db, user_id)
                     modified = now()
                     name = claims.get('name', '')
                     name = name[:80] if isinstance(name, str) else ''

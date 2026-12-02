@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.execution import authorization
 from avatar.files.parsing import PLAIN_TEXT_EXTENSIONS
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
@@ -79,12 +80,15 @@ class SessionFiles:
         if self.grants is not None:
             granted = self.grants(db)
             return {key:row for key,row in result.items() if key in granted and row['sha256']==granted[key]}
+        table = existing_user_table(db, self.owner)
+        if table is None:
+            return result
         # One locked link suffices to keep the exact attachment shared until the answer commits.
         link_lock = ' FOR SHARE OF l,m' if lock else ''
-        rows = db.execute(f"""SELECT a.id,a.filename,a.sha256,a.size,a.content_type,a.animation_metadata,
+        rows = message_query(db, table, f"""SELECT a.id,a.filename,a.sha256,a.size,a.content_type,a.animation_metadata,
             'material' AS origin,'profile' AS source FROM attachments a
             WHERE a.id IN ({slots}) AND a.user_id=? AND EXISTS(
-                SELECT 1 FROM chat_message_materials l JOIN chat_messages m ON m.id=l.message_id
+                SELECT 1 FROM chat_message_materials l JOIN {{messages}} m ON m.id=l.message_id
                 WHERE l.attachment_id=a.id AND m.user_id=? AND m.conversation_id=?{link_lock})"""
             + (' ORDER BY a.id FOR SHARE OF a' if lock else ''), (*ids,self.owner,self.owner,self.conversation))
         for row in rows:
