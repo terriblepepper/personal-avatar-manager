@@ -16,7 +16,8 @@ SUCCESS_REAP_GRACE = 2.
 
 
 class AsyncSandboxReaper:
-    def __init__(self, destroy):
+    def __init__(self, destroy, changed):
+        self.changed = changed
         self.destroy = destroy
         self.queue = deque()
         self.workers = set()
@@ -37,6 +38,7 @@ class AsyncSandboxReaper:
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
+            self.changed.set()
         for _ in range(min(len(self.queue), 4 - len(self.workers))):
             worker = asyncio.create_task(self._drain(), name='avatar-sandbox-reaper')
             self.workers.add(worker)
@@ -58,11 +60,12 @@ class AsyncSandboxReaper:
             await asyncio.gather(*self.workers)
 
 
-@dataclass
+@dataclass(eq=False)
 class WarmBox:
     box: object
     fingerprint: str
     expires: float
+    refresh_at: float
 
 
 @dataclass
@@ -79,7 +82,8 @@ class SandboxWarmPool:
         self.fingerprint = policy.policy_fingerprint()
         self.create = create
         self.claim = claim
-        self.reaper = AsyncSandboxReaper(destroy)
+        self.changed = asyncio.Event()
+        self.reaper = AsyncSandboxReaper(destroy, self.changed)
         self.pressure = pressure
         self.minimum = settings.sandbox_pool_min_warm
         self.maximum = settings.sandbox_pool_max_warm
@@ -96,7 +100,7 @@ class SandboxWarmPool:
         self.pending = set()
         self.hits = self.misses = 0
         self.maintainer = self.closing = None
-        self.changed = asyncio.Event()
+        self.rotation_index = 0
         self.retry_at = 0.
         self.refill_after = 0.
         self.failures = 0
@@ -105,7 +109,7 @@ class SandboxWarmPool:
     async def start(self):
         if self.closed:
             raise SandboxUnavailable()
-        if self.settings.sandbox_pool_enabled and self.minimum and self.maintainer is None:
+        if self.settings.sandbox_pool_enabled and self.maximum and self.maintainer is None:
             self.maintainer = asyncio.create_task(self._maintain(), name='avatar-sandbox-prewarm')
 
     def configure(self, policy):
@@ -150,7 +154,7 @@ class SandboxWarmPool:
         misses = sum(d.misses for d in self.demand)
         return min(self.maximum, max(self.minimum, math.ceil(peak * 1.5) + misses))
 
-    async def _refill(self, policy, fingerprint):
+    async def _refill(self, policy, fingerprint, replacing=None):
         started = monotonic()
         try:
             if self.closed or fingerprint != self.fingerprint:
@@ -158,11 +162,26 @@ class SandboxWarmPool:
             ttl = math.ceil(self.ttl + self.settings.sandbox_ready_timeout + 30)
             box = await self.create(policy, ttl, None, None)
             now = monotonic()
-            if (self.closed or fingerprint != self.fingerprint or started + self.ttl <= now
-                    or len(self.ready) >= self._target(now)):
+            expires = min(started + self.ttl, getattr(box, '_avatar_expires', math.inf))
+            target = self._target(now)
+            if self.closed or fingerprint != self.fingerprint or expires <= now or not target:
                 self.reaper.enqueue(box)
-            else:
-                insort_right(self.ready, WarmBox(box, fingerprint, started + self.ttl), key=attrgetter('expires'))
+                if expires <= now:
+                    self.retry_at = now + 1.
+                return
+            if len(self.ready) >= target:
+                if replacing is None or replacing not in self.ready:
+                    self.reaper.enqueue(box)
+                    return
+                self.ready.remove(replacing)
+                self.reaper.enqueue(replacing.box)
+            # Stagger siblings that share a deadline; a guarded replacement precedes each retirement.
+            lead = min((expires - now) / 3, max(self.settings.sandbox_ready_timeout, 2 * (now - started)))
+            spread = min((expires - now) / 3, lead * (target - 1))
+            offset = spread * (self.rotation_index % target) / max(1, target - 1)
+            self.rotation_index += 1
+            slot = WarmBox(box, fingerprint, expires, expires - lead - offset)
+            insort_right(self.ready, slot, key=attrgetter('expires'))
             if fingerprint == self.fingerprint:
                 self.failures = 0
         except Exception:
@@ -191,12 +210,21 @@ class SandboxWarmPool:
             needed = min(target - len(self.ready) - len(self.refills), 4 - len(self.refills))
             if now >= self.refill_after:
                 self.refill_after = 0.
+            replacing = None
+            if self.ready and len(self.ready) == target and not self.refills:
+                replacing = min(self.ready, key=attrgetter('refresh_at'))
+                if replacing.refresh_at <= now:
+                    needed = 1
             if not self.refill_after and self.reaper.timer is None and now >= self.retry_at:
                 for _ in range(needed):
-                    worker = asyncio.create_task(self._refill(self.policy, self.fingerprint),
+                    worker = asyncio.create_task(self._refill(self.policy, self.fingerprint, replacing),
                                                  name='avatar-sandbox-refill')
                     self.refills.add(worker)
             tick = max(.01, min(1., self.ttl / 2, self.window / 2))
+            if replacing is not None and replacing.refresh_at > now:
+                tick = min(tick, replacing.refresh_at - now)
+            if self.ready:
+                tick = min(tick, self.ready[0].expires - now)
             if self.refill_after:
                 tick = min(tick, self.refill_after - now)
             try:

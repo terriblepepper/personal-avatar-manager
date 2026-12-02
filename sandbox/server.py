@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import tarfile
+from tempfile import NamedTemporaryFile
 from threading import local
 
 from docker.errors import NotFound
@@ -31,6 +32,91 @@ logger = logging.getLogger(__name__)
 
 CONTROLLER_LABEL = 'avatar.controller'
 LEASE_FIELDS = {'avatar-account', 'avatar-account-suffix', 'avatar-run'}
+
+
+# Files from the audited amd64 opensandbox/execd@sha256:98b148fd299dd1b806692a9fcedc489e6ce1eaf69bf6e55d41b79cf4f6a52167.
+IPC_EXECD = {
+    'execd': (37166949, 'cf186134bce746736efc5e5edbc4b5a2ce2861ba471ea4eed7963abc18a6bbc7'),
+    'bootstrap.sh': (36487, '2bfc53a3aa2498d6c8e55b487eb5be72dd032821acdf3cf5e565af1c0b1745c7'),
+    'bwrap': (734864, '2eac825be98626a3a7e8daf17afdedcb65560951cb26ffaecea261f5686acb28'),
+    'opensandbox-session-gate': (22144, '97a994a475d688f7cc1da69fe019b7ad66a0093b56cbf9cc81abd481ecac0d9b'),
+    'opensandbox-launcher': (55176, '2be98de3191baec1e9fbda225c1a525d2a0f720279462a1753257c916a1e9e4e'),
+}
+IPC_COMMAND = ['/bin/sh', '-ec', 'umask 077; mkdir -p /tmp/sandbox-home /tmp/matplotlib; '
+               'ln -s /opt/avatar/mpl-cache/fontlist-v*.json /tmp/matplotlib/; exec sleep infinity']
+IPC_ENV = {'MPLBACKEND=Agg', 'HOME=/tmp/sandbox-home', 'PYTHONDONTWRITEBYTECODE=1', 'TMPDIR=/tmp',
+           'OPENBLAS_NUM_THREADS=1', 'EXECD_INIT=1', 'EXECD_API_GRACE_SHUTDOWN=5ms'}
+IPC_IMAGE_ENV = {'MPLBACKEND', 'HOME', 'PYTHONDONTWRITEBYTECODE', 'TMPDIR', 'PATH', 'LANG', 'GPG_KEY',
+                 'PYTHON_VERSION', 'PYTHON_SHA256', 'MPLCONFIGDIR', 'PIP_NO_INDEX', 'PIP_FIND_LINKS',
+                 'PIP_DISABLE_PIP_VERSION_CHECK', 'PIP_CACHE_DIR', 'PYTHONUSERBASE'}
+
+
+def create_ipc_marker(root):
+    target = root / 'managed-unix-ipc-v1'
+    with NamedTemporaryFile(dir=root, prefix='.managed-ipc-', delete=False) as tmp:
+        try:
+            tmp.write(b'avatar-managed-unix-ipc-v1\n')
+            tmp.flush()
+            os.fchmod(tmp.fileno(), 0o444)
+            os.replace(tmp.name, target)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return target
+
+
+def private_ipc_config(identifier, command, environment, config):
+    # An additional directory, runtime or environment hook changes the daemon's trust boundary.
+    allowed = {'network_mode', 'security_opt', 'cap_drop', 'pids_limit', 'mem_limit', 'nano_cpus',
+               'read_only', 'ipc_mode', 'binds', 'runtime'}
+    expected = IPC_ENV | {'OPENSANDBOX_ID=' + identifier}
+    return (command == IPC_COMMAND and len(environment) == len(expected) and set(environment) == expected
+            and config.keys() <= allowed and not config.get('binds')
+            and config.get('read_only') is True and config.get('ipc_mode') == 'none'
+            and config.get('network_mode') == 'container:sandbox-egress-' + identifier
+            and config.get('security_opt') == ['no-new-privileges=true'] and 'ALL' in config.get('cap_drop', ())
+            and config.get('runtime') in (None, 'runc'))
+
+
+def private_ipc_attached(attrs, image, identifier, disk, marker):
+    host = attrs['HostConfig']
+    expected = {'/mnt/avatar-disk': str(disk), '/run/avatar-managed-ipc-v1': str(marker)}
+    mounts = attrs['Mounts']
+    return (attrs['Image'] == image and host.get('Runtime') == 'runc' and host.get('ReadonlyRootfs') is True
+            and host.get('IpcMode') == 'none' and not host.get('PidMode')
+            and host.get('NetworkMode') == 'container:sandbox-egress-' + identifier
+            and host.get('SecurityOpt') == ['no-new-privileges=true'] and 'ALL' in host.get('CapDrop', ())
+            and host.get('MaskedPaths') and host.get('ReadonlyPaths')
+            and not any(host.get(k) for k in ('Privileged', 'CapAdd', 'Devices', 'DeviceRequests', 'VolumesFrom', 'Binds'))
+            and len(mounts) == len(expected)
+            and {m.get('Destination'): m.get('Source') for m in mounts} == expected
+            and all(m.get('Type') == 'bind' and m.get('Propagation') == 'rprivate' and m.get('RW') is False for m in mounts))
+
+
+def image_file_matches(container, path, size, digest):
+    try:
+        chunks, info = container.get_archive(path)
+    except NotFound:
+        return False
+    with BytesIO() as archive:
+        try:
+            if info['size'] != size:
+                return False
+            for chunk in chunks:
+                if archive.tell() + len(chunk) > size + 32768:
+                    return False
+                archive.write(chunk)
+        finally:
+            chunks.close()
+        archive.seek(0)
+        with tarfile.open(fileobj=archive) as tar:
+            members = tar.getmembers()
+            if len(members) != 1:
+                return False
+            member = members[0]
+            if not member.isfile() or member.name != Path(path).name or member.size != size:
+                return False
+            with tar.extractfile(member) as source:
+                return file_digest(source, 'sha256').hexdigest() == digest
 
 
 class ScopedDockerAPI:
@@ -97,8 +183,8 @@ class AvatarDockerService(DockerSandboxService):
         super().__init__(config)
         image = self.docker_client.images.get(self.image_name)
         self.image_id = image.id
-        self._verify_runner(image)
         self.baked = image.labels.get('avatar.execd.baked') == self.execd_image
+        self.ipc_marker = self._verify_runner(image)
         self.provision = local()
         version = self.docker_client.version()['Version'].split('.', 1)[0]
         self.sidecars = (ThreadPoolExecutor(max_workers=8, thread_name_prefix='sandbox-egress')
@@ -111,27 +197,17 @@ class AvatarDockerService(DockerSandboxService):
         try:
             for name in ('runner.py', 'runner_limits.py', 'runner_metadata.py'):
                 expected = Path(__file__).with_name(name).read_bytes()
-                chunks, info = probe.get_archive('/opt/avatar/' + name)
-                with BytesIO() as archive:
-                    try:
-                        if info['size'] != len(expected):
-                            raise RuntimeError(f'沙箱镜像协议不匹配，请重建镜像（{name}）')
-                        for chunk in chunks:
-                            if archive.tell() + len(chunk) > len(expected) + 32768:
-                                raise RuntimeError('镜像执行器的归档无效')
-                            archive.write(chunk)
-                    finally:
-                        chunks.close()
-                    archive.seek(0)
-                    with tarfile.open(fileobj=archive) as tar:
-                        member, = tar.getmembers()
-                        if not member.isfile() or member.name != name or member.size != len(expected):
-                            raise RuntimeError('沙箱镜像中的执行器不是预期的普通文件')
-                        with tar.extractfile(member) as source:
-                            if file_digest(source, 'sha256').digest() != sha256(expected).digest():
-                                raise RuntimeError(f'沙箱镜像协议不匹配，请重建镜像（{name}）')
-        except NotFound as exc:
-            raise RuntimeError('沙箱镜像缺少当前版本的执行器，请重建镜像') from exc
+                if not image_file_matches(probe, '/opt/avatar/' + name, len(expected), sha256(expected).hexdigest()):
+                    raise RuntimeError(f'沙箱镜像协议不匹配，请重建镜像（{name}）')
+            config = image.attrs['Config']
+            if (self.baked and self.execd_image == 'opensandbox/execd:release-1.3.0'
+                    and not config.get('Volumes') and not config.get('Healthcheck')
+                    and re.fullmatch(r'[1-9][0-9]*:[1-9][0-9]*', config.get('User', ''))
+                    and {v.partition('=')[0] for v in config.get('Env', ())} <= IPC_IMAGE_ENV
+                    and all(image_file_matches(probe, '/opt/opensandbox/' + name, size, digest)
+                            for name, (size, digest) in IPC_EXECD.items())):
+                return create_ipc_marker(self.root)
+            return None
         finally:
             probe.remove(v=True)
 
@@ -163,6 +239,10 @@ class AvatarDockerService(DockerSandboxService):
                 raise HTTPException(404, '本控制端未找到可认领的沙箱') from exc
             except ValueError as exc:
                 raise HTTPException(409, '沙箱已认领或无法认领') from exc
+            except OSError as exc:
+                if exc.errno == errno.ENOSPC:
+                    raise HTTPException(507, '宿主磁盘空间不足，暂时不能认领沙箱') from exc
+                raise
             self._metadata_store.patch(identifier, {}, patch)
         return Response(status_code=204)
 
@@ -264,6 +344,17 @@ class AvatarDockerService(DockerSandboxService):
             raise
         mounts.append({'Type': 'bind', 'Source': str(parent), 'Target': '/mnt/avatar-disk', 'ReadOnly': True,
                        'BindOptions': {'ReadOnlyNonRecursive': True}})
+        self.provision.ipc_disk = None
+        if (self.ipc_marker is not None and getattr(self.provision, 'sidecar', None)
+                and len(mounts) == 1 and not unconfine_system_paths
+                and private_ipc_config(sandbox_id, bootstrap_command, environment, config)):
+            self.provision.ipc_disk = parent
+            config['runtime'] = 'runc'
+            mounts.append({'Type': 'bind', 'Source': str(self.ipc_marker), 'Target': '/run/avatar-managed-ipc-v1',
+                           'ReadOnly': True, 'BindOptions': {'NonRecursive': True}})
+            # The trusted daemon must never load hooks or executables from the guest's writable home.
+            environment = [entry for entry in environment if not entry.startswith(('HOME=', 'PATH='))]
+            environment.extend(['HOME=/opt/opensandbox', 'PATH=/usr/local/bin:/usr/bin:/bin'])
         config['mounts'] = mounts
         try:
             if account != '0' * 64:
@@ -281,6 +372,8 @@ class AvatarDockerService(DockerSandboxService):
             except NotFound:
                 self.disks.release(sandbox_id)
             raise
+        finally:
+            self.provision.ipc_disk = None
 
     def _prepare_sandbox_runtime(self, container, sandbox_id, platform=None):
         if not self.baked:
@@ -293,6 +386,11 @@ class AvatarDockerService(DockerSandboxService):
             if (sidecar.name != pending.id or sidecar.labels.get(EGRESS_SIDECAR_LABEL) != sandbox_id
                     or not self.docker_client.api.owns(sidecar.labels)):
                 raise RuntimeError('沙箱网络未绑定至本次执行的隔离容器')
+            if disk := getattr(self.provision, 'ipc_disk', None):
+                if (not private_ipc_attached(container.attrs, self.image_id, sandbox_id, disk, self.ipc_marker)
+                        or any(m.get('Type') != 'volume' or m.get('Name') != 'opensandbox-runtime-' + sandbox_id
+                               or m.get('Destination') != OPENSANDBOX_DIR for m in sidecar.attrs['Mounts'])):
+                    raise RuntimeError('本地进程通信所需的独占挂载或命名空间未通过 Docker 核验')
 
     def _cleanup_managed_volumes(self, sandbox_id, volume_names):
         super()._cleanup_managed_volumes(sandbox_id, volume_names)

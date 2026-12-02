@@ -1330,6 +1330,9 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
     identifier = str(uuid4())
     key = str(uuid4())
     size = 5120 * disk.MIB
+    host = SimpleNamespace(f_blocks=100*1024, f_frsize=disk.MIB, f_bavail=100*1024)
+    guest = SimpleNamespace(f_blocks=5120, f_frsize=disk.MIB, f_flag=os.ST_NOEXEC)
+    monkeypatch.setattr(disk.os, 'statvfs', lambda p: host if p == control.base else guest)
     with control._lock:
         spare = control._reserve(key, disk.SPARES, size)
         (spare.path / 'volume.ext4').touch()
@@ -1337,17 +1340,25 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
         spare.lock.release()
         control._spares.append(key)
         control._target_size = size
-    host = SimpleNamespace(f_blocks=100*1024, f_frsize=disk.MIB, f_bavail=100*1024)
-    guest = SimpleNamespace(f_blocks=5120, f_frsize=disk.MIB, f_flag=os.ST_NOEXEC)
-    monkeypatch.setattr(disk.os, 'statvfs', lambda p: host if p == control.base else guest)
+    assert control._reserved == size + 4*disk.MIB
+    account = 'a' * 64
+    host.f_bavail = 12*1024
+    with pytest.raises(OSError) as error:
+        control.allocate(identifier, account, size)
+    assert error.value.errno == disk.errno.ENOSPC and key in control._spares
     with monkeypatch.context() as mounted:
         mounted.setattr(disk, 'mounted', lambda _: True)
         mount, hit = control.allocate(identifier, disk.POOL_ACCOUNT, size)
     directory = mount.parent
     assert hit and directory.name == identifier and control.stats()['pool_hits'] == 1
     assert control._reserved == spare.charge and key not in control.runs
-    account = 'a' * 64
+    with pytest.raises(OSError) as error:
+        control.claim(identifier, account, '1'*48)
+    assert error.value.errno == disk.errno.ENOSPC
+    assert not (directory / 'lease').exists() and control._reserved == spare.charge == size + 4*disk.MIB
+    host.f_bavail = 100*1024
     control.claim(identifier, account, '1'*48)
+    assert control._reserved == 2*size + 4*disk.MIB
     target = control.base / account / identifier
     assert control.runs[identifier].path == target and (target / 'volume.ext4').is_file()
     assert not directory.exists()
@@ -1355,6 +1366,7 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
     for other, run_hash in [(account, '2'*48), ('b'*64, '1'*48)]:
         with pytest.raises(ValueError):
             control.claim(identifier, other, run_hash)
+    assert control._reserved == 2*size + 4*disk.MIB
     host.f_bavail = 11*1024
     with pytest.raises(OSError) as error:
         control.create(str(uuid4()), account, size)
@@ -1363,6 +1375,75 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
     assert not control.runs and not control._reserved
     assert control.stats()['pool_misses'] == 1
     assert all(p.name in ('_templates', disk.SPARES) for p in control.base.iterdir())
+
+
+def test_disk_admission_is_atomic_across_accounts_and_controller_restart(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from uuid import uuid4
+    from sandbox import disk
+
+    monkeypatch.setattr(disk, 'fuse_command', lambda _: ('fuse2fs', {}))
+    monkeypatch.setattr(disk.subprocess, 'check_output', lambda *a, **kw: 'ext4')
+    monkeypatch.setitem(sys.modules, 'docker.errors', SimpleNamespace(NotFound=LookupError))
+    size = 64 * 1024**3
+    normal = size + 4 * disk.MIB
+    total = 1024**4
+    host = SimpleNamespace(f_blocks=total, f_frsize=1, f_bavail=total//20 + 4*normal + size)
+    monkeypatch.setattr(disk.os, 'statvfs', lambda _: host)
+    control = disk.RunDisks(tmp_path)
+    owners = ('a'*64, 'b'*64)
+    warm = []
+
+    def blank_or_owned(account):
+        key = str(uuid4())
+        with control._lock:
+            run = control._reserve(key, account, size)
+            with (run.path / 'volume.ext4').open('xb') as image:
+                image.truncate(size)
+            run.lock.release()
+        return key
+
+    for account in (disk.SPARES, disk.SPARES, disk.POOL_ACCOUNT, disk.POOL_ACCOUNT):
+        key = blank_or_owned(account)
+        if account == disk.POOL_ACCOUNT:
+            warm.append(key)
+    assert control._reserved == 4 * normal
+
+    gate = Barrier(2)
+    def claim(k):
+        gate.wait(2)
+        try:
+            control.claim(warm[k], owners[k], '1'*48)
+        except OSError as error:
+            assert error.errno == disk.errno.ENOSPC
+            return False
+        return True
+
+    with ThreadPoolExecutor(2) as threads:
+        grants = list(threads.map(claim, range(2)))
+    assert sorted(grants) == [False, True] and control._reserved == 4*normal + size
+    winner = grants.index(True)
+    loser = 1 - winner
+    assert not (control.runs[warm[loser]].path / 'lease').exists()
+
+    # Simulate one durable warm lease just before rename and a cold tenant directory just before claim.
+    tenant = control.runs[warm[winner]].path
+    tenant.rename(control.base / disk.POOL_ACCOUNT / warm[winner])
+    host.f_bavail = total
+    cold = blank_or_owned(owners[winner])
+    restarted = disk.RunDisks(tmp_path)
+    client = SimpleNamespace(containers=SimpleNamespace(get=lambda _: object()))
+    restarted.recover(client)
+    assert set(restarted.runs) == {*warm, cold}
+    assert restarted._reserved == 3*normal + 2*size
+    host.f_bavail = 0
+    restarted.claim(warm[winner], owners[winner], '1'*48)
+    restarted.claim(cold, owners[winner], '2'*48)
+    assert restarted._reserved == 3*normal + 2*size
+    for key in list(restarted.runs):
+        restarted.release(key)
+    assert restarted._reserved == 0
 
 
 def test_sandbox_short_code_requires_active_lease_and_private_disk(tmp_path, monkeypatch):
@@ -1376,7 +1457,7 @@ def test_sandbox_short_code_requires_active_lease_and_private_disk(tmp_path, mon
     path = control.base / account / identifier
     path.mkdir(parents=True, mode=0o700)
     path.parent.chmod(0o700)
-    control.runs[identifier] = disk.Run(path, 16*disk.MIB)
+    control.runs[identifier] = disk.Run(path, 16*disk.MIB, staging=True)
     control.claim(identifier, account, token)
     mount = path / 'mount' / 'workspace'
     mount.mkdir(parents=True, mode=0o700)
@@ -1409,6 +1490,7 @@ def test_sandbox_waits_for_private_egress_and_gates_execd_grace(case, tmp_path, 
 
     service = object.__new__(server.AvatarDockerService)
     service.root, service.image_id = tmp_path, 'image'
+    service.ipc_marker = None
     service.baked = case != 'unbaked'
     service.execd_image = 'next' if case == 'other-version' else 'opensandbox/execd:release-1.3.0'
     service.disks, service._metadata_store, service.docker_client = Mock(), Mock(), Mock()
@@ -1474,3 +1556,66 @@ def test_sandbox_waits_for_private_egress_and_gates_execd_grace(case, tmp_path, 
             service.disks.release.assert_not_called()
     expected = '1s' if case in ('other-version', 'unbaked') else '5ms'
     assert docker.create_container.call_args.kwargs['environment'] == ['KEEP=yes', f'EXECD_API_GRACE_SHUTDOWN={expected}']
+
+def test_managed_unix_ipc_requires_static_boot_and_private_mounts(tmp_path, monkeypatch):
+    pytest.importorskip('opensandbox_server', reason='控制端依赖安装在独立环境')
+    monkeypatch.syspath_prepend(str(ROOT / 'sandbox'))
+    from sandbox import server
+
+    identifier = 'test'
+    config = {'network_mode': 'container:sandbox-egress-test', 'security_opt': ['no-new-privileges=true'],
+              'read_only': True, 'ipc_mode': 'none', 'cap_drop': ['ALL', 'NET_ADMIN'], 'binds': []}
+    environment = list(server.IPC_ENV | {'OPENSANDBOX_ID=test'})
+    def allowed(opts=config, entry=server.IPC_COMMAND, env=environment):
+        return server.private_ipc_config(identifier, entry, env, opts)
+
+    assert allowed()
+    for extra in ({'binds': ['host:/mnt:ro']}, {'volumes_from': ['other']}, {'devices': ['extra']},
+                  {'pid_mode': 'host'}, {'cap_add': ['SYS_ADMIN']}, {'ipc_mode': 'host'},
+                  {'security_opt': ['no-new-privileges=true', 'apparmor=unconfined']},
+                  {'network_mode': 'host'}, {'runtime': 'other'}, {'read_only': False}):
+        assert not allowed({**config, **extra})
+    assert not allowed(entry=['/bin/true'])
+    assert not allowed(env=[*environment, 'EXECD_ISOLATION_CONFIG=/tmp/custom'])
+    marker = server.create_ipc_marker(tmp_path)
+    assert marker.read_bytes() == b'avatar-managed-unix-ipc-v1\n'
+    assert marker.stat().st_mode & 0o777 == 0o444
+    mount = {'Type': 'bind', 'RW': False, 'Propagation': 'rprivate'}
+    mounts = [{**mount, 'Destination': '/mnt/avatar-disk', 'Source': str(tmp_path)},
+              {**mount, 'Destination': '/run/avatar-managed-ipc-v1', 'Source': str(marker)}]
+    host = {'Runtime': 'runc', 'ReadonlyRootfs': True, 'IpcMode': 'none', 'CapDrop': ['ALL'],
+            'NetworkMode': config['network_mode'], 'SecurityOpt': config['security_opt'],
+            'MaskedPaths': ['/proc/kcore'], 'ReadonlyPaths': ['/proc/sys']}
+    attrs = {'Image': 'fixed-image', 'HostConfig': host, 'Mounts': mounts}
+    def attached(**changes):
+        return server.private_ipc_attached({**attrs, **changes}, 'fixed-image', identifier, tmp_path, marker)
+
+    assert attached()
+    assert not attached(Mounts=[*mounts, {**mount, 'Destination': '/opt/wheelhouse', 'Source': '/other'}])
+    assert not attached(Mounts=[{**mounts[0], 'Source': '/other'}, mounts[1]])
+    assert not attached(HostConfig={**host, 'PidMode': 'host'})
+    assert not attached(HostConfig={**host, 'Privileged': True})
+    assert not attached(Image='different-image')
+
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    service = object.__new__(server.AvatarDockerService)
+    service.root, service.image_id, service.ipc_marker = tmp_path, 'fixed-image', marker
+    service.baked, service.execd_image = True, 'opensandbox/execd:release-1.3.0'
+    service.disks, service._metadata_store = Mock(), Mock()
+    service.disks.allocate.return_value = (tmp_path / 'disk', False)
+    service.provision = SimpleNamespace(sidecar=object())
+    create = Mock()
+    monkeypatch.setattr(server.DockerSandboxService, '_create_and_start_container', create)
+    def provision():
+        service._create_and_start_container(identifier, 'image', server.IPC_COMMAND,
+                {'avatar-account': '0' * 64}, environment, {**config, 'avatar_disk_bytes': 104857600}, None, None)
+        args = create.call_args.args
+        return {m['Target'] for m in args[5]['mounts']}, args[4]
+
+    targets, env = provision()
+    assert targets == {'/mnt/avatar-disk', '/run/avatar-managed-ipc-v1'}
+    assert 'HOME=/opt/opensandbox' in env and 'PATH=/usr/local/bin:/usr/bin:/bin' in env
+    (tmp_path / 'wheelhouse').mkdir(mode=0o700)
+    targets, env = provision()
+    assert targets == {'/mnt/avatar-disk', '/opt/wheelhouse'} and 'HOME=/tmp/sandbox-home' in env

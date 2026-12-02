@@ -21,6 +21,7 @@ MIB = 1024**2
 POOL_ACCOUNT = '0' * 64
 SPARES = '_spares'
 SPARE_COUNT = 2
+RUN_OVERHEAD = 4 * MIB
 FICLONE = 0x40049409  # Linux _IOW(0x94, 9, int)
 TEMPLATE_PATTERN = re.compile(r'ext4-v[0-9]+-[0-9]+m\.img')
 
@@ -108,12 +109,13 @@ def fuse_command(root):
 class Run:
     path: Path
     size: int
+    staging: bool = False
     lock: RLock = field(default_factory=RLock)
 
     @property
     def charge(self):
-        # The project filesystem holds both the run image and one upload/download staging batch.
-        return self.size * 2 + 4 * MIB
+        # One active input batch can reach the disk quota. Export staging and upload staging are sequential.
+        return self.size + RUN_OVERHEAD + (self.size if self.staging else 0)
 
 
 class RunDisks:
@@ -206,8 +208,11 @@ class RunDisks:
                         LOG.warning('隔离重复沙箱磁盘标识 %r', path.name)
                         continue
                     if old is None:
-                        self.runs[path.name] = Run(path, size)
-                        self._reserved += self.runs[path.name].charge
+                        # A persisted lease can survive a crash immediately before a warm directory is renamed.
+                        active = account.name not in (SPARES, POOL_ACCOUNT) or (path / 'lease').is_file()
+                        run = Run(path, size, staging=active)
+                        self.runs[path.name] = run
+                        self._reserved += run.charge
                 # A spare has never been bound into a container. Discard all after restart.
                 if account.name == SPARES:
                     self.release(path.name)
@@ -295,6 +300,10 @@ class RunDisks:
                     size = self._target_size
                     stale = next((k for k in self._spares if not self._usable(k, size)), None)
                     if stale is None:
+                        if not self._fits(2 * size + RUN_OVERHEAD):
+                            # A release or size change wakes us sooner. Periodically recheck external free space.
+                            self._change.wait(timeout=60)
+                            continue
                         key = str(uuid4())
                         run = self._reserve(key, SPARES, size)
                     else:
@@ -325,17 +334,21 @@ class RunDisks:
                 with self._change:
                     self._change.wait_for(lambda: self._closing, timeout=5)
 
-    def _headroom(self, extra):
+    def _fits(self, extra):
         fs = os.statvfs(self.base)
         floor = max(5 * 1024**3, fs.f_blocks * fs.f_frsize // 20)
-        if fs.f_bavail * fs.f_frsize - self._reserved - extra < floor:
+        return fs.f_bavail * fs.f_frsize - self._reserved - extra >= floor
+
+    def _headroom(self, extra):
+        if not self._fits(extra):
             raise OSError(errno.ENOSPC, '宿主磁盘空间不足，暂时无法分配沙箱磁盘')
 
     def _reserve(self, identifier, account, size):
         # Called under _lock. Every cold, preparing and ready disk counts toward this same ceiling.
         directory = self.base / account
-        run = Run(directory / identifier, size)
-        self._headroom(run.charge)
+        run = Run(directory / identifier, size, staging=account not in (SPARES, POOL_ACCOUNT))
+        # Blanks do not book staging, but must leave room to promote one disk when users arrive.
+        self._headroom(2 * size + RUN_OVERHEAD)
         private_directory(directory)
         run.path.mkdir(mode=0o700)
         run.lock.acquire()
@@ -361,8 +374,9 @@ class RunDisks:
                 self._change.notify()
             key = next((k for k in self._spares if self._usable(k, size)), None)
             if key is not None:
-                self._headroom(0)
                 run = self.runs[key]
+                staging = run.size if account != POOL_ACCOUNT and not run.staging else 0
+                self._headroom(staging)
                 target = private_directory(self.base / account) / identifier
                 if target.exists():
                     raise FileExistsError('沙箱磁盘标识重复')
@@ -375,6 +389,9 @@ class RunDisks:
                 if valid:
                     run.path.rename(target)
                     run.path = target
+                    if staging:
+                        run.staging = True
+                        self._reserved += staging
                     self._spares.remove(key)
                     del self.runs[key]
                     self.runs[identifier] = run
@@ -432,13 +449,19 @@ class RunDisks:
             try:
                 recorded = marker.read_text(encoding='ascii')
             except FileNotFoundError:
+                recorded = None
+            if recorded is not None and recorded != expected:
+                raise ValueError('沙箱磁盘已归属另一个任务')
+            if not run.staging:
+                self._headroom(run.size)
+            if recorded is None:
                 # Publish before renaming so a retry after a crash can only finish the same claim.
                 pending = run.path / '.lease.pending'
                 pending.write_text(expected, encoding='ascii')
                 pending.replace(marker)
-            else:
-                if recorded != expected:
-                    raise ValueError('沙箱磁盘已归属另一个任务')
+            if not run.staging:
+                run.staging = True
+                self._reserved += run.size
             if previous.name != account:
                 target = private_directory(self.base / account) / identifier
                 if target.exists():
@@ -563,5 +586,6 @@ class RunDisks:
             with self._lock:
                 del self.runs[identifier]
                 self._reserved -= run.charge
+                self._change.notify_all()
                 self._bad_spares.discard(identifier)
                 self._prune_account(run.path.parent)

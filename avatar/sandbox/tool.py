@@ -253,6 +253,8 @@ class AtomicSandbox:
         record = {'name': label, 'status': result['status'], 'error': result.get('error', ''),
                   'outputs': [{'id': item['id'], 'filename': item['filename'],
                                'download_url': f"/api/conversations/{self.scope[3]}/files/{item['id']}"} for item in files]}
+        if 'exit_code' in result:
+            record['exit_code'] = result['exit_code']
         for field in ('stdout', 'stderr'):
             value = result.get(field, '')
             record[field] = '\n'.join(map(str, value)) if isinstance(value, list) else value

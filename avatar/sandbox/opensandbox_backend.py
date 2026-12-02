@@ -86,6 +86,17 @@ async def command(box, argv, *, user_code=False, report_nonce=None):
             raise SandboxExecutionError('沙箱文字输出超过 1 MiB')
         chunks.append(message.text)
 
+    async def unconfirmed():
+        try:
+            async with asyncio.timeout(2):
+                status = (await box.get_info()).status
+        except (SandboxException, httpx.HTTPError, OSError):
+            status = None
+        if status and any(word in f'{status.reason} {status.message}'.lower()
+                          for word in ('oomkilled', 'out of memory', 'out-of-memory')):
+            return SandboxExecutionError('沙箱内存超过限制，执行已终止')
+        return RuntimeError('沙箱命令已发出，执行回执未确认')
+
     handlers = ExecutionHandlers(on_stdout=lambda event: append(stdout, event),
                                  on_stderr=lambda event: append(stderr, event), skip_accumulation=True)
     try:
@@ -103,19 +114,14 @@ async def command(box, argv, *, user_code=False, report_nonce=None):
                           or any(isinstance(c, (httpx.TransportError, ConnectionError)) for c in causes)
                           or any(isinstance(c, SandboxApiException) and (c.status_code is None or c.status_code >= 500)
                                  for c in causes)):
-            try:
-                async with asyncio.timeout(2):
-                    status = (await box.get_info()).status
-            except (SandboxException, httpx.HTTPError, OSError):
-                status = None
-            if status and any(word in f'{status.reason} {status.message}'.lower()
-                              for word in ('oomkilled', 'out of memory', 'out-of-memory')):
-                raise SandboxExecutionError('沙箱内存超过限制，执行已终止') from exc
-            raise RuntimeError('沙箱命令已发出，执行回执未确认') from exc
+            raise await unconfirmed() from exc
         raise SandboxExecutionError('沙箱命令执行失败') from exc
-    if user_code and result.error is None and result.exit_code is None:
-        raise RuntimeError('沙箱命令已发出，执行回执未确认')
     if result.error or result.exit_code != 0:
+        if user_code:
+            if getattr(result.error, 'name', '') == 'CommandTimeout':
+                raise SandboxExecutionError('沙箱执行超时，已终止')
+            # Only a clean supervisor exit can authenticate the guest status in its final frame.
+            raise await unconfirmed()
         detail = ''.join(stderr)[-1600:] or str(getattr(result.error, 'value', ''))[:1600]
         raise SandboxExecutionError(f'沙箱执行失败（退出码 {result.exit_code}）{detail}')
     body, errors = ''.join(stdout), ''.join(stderr)
@@ -127,12 +133,17 @@ async def command(box, argv, *, user_code=False, report_nonce=None):
     if len(body.encode()) + len(errors.encode()) > MIB:
         raise SandboxExecutionError('沙箱文字输出超过 1 MiB')
     try:
-        listing = json.loads(frame)
+        report = json.loads(frame)
     except json.JSONDecodeError as exc:
         raise RuntimeError('沙箱操作已执行，产物回执未确认') from exc
-    if not isinstance(listing, list):
+    if report == {'error': 'oom'}:
+        raise SandboxExecutionError('沙箱内存超过限制，执行已终止')
+    code = report.get('exit_code') if isinstance(report, dict) else None
+    if type(code) is int and 0 < code <= 255 and set(report) == {'exit_code'}:
+        return body.splitlines(), errors.splitlines(), code, []
+    if type(code) is not int or code != 0 or set(report) != {'exit_code', 'files'} or not isinstance(report['files'], list):
         raise RuntimeError('沙箱操作已执行，产物回执未确认')
-    return body.splitlines(), errors.splitlines(), listing
+    return body.splitlines(), errors.splitlines(), code, report['files']
 
 
 async def download(box, path, target, maximum):
@@ -224,6 +235,9 @@ def lease_labels(user, run):
 class OpenSandboxBackend:
     def __init__(self, settings):
         self.settings = settings
+        self._runner_prefix = ['/usr/local/bin/python', '-I', RUNNER]
+        if settings.sandbox_managed:
+            self._runner_prefix.append('--managed-unix-ipc')
         self.limiter = SandboxConcurrencyLimiter(SandboxBudget.from_settings(settings))
         self.transport = None
         self.control = None
@@ -298,9 +312,9 @@ class OpenSandboxBackend:
             raise SandboxUnavailable() from exc
         try:
             async with asyncio.timeout(s.sandbox_ready_timeout):
-                capacity, _ = await command(box, ['/usr/local/bin/python', '-I', RUNNER, 'guard',
+                capacity, _ = await command(box, [*self._runner_prefix, 'guard',
                                                   str(s.sandbox_pids_limit), str(policy.storage_bytes)])
-                if capacity != [f'avatar-report-v1 {policy.storage_bytes}']:
+                if capacity != [f'avatar-report-v2 {policy.storage_bytes}']:
                     raise SandboxUnavailable()
         except BaseException as exc:
             await finish_on_cancel(destroy(box))
@@ -332,7 +346,14 @@ class OpenSandboxBackend:
             raise SandboxExecutionError('控制端未确认沙箱请求')
 
     async def _claim(self, box, account, run, ttl):
-        await self._control_put(box, 'avatar-lease', json=lease_labels(account, run))
+        labels = lease_labels(account, run)
+        if self.settings.sandbox_managed:
+            await self._control_put(box, 'avatar-lease', json=labels)
+        else:
+            info = await box.patch_metadata(labels)
+            metadata = info.metadata or {}
+            if any(metadata.get(key) != value for key, value in labels.items()):
+                raise SandboxExecutionError('外部控制端未确认账户和任务的租约')
         started = monotonic()
         if getattr(box, '_avatar_expires', 0.) < started + ttl:
             await box.renew(timedelta(seconds=ttl))
@@ -401,10 +422,11 @@ Path('outputs/probe.txt').write_bytes(Path('inputs/check.txt').read_bytes())
         try:
             await session.sync_inputs({'check.py': source, 'inputs/check.txt': b'avatar'})
             result = await session.run_python('check.py', [])
-            if result['stdout'] != ['6'] or result['files'] != [{'filename': 'probe.txt', 'data': b'avatar'}]:
+            if (result['status'] != 'success' or result['stdout'] != ['6']
+                    or result['files'] != [{'filename': 'probe.txt', 'data': b'avatar'}]):
                 raise SandboxExecutionError('离线计算或文件回传自检失败')
             shell = await session.run_bash('cat outputs/probe.txt')
-            if shell['stdout'] != ['avatar'] or shell['files']:
+            if shell['status'] != 'success' or shell['stdout'] != ['avatar'] or shell['files']:
                 raise SandboxExecutionError('跨步骤命令沙箱与增量交付自检失败')
             healthy = True
             return {'status': 'ready'}
@@ -544,8 +566,13 @@ class RunSession:
     async def _result(self, argv, nonce, authorize):
         if authorize:
             await run_blocking(authorize)
-        stdout, stderr, listing = await command(self.box, ['/usr/local/bin/python', '-I', RUNNER, *argv],
-                                                 user_code=True, report_nonce=nonce)
+        stdout, stderr, code, listing = await command(self.box, [*self.backend._runner_prefix, *argv],
+                                                      user_code=True, report_nonce=nonce)
+        if code:
+            if authorize:
+                await run_blocking(authorize)
+            return dict(status='error', exit_code=code, stdout=stdout, stderr=stderr,
+                        error=f'沙箱命令退出码 {code}', files=[])
         try:
             files, current = await exported(self.box, self.workspace, self.policy.storage_bytes,
                                             self.outputs, self.backend.copies, listing)
@@ -555,7 +582,7 @@ class RunSession:
             await run_blocking(authorize)
         self.outputs = current
         self.confirmed = True
-        return dict(status='success', stdout=stdout, stderr=stderr, error='', files=files)
+        return dict(status='success', exit_code=0, stdout=stdout, stderr=stderr, error='', files=files)
 
     async def run_python(self, script, args, *, timeout=None, authorize=None):
         async with self._step(timeout):
