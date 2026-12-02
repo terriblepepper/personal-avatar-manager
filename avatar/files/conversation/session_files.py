@@ -10,6 +10,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from avatar.files.conversation.resources import scan_input
 from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.execution import authorization
 from avatar.files.parsing import PLAIN_TEXT_EXTENSIONS
@@ -252,11 +253,9 @@ class SessionFiles:
                 (scope is None or identifier in scope.get('materials',())))))
             if not permitted:
                 result['sandbox'] = '原件尚未获准进入沙箱。请先将该文件设为会话引用。'
-            elif row['size'] > 8*1024*1024:
-                result['sandbox'] = '此原件超过沙箱 8 MiB 输入上限。'
             else:
-                result['sandbox'] = ('可用本 ID 作为 Python 沙箱 input_ids 处理原件。' if sandbox else
-                                     '如需处理原始二进制，请先开启本会话 Python 沙箱。')
+                result['sandbox'] = ('可将本 ID 放入 Python 沙箱的 input_file_ids 处理原件。' if sandbox else
+                                     '当前执行通道无法用 Python 处理此原件。')
         if vision and row['content_type'].startswith('image/'):
             from base64 import b64encode
             try:
@@ -310,10 +309,10 @@ class SessionFiles:
         return proof['filename'], data.decode('utf-8'), json.loads(proof['animation_metadata']).get('html_mode') or 'html'
 
     def sandbox_inputs(self):
-        def read(row):
+        def read(row,maximum,keep):
             self.validate()
             with self._original(row).open('rb') as stream:
-                return stream.read(8*1024*1024+1)
+                return scan_input(stream,maximum,keep=keep,expected=row["sha256"])
         return {identifier:{'path':'inputs/'+identifier+'/'+Path(row['filename']).name,
-                            'read':lambda row=row:read(row)} for identifier,row in self.proofs.items()
+                            'scan':lambda maximum,keep,row=row:read(row,maximum,keep)} for identifier,row in self.proofs.items()
                 if self.grants is None and row['origin']=='generated' and not row.get('listed_only')}

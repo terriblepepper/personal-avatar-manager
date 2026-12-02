@@ -80,7 +80,7 @@ it('confirms each task list selection and only offers eligible rows',async()=>{
 })
 
 it('pauses registration polling and preserves the edited resource policy across settings tabs',async()=>{
-  const state={policy:{max_jobs:20},enforcement:{mode:'soft'},effective_cpu_cores:2,effective_memory_bytes:1073741824,active_jobs:1,waiting:0}
+  const state={policy:{max_jobs:20,sandbox:{storage_mib:64,memory_mib:256,concurrency:4,per_user:1}},enforcement:{mode:'soft'},effective_cpu_cores:2,effective_memory_bytes:1073741824,active_jobs:1,waiting:0}
   request.mockImplementation(async (path: string) => {
     if (path === '/admin/settings') return { settings: {}, environment: { registration_mode: 'demo' } }
     if (path === '/admin/system/registration') return { enabled: false, phase: 'active', aic: 'AIC-1' }
@@ -102,10 +102,18 @@ it('pauses registration polling and preserves the edited resource policy across 
     expect(registrationReads()).toBe(1)
     await select('资源与并发')
     expect(wrapper.text()).not.toContain('平台证书')
+    expect(wrapper.findAll('legend').map(el => el.text())).toEqual(['主机与缓存','检索与索引','任务与排队','Python 沙箱'])
+    const storage = wrapper.findAll('label').find(label => label.text().includes('单容器存储上限'))!.get('input')
+    await storage.setValue('512')
+    expect(storage.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
+    await storage.setValue('128')
+    expect(state.policy.sandbox.storage_mib).toBe(64)
     await jobs().setValue('12')
     await wrapper.findAll('button').find(button => button.text() === '刷新状态')!.trigger('click')
     await flushPromises()
     expect(jobs().element.value).toBe('12')
+    expect(storage.element.value).toBe('128')
     await vi.advanceTimersByTimeAsync(10000)
     expect(registrationReads()).toBe(1)
     await select('注册与身份')

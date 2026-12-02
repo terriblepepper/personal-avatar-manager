@@ -40,8 +40,7 @@ async function change(tool: Tool, event: Event) {
   if (props.busy || saving.value || tool.locked) { input.checked = tool.enabled; return }
   const signal = controller.signal, previous = tools.value
   saving.value = true
-  const enableSandbox = tool.id === 'animation' && checked
-  tools.value = previous.map(item => item.id === tool.id || (enableSandbox && item.id === 'python')
+  tools.value = previous.map(item => item.id === tool.id
     ? { ...item, enabled: checked } : item)
   try {
     const result = await request<{items:Tool[]}>(endpoint.value,'PATCH',{tools:{[tool.id]:checked}},signal)

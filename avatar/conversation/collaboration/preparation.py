@@ -79,7 +79,6 @@ def build_prompt(executor, turn, job, speaker_id):
     run = job["_peer_run"]
     config, system = turn.config, turn.system
     tools = turn.preferences['items']
-    settings={item['id']:item['enabled'] for item in tools}
     prefix,raw=system.split('\n',1)
     config={**config,'_mermaid_enabled':True,'_avatar_agent':True,'_conversation_tools':tools,'_html_enabled':True,
             '_conversation_tool_owner':'initiator' if speaker_id==job['user_id'] else 'target'}
@@ -154,4 +153,4 @@ def build_prompt(executor, turn, job, speaker_id):
         message+='\n当前任务的新补充优先于旧要求（含发送方）：\n'+'\n'.join(recent)
     if turn.sending_files:
         message+='\n本轮已确认交付的附件（数据）：'+dump(turn.sending_files)+'。需要正文展示时，在合适段落独立一行原样写 marker，放在代码块外；其余附件随消息附上。'
-    return config, system, history, message, settings, checkpoint
+    return config, system, history, message, checkpoint

@@ -37,7 +37,7 @@ def copy_release_dependencies(staging):
         for filename in ('service.sh', config):
             shutil.copy2(ROOT / service / filename, staging / service / filename)
     (staging / 'sandbox').mkdir()
-    for filename in ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py'):
+    for filename in ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py', 'server.py'):
         shutil.copy2(ROOT / 'sandbox' / filename, staging / 'sandbox' / filename)
     (staging / 'scripts').mkdir()
     shutil.copy2(ROOT / 'scripts/prepare_sandbox.py', staging / 'scripts/prepare_sandbox.py')

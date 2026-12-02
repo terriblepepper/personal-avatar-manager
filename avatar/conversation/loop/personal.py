@@ -39,7 +39,7 @@ def source_snapshot(db, user_id, parent_id, owner, aic):
     return {'identity':dict(row),'files':{r['id']:[r['sha256'],r['description'],r['filename']] for r in files},
             'materials':{r['id']:r['version'] for r in materials},'folders':{r['path']:r['version'] for r in folders},
             'skills':{},
-            'tools':sorted(k for k,v in json.loads(parent['tools_config']).items() if v is True)}
+            'tools':sorted({'python'} | {k for k,v in json.loads(parent['tools_config']).items() if v is True})}
 
 
 def check_sources(db, owner, expected, actual):

@@ -2,7 +2,7 @@ include README.md pyproject.toml setup.py uv.lock .env.example
 include run.sh service.sh
 include redis/redis.conf redis/service.sh
 include kafka/broker.env kafka/service.sh
-include sandbox/service.sh sandbox/config.toml.example sandbox/Dockerfile sandbox/requirements.txt sandbox/runner.py
+include sandbox/service.sh sandbox/config.toml.example sandbox/Dockerfile sandbox/requirements.txt sandbox/runner.py sandbox/server.py
 include vendor/wheels/*.whl
 recursive-include avatar *.py *.ts
 include avatar/files/formats.json

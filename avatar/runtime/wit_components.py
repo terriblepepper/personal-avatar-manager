@@ -63,6 +63,10 @@ class ApplicationServices:
                 proxy=settings.model_proxy, resolver=ModelResolver(settings.model_dns_aliases))
             profiles = AvatarService(database, provider, vault, model_changed)
             chat = AvatarChat(profiles, model_client, sandbox if sandbox is not None else create_sandbox_backend(settings))
+            controller = chat.rag.resources
+            budget = controller.policy.sandbox or chat.sandbox.policy
+            controller.policy = controller.policy.model_copy(update={'sandbox': budget})
+            chat.sandbox.configure(budget)
             chat.memory.policy = MemoryPolicy(
                 recent_messages=settings.memory_recent_messages)
             return cls(database, vault, provider, model_client, profiles,

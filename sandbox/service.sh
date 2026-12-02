@@ -23,7 +23,7 @@ owned() {
   [[ "$pid" =~ ^[1-9][0-9]*$ && -O /proc/$pid && "$(readlink /proc/"$pid"/cwd)" == "$root" ]] || return 1
   local -a argv
   mapfile -d '' -t argv </proc/"$pid"/cmdline || return 1
-  [[ "${argv[1]:-}" == "$root/venv/bin/opensandbox-server" && "${argv[2]:-}" == --config &&
+  [[ ( "${argv[1]:-}" == "$root/venv/bin/opensandbox-server" || "${argv[1]:-}" == "$project/sandbox/server.py" ) && "${argv[2]:-}" == --config &&
      "${argv[3]:-}" == "$root/config.toml" ]]
 }
 if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null && ! owned; then
@@ -43,11 +43,17 @@ case "$action" in
     ;;
   start)
     prepare=("$project/.venv/bin/python" "$project/scripts/prepare_sandbox.py" --mode)
-    if owned; then "${prepare[@]}" validate; exit; fi
+    if owned; then
+      mapfile -d '' -t running </proc/"$pid"/cmdline
+      if [[ "${running[1]}" != "$project/sandbox/server.py" ]]; then
+        echo '请等待在途沙箱结束，停止旧控制端后再启动。' >&2; exit 1
+      fi
+      "${prepare[@]}" validate; exit
+    fi
     "${prepare[@]}" initialize
     [[ ! -L server.log && ! -L server.pid ]] || exit 1
     mkdir -p -m 700 -- "$root/tmp" "$root/cache"
-    TMPDIR="$root/tmp" XDG_CACHE_HOME="$root/cache" nohup "$root/venv/bin/opensandbox-server" --config "$root/config.toml" >>server.log 2>&1 9>&- </dev/null &
+    TMPDIR="$root/tmp" XDG_CACHE_HOME="$root/cache" nohup "$root/venv/bin/python" "$project/sandbox/server.py" --config "$root/config.toml" >>server.log 2>&1 9>&- </dev/null &
     pid=$!
     echo "$pid" >server.pid
     for _ in {1..100}; do

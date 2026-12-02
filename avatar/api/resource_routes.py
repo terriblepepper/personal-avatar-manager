@@ -40,8 +40,12 @@ async def save(body:ResourcePolicy,request:Request,user=Depends(admin)):
                 except HTTPException:controller.enforcement={'mode':'unconfirmed','error':'配置未保存，系统限制回滚结果未确认'}
             raise
         controller.policy=body;controller.update(sample)
+        if body.sandbox is not None:
+            request.app.state.chat.sandbox.configure(body.sandbox)
         if applied:controller.enforcement=applied
     async with controller.settings_lock:
+        if body.sandbox is None:
+            body = body.model_copy(update={'sandbox': controller.policy.sandbox})
         sample=await asyncio.to_thread(controller.sampler)
         await finish_on_cancel(apply_and_save(sample))
     return controller.status()

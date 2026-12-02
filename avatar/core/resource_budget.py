@@ -16,8 +16,46 @@ STAGES=('index','query','embedding','vision','rerank','parse')
 MAX_VISION_PER_OWNER = 3
 
 
+class SandboxBudget(BaseModel):
+    model_config = ConfigDict(frozen=True, extra='forbid', allow_inf_nan=False)
+    cpu: float = Field(default=1, ge=.1, le=128)
+    memory_mib: int = Field(default=512, ge=64, le=65536)
+    storage_mib: int = Field(default=64, ge=16, le=1024)
+    timeout_seconds: float = Field(default=60, ge=1, le=3600)
+    concurrency: int = Field(default=4, ge=1, le=32)
+    per_user: int = Field(default=1, ge=1, le=32)
+
+    @property
+    def storage_bytes(self):
+        return self.storage_mib * 1024**2
+
+    @model_validator(mode='after')
+    def bounds(self):
+        if self.storage_mib > self.memory_mib:
+            raise ValueError('容器存储上限不能超过容器内存')
+        if self.per_user > self.concurrency:
+            raise ValueError('单账户并发不能超过沙箱全局并发')
+        return self
+
+    @classmethod
+    def from_settings(cls, settings):
+        from decimal import Decimal
+        import re
+        cpu = str(settings.sandbox_cpu)
+        cpu = Decimal(cpu[:-1]) / 1000 if cpu.endswith('m') else Decimal(cpu)
+        match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)([KMGT]i?|B)?', settings.sandbox_memory)
+        if not match:
+            raise ValueError('沙箱内存配置无效')
+        unit = match[2] or 'B'
+        power = ' KMGT'.index(unit[0]) if unit != 'B' else 0
+        mib = int(Decimal(match[1]) * (1024 if unit.endswith('i') else 1000)**power / 1024**2)
+        return cls(cpu=cpu, memory_mib=mib, timeout_seconds=settings.sandbox_timeout,
+                   concurrency=settings.sandbox_concurrency)
+
+
 class ResourcePolicy(BaseModel):
     model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+    sandbox: SandboxBudget | None = None
     max_cpu_cores:float=Field(default=40,ge=.1,le=1024)
     max_memory_gib:float=Field(default=16,ge=1,le=4096)
     cache_gib:float=Field(default=8,ge=.01,le=2048)

@@ -365,11 +365,10 @@ class AvatarChat:
                 memory['history_turns'] = len(context[3])
             context = await self.skills.load_context(overview['agent']['user_id'],context,request.message,self.model_client,user['id'])
             overview['_used_skills']=context[0].get('_used_skills',[]) if overview['agent']['user_id']==user['id'] else []
-            tools=(await asyncio.to_thread(self.tools.get,user['id'],parent_id))['items']
-            if not overview.get('_private_context'):
-                tools=[item for item in tools if item['id']=='animation']
-            enabled=next((tool['enabled'] for tool in tools if tool['id']=='python'),False)
-            context=({**context[0],'_conversation_tools':tools,'_animation_request':request.message},*context[1:])
+            preferences=await asyncio.to_thread(self.tools.get,user['id'],parent_id)
+            private=bool(overview.get('_private_context'))
+            context=({**context[0],'_conversation_tools':preferences['items'],'_animation_request':request.message,
+                      '_sandbox_https_enabled':private and context[0].get('_sandbox_https_enabled',True)},*context[1:])
             overview['_generated_files'] = context[0].setdefault('_generated_files', [])
             # Enrichment can add evidence after memory.prepare. Fit this working copy without reloading the old turns.
             history=[*context[3], *context[0].get('_resume_history', ())]
@@ -391,12 +390,12 @@ class AvatarChat:
 
                 def inputs():
                     return {**sandbox_inputs(self,user['id'],parent_id,files,config.get('_agent_saved_files',()),
-                                             request.agent_pause_id), **session_inputs()}
+                                             request.agent_pause_id,include_profile=private), **session_inputs()}
 
                 return AtomicPython(self.sandbox, config, owner=entry.owner, conversation=session['id'],
                                     caller=user['id'], parent=parent_id, inputs=inputs, progress=progress)
             context = await bind_entry_tools(self, context, entry,
-                sandbox=sandbox if enabled else None, session_access=workspace,
+                sandbox=sandbox if preferences['agent_enabled'] else None, session_access=workspace,
                 directory_reply=self.assistant_router.catalog_reply,
                 status=(lambda:self.assistant_reply(self.service.overview(user['id']),'')) if overview.get('_private_context') and overview['agent']['user_id']==user['id'] else None,
                 progress=progress)

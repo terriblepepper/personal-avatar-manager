@@ -9,6 +9,8 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from avatar.core.db import now
+from avatar.core.artifact_limits import MAX_SOURCE_BYTES
+from avatar.core.resource_budget import SandboxBudget
 from avatar.core.execution import AgentNeedsInput, check_execution, current_tool_call, run_blocking, sandbox_checkpoint
 from avatar.sandbox.effects import SandboxEffects, file_versions, https_versions
 from avatar.sandbox.https_inputs import configured_resources
@@ -121,11 +123,9 @@ class AtomicPython:
             catalog = self._catalog()
             if any(fid not in catalog for fid in ids):
                 raise ValueError('脚本请求了未授权文件，请使用当前可见的文件 ID')
-            sources = {'skill': None, 'skill_version': None, 'files': file_versions(catalog, ids, resources),
-                       'https': https_versions(https)}
-            if sum(map(len, resources.values())) > 8 * 1024 * 1024:
-                raise HTTPException(413, '沙箱代码与原件输入合计超过 8 MiB')
-            return sources
+            budget = getattr(self.sandbox, 'policy', None) or SandboxBudget()
+            return {'skill': None, 'skill_version': None, 'https': https_versions(https),
+                    'files': file_versions(catalog, ids, resources, budget.storage_bytes - len(resources[script]))}
 
         script = '__task__.py'
         resources = {script: arguments.code.encode()}
@@ -180,8 +180,8 @@ class AtomicPython:
         await run_blocking(authorize)
         files = result.get('files', ()) if result['status'] == 'success' else ()
         size = sum(sum(receipt['sizes']) for receipt in self.receipts) + sum(len(item['data']) for item in files)
-        if size > 20 * 1024 * 1024 or (files and not self.scope[3]):
-            message = '本轮累计普通生成文件超过 20 MiB' if self.scope[3] else '当前通道不支持保存生成文件'
+        if size > MAX_SOURCE_BYTES or (files and not self.scope[3]):
+            message = '单次会话交付的生成文件合计不能超过 100 MiB' if self.scope[3] else '当前通道不支持保存生成文件'
             result = {'status': 'error', 'error': message}
             files = ()
         files = [{**file, 'id': str(uuid4())} for file in files]

@@ -10,7 +10,7 @@ from avatar.conversation.loop.entry_tools import bind_entry_tools, EntryToolCont
 from avatar.conversation.loop.runtime import restore_files
 from avatar.conversation.loop.public_materials import bind_public_material_tools
 from avatar.core.execution import run_blocking
-from avatar.files.conversation.resources import validate_output
+from avatar.files.conversation.resources import scan_input, validate_output
 from avatar.files.conversation.session_files import DOCUMENT_SUFFIXES, SessionFiles, read_document_page, usable_text
 from avatar.files.library.delivery import SavedMaterials
 from avatar.files.parsing import PLAIN_TEXT_EXTENSIONS
@@ -83,8 +83,7 @@ class TemporarySessionFiles(SessionFiles):
                               image_input={'mime_type':'image/jpeg','data':b64encode(jpeg_bytes(path)).decode('ascii')})
         if not result['has_content']:
             result['coverage'] = 'metadata_only'
-            result['sandbox'] = ('可以将文件 ID 交给 Python 读取原始字节。' if size<=8*1024*1024
-                                 else '原件超出沙箱输入上限。')
+            result['sandbox'] = '可以将文件 ID 交给 Python 在容器存储配额内读取原件。'
         return result
 
     def html(self, identifier, sha256):
@@ -99,14 +98,11 @@ class TemporarySessionFiles(SessionFiles):
         return super().html(identifier,sha256)
 
     def sandbox_inputs(self):
-        def read(item):
+        def read(item,maximum,keep):
             with item['path'].open('rb') as stream:
-                data = stream.read(8*1024*1024+1)
-            if hashlib.sha256(data).hexdigest()!=item['sha256']:
-                raise ValueError('此前的工作区原件已改变')
-            return data
-        inputs = {item['id']:{'path':f"inputs/{item['id']}/{item['name']}",'read':lambda item=item:read(item)}
-                  for item in self.previous.values() if item['size']<=8*1024*1024 and item['path'].is_file()}
+                return scan_input(stream,maximum,keep=keep,expected=item['sha256'])
+        inputs = {item['id']:{'path':f"inputs/{item['id']}/{item['name']}",'scan':lambda maximum,keep,item=item:read(item,maximum,keep)}
+                  for item in self.previous.values() if item['path'].is_file()}
         inputs.update({item['id']:{'path':f"inputs/{item['id']}/{item['filename']}",
                                    'read':lambda item=item:item['data']} for item in self.outputs})
         return inputs
@@ -121,7 +117,7 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
     workspace = TemporarySessionFiles(chat,owner,outputs,path,state.get('staged_html_reads'),previous)
     materials = SavedMaterials(chat.service.attachments,owner)
 
-    def public_input(identifier):
+    def public_input(identifier,maximum,keep):
         with materials.database.connect() as db:
             row = db.execute("""SELECT filename,size,sha256 FROM attachments WHERE id=? AND user_id=?
                 AND visibility='public' AND saved_at IS NOT NULL FOR SHARE""",(identifier,owner)).fetchone()
@@ -129,10 +125,10 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
                 raise HTTPException(409,'沙箱公开原件的授权已变化')
             source = materials.attachments.directory.new(owner,identifier+'.blob')
             with source.open('rb') as stream:
-                data = stream.read(8*1024*1024+1)
-            if len(data)!=row['size'] or hashlib.sha256(data).hexdigest()!=row['sha256']:
-                raise HTTPException(409,'沙箱公开原件大小超限或内容已变化')
-            return data
+                result = scan_input(stream,maximum,keep=keep,expected=row['sha256'])
+            if result[1]!=row['size']:
+                raise HTTPException(409,'沙箱公开原件大小已变化')
+            return result
 
     def sandbox_catalog():
         wanted = allowed()
@@ -140,10 +136,10 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
         if wanted:
             with materials.database.connect() as db:
                 for row in db.execute("""SELECT id,filename FROM attachments WHERE id=ANY(?::text[]) AND user_id=?
-                    AND visibility='public' AND saved_at IS NOT NULL AND size<=?""",
-                    (list(wanted),owner,8*1024*1024)):
+                    AND visibility='public' AND saved_at IS NOT NULL""",
+                    (list(wanted),owner)):
                     fid = row['id']
-                    inputs[fid] = {'path':f"inputs/{fid}/{row['filename']}",'read':lambda fid=fid:public_input(fid)}
+                    inputs[fid] = {'path':f"inputs/{fid}/{row['filename']}",'scan':lambda maximum,keep,fid=fid:public_input(fid,maximum,keep)}
         return inputs
 
     def sandbox(_):

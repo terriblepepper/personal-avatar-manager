@@ -1,5 +1,6 @@
 """Per-account execution budgets and private, short-lived host staging."""
 import asyncio
+from collections import Counter
 import hashlib
 import os
 from contextlib import asynccontextmanager, contextmanager
@@ -7,7 +8,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 from avatar.files.conversation.resources import validate_output
-from avatar.sandbox.backend import SandboxExecutionError
+from avatar.sandbox.backend import SandboxExecutionError, VerifiedInput
 
 MIB = 1024 * 1024
 MAX_ENTRIES = 512
@@ -24,7 +25,7 @@ def virtual_path(name, *, remote=False):
     return name
 
 
-def collect_inputs(resources, remote):
+def collect_inputs(resources, remote, maximum):
     if len(resources) + len(remote) > MAX_ENTRIES:
         raise ValueError('沙箱输入超过 512 个文件')
     payload = {}
@@ -32,24 +33,24 @@ def collect_inputs(resources, remote):
     for mapping, trusted_https in ((resources, False), (remote, True)):
         for name, source in mapping.items():
             virtual_path(name, remote=trusted_https)
+            if isinstance(source, VerifiedInput) and source.size > maximum - size:
+                raise ValueError('输入文件超出单容器存储上限')
             body = source() if callable(source) else source
             if not isinstance(body, bytes):
                 raise ValueError('沙箱输入必须为字节')
             size += len(body)
-            if size > 8 * MIB:
-                raise ValueError('沙箱输入超过 8 MiB')
+            if size > maximum:
+                raise ValueError('输入文件超出单容器存储上限')
             payload[name] = body
     return payload
 
 
-def validate_exported_files(files):
-    if len(files) > MAX_ENTRIES or sum(len(data) for _, data in files) > 20 * MIB:
+def validate_exported_files(files, maximum):
+    if len(files) > MAX_ENTRIES or sum(len(data) for _, data in files) > maximum:
         raise SandboxExecutionError('生成文件总量超限')
     result = []
     for name, data in files:
-        if len(data) > 10 * MIB:
-            raise SandboxExecutionError('生成文件超过 10 MiB')
-        validate_output(name, data)
+        validate_output(name, data, maximum)
         result.append({'filename': name, 'data': data})
     return result
 
@@ -74,23 +75,48 @@ def user_workspace(root: Path, user_id: str):
 
 
 class SandboxConcurrencyLimiter:
-    def __init__(self, maximum):
-        self.slots = asyncio.Semaphore(maximum)
-        self.users = {}
+    def __init__(self, policy):
+        self.policy = policy
+        self.active = Counter()
+        self.users = Counter()
+        self.waiting = {}
+        self.changed = asyncio.Event()
+
+    def notify(self):
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def configure(self, policy):
+        self.policy = policy
+        self.notify()
 
     @asynccontextmanager
     async def acquire(self, user):
-        lock, count = self.users.get(user, (None, 0))
-        if count >= 2 or sum(n for _, n in self.users.values()) >= 32:
+        if self.users[user] >= self.policy.per_user + 1 or self.users.total() >= 32:
             raise SandboxExecutionError('沙箱任务排队已满，请稍后再试')
-        lock = lock or asyncio.Semaphore(1)
-        self.users[user] = (lock, count + 1)
+        ticket = object()
+        self.waiting[ticket] = user
+        self.users[user] += 1
+        started = False
         try:
-            async with lock, self.slots:
-                yield
+            while True:
+                first = next((key for key, owner in self.waiting.items()
+                              if self.active[owner] < self.policy.per_user), None)
+                if first is ticket and self.active.total() < self.policy.concurrency:
+                    break
+                await self.changed.wait()
+            self.waiting.pop(ticket)
+            self.active[user] += 1
+            started = True
+            self.notify()
+            yield self.policy
         finally:
-            count = self.users[user][1] - 1
-            if count:
-                self.users[user] = (lock, count)
-            else:
+            self.waiting.pop(ticket, None)
+            if started:
+                self.active[user] -= 1
+                if not self.active[user]:
+                    del self.active[user]
+            self.users[user] -= 1
+            if not self.users[user]:
                 del self.users[user]
+            self.notify()

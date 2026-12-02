@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import uuid
 from fastapi import HTTPException
 from avatar.core.db import now
-from avatar.files.uploads.validation import TYPES, chat_file_limit
+from avatar.files.uploads.validation import TYPES
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 from avatar.files.uploads.buffer import store_word_pdf, upload_buffer, upload_work
 from avatar.files.word_pdfs import WORD_SUFFIXES
@@ -43,6 +43,30 @@ def original_hashes(path, size, destination=None):
     return sha.hexdigest(), md5.hexdigest()
 
 
+def scan_input(stream, maximum, *, keep=False, expected=None):
+    size = os.fstat(stream.fileno()).st_size
+    if maximum is not None and size > maximum:
+        raise HTTPException(413, '沙箱原件超出单容器存储上限')
+    if keep:
+        data = stream.read(size + 1)
+        digest = hashlib.sha256(data).hexdigest()
+        observed = len(data)
+    else:
+        data = None
+        hasher = hashlib.sha256()
+        observed = 0
+        while observed < size:
+            chunk = stream.read(min(1024**2, size - observed))
+            if not chunk:
+                break
+            hasher.update(chunk)
+            observed += len(chunk)
+        digest = hasher.hexdigest()
+    if observed != size or stream.read(1) or (expected and digest != expected):
+        raise HTTPException(409, '沙箱原件已改变')
+    return digest, size, data
+
+
 def reference_count(db, conversation_id):
     return db.execute("""SELECT count(*) FROM chat_files
         WHERE conversation_id=? AND referenced=1 AND origin!='attachment'
@@ -50,13 +74,12 @@ def reference_count(db, conversation_id):
 
 
 # 职责：校验沙箱回传的新文件，路径只用于命名，宿主保存路径始终由服务端 UUID 决定。
-def validate_output(filename,data):
+def validate_output(filename,data,maximum=MAX_SOURCE_BYTES):
     if (not isinstance(filename,str) or not filename or len(filename)>200 or PurePosixPath(filename).name!=filename
             or filename in ('.','..') or any(ord(c)<32 for c in filename) or '\\' in filename or ':' in filename
             or Path(filename).suffix.lower() not in OUTPUT_TYPES):
         raise ValueError('生成文件名或格式不支持')
-    limit = chat_file_limit(filename)
-    if not isinstance(data,bytes) or len(data)>limit:
+    if not isinstance(data,bytes) or len(data)>maximum:
         raise ValueError('生成文件超过大小限制')
     return OUTPUT_TYPES[Path(filename).suffix.lower()]
 
@@ -154,10 +177,8 @@ class ConversationResources:
         try:
             storage_owner=self.session(db,user_id,conversation_id)['user_id']
             generated=[item for item in outputs if not item.get('public_material_id')]
-            ordinary=sum(len(item['data']) for item in generated if OUTPUT_TYPES.get(Path(item['filename']).suffix.lower()) != 'text/html')
-            total=sum(len(item['data']) for item in generated)
-            if ordinary>20*1024*1024 or total>MAX_SOURCE_BYTES:
-                raise HTTPException(413,'普通生成文件合计 20 MiB，生成文件总计 100 MiB')
+            if sum(len(item['data']) for item in generated)>MAX_SOURCE_BYTES:
+                raise HTTPException(413,'单次会话交付的生成文件合计不能超过 100 MiB')
             sources={item['id']:PublicMaterials.validate(db,user_id,item) for item in outputs if item.get('public_material_id')}
             for item in outputs:
                 source=sources.get(item['id'])

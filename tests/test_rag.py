@@ -136,6 +136,17 @@ def test_resource_settings_are_admin_only_and_save_atomically(context):
     result=admin.put('/api/admin/rag-resources',json={**original,'max_cpu_cores':6})
     assert result.status_code==200,result.text
     assert result.json()['policy']['max_cpu_cores']==6
+    path='/api/admin/rag-resources'
+    assert original['sandbox']['storage_mib']==64
+    sandbox={**original['sandbox'],'storage_mib':128,'concurrency':3,'per_user':2}
+    assert user.put(path,json={**original,'sandbox':sandbox}).status_code==403
+    assert admin.put(path,json={**original,'sandbox':sandbox}).status_code==200
+    assert app.state.chat.sandbox.policy.storage_mib==128
+    legacy={k:v for k,v in result.json()['policy'].items() if k!='sandbox'}
+    assert admin.put(path,json=legacy).json()['policy']['sandbox']==sandbox
+    assert admin.put(path,json={**legacy,'sandbox':{**sandbox,'per_user':4}}).status_code==422
+    assert admin.put(path,json={**legacy,'sandbox':{**sandbox,'storage_mib':513}}).status_code==422
+    assert ResourceController.from_database(app.state.chat.service.database).policy.sandbox.model_dump()==sandbox
     invalid=admin.put('/api/admin/rag-resources',json={**original,'max_jobs':0})
     assert invalid.status_code==422
     state=admin.get('/api/admin/rag-resources').json()

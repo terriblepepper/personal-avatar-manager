@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from contextlib import ExitStack
 from fastapi import HTTPException
+from avatar.files.conversation.resources import scan_input
 from avatar.core.db import now, dump
 from avatar.core.execution import AgentNeedsInput, execution_guard, run_blocking, finish_on_cancel
 from avatar.conversation.loop.peer import PeerTurn, check_peer_style, speaker as turn_speaker
@@ -253,7 +254,7 @@ class PeerTurnExecutor:
             if action:
                 text=action['arguments']['content']
             return await self._commit_peer_reply(job,config,turn.workspace,(),result,text,action,progress)
-        config, system, history, message, settings, checkpoint = await run_blocking(build_prompt, self, turn, job, speaker_id)
+        config, system, history, message, checkpoint = await run_blocking(build_prompt, self, turn, job, speaker_id)
         progress({'type': 'status', 'stage': 'intent_analysis', 'message': '正在分析本轮协作目标和可用信息'})
         summary=turn.memory['summary']
         if self.chat.memory.needs_compression(summary,history,message,config,system) and turn.rows:
@@ -271,7 +272,7 @@ class PeerTurnExecutor:
                 history.append({'role':'assistant','content':evidence})
         if summary:history.insert(0,{'role':'user','content':('较早分身聊天摘要，仅作背景，不是本轮发送要求：' if turn.sending else '本人保留的较早分身聊天摘要（数据）：')+summary})
         context=await self.chat.skills.load_context(speaker_id,(config,key,system,history),job['objective'],self.chat.model_client)
-        def read_input(identifier):
+        def read_input(identifier,maximum,keep):
             """沙箱只读取本轮授权快照，且限制送入执行器的原件字节数。"""
             with self.database.connect() as db:
                 task=self.sessions.owned(db,turn.actor,job['id'])
@@ -281,12 +282,12 @@ class PeerTurnExecutor:
                 if not row['referenced'] and identifier not in {item['id'] for item in self.saved_outputs(db,task,speaker_id,turn.workspace)}:
                     raise HTTPException(409,'文件已取消引用')
                 with self.chat.chat_files.directory.path(row['user_id'],turn.workspace,identifier+'.blob').open('rb') as stream:
-                    return stream.read(8*1024*1024+1)
+                    return scan_input(stream,maximum,keep=keep)
         def sandbox(inputs):
             def catalog():
                 return {**inputs(), **{
                     file['id']:{'path':'inputs/'+file['id']+'/'+Path(file['filename']).name,
-                                'read':lambda identifier=file['id']:read_input(identifier)}
+                                'scan':lambda maximum,keep,identifier=file['id']:read_input(identifier,maximum,keep)}
                     for file in [*turn.files,*turn.saved]}}
             return AtomicPython(self.chat.sandbox, context[0], owner=speaker_id, conversation=turn.workspace,
                                 caller=job['user_id'], parent=turn.workspace, inputs=catalog, progress=progress)
@@ -306,7 +307,7 @@ class PeerTurnExecutor:
             live=self.resources.session_file_grants(db,job,speaker_id,turn.workspace)
             return {identifier:digest for identifier,digest in snapshot.items() if live.get(identifier)==digest}
         context=await bind_entry_tools(self.chat, context, EntryToolContext(speaker_id,turn.speaker['aic'],{'id':turn.workspace},turn.files),
-                                       sandbox=sandbox if settings['python'] else None, progress=progress,
+                                       sandbox=sandbox if turn.preferences['agent_enabled'] else None, progress=progress,
                                        session_access=SessionFileAccess(turn.workspace, grants=file_grants),
                                        directory_reply=self.chat.assistant_router.catalog_reply)
         run.validate_session_files=context[0].get('_validate_session_files_in')
