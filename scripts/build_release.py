@@ -20,7 +20,7 @@ def build(project, output, *formats):
 def copy_release_dependencies(staging):
     packages = {p['name']: p for p in tomllib.loads((ROOT / 'uv.lock').read_text())['package']}
     wheels = []
-    for name in ('redis', 'wit', 'acps-sdk', 'wit-acps-identity', 'wit-acps-amp', 'wit-acps-task-runtime', 'aiokafka'):
+    for name in ('opensandbox', 'httpx-sse', 'redis', 'wit', 'acps-sdk', 'wit-acps-identity', 'wit-acps-amp', 'wit-acps-task-runtime', 'aiokafka'):
         wheel, = packages[name]['wheels']
         wheels.append(wheel)
     wheel, = [w for w in packages['confluent-kafka']['wheels']
@@ -36,6 +36,11 @@ def copy_release_dependencies(staging):
         (staging / service).mkdir()
         for filename in ('service.sh', config):
             shutil.copy2(ROOT / service / filename, staging / service / filename)
+    (staging / 'sandbox').mkdir()
+    for filename in ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py'):
+        shutil.copy2(ROOT / 'sandbox' / filename, staging / 'sandbox' / filename)
+    (staging / 'scripts').mkdir()
+    shutil.copy2(ROOT / 'scripts/prepare_sandbox.py', staging / 'scripts/prepare_sandbox.py')
 
 
 def main():

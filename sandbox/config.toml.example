@@ -1,0 +1,26 @@
+[server]
+host = "127.0.0.1"
+port = @PORT@
+api_key = @KEY@
+
+[runtime]
+type = "docker"
+execd_image = "opensandbox/execd:release-1.3.0"
+
+[docker]
+network_mode = "bridge"
+publish_host = "127.0.0.1"
+drop_capabilities = ["ALL"]
+no_new_privileges = true
+pids_limit = @PIDS@
+
+[egress]
+image = "opensandbox/egress:release-1.3.0"
+mode = "dns+nft"
+
+[storage]
+allowed_host_paths = [@WORKSPACES@]
+
+[store]
+type = "sqlite"
+path = @STORE@

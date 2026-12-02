@@ -85,6 +85,7 @@ def test_runtime_environment_reads_package_versions_and_manual_resources(monkeyp
         'communication': [{'name': 'Web', 'value': 'https://platform.test'},
                           {'name': '系统 mTLS AIP', 'value': 'https://system.test/aip/rpc'},
                           {'name': '个人分身 mTLS AIP', 'value': '12001-12010'}],
+        'sandbox': {'backend': 'OpenSandbox', 'enabled': False, 'managed': False},
         'framework_versions': versions, 'manual_path': str(manual.resolve()),
     }, 'Every environment field must describe the supplied deployment'
     manual.unlink()
@@ -223,7 +224,7 @@ def service_workspace(tmp_path):
         executable.chmod(0o755)
     env = {**os.environ, 'PATH': str(binaries) + os.pathsep + os.environ['PATH'],
            'XDG_CONFIG_HOME': str(root / 'config'), 'AVATAR_TEST_COMMANDS': str(commands),
-           'AVATAR_SANDBOX_RUNTIME': ''}
+           'AVATAR_SANDBOX_MANAGED': '0'}
     def call(*args):
         return subprocess.run(['bash', str(root / 'service.sh'), *args], cwd=root,
                               env=env, capture_output=True, text=True, timeout=10)
@@ -413,6 +414,9 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     (tmp_path / 'dependencies').mkdir()
     copy_release_dependencies(tmp_path)
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
+    assert {f.name for f in (tmp_path / 'sandbox').iterdir()} == {
+        'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'requirements.txt'}
+    assert (tmp_path / 'scripts/prepare_sandbox.py').is_file()
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
     for distribution in ("wit_acps_identity", "wit_acps_amp", "wit_acps_task_runtime"):

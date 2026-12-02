@@ -12,7 +12,7 @@ from avatar.core.db import now
 from avatar.core.execution import AgentNeedsInput, check_execution, current_tool_call, run_blocking, sandbox_checkpoint
 from avatar.sandbox.effects import SandboxEffects, file_versions, https_versions
 from avatar.sandbox.https_inputs import configured_resources
-from avatar.sandbox.sandbox import SandboxExecutionError
+from avatar.sandbox.backend import SandboxExecutionError
 
 
 class PythonArguments(BaseModel):
@@ -169,8 +169,7 @@ class AtomicPython:
             self.progress({'type': 'status', 'stage': 'skill_execution', 'message': '正在运行 Python 沙箱'})
         try:
             result = await self.sandbox.execute(
-                self.scope[0], resources, script, [], https_inputs=https, authorize=authorize,
-                workspace=self.config.get('_sandbox_workspace'),
+                self.scope[1], resources, script, [], https_inputs=https, authorize=authorize,
             )
         except (SandboxExecutionError, ValueError) as exc:
             result = {'status': 'error', 'error': str(exc)[:2000]}

@@ -150,7 +150,7 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
         return AtomicPython(chat.sandbox, config, owner=owner, conversation=conversation['id'], caller=caller,
                             parent=conversation['id'], inputs=sandbox_catalog, progress=progress)
 
-    config.update(_html_enabled=True,_sandbox_https_enabled=False,_sandbox_workspace=path/'python')
+    config.update(_html_enabled=True,_sandbox_https_enabled=False)
     allowed = bind_public_material_tools(chat, config, materials, owner, store, state, allow_sources=True)
     return await bind_entry_tools(chat, model, EntryToolContext(owner, actor['aic'], conversation, []),
                                   progress=progress,sandbox=sandbox,temporary_files=workspace)

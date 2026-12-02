@@ -66,6 +66,8 @@ def runtime_environment(settings, provider):
             {'name': '个人分身 mTLS AIP', 'value': f'{settings.entity_aip_port}-{settings.entity_aip_port_end}' if settings.entity_aip_enabled else None},
         ],
         'framework_versions': frameworks,
+        'sandbox': {'backend': 'OpenSandbox', 'enabled': settings.sandbox_enabled,
+                    'managed': settings.sandbox_managed},
         'manual_path': str(manual.resolve()) if manual.is_file() else None,
     }
 
@@ -115,6 +117,49 @@ class Settings:
     amp_kafka_brokers: tuple[str, ...] = ()
 
 
+    sandbox_enabled: bool = False
+    sandbox_managed: bool = False
+    sandbox_url: str = 'http://127.0.0.1:8090'
+    sandbox_api_key: str = field(default='', repr=False)
+    sandbox_data_dir: Path | None = None
+    sandbox_image: str = 'avatar-sandbox-python:1.0'
+    sandbox_use_server_proxy: bool = False
+    sandbox_network_policy: str = 'deny'
+    sandbox_cpu: str = '1'
+    sandbox_memory: str = '512Mi'
+    sandbox_pids_limit: int = 128
+    sandbox_timeout: float = 60
+    sandbox_concurrency: int = 4
+    sandbox_ready_timeout: float = 45
+
+    def __post_init__(self):
+        root = self.data_dir.resolve() / 'sandbox'
+        if root.is_symlink() or (self.sandbox_data_dir is not None
+                                and Path(self.sandbox_data_dir).absolute() != root):
+            raise ValueError('沙箱数据目录必须为当前数据目录下的 sandbox')
+        object.__setattr__(self, 'sandbox_data_dir', root)
+
+    @staticmethod
+    def sandbox_options():
+        env = os.environ
+        managed = env.get('AVATAR_SANDBOX_MANAGED', '0') == '1'
+        return dict(
+            sandbox_managed=managed,
+            sandbox_enabled=env.get('AVATAR_SANDBOX_ENABLED', '1' if managed or env.get('AVATAR_SANDBOX_URL') else '0') == '1',
+            sandbox_url=env.get('AVATAR_SANDBOX_URL') or 'http://127.0.0.1:8090',
+            sandbox_api_key=env.get('AVATAR_SANDBOX_API_KEY', ''),
+            sandbox_data_dir=env.get('AVATAR_SANDBOX_DATA_DIR') or None,
+            sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox-python:1.0'),
+            sandbox_use_server_proxy=env.get('AVATAR_SANDBOX_USE_SERVER_PROXY', '0') == '1',
+            sandbox_network_policy=env.get('AVATAR_SANDBOX_NETWORK_POLICY', 'deny'),
+            sandbox_cpu=env.get('AVATAR_SANDBOX_CPU', '1'),
+            sandbox_memory=env.get('AVATAR_SANDBOX_MEMORY', '512Mi'),
+            sandbox_pids_limit=int(env.get('AVATAR_SANDBOX_PIDS_LIMIT', '128')),
+            sandbox_timeout=float(env.get('AVATAR_SANDBOX_TIMEOUT', '60')),
+            sandbox_concurrency=int(env.get('AVATAR_SANDBOX_CONCURRENCY', '4')),
+            sandbox_ready_timeout=float(env.get('AVATAR_SANDBOX_READY_TIMEOUT', '45')),
+        )
+
     # 职责：从环境变量构建启动配置。
     # 输入：cls 为配置类型；读取 AVATAR_DATA_DIR、模型、记忆、OIDC 和 AVATAR_SYSTEM_AIP_* 环境变量。
     # 结果与约束：返回 Settings；DNS 别名解析为 JSON，数值转为整数，错误配置直接抛出异常，不静默替换。
@@ -151,6 +196,7 @@ class Settings:
                    os.getenv('AVATAR_REDIS_SOCKET', '').strip(),
                    os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '').strip(),
                    os.getenv('AVATAR_KAFKA_BOOTSTRAP', '').strip(),
+                   **cls.sandbox_options(),
                    amp_sample_interval=float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '0')),
                    amp_kafka_brokers=tuple(value.strip() for value in
                                            os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').split(',') if value.strip()))
