@@ -1,17 +1,17 @@
 """Application contract for a single authorized Python execution."""
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import BinaryIO, Protocol
 from avatar.core.resource_budget import SandboxBudget
 
 
 @dataclass(frozen=True)
 class VerifiedInput:
     size: int
-    read: Callable[[], bytes]
+    read: Callable[[BinaryIO | bool], bytes | None]
 
     def __call__(self):
-        return self.read()
+        return self.read(True)
 
 
 class SandboxExecutionError(RuntimeError):

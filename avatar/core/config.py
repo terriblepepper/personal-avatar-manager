@@ -122,7 +122,7 @@ class Settings:
     sandbox_url: str = 'http://127.0.0.1:8090'
     sandbox_api_key: str = field(default='', repr=False)
     sandbox_data_dir: Path | None = None
-    sandbox_image: str = 'avatar-sandbox-python:1.1'
+    sandbox_image: str = 'avatar-sandbox-python:1.2'
     sandbox_use_server_proxy: bool = False
     sandbox_network_policy: str = 'deny'
     sandbox_cpu: str = '1'
@@ -149,7 +149,7 @@ class Settings:
             sandbox_url=env.get('AVATAR_SANDBOX_URL') or 'http://127.0.0.1:8090',
             sandbox_api_key=env.get('AVATAR_SANDBOX_API_KEY', ''),
             sandbox_data_dir=env.get('AVATAR_SANDBOX_DATA_DIR') or None,
-            sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox-python:1.1'),
+            sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox-python:1.2'),
             sandbox_use_server_proxy=env.get('AVATAR_SANDBOX_USE_SERVER_PROXY', '0') == '1',
             sandbox_network_policy=env.get('AVATAR_SANDBOX_NETWORK_POLICY', 'deny'),
             sandbox_cpu=env.get('AVATAR_SANDBOX_CPU', '1'),

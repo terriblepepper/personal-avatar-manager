@@ -25,7 +25,7 @@ def virtual_path(name, *, remote=False):
     return name
 
 
-def collect_inputs(resources, remote, maximum):
+def collect_inputs(resources, remote, maximum, work=None):
     if len(resources) + len(remote) > MAX_ENTRIES:
         raise ValueError('沙箱输入超过 512 个文件')
     payload = {}
@@ -35,6 +35,15 @@ def collect_inputs(resources, remote, maximum):
             virtual_path(name, remote=trusted_https)
             if isinstance(source, VerifiedInput) and source.size > maximum - size:
                 raise ValueError('输入文件超出单容器存储上限')
+            if work is not None and isinstance(source, VerifiedInput):
+                path = work / f'input-{len(payload)}'
+                with path.open('xb') as stream:
+                    source.read(stream)
+                    if stream.tell() != source.size:
+                        raise ValueError('沙箱输入大小已改变')
+                payload[name] = path
+                size += source.size
+                continue
             body = source() if callable(source) else source
             if not isinstance(body, bytes):
                 raise ValueError('沙箱输入必须为字节')

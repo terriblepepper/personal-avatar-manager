@@ -47,7 +47,7 @@ def scan_input(stream, maximum, *, keep=False, expected=None):
     size = os.fstat(stream.fileno()).st_size
     if maximum is not None and size > maximum:
         raise HTTPException(413, '沙箱原件超出单容器存储上限')
-    if keep:
+    if keep is True:
         data = stream.read(size + 1)
         digest = hashlib.sha256(data).hexdigest()
         observed = len(data)
@@ -60,6 +60,8 @@ def scan_input(stream, maximum, *, keep=False, expected=None):
             if not chunk:
                 break
             hasher.update(chunk)
+            if keep:
+                keep.write(chunk)
             observed += len(chunk)
         digest = hasher.hexdigest()
     if observed != size or stream.read(1) or (expected and digest != expected):

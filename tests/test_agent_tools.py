@@ -136,6 +136,31 @@ def test_opensandbox_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
     assert not a.exists() and not b.exists()
 
 
+def test_opensandbox_stages_verified_input_and_detects_replacement(tmp_path):
+    from fastapi import HTTPException
+    from avatar.files.conversation.resources import scan_input
+    from avatar.sandbox.effects import file_versions
+    from avatar.sandbox.limits import collect_inputs, user_workspace
+
+    original = tmp_path / 'original.txt'
+    data = b'x' * (2 * 1024**2 + 1)
+    original.write_bytes(data)
+
+    def scan(limit, keep):
+        with original.open('rb') as source:
+            return scan_input(source, limit, keep=keep)
+
+    resources = {}
+    file_versions({'id': {'path': 'inputs/a', 'scan': scan}}, ['id'], resources, len(data))
+    with user_workspace(tmp_path, 'account') as work:
+        staged = collect_inputs(resources, {}, len(data), work)['inputs/a']
+        assert staged.parent == work and staged.read_bytes() == data
+    original.write_bytes(b'y' * len(data))
+    with user_workspace(tmp_path, 'account') as work, pytest.raises(HTTPException) as exc:
+        collect_inputs(resources, {}, len(data), work)
+    assert exc.value.status_code == 409 and not work.exists()
+
+
 def test_opensandbox_stream_and_export_budgets():
     from avatar.sandbox import opensandbox_backend as sdk
     from avatar.sandbox.limits import MIB, validate_exported_files
@@ -202,7 +227,7 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
 
     async def commands(argv, *, handlers):
         if argv[3] == 'guard':
-            await handlers.on_stdout(SimpleNamespace(text=str(64 * 1024**2)))
+            await handlers.on_stdout(SimpleNamespace(text=str(5120 * 1024**2)))
             return result
         if argv[3] == 'export':
             await handlers.on_stdout(SimpleNamespace(text=hashlib.sha256(body).hexdigest()))
@@ -249,7 +274,7 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         assert (await invoke())['stdout'] == ['6']
         policy = sent[0]['network_policy']
         assert policy.default_action == 'deny' and policy.egress == []
-        assert sent[0]['resource'] == {'cpu': '1', 'memory': '512Mi', 'ephemeral-storage': '64Mi'}
+        assert sent[0]['resource'] == {'cpu': '1', 'memory': '512Mi', 'ephemeral-storage': '5120Mi'}
         assert 'volumes' not in sent[0] and 'PATH' not in sent[0]['env'] and 'DATABASE_URL' not in sent[0]['env']
         assert events == ['authorize','write','authorize']
         mode = 'offline'
