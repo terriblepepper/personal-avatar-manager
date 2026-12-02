@@ -35,7 +35,7 @@ def file_versions(inputs, ids, resources=None, maximum=None):
                     if actual != expected:
                         raise HTTPException(409, '沙箱原件版本已改变')
                     return data
-                resources[item['path']] = VerifiedInput(size, load)
+                resources[item['path']] = VerifiedInput(size, load, digest)
         else:
             data = item['read']()
             size, digest = len(data), _digest(data)
@@ -60,7 +60,7 @@ class SandboxEffects:
     def __init__(self, store, scope, checkpoint):
         self.store = store
         self.scope = scope
-        self.state = store.load().get('sandbox')
+        self.state = self._snapshot()
         if self.state and self.state.get('scope') != scope:
             raise HTTPException(409, '沙箱任务的账户、会话或发言人已变化')
         for effect in [*self.receipts, ((self.state or {}).get('in_flight') or {})]:
@@ -75,17 +75,22 @@ class SandboxEffects:
     def receipts(self):
         return (self.state or {}).get('receipts', [])
 
-    def claim(self, token, sources, *, invocation=None):
+    def claim(self, token, sources, *, invocation=None, action_kind='python'):
         check_execution()
-        effect = {'token': token, 'sources': sources}
+        effect = {'token': token, 'action_kind': action_kind, 'sources': sources}
         if invocation is not None:
             effect['invocation'] = invocation
         pending = {**(self.state or {}), 'scope': self.scope, 'receipts': self.receipts, 'in_flight': effect}
         self.store.merge({'sandbox': pending}, expected={'sandbox': self.state})
         self.state = pending
 
+    def _snapshot(self):
+        if load_part := getattr(self.store, 'load_part', None):
+            return load_part('sandbox')
+        return self.store.load().get('sandbox')
+
     def check_current(self):
-        if self.store.load().get('sandbox') != self.state:
+        if self._snapshot() != self.state:
             raise HTTPException(409, '沙箱操作已失效，未执行或使用结果')
 
     def confirm(self, token, record, files, usage):

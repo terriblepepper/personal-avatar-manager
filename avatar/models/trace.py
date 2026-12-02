@@ -72,6 +72,11 @@ def preview(value, secret=''):
     return project(value, 0)
 
 
+def private_preview(value, secret=''):
+    scope = _scope.get()
+    return preview(value, secret) if scope and scope[1] else None
+
+
 def emit_tool_result(name, arguments, result, *, secret):
     scope = _scope.get()
     if not scope or not isinstance(name,str) or not _TOOL_NAME.fullmatch(name):

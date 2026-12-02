@@ -132,15 +132,20 @@ async def run_agent(rag, context, question, *, progress=None, on_delta=None):
                          drafts, journal, policy, delivery, trace, emit, discard, report if progress else None,
                          unlocked=unlocked, summarize=summarize if getattr(rag.chat,'memory',None) else None)
     trace.point('perceive', {'request_chars':len(question)}, {'history_turns':len(history),'resuming':bool(state.get('step'))})
+    completed = False
     try:
         with model_text_budget(input_budget(config)):
             result = await engine.run()
+        completed = True
     except RunCapacity as error:
         discard()
         await engine.pause(str(error) + '。已保留此前确认的进度。', retry=True)
     except BaseException:
         discard()
         raise
+    finally:
+        if close := config.get('_close_sandbox_session'):
+            await close(completed=completed)
     if on_delta and not progress and result.text:
         on_delta(result.text)
     trace.point('final', {'finish_reason':result.finish_reason}, {'reply_chars':len(result.text)})

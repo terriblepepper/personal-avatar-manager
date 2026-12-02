@@ -27,6 +27,15 @@ def html_file_limit(filename):
     return MAX_SOURCE_BYTES if (filename or '').lower().endswith(ARTIFACT_SUFFIXES) else None
 
 
+def is_zip_archive(data):
+    # Detect the ZIP directory without expanding any members on the host.
+    stream = data if hasattr(data, 'seek') else BytesIO(data)
+    try:
+        return zipfile.is_zipfile(stream)
+    except (OSError, ValueError):
+        return False
+
+
 class OfficeDirectory:
     """Storage examines only ZIP directory metadata. Parsers bound expanded document data separately."""
 
@@ -45,11 +54,11 @@ class OfficeDirectory:
 # 职责：校验上传名称、扩展名和基础文件结构。
 # 输入：filename 为客户端文件名，data 为已经限长的原件字节。
 # 结果与约束：名称不参与存储路径；拒绝空文件、不支持类型、扩展名伪装及宏文件/超限压缩包。
-def inspect_file(filename, data, *, max_size=None, generated=False):
+def inspect_file(filename, data, *, max_size=None, generated=False, chat_archive=False):
     if not filename or len(filename) > 200 or any(ord(c) < 32 for c in filename) or '/' in filename or '\\' in filename:
         raise HTTPException(422, '文件名无效')
     extension = Path(filename).suffix.lower()
-    if extension not in TYPES and not (generated and extension=='.zip'):
+    if extension not in TYPES and not ((generated or chat_archive) and extension=='.zip'):
         raise HTTPException(415, '支持文本、图片、音频、视频、CSV/TSV/XLSX、PDF、Word 和 PPT；旧 XLS 请先另存为 XLSX/CSV')
     if not data:
         raise HTTPException(422, '不能上传空文件')
@@ -58,15 +67,14 @@ def inspect_file(filename, data, *, max_size=None, generated=False):
         raise HTTPException(413, 'HTML 文件不能超过 100 MiB')
     if max_size is not None and len(data) > max_size:
         raise HTTPException(413, '文件超过上传大小限制')
-    if extension in ('.zip','.docx','.pptx','.xlsx'):
-        archive_source = data if hasattr(data, 'seek') else BytesIO(data)
-    if extension=='.zip' and not zipfile.is_zipfile(archive_source):
+    if extension == '.zip' and not is_zip_archive(data):
         raise HTTPException(415,'ZIP 文件格式无效')
     if extension in MEDIA:validate_media(extension,data[:32])
     if extension in ('.docx', '.pptx', '.xlsx'):
         try:
             if data[:4] != b'PK\x03\x04':
                 raise ValueError('Office 文件头无效')
+            archive_source = data if hasattr(data, 'seek') else BytesIO(data)
             with zipfile.ZipFile(OfficeDirectory(archive_source, len(data))) as archive:
                 items = archive.infolist()
                 required = {'.docx':'word/document.xml','.pptx':'ppt/presentation.xml','.xlsx':'xl/workbook.xml'}[extension]

@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { marked } from 'marked'
+import ToolActivity from '../src/components/chat/ToolActivity.vue'
 import FilePreview from '../src/components/FilePreview.vue'
 import MarkdownContent from '../src/components/MarkdownContent.vue'
 import MermaidDiagram from '../src/components/MermaidDiagram.vue'
@@ -21,6 +22,23 @@ async function preview(filename: string, url: string, content: string) {
   await flushPromises()
   return wrapper
 }
+
+it('folds shell input under its own command label', async () => {
+  const wrapper = mount(ToolActivity, { props: { pending: '运行中', items: [{
+    id: 'step', group: 'sandbox', name: '受限 Bash 沙箱', status: 'running',
+    input: { command: 'wc -l inputs/report.csv', input_count: 1 },
+  }] } })
+  const row = wrapper.get('details.tool-activity')
+  const details = row.element as HTMLDetailsElement
+  details.open = true
+  await row.trigger('toggle')
+  const source = wrapper.get('.sandbox-source')
+  expect(source.get('summary').text()).toBe('沙箱命令')
+  expect(source.element.hasAttribute('open')).toBe(false)
+  expect(source.get('code').text()).toBe('wc -l inputs/report.csv')
+  expect(wrapper.findAll('pre').filter(el => el.text().includes('report.csv'))).toHaveLength(1)
+  wrapper.unmount()
+})
 
 it('opens the authorized manual by chapter and navigates by accessible contents and pager', async () => {
   const markdown = '# 手册\n\n引言\n\n## 起步\n\n```\n## 示例代码\n```\n\n## 常见问题\n\n答案'

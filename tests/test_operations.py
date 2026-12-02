@@ -415,7 +415,7 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     copy_release_dependencies(tmp_path)
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
     assert {f.name for f in (tmp_path / 'sandbox').iterdir()} == {
-        'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'server.py', 'disk.py', 'requirements.txt'}
+        'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'requirements.txt'}
     assert (tmp_path / 'scripts/prepare_sandbox.py').is_file()
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
@@ -1296,3 +1296,181 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
             await runtime.close()
 
     asyncio.run(check())
+
+
+def test_sparse_sandbox_template_clone_has_private_contents(tmp_path):
+    from sandbox.disk import clone_image
+    template = tmp_path / 'template'
+    size = 64 * 1024**2
+    with template.open('xb') as src:
+        src.truncate(size)
+        src.seek(size - 3)
+        src.write(b'end')
+    copy = tmp_path / 'private'
+    with template.open('rb') as src, copy.open('xb') as dst:
+        clone_image(src.fileno(), dst.fileno(), size)
+    assert copy.stat().st_size == size
+    assert copy.stat().st_blocks * 512 < size // 2
+    with copy.open('r+b') as dst, template.open('rb') as src:
+        dst.seek(-3, 2)
+        assert dst.read() == b'end'
+        dst.seek(-3, 2)
+        dst.write(b'one')
+        src.seek(-3, 2)
+        assert src.read() == b'end'
+
+
+def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch):
+    from uuid import uuid4
+    from sandbox import disk
+
+    monkeypatch.setattr(disk, 'fuse_command', lambda _: ('fuse2fs', {}))
+    monkeypatch.setattr(disk.subprocess, 'check_output', lambda *a, **kw: 'ext4')
+    control = disk.RunDisks(tmp_path)
+    identifier = str(uuid4())
+    key = str(uuid4())
+    size = 5120 * disk.MIB
+    with control._lock:
+        spare = control._reserve(key, disk.SPARES, size)
+        (spare.path / 'volume.ext4').touch()
+        (spare.path / 'mount' / 'workspace').mkdir(parents=True)
+        spare.lock.release()
+        control._spares.append(key)
+        control._target_size = size
+    host = SimpleNamespace(f_blocks=100*1024, f_frsize=disk.MIB, f_bavail=100*1024)
+    guest = SimpleNamespace(f_blocks=5120, f_frsize=disk.MIB, f_flag=os.ST_NOEXEC)
+    monkeypatch.setattr(disk.os, 'statvfs', lambda p: host if p == control.base else guest)
+    with monkeypatch.context() as mounted:
+        mounted.setattr(disk, 'mounted', lambda _: True)
+        mount, hit = control.allocate(identifier, disk.POOL_ACCOUNT, size)
+    directory = mount.parent
+    assert hit and directory.name == identifier and control.stats()['pool_hits'] == 1
+    assert control._reserved == spare.charge and key not in control.runs
+    account = 'a' * 64
+    control.claim(identifier, account, '1'*48)
+    target = control.base / account / identifier
+    assert control.runs[identifier].path == target and (target / 'volume.ext4').is_file()
+    assert not directory.exists()
+    control.claim(identifier, account, '1'*48)
+    for other, run_hash in [(account, '2'*48), ('b'*64, '1'*48)]:
+        with pytest.raises(ValueError):
+            control.claim(identifier, other, run_hash)
+    host.f_bavail = 11*1024
+    with pytest.raises(OSError) as error:
+        control.create(str(uuid4()), account, size)
+    assert error.value.errno == disk.errno.ENOSPC and len(control.runs) == 1
+    control.release(identifier)
+    assert not control.runs and not control._reserved
+    assert control.stats()['pool_misses'] == 1
+    assert all(p.name in ('_templates', disk.SPARES) for p in control.base.iterdir())
+
+
+def test_sandbox_short_code_requires_active_lease_and_private_disk(tmp_path, monkeypatch):
+    from uuid import uuid4
+    from sandbox import disk
+
+    monkeypatch.setattr(disk, 'fuse_command', lambda _: ('fuse2fs', {}))
+    monkeypatch.setattr(disk.subprocess, 'check_output', lambda *a, **kw: 'ext4')
+    control = disk.RunDisks(tmp_path)
+    identifier, account, token, nonce = str(uuid4()), 'a'*64, '1'*48, '2'*32
+    path = control.base / account / identifier
+    path.mkdir(parents=True, mode=0o700)
+    path.parent.chmod(0o700)
+    control.runs[identifier] = disk.Run(path, 16*disk.MIB)
+    control.claim(identifier, account, token)
+    mount = path / 'mount' / 'workspace'
+    mount.mkdir(parents=True, mode=0o700)
+    mount.parent.chmod(0o700)
+    (mount / '_runtime').mkdir(mode=0o700)
+    for user, run, name, kind, body in [
+            ('b'*64, token, nonce, 'bash', b'x'), (account, '3'*48, nonce, 'python', b'x'),
+            (account, token, '../bad', 'python', b'x'), (account, token, nonce, 'python', b'x'*(96*1024+1)),
+            (account, token, nonce, 'invalid', b'x'), (account, token, nonce, 'python', b'')]:
+        with pytest.raises(ValueError):
+            control.write_code(identifier, user, run, name, kind, body)
+    # A bare host directory can never be used when the quota mount is absent.
+    with pytest.raises(ValueError):
+        control.write_code(identifier, account, token, nonce, 'python', b'x')
+    assert not list((mount / '_runtime').iterdir())
+    with pytest.raises(KeyError):
+        control.write_code(str(uuid4()), account, token, nonce, 'bash', b'x')
+
+
+@pytest.mark.parametrize('case', ['ready', 'egress-failure', 'wrong-owner', 'main-failure', 'other-version', 'unbaked'])
+def test_sandbox_waits_for_private_egress_and_gates_execd_grace(case, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from threading import Event, local
+    from unittest.mock import Mock
+
+    pytest.importorskip('opensandbox_server', reason='控制端依赖安装在独立环境')
+    monkeypatch.syspath_prepend(str(ROOT / 'sandbox'))
+    from sandbox import server
+
+    service = object.__new__(server.AvatarDockerService)
+    service.root, service.image_id = tmp_path, 'image'
+    service.baked = case != 'unbaked'
+    service.execd_image = 'next' if case == 'other-version' else 'opensandbox/execd:release-1.3.0'
+    service.disks, service._metadata_store, service.docker_client = Mock(), Mock(), Mock()
+    service.disks.allocate.return_value = (tmp_path, True)
+    service._mask_inherited_system_labels = lambda image, labels, identifier: labels
+    service._resolve_platform_for_container = Mock(return_value=None)
+    service._docker_operation = lambda *args: nullcontext()
+    service.provision = local()
+    main, sidecar = Mock(), Mock()
+    created, authenticated = Event(), Event()
+    identifier = 'test-lease'
+    sidecar.name = 'sandbox-egress-' + identifier
+    sidecar.labels = {server.EGRESS_SIDECAR_LABEL: identifier}
+    docker = service.docker_client.api
+    docker.owns.return_value = case != 'wrong-owner'
+
+    def create_main(**kwargs):
+        created.set()
+        if case == 'main-failure':
+            raise RuntimeError('main creation failed')
+        return {'Id': 'main'}
+
+    def get_container(name):
+        if name == 'main':
+            return main
+        raise server.NotFound(name)
+
+    def start_sidecar(*args, **kwargs):
+        assert created.wait(5), 'Main creation and egress preparation should overlap'
+        main.start.assert_not_called()
+        if case == 'egress-failure':
+            raise RuntimeError('egress readiness failed')
+        authenticated.set()
+        return sidecar
+
+    def start_main():
+        assert authenticated.is_set(), 'Workload started before egress was ready'
+
+    main.start.side_effect = start_main
+    docker.create_container.side_effect = create_main
+    service.docker_client.containers.get.side_effect = get_container
+    monkeypatch.setattr(server.DockerSandboxService, '_start_egress_sidecar', start_sidecar)
+    monkeypatch.setattr(server.DockerSandboxService, '_prepare_sandbox_runtime', Mock())
+    environment = ['KEEP=yes', 'EXECD_API_GRACE_SHUTDOWN=1s']
+    failure = case in ('egress-failure', 'main-failure', 'wrong-owner')
+    with ThreadPoolExecutor(max_workers=1) as service.sidecars:
+        pending = service._start_egress_sidecar(sandbox_id=identifier)
+        with pytest.raises(server.HTTPException) if failure else nullcontext():
+            service._create_and_start_container(identifier, 'image', ['/bin/true'],
+                    {'avatar-account': '0' * 48, 'avatar-account-suffix': '0' * 16}, environment,
+                    {'avatar_disk_bytes': 104857600}, None, None)
+        if failure:
+            pending.remove(force=True)  # OpenSandbox provisioning calls this on failure.
+            main.start.assert_not_called()
+            if case != 'main-failure':
+                main.remove.assert_called_once_with(force=True)
+            if case != 'egress-failure':
+                sidecar.remove.assert_called_once_with(force=True)
+            service.disks.release.assert_called_once_with(identifier)
+        else:
+            main.start.assert_called_once_with()
+            main.remove.assert_not_called()
+            service.disks.release.assert_not_called()
+    expected = '1s' if case in ('other-version', 'unbaked') else '5ms'
+    assert docker.create_container.call_args.kwargs['environment'] == ['KEEP=yes', f'EXECD_API_GRACE_SHUTDOWN={expected}']

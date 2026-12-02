@@ -43,7 +43,7 @@ const groups: { title: string; fields: Field[] }[] = [
 const sandboxFields: Field[] = [
   ['cpu','单容器 CPU（核）',.1,128,'any'], ['memory_mib','单容器内存（MiB）',64,65536,1],
   ['storage_mib','单容器磁盘上限（MiB）',16,65536,1], ['timeout_seconds','执行超时（秒）',1,3600,'any'],
-  ['concurrency','沙箱全局并发',1,32,1], ['per_user','单账户沙箱并发',1,32,1],
+  ['per_user','单账户沙箱并发',1,256,1],
 ]
 const enforcement: Record<string,string> = {soft:'软预算（未设置系统硬限制）',systemd:'systemd 硬限制已生效',unavailable:'系统硬限制未生效',unconfirmed:'系统硬限制结果未确认'}
 const resources = ref<ResourceState>()
@@ -55,7 +55,6 @@ const errors = computed(() => {
   if (p) {
     if (p.cache_gib > .75 * p.max_memory_gib) issues.cache_gib = '缓存不能超过平台内存预算的 75%。'
     if (p.query_reserved >= p.max_jobs) issues.query_reserved = '查询保留额度须小于全局活跃工作上限。'
-    if (p.sandbox.per_user > p.sandbox.concurrency) issues.per_user = '单账户并发不能超过沙箱全局并发。'
   }
   return issues
 })
@@ -111,8 +110,8 @@ onBeforeUnmount(() => { disposed = true })
           <label v-if="index===0" class="privacy"><input v-model="policy.enforce_systemd" type="checkbox">对平台及子进程应用 systemd 硬限制</label>
         </fieldset>
         <fieldset :disabled="busy">
-          <legend>Python 沙箱</legend>
-          <p class="sub">输入、临时文件和输出共用独立磁盘配额。内存用于运行程序，磁盘上限可大于内存。保存后对新启动的执行生效。</p>
+          <legend>代码与命令沙箱</legend>
+          <p class="sub">输入、临时文件和输出共用独立磁盘配额。内存用于运行程序，磁盘上限可大于内存。按账户限制并发，预热池随主机负载调整。保存后对新启动的执行生效。</p>
           <div class="formgrid">
             <label v-for="[key,label,min,max,step] in sandboxFields" :key="key" class="field">{{ label }}
               <input v-model.number="policy.sandbox[key]" class="form-control" type="number" :min="min" :max="max" :step="step" required

@@ -29,6 +29,23 @@ owned() {
 if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null && ! owned; then
   echo 'PID 与本项目控制端不匹配，请检查 server.pid' >&2; exit 1
 fi
+controller_health() {
+  "$project/.venv/bin/python" - "${AVATAR_SANDBOX_URL:-http://127.0.0.1:8090}" <<'PY_HEALTH'
+import http.client
+import sys
+from urllib.parse import urlsplit
+
+url = urlsplit(sys.argv[1])
+if url.scheme != 'http' or url.hostname != '127.0.0.1' or not url.port:
+    sys.exit(1)
+client = http.client.HTTPConnection(url.hostname, url.port, timeout=1)
+try:
+    client.request('GET', '/health')
+    sys.exit(0 if client.getresponse().status == 200 else 1)
+finally:
+    client.close()
+PY_HEALTH
+}
 case "$action" in
   stop)
     if owned; then
@@ -58,7 +75,7 @@ case "$action" in
     echo "$pid" >server.pid
     for _ in {1..100}; do
       kill -0 "$pid" 2>/dev/null || break
-      if owned && curl --noproxy '*' -fsS --max-time 1 "${AVATAR_SANDBOX_URL:-http://127.0.0.1:8090}/health" >/dev/null 2>&1; then exit 0; fi
+      if owned && controller_health >/dev/null 2>&1; then exit 0; fi
       sleep .2
     done
     if owned; then kill -TERM "$pid"; fi

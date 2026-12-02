@@ -149,6 +149,17 @@ class RunStore:
         with self._read() as db:
             return db.execute('SELECT state FROM agent_loop_runs WHERE id=?', (self._id,)).fetchone()[0]
 
+    def load_part(self, key):
+        # This observation ends before external I/O; claim and confirm still lock and compare in their write transactions.
+        with self._gate, self.database.connect() as db:
+            self._authorize(db)
+            row = db.execute('''SELECT state -> ?::text FROM agent_loop_runs
+                WHERE id=? AND writer=? AND revision IN (?,?)''',
+                (key, self._id, self.writer, self._revision, self._settlement_revision)).fetchone()
+            if row is None:
+                raise RunConflict('任务已结束或已由其他执行者接管')
+            return row[0]
+
     @staticmethod
     def _json(value):
         if not isinstance(value, dict):

@@ -40,7 +40,7 @@ from avatar.models.context_budget import fit_turn, compression_budget
 from avatar.models.embedding import EmbeddingSettings
 from avatar.models.limits import check_context
 from avatar.rag.service import MaterialRag
-from avatar.sandbox.python_tool import AtomicPython
+from avatar.sandbox.tool import AtomicSandbox
 from avatar.sandbox.backend import PythonSandboxBackend
 
 
@@ -370,6 +370,7 @@ class AvatarChat:
             context=({**context[0],'_conversation_tools':preferences['items'],'_animation_request':request.message,
                       '_sandbox_https_enabled':private and context[0].get('_sandbox_https_enabled',True)},*context[1:])
             overview['_generated_files'] = context[0].setdefault('_generated_files', [])
+            overview['_sandbox_sources'] = context[0].setdefault('_sandbox_sources', [])
             # Enrichment can add evidence after memory.prepare. Fit this working copy without reloading the old turns.
             history=[*context[3], *context[0].get('_resume_history', ())]
             working_history,_=fit_turn(context[0],context[2],history,request.message,[])
@@ -392,7 +393,7 @@ class AvatarChat:
                     return {**sandbox_inputs(self,user['id'],parent_id,files,config.get('_agent_saved_files',()),
                                              request.agent_pause_id,include_profile=private), **session_inputs()}
 
-                return AtomicPython(self.sandbox, config, owner=entry.owner, conversation=session['id'],
+                return AtomicSandbox(self.sandbox, config, owner=entry.owner, conversation=session['id'],
                                     caller=user['id'], parent=parent_id, inputs=inputs, progress=progress)
             context = await bind_entry_tools(self, context, entry,
                 sandbox=sandbox if preferences['agent_enabled'] else None, session_access=workspace,
@@ -428,7 +429,7 @@ class AvatarChat:
         outputs = overview.get('_generated_files')
         if outputs is not None:
             reply = reply_with_artifacts(reply, outputs, overview.get('_tool_events', ()),
-                saved=overview.get('_prior_files', ()))
+                saved=overview.get('_prior_files', ()), sources=overview.get('_sandbox_sources', ()))
         if overview.get('_validate_sandbox'):
             overview['_validate_sandbox']()
         # 跨账户回答在同一事务写入调用者的消息和分身所有人的模型用量。

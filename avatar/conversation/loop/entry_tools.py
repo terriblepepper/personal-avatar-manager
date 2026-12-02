@@ -14,7 +14,8 @@ from avatar.conversation.avatar_assistant import LIST_AVATARS, CatalogArguments
 from avatar.conversation.loop.file_context import load_explicit_files
 from avatar.files.conversation.session_files import SessionFiles
 from avatar.models.context_budget import input_budget
-from avatar.sandbox.python_tool import PythonArguments
+from avatar.models.trace import private_preview
+from avatar.sandbox.tool import BashArguments, PythonArguments
 
 
 class SessionFileRequest(BaseModel):
@@ -156,17 +157,21 @@ async def bind_entry_tools(chat, context, entry, *, sandbox=None, status=None, d
     if status:
         tools.append({'name':'application_status','description':'查看本人的分身申请与审核状态。',
                       'parameters':{'type':'object','properties':{},'additionalProperties':False}})
-    python = None
+    executor = None
     if sandbox:
-        python = sandbox(session_files.sandbox_inputs if session_files else dict)
-        tools.append({'name':'run_python', 'parameters':python.arguments_schema(),
+        executor = sandbox(session_files.sandbox_inputs if session_files else dict)
+        config['_close_sandbox_session'] = executor.aclose
+        config['_sandbox_source_preview'] = lambda source: private_preview(source, key)
+        tools.append({'name':'run_bash', 'parameters':executor.arguments_schema(BashArguments),
+                      'description':'在本任务独占的离线工作区使用受限 Bash 整理文件、查询和打包。与 run_python 共用工作文件。交付物写入 outputs/。'})
+        tools.append({'name':'run_python', 'parameters':executor.arguments_schema(),
                       'description':'在隔离环境执行 Python 源码并返回回执。用已授权文件 ID 提供输入，生成文件写入 outputs/。支持 NumPy、pandas、Matplotlib、Pillow 和 pypdf。'})
 
     # Recover files and recheck source grants even when the next model step only writes the final answer.
     if state.get('sandbox') or config.get('_agent_checkpoint',{}).get('sandbox_attempted'):
-        if python is None:
+        if executor is None:
             raise HTTPException(409, '此前沙箱权限已撤回，未恢复其结果')
-        await python.restore()
+        await executor.restore()
 
     def validate():
         if session_files:
@@ -214,10 +219,11 @@ async def bind_entry_tools(chat, context, entry, *, sandbox=None, status=None, d
             if args:
                 raise ValueError('申请状态工具无需参数')
             return await run_blocking(status)
-        if name=='run_python':
-            if python is None:
+        if name in ('run_python', 'run_bash'):
+            if executor is None:
                 raise HTTPException(403,'当前身份或会话未授权执行沙箱')
-            return await python.execute(PythonArguments.model_validate(args))
+            model = BashArguments if name == 'run_bash' else PythonArguments
+            return await executor.execute(model.model_validate(args))
         if name == 'search_materials':
             observation = await chat.rag.search_tool(scope, args)
         elif name == 'read_material':

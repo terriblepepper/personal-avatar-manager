@@ -7,7 +7,7 @@ from pathlib import Path, PurePosixPath
 import uuid
 from fastapi import HTTPException
 from avatar.core.db import now
-from avatar.files.uploads.validation import TYPES
+from avatar.files.uploads.validation import TYPES, is_zip_archive
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 from avatar.files.uploads.buffer import store_word_pdf, upload_buffer, upload_work
 from avatar.files.word_pdfs import WORD_SUFFIXES
@@ -83,7 +83,10 @@ def validate_output(filename,data,maximum=MAX_SOURCE_BYTES):
         raise ValueError('生成文件名或格式不支持')
     if not isinstance(data,bytes) or len(data)>maximum:
         raise ValueError('生成文件超过大小限制')
-    return OUTPUT_TYPES[Path(filename).suffix.lower()]
+    mime = OUTPUT_TYPES[Path(filename).suffix.lower()]
+    if mime == 'application/zip' and not is_zip_archive(data):
+        raise ValueError('生成的 ZIP 文件格式无效')
+    return mime
 
 
 # 职责：作为 ChatFiles 的资源扩展，所有文件引用均生成独立会话副本，不授予跨账户链接。

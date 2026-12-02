@@ -12,8 +12,8 @@ from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.db import now
 from avatar.core.execution import finish_on_cancel
 from avatar.files.library.attachments import AttachmentService
-from avatar.files.uploads.validation import TYPES, check_chat_upload_size, inspect_file
-from avatar.files.conversation.resources import ConversationResources, original_hashes, reference_count, PROMOTED_ID
+from avatar.files.uploads.validation import check_chat_upload_size, inspect_file
+from avatar.files.conversation.resources import ConversationResources, original_hashes, reference_count, PROMOTED_ID, OUTPUT_TYPES
 from avatar.files.uploads.buffer import upload_buffer, upload_work, write_original, clean_removed
 from avatar.files.library.folders import validate_path, renamed_filename
 from avatar.files.parsing.images import jpeg_bytes
@@ -180,7 +180,7 @@ class ChatFiles(ConversationResources):
         if origin != 'reference':
             check_chat_upload_size(len(data))
         async with self.attachments.parsing:
-            extension = await upload_work(inspect_file,filename,data)
+            extension = await upload_work(inspect_file, filename, data, chat_archive=True)
             return await upload_work(self._store,user,conversation_id,filename,data,extension,origin,description,source_label,temporary,html_mode,source)
 
     # 职责：保存会话原件并解析文字，图片生成有尺寸限制的 JPEG 视觉输入副本。
@@ -198,8 +198,9 @@ class ChatFiles(ConversationResources):
         preview=path.with_suffix('.jpg')
         sha, md5 = write_original(path, data, extension=extension, source=source, with_md5=True)
         try:
-            extracted,status='','rag_pending'
-            if TYPES[extension].startswith('image/'):
+            extracted, status = '', 'metadata_only' if extension == '.zip' else 'rag_pending'
+            mime = OUTPUT_TYPES[extension]
+            if mime.startswith('image/'):
                 encoded=jpeg_bytes(path)
                 with os.fdopen(os.open(preview,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as stream:stream.write(encoded)
                 status='vision_ready'
@@ -220,7 +221,7 @@ class ChatFiles(ConversationResources):
                 if not temporary and not referenced and origin=='reference':
                     raise HTTPException(413,'同时引用文件最多五个，请先关闭不需要的引用')
                 db.execute('INSERT INTO chat_files(id,user_id,conversation_id,filename,content_type,size,extracted_text,extraction_status,created_at,referenced) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                           (identifier,storage_owner,conversation_id,filename,TYPES[extension],len(data),extracted,status,now(),int(referenced)))
+                           (identifier,storage_owner,conversation_id,filename,mime,len(data),extracted,status,now(),int(referenced)))
                 db.execute('UPDATE chat_files SET parse_checked=1,extraction_version=1,sha256=?,md5=?,animation_metadata=? WHERE id=?',
                            (sha,md5,json.dumps(metadata,ensure_ascii=False),identifier))
                 db.execute('UPDATE chat_files SET origin=?,description=?,source_label=? WHERE id=?',(origin,description,source_label,identifier))
