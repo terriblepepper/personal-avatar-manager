@@ -357,7 +357,8 @@ def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch)
     from avatar.conversation.jobs.pipeline import generation_scope
     from tests.support import saved_file
     app,client,_=context;store,user,_,cid=jobs;chat=app.state.chat
-    assert client.patch('/api/conversations/'+cid+'/tools',json={'tools':{'python':True}}).status_code==200
+    with app.state.database.connect(write=True) as db:
+        db.execute('UPDATE chat_conversations SET tools_config=? WHERE id=?',('{"python":false}',cid))
     original=saved_file(client,'original.txt',b'original')
     store.submit(user,request(cid,'inputs'));job=store.claim()[0]
     late=saved_file(client,'late.txt',b'late')
@@ -366,7 +367,7 @@ def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch)
     async def skills(uid,context,*args,**kwargs):return context
     async def execute(owner,resources,script,args,**kwargs):
         kwargs['authorize']()
-        captured.update(resources)
+        captured.update({key: value() if callable(value) else value for key, value in resources.items()})
         return {'status':'success','stdout':'original','files':[]}
     monkeypatch.setattr(chat.memory,'prepare',memory)
     monkeypatch.setattr(chat.memory,'needs_compression',lambda *args:False)
@@ -376,6 +377,13 @@ def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch)
     session={'id':cid,'parent_id':None}
     context=({'context_tokens':32768,'max_tokens':16},'key','system\n'+json.dumps({'available_skills':[]}),[])
     async def use_sandbox():
+        public=await chat.prepare(user,request(cid,'inputs'),{**overview,'_private_context':False},context,session)
+        public_tool=public[0]['_execute_entry_tool']
+        assert public[0]['_sandbox_https_enabled'] is False
+        with pytest.raises(ValueError,match='未授权文件'):
+            await public_tool('run_python',{'code':'print(1)','input_file_ids':[original]})
+        assert (await public_tool('run_python',{'code':'print(2)'}))['status']=='success'
+        captured.clear()
         prepared=await chat.prepare(user,request(cid,'inputs'),overview,context,session)
         tool=prepared[0]['_execute_entry_tool']
         with pytest.raises(ValueError,match='未授权文件'):
@@ -455,15 +463,15 @@ def test_unified_html_and_animation_setting(context):
         assert response.status_code == 200, response.text
         return {item['id']: item['enabled'] for item in response.json()['items']}
 
-    assert switches(result) == {'python': False, 'animation': False}
+    assert switches(result) == {'animation': False}
     updated = user.patch('/api/conversations/'+cid+'/tools', json={'tools': {'animation': True}})
-    assert switches(updated) == {'python': True, 'animation': True}
+    assert switches(updated) == {'animation': True}
     assert switches(user.get('/api/conversations/'+cid+'/tools')) == switches(updated)
     from avatar.conversation.tools.html import CREATE_HTML as html
     assert html['description'].startswith('工具用于生成基于html的网页、2d动画和3d动画')
     assert set(html['parameters']['properties'])==set(html['parameters']['required'])=={'filename','html'}
     assert user.patch('/api/conversations/'+cid+'/tools',json={'tools':{'mermaid':False}}).status_code==422
-    assert user.patch('/api/conversations/'+cid+'/tools',json={'tools':{'python':True}}).status_code==200
+    assert switches(user.patch('/api/conversations/'+cid+'/tools',json={'tools':{'python':False}}))=={'animation':True}
     from avatar.conversation.tools.builtin import MERMAID_INSTRUCTIONS
     assert '始终可用' in MERMAID_INSTRUCTIONS and 'mermaid' in MERMAID_INSTRUCTIONS
 

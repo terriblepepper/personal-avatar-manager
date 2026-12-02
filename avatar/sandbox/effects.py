@@ -7,6 +7,7 @@ from copy import deepcopy
 from fastapi import HTTPException
 
 from avatar.core.execution import AgentNeedsInput, check_execution
+from avatar.sandbox.backend import VerifiedInput
 from avatar.sandbox.https_inputs import configured_resources
 from avatar.skills.policy import require_skills_enabled
 
@@ -15,20 +16,36 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def file_versions(inputs, ids, resources=None):
+def file_versions(inputs, ids, resources=None, maximum=None):
     versions = {}
-    size = 0
     for identifier in ids:
         item = inputs.get(identifier)
         if not item:
             raise HTTPException(409, '沙箱原件已删除或不再授权，未使用结果')
-        data = item['read']()
-        size += len(data)
-        if size > 8 * 1024 * 1024:
-            raise HTTPException(413, '沙箱原件输入超过 8 MiB')
-        versions[identifier] = _digest(data)
-        if resources is not None:
-            resources[item['path']] = data
+        if scan := item.get('scan'):
+            digest, size, _ = scan(maximum, False)
+            if resources is not None:
+                def load(scan=scan, expected=digest, size=size):
+                    try:
+                        actual, _, data = scan(size, True)
+                    except HTTPException as exc:
+                        if exc.status_code == 413:
+                            raise HTTPException(409, '沙箱原件大小已改变') from exc
+                        raise
+                    if actual != expected:
+                        raise HTTPException(409, '沙箱原件版本已改变')
+                    return data
+                resources[item['path']] = VerifiedInput(size, load)
+        else:
+            data = item['read']()
+            size, digest = len(data), _digest(data)
+            if resources is not None:
+                resources[item['path']] = data
+        versions[identifier] = digest
+        if maximum is not None:
+            maximum -= size
+            if maximum < 0:
+                raise HTTPException(413, '沙箱原件超出单容器存储上限')
     return versions
 
 

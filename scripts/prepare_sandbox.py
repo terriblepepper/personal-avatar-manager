@@ -94,9 +94,23 @@ def prepare_images(settings, config):
 
 
 async def check(settings):
+    import psycopg
+    from avatar.core.resource_budget import ResourcePolicy
     from avatar.sandbox.factory import create_sandbox_backend
     backend = create_sandbox_backend(settings)
     try:
+        if url := os.getenv('DATABASE_URL'):
+            # The control plane can be prepared before the application database is started.
+            try:
+                with psycopg.connect(url, connect_timeout=3) as db:
+                    db.execute('SET TRANSACTION READ ONLY')
+                    if db.execute("SELECT to_regclass('settings')").fetchone()[0]:
+                        row = db.execute("SELECT value FROM settings WHERE key='rag_resource_policy'").fetchone()
+                        if row and (policy := ResourcePolicy.model_validate_json(row[0]).sandbox):
+                            backend.configure(policy)
+            except psycopg.OperationalError:
+                print('平台数据库暂不可用，本次自检采用部署默认配额。', file=sys.stderr)
+        print(f'自检容器存储配额 {backend.policy.storage_mib} MiB。')
         await backend.healthcheck()
     finally:
         await backend.aclose()

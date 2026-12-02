@@ -123,9 +123,11 @@ def test_opensandbox_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
     from avatar.sandbox.limits import collect_inputs, user_workspace
     for name in ('../a', '/root', 'https/item', '_runtime/meta', 'x/../a', 'a\\b'):
         with pytest.raises(ValueError):
-            collect_inputs({name: b'x'}, {})
+            collect_inputs({name: b'x'}, {}, 64*1024**2)
+    data = b'x' * (9 * 1024**2)
+    assert collect_inputs({'a': data}, {}, len(data)) == {'a': data}
     with pytest.raises(ValueError):
-        collect_inputs({'a': b'x' * (8 * 1024**2 + 1)}, {})
+        collect_inputs({'a': data}, {'https/ref': b'x'}, len(data))
     with user_workspace(tmp_path, '../account-a') as a, user_workspace(tmp_path, 'account-b') as b:
         assert a.parent != b.parent and a.parent.parent == b.parent.parent == tmp_path / 'workspaces'
         (a / 'same.txt').write_bytes(b'a')
@@ -147,11 +149,40 @@ def test_opensandbox_stream_and_export_budgets():
     with pytest.raises(sdk.SandboxExecutionError, match='30 MiB'):
         asyncio.run(consume())
     with pytest.raises(ValueError):
-        validate_exported_files([('unsafe.sh', b'')])
+        validate_exported_files([('unsafe.sh', b'')], 32*MIB)
+    assert len(validate_exported_files([('large.txt', block*31)], 32*MIB)[0]['data']) == 31*MIB
     with pytest.raises(sdk.SandboxExecutionError):
-        validate_exported_files([('large.txt', block*11)])
-    with pytest.raises(sdk.SandboxExecutionError):
-        validate_exported_files([('a.txt', block*8)]*3)
+        validate_exported_files([('a.txt', block*8)]*3, 23*MIB)
+
+
+def test_live_sandbox_limits_apply_when_a_slot_is_granted():
+    from avatar.core.resource_budget import SandboxBudget
+    from avatar.sandbox.limits import SandboxConcurrencyLimiter
+
+    async def run():
+        old = SandboxBudget(concurrency=1)
+        larger = SandboxBudget(concurrency=2, storage_mib=128)
+        limiter = SandboxConcurrencyLimiter(old)
+        async with limiter.acquire('a') as first:
+            queued = limiter.acquire('b')
+            waiting = asyncio.create_task(queued.__aenter__())
+            await asyncio.sleep(0)
+            assert not waiting.done()
+            limiter.configure(larger)
+            assert await asyncio.wait_for(waiting, 1) == larger
+            assert first == old
+            limiter.configure(old)
+            next_slot = limiter.acquire('a')
+            pending = asyncio.create_task(next_slot.__aenter__())
+            await asyncio.sleep(0)
+            assert not pending.done()
+            await queued.__aexit__(None, None, None)
+            assert not pending.done()
+        assert await asyncio.wait_for(pending, 1) == old
+        await next_slot.__aexit__(None, None, None)
+        assert not limiter.active and not limiter.waiting and not limiter.users
+
+    asyncio.run(run())
 
 
 def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
@@ -171,6 +202,7 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
 
     async def commands(argv, *, handlers):
         if argv[3] == 'guard':
+            await handlers.on_stdout(SimpleNamespace(text=str(64 * 1024**2)))
             return result
         if argv[3] == 'export':
             await handlers.on_stdout(SimpleNamespace(text=hashlib.sha256(body).hexdigest()))
@@ -217,7 +249,7 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         assert (await invoke())['stdout'] == ['6']
         policy = sent[0]['network_policy']
         assert policy.default_action == 'deny' and policy.egress == []
-        assert sent[0]['resource'] == {'cpu': '1', 'memory': '512Mi'}
+        assert sent[0]['resource'] == {'cpu': '1', 'memory': '512Mi', 'ephemeral-storage': '64Mi'}
         assert 'volumes' not in sent[0] and 'PATH' not in sent[0]['env'] and 'DATABASE_URL' not in sent[0]['env']
         assert events == ['authorize','write','authorize']
         mode = 'offline'

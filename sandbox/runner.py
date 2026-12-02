@@ -8,11 +8,16 @@ import socket
 import stat
 import sys
 
-MIB = 1024**2
 NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 
 
+def capacity():
+    fs = os.statvfs('/workspace')
+    return fs.f_blocks * fs.f_frsize
+
+
 def exports():
+    maximum = capacity()
     listing = []
     entries = total = 0
 
@@ -33,13 +38,20 @@ def exports():
                         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                             raise ValueError('只允许导出普通文件')
                         total += info.st_size
-                        if info.st_size > 10*MIB or total > 20*MIB:
+                        if total > maximum:
                             raise ValueError('生成文件超过大小限制')
                         with os.fdopen(os.dup(fd), 'rb') as stream:
-                            body = stream.read(info.st_size + 1)
-                        if len(body) != info.st_size:
-                            raise ValueError('输出文件在读取中改变')
-                        listing.append(['/'.join(parts), len(body), hashlib.sha256(body).hexdigest()])
+                            digest = hashlib.sha256()
+                            remaining = info.st_size
+                            while remaining:
+                                block = stream.read(min(remaining, 1024**2))
+                                if not block:
+                                    raise ValueError('输出文件在读取中改变')
+                                digest.update(block)
+                                remaining -= len(block)
+                            if stream.read(1):
+                                raise ValueError('输出文件在读取中改变')
+                        listing.append(['/'.join(parts), info.st_size, digest.hexdigest()])
                 finally:
                     os.close(fd)
 
@@ -51,12 +63,13 @@ def exports():
     return listing
 
 
-def guard(pids):
+def guard(pids, expected):
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
     if (os.getuid() == 0 or int(status['CapEff'], 16) or int(status['NoNewPrivs']) != 1
             or int(Path('/sys/fs/cgroup/pids.max').read_text()) > pids
             or Path('/workspace').resolve() != Path('/dev/shm/workspace')
-            or os.statvfs('/workspace').f_blocks * os.statvfs('/workspace').f_frsize > 128*1024**2):
+            or capacity() != expected or not (os.statvfs('/').f_flag & os.ST_RDONLY)
+            or any(os.stat(path).st_dev != os.stat('/workspace').st_dev for path in ('/tmp', '/var/tmp'))):
         raise RuntimeError('容器隔离配置无效')
     gateway = next(bytes.fromhex(r.split()[2])[::-1] for r in Path('/proc/net/route').read_text().splitlines()[1:]
                    if r.split()[1] == '00000000')
@@ -77,7 +90,8 @@ def guard(pids):
 if __name__ == '__main__':
     os.chdir('/workspace')
     if sys.argv[1] == 'guard':
-        guard(int(sys.argv[2]))
+        guard(int(sys.argv[2]), int(sys.argv[3]))
+        print(capacity())
     elif sys.argv[1] == 'run':
         sys.argv = sys.argv[2:]
         sys.path.insert(0, str(Path(sys.argv[0]).resolve().parent))

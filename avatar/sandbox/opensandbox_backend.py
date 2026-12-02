@@ -17,6 +17,7 @@ from opensandbox.exceptions import SandboxApiException, SandboxError, SandboxExc
 from opensandbox.models import NetworkPolicy, WriteEntry
 from opensandbox.models.execd import ExecutionHandlers
 
+from avatar.core.resource_budget import SandboxBudget
 from avatar.core.execution import run_blocking
 from avatar.sandbox.backend import SandboxExecutionError, SandboxUnavailable
 from avatar.sandbox.https_inputs import fetch_inputs
@@ -52,7 +53,8 @@ class SandboxTransport(httpx.AsyncHTTPTransport):
         if response.headers.get('content-encoding', 'identity') != 'identity':
             await response.aclose()
             raise SandboxExecutionError('沙箱数据面返回了未经允许的压缩响应')
-        response.stream = BoundedStream(response.stream)
+        if not (request.method == 'GET' and request.url.path.endswith('/files/download') and response.is_success):
+            response.stream = BoundedStream(response.stream)
         return response
 
 
@@ -119,7 +121,7 @@ async def download(box, path, target, maximum):
     return target.read_bytes()
 
 
-async def exported(box, work):
+async def exported(box, work, maximum):
     manifest = GUEST + '_runtime/' + uuid4().hex
     digest, _ = await command(box, ['/usr/local/bin/python', '-I', RUNNER, 'export', manifest])
     body = await download(box, manifest, work / 'manifest.json', MIB)
@@ -136,16 +138,16 @@ async def exported(box, work):
         name, size, digest = row
         path = PurePosixPath(name)
         if (not path.parts or path.is_absolute() or '..' in path.parts or str(path) != name
-                or '\\' in name or type(size) is not int or not 0 <= size <= 10*MIB):
+                or '\\' in name or type(size) is not int or not 0 <= size <= maximum):
             raise SandboxExecutionError('沙箱产物路径或大小无效')
         total += size
-        if total > 20*MIB:
+        if total > maximum:
             raise SandboxExecutionError('沙箱生成文件总量超限')
         data = await download(box, GUEST+'outputs/'+name, work / str(index), size)
         if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
             raise SandboxExecutionError('沙箱产物在读取中改变')
         files.append((path.name, data))
-    return validate_exported_files(files)
+    return validate_exported_files(files, maximum)
 
 
 async def destroy(box):
@@ -189,10 +191,17 @@ async def destroy_when_created(creating):
 class OpenSandboxBackend:
     def __init__(self, settings):
         self.settings = settings
-        self.limiter = SandboxConcurrencyLimiter(max(1, settings.sandbox_concurrency))
+        self.limiter = SandboxConcurrencyLimiter(SandboxBudget.from_settings(settings) if settings.sandbox_enabled else SandboxBudget())
         self.transport = None
         self.tasks = set()
         self.closed = False
+
+    @property
+    def policy(self):
+        return self.limiter.policy
+
+    def configure(self, policy):
+        self.limiter.configure(policy)
 
     def connection(self):
         s = self.settings
@@ -202,7 +211,7 @@ class OpenSandboxBackend:
         except ValueError:
             raise SandboxUnavailable() from None
         if (self.closed or not s.sandbox_enabled or s.sandbox_network_policy != 'deny'
-                or s.sandbox_concurrency < 1 or not url.hostname or url.username is not None
+                or not url.hostname or url.username is not None
                 or url.password is not None or url.path not in ('', '/') or url.query or url.fragment
                 or url.scheme not in ('http', 'https')
                 or (url.scheme == 'http' and url.hostname not in ('127.0.0.1', '::1', 'localhost'))):
@@ -229,27 +238,28 @@ class OpenSandboxBackend:
         if not isinstance(args, list) or len(args) > 40 or any(not isinstance(a, str) or len(a) > 2000 for a in args):
             raise ValueError('脚本参数必须为最多 40 个短字符串')
         s = self.settings
-        seconds = min(s.sandbox_timeout, timeout) if timeout is not None else s.sandbox_timeout
-        if not math.isfinite(seconds) or seconds <= 0 or not 0 < s.sandbox_ready_timeout <= 300:
+        if (timeout is not None and (not math.isfinite(timeout) or timeout <= 0)) or not 0 < s.sandbox_ready_timeout <= 300:
             raise SandboxUnavailable()
         task = asyncio.current_task()
         self.tasks.add(task)
         try:
-            async with self.limiter.acquire(user_id):
+            async with self.limiter.acquire(user_id) as policy:
+                seconds = min(policy.timeout_seconds, timeout) if timeout is not None else policy.timeout_seconds
                 connection = self.connection()
                 if authorize:
                     await run_blocking(authorize)
                 remote = await fetch_inputs(https_inputs or [])
-                inputs = await run_blocking(collect_inputs, resources, remote)
+                inputs = await run_blocking(collect_inputs, resources, remote, policy.storage_bytes)
                 with user_workspace(s.sandbox_data_dir, user_id) as work:
-                    return await self._run(work, connection, inputs, script, args, seconds, authorize)
+                    return await self._run(work, connection, inputs, script, args, seconds, authorize, policy)
         finally:
             self.tasks.discard(task)
 
-    async def _run(self, work, connection, inputs, script, args, timeout, authorize):
+    async def _run(self, work, connection, inputs, script, args, timeout, authorize, policy):
         s = self.settings
         creating = asyncio.create_task(Sandbox.create(
-            s.sandbox_image, connection_config=connection, resource={'cpu': s.sandbox_cpu, 'memory': s.sandbox_memory},
+            s.sandbox_image, connection_config=connection, resource={
+                'cpu': f'{policy.cpu:g}', 'memory': f'{policy.memory_mib}Mi', 'ephemeral-storage': f'{policy.storage_mib}Mi'},
             env=ENV.copy(), network_policy=NetworkPolicy(default_action='deny', egress=[]),
             metadata={'avatar-account': work.parent.name[:48], 'avatar-run': work.name.rstrip('_-')},
             timeout=timedelta(seconds=max(120, 2*timeout+s.sandbox_ready_timeout)),
@@ -271,7 +281,10 @@ class OpenSandboxBackend:
         try:
             async with asyncio.timeout(timeout):
                 try:
-                    await command(box, ['/usr/local/bin/python', '-I', RUNNER, 'guard', str(s.sandbox_pids_limit)])
+                    capacity, _ = await command(box, ['/usr/local/bin/python', '-I', RUNNER, 'guard',
+                                                      str(s.sandbox_pids_limit), str(policy.storage_bytes)])
+                    if capacity != [str(policy.storage_bytes)]:
+                        raise SandboxExecutionError('控制端未落实容器存储配额')
                 except SandboxExecutionError as exc:
                     raise SandboxUnavailable() from exc
                 await box.files.write_files([WriteEntry(path=GUEST+name, data=body, mode=600)
@@ -280,7 +293,7 @@ class OpenSandboxBackend:
                     await run_blocking(authorize)
                 stdout, stderr = await command(box, ['/usr/local/bin/python', '-I', RUNNER, 'run', script, *args],
                                                user_code=True)
-                files = await exported(box, work)
+                files = await exported(box, work, policy.storage_bytes)
                 return dict(status='success', stdout=stdout, stderr=stderr, error='', files=files)
         except TimeoutError:
             raise SandboxExecutionError(f'沙箱执行超过 {timeout:g} 秒，已终止') from None

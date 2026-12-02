@@ -9,7 +9,7 @@ from avatar.files.formats import TYPES
 from avatar.files.parsing.media_types import MEDIA, validate_media
 
 
-# Model and sandbox outputs retain a separate per-file processing bound.
+# Per-file processing bound for model and peer channels.
 MAX_FILE = 10 * 1024 * 1024
 MAX_CHAT_UPLOAD = 100 * 1024**2
 CHAT_UPLOAD_ERROR = '会话附件不能超过 100 MiB'
@@ -25,11 +25,6 @@ def check_chat_upload_size(size):
 
 def html_file_limit(filename):
     return MAX_SOURCE_BYTES if (filename or '').lower().endswith(ARTIFACT_SUFFIXES) else None
-
-
-def chat_file_limit(filename):
-    limit = html_file_limit(filename)
-    return MAX_FILE if limit is None else limit
 
 
 class OfficeDirectory:

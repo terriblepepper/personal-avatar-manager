@@ -3,6 +3,7 @@ from fastapi import HTTPException
 from pathlib import Path
 import json
 from contextlib import contextmanager
+from avatar.files.conversation.resources import scan_input
 from avatar.core.execution import current_generation, authorization, execution_guard
 from avatar.skills.policy import require_skills_enabled
 from avatar.conversation.pause_state import pending, available_outputs
@@ -62,11 +63,13 @@ def validate_authorization(db,job=None,*,lock=False):
         require_skills_enabled()
 
 
-def sandbox_inputs(chat,user_id,parent_id,files,saved=(),pause_id=None):
+def sandbox_inputs(chat,user_id,parent_id,files,saved=(),pause_id=None,*,include_profile=True):
     database=chat.service.database;scope=authorization();job=current_generation.get()
-    with database.connect() as db:
-        profile=[dict(row) for row in db.execute('SELECT id,filename FROM attachments WHERE user_id=?',(user_id,))]
-    def read(source,identifier,directory):
+    profile=[]
+    if include_profile:
+        with database.connect() as db:
+            profile=[dict(row) for row in db.execute('SELECT id,filename FROM attachments WHERE user_id=?',(user_id,))]
+    def read(source,identifier,directory,maximum,keep):
         with database.connect() as db:
             validate_authorization(db,job)
             if source=='generated':
@@ -81,7 +84,7 @@ def sandbox_inputs(chat,user_id,parent_id,files,saved=(),pause_id=None):
             try:
                 path=(directory.new(user_id,identifier+'.blob') if source=='profile'
                       else directory.path(user_id,parent_id,identifier+'.blob'))
-                with path.open('rb') as stream:return stream.read(8*1024*1024+1)
+                with path.open('rb') as stream:return scan_input(stream,maximum,keep=keep)
             except FileNotFoundError:raise HTTPException(404,'文件原件已删除') from None
     inputs={}
     for source,items,directory,permission in [('chat',files,chat.chat_files.directory,'files'),('profile',profile,chat.service.attachments.directory,'materials'),('generated',saved,chat.chat_files.directory,None)]:
@@ -89,5 +92,6 @@ def sandbox_inputs(chat,user_id,parent_id,files,saved=(),pause_id=None):
             identifier=item['id']
             if permission and scope is not None and identifier not in scope.get(permission,[]):continue
             inputs[identifier]={'path':'inputs/'+identifier+'/'+Path(item['filename']).name,
-                                'read':lambda source=source,identifier=identifier,directory=directory:read(source,identifier,directory)}
+                                'scan':lambda maximum,keep,source=source,identifier=identifier,directory=directory:
+                                    read(source,identifier,directory,maximum,keep)}
     return inputs
