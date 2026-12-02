@@ -64,6 +64,11 @@ def clear_run(db, row, run):
         RunStore.clear_in(db, run['owner'], 'protocol', str(row['task_number']), run['run_id'])
 
 
+
+def settle_in(db, rowid, outcome):
+    db.execute('UPDATE avatar_direct_receipts SET settled=TRUE,outcome=? WHERE task_number=? AND NOT settled',
+               (outcome, rowid))
+
 def close_in(db, row, document, state, message=None, *, reason=None):
     run = document.pop('_agent_resume', {})
     previous_run = document.pop('_audit_run_id', None)
@@ -76,6 +81,8 @@ def close_in(db, row, document, state, message=None, *, reason=None):
         status['dataItems']=[{'type':'text','text':message}]
     document.update(id=uuid.uuid4().hex,sentAt=now(),status=status)
     db.execute('UPDATE avatar_aip_tasks SET document=?,deadline=NULL WHERE task_number=?',(dump(document),row['task_number']))
+    if 'direct_peer' in row.keys() and row['direct_peer']:
+        settle_in(db, row['task_number'], 'interrupted' if reason=='interrupted' else state)
     audit_outcome(document, run, reason or state, previous_run=previous_run)
     return public_result(document)
 
@@ -85,6 +92,8 @@ def expire_in(db, row, document):
 
 
 def interrupt_in(db, row, document):
+    if 'direct_peer' in row.keys() and row['direct_peer']:
+        return close_in(db, row, document, 'failed', '执行已中断，请核对已有结果后重新发起任务', reason='interrupted')
     if work_expired(document):
         return expire_in(db, row, document)
     run = document.pop('_agent_resume', {})
@@ -147,7 +156,7 @@ def renew(database, rowid, writer, run, conversation_id=None, *, work_until):
 # 结果与约束：只更新原任务，不覆盖已取消结果；成功等待 Leader 确认最多 300 秒。
 
 def finish_in(db, rowid, result, run, state, message, *, reason=None, delivery=None, files=()):
-    row = db.execute('SELECT task_number,document FROM avatar_aip_tasks WHERE task_number=?',(rowid,)).fetchone()
+    row = db.execute('SELECT task_number,document,direct_peer FROM avatar_aip_tasks WHERE task_number=?',(rowid,)).fetchone()
     if not row:
         raise RunConflict('原任务已删除')
     current = json.loads(row['document'])
@@ -173,6 +182,8 @@ def finish_in(db, rowid, result, run, state, message, *, reason=None, delivery=N
         clear_run(db,row,run)
     db.execute('UPDATE avatar_aip_tasks SET document=?,deadline=? WHERE task_number=?',
                (dump(document),time.time()+300 if state=='awaiting-completion' else None,rowid))
+    if row['direct_peer']:
+        settle_in(db, rowid, state)
     audit_outcome(document, run, reason or state)
     return public_result(document)
 

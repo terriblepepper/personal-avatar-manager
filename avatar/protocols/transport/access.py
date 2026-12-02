@@ -24,16 +24,26 @@ async def publish_access(ctx, entity, direction, peer_aic, command, outcome, err
         logging.getLogger(__name__).warning('WIT 访问日志写入失败（%s）', type(exc).__name__)
 
 
-class LoggedDirectPartnerComponent(BaseDirectPartnerComponent):
+class DirectAccessContext:
+    async def _setup(self, ctx):
+        await super()._setup(ctx)
+        self._access_context = ctx
+
+    async def _teardown(self, ctx):
+        self._access_context = None
+        await super()._teardown(ctx)
+
+
+class LoggedDirectPartnerComponent(DirectAccessContext, BaseDirectPartnerComponent):
     async def _handle(self, command, *, context):
         entity = current_local_entity()
         try:
             result = await self._dispatch_command(command, context=context)
         except Exception as exc:
             if entity is not None:
-                await publish_access(self._require_active(), entity, 'inbound', context.peer_aic,
+                await publish_access(self._access_context, entity, 'inbound', context.peer_aic,
                                      command, 'error', type(exc).__name__)
             raise
         if entity is not None:
-            await publish_access(self._require_active(), entity, 'inbound', context.peer_aic, command, 'success')
+            await publish_access(self._access_context, entity, 'inbound', context.peer_aic, command, 'success')
         return result

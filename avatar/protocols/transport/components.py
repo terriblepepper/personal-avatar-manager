@@ -3,7 +3,6 @@ from wit.acps.identity import current_local_entity, use_local_entity
 from wit.components import WitComponent
 from wit_acps_amp import AmpEmitterComponent
 from wit_acps_identity import ENTITY_DIRECTORY
-from wit_acps_task_runtime import TaskRuntimeComponent
 
 
 class LocalEntityDirectoryComponent(WitComponent):
@@ -29,7 +28,7 @@ class LocalAmpEmitter(AmpEmitterComponent):
             return await super().emit_audit(body, trace=trace)
 
 
-def install_task_components(agent, directory, aic, root, settings, runner, *, sample_interval=0):
+def install_amp_components(agent, directory, aic, root, settings, *, sample_interval=0):
     amp_config = {
         'store': 'file',
         'log_dir': str((root / 'amp-logs').resolve()),
@@ -44,12 +43,6 @@ def install_task_components(agent, directory, aic, root, settings, runner, *, sa
     amp.local_aic = aic
     agent.install(LocalEntityDirectoryComponent(directory), required=True)
     agent.install(amp, required=True)
-    agent.install(runner, required=True)
-    agent.install(TaskRuntimeComponent.from_config({
-        'state_dir': str((root / 'task-state').resolve()),
-        'executor': 'service',
-        'max_running': 8,
-    }), required=True)
 
 
 async def stop_entity_agent(agent, directory, aic):

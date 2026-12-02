@@ -61,12 +61,13 @@ def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkey
     asyncio.run(check())
 
 
-def test_peer_sender_resolves_oidc_through_runtime_pool_off_loop(pg_database, tmp_path, monkeypatch):
+def test_peer_sender_replays_postgres_command_and_tracks_changed_results(pg_database, monkeypatch):
     from contextlib import nullcontext
     from threading import get_ident
+    from psycopg_pool import PoolClosed
     from wit.acps.aip.base import AipContext
-    from wit_acps_task_runtime import TASK_RUNTIME, TaskRuntime, TaskStore
     from avatar.protocols.transport import peer
+    from avatar.protocols.transport.delegated import delegated
 
     event_thread = get_ident()
     def owner(settings, user_id, *, db):
@@ -75,33 +76,97 @@ def test_peer_sender_resolves_oidc_through_runtime_pool_off_loop(pg_database, tm
     monkeypatch.setattr(peer, 'entity_oidc_identity', owner)
     monkeypatch.setattr(peer, 'use_local_entity', lambda entity: nullcontext())
     result = dict(id='result', taskId='task', sessionId='session', status={'state':'working'})
+    final = dict(result, id='final', status={'state':'awaiting-completion','stateChangedAt':'2026-01-02T00:00:00Z'})
+    ended = dict(final, id='end', status={'state':'completed','stateChangedAt':'2026-01-03T00:00:00Z'})
     rpc = AsyncMock(side_effect=[ConnectionError('lost response'), result])
-    services = {peer.DIRECT_LEADER:SimpleNamespace(get_task=rpc)}
+    polls = AsyncMock(side_effect=[dict(result,id='poll-a'),dict(result,id='poll-b'),final,dict(final,id='same-state')])
+    writes = []
+    closed = False
+    def connect(*args, **kwargs):
+        assert get_ident() != event_thread
+        if closed:
+            raise PoolClosed('shutting down')
+        writes.append(kwargs.get('write', False))
+        return pg_database.connect(*args, **kwargs)
+    services = {peer.DIRECT_LEADER:SimpleNamespace(start_task=rpc,get_task=polls)}
     runtime = SimpleNamespace(
-        settings=SimpleNamespace(), database=pg_database,
+        settings=SimpleNamespace(), database=SimpleNamespace(connect=connect),
         instances={'leader':('L', SimpleNamespace(context=services), SimpleNamespace(serving=True), 'local'),
                    'peer':('P',None,SimpleNamespace(serving=True),'remote')},
         directories={'leader':SimpleNamespace(select=AsyncMock(return_value=object()))})
     job = {'id':'task','session_id':'session'}
-    for first in (True, False):
-        store = TaskStore(tmp_path/'leader')
-        try:
-            services[TASK_RUNTIME] = tracker = TaskRuntime(store)
-            send = PeerAcpsTransport(runtime).send(job,'leader','peer','get','request')
-            if first:
-                with pytest.raises(ConnectionError):
-                    asyncio.run(send)
-                assert len(store.items('delegated-command')) == 1
-            else:
-                assert asyncio.run(send) == result
-                assert tracker.delegated('task', AipContext(local_aic='L',peer_aic='P'), session_id='session') == result
-                with pytest.raises(ValueError, match='ID reused'):
-                    asyncio.run(PeerAcpsTransport(runtime).send(dict(job, id='different'),'leader','peer','get','request'))
-        finally:
-            store.close()
+    ctx = AipContext(local_aic='L',peer_aic='P')
+    with pytest.raises(ConnectionError):
+        asyncio.run(PeerAcpsTransport(runtime).send(job,'leader','peer','start','request'))
+    transport = PeerAcpsTransport(runtime)
+    assert asyncio.run(transport.send(job,'leader','peer','start','request')) == result
+    with pytest.raises(ValueError, match='ID reused'):
+        asyncio.run(transport.send(dict(job,id='different'),'leader','peer','start','request'))
+    writes.clear()
+    for index in range(4):
+        asyncio.run(transport.send(job,'leader','peer','get',f'poll-{index}'))
+    assert writes.count(True) == 1
+    with pg_database.connect() as db:
+        assert delegated(db, ctx, 'task', session_id='session') == final
+        times = db.execute('SELECT command_id,sent_at FROM agent_wire_command_times').fetchall()
+        assert [tuple(row) for row in times] == [('request', rpc.await_args.args[0]['sentAt'])]
+        assert db.execute('SELECT COUNT(*) FROM agent_wire_delegated_results').fetchone()[0] == 2
+    async def stop_during_rpc(*args, **kwargs):
+        runtime.instances.clear()
+        return ended
+    polls.side_effect = stop_during_rpc
+    instances = runtime.instances.copy()
+    assert asyncio.run(transport.send(job,'leader','peer','get','last-poll')) == ended
+    with pg_database.connect() as db:
+        assert delegated(db, ctx, 'task', session_id='session') == ended
+    runtime.instances.update(instances)
+    async def db_shutdown(*args, **kwargs):
+        nonlocal closed
+        closed = True
+        return ended
+    polls.side_effect = db_shutdown
+    assert asyncio.run(transport.send(job,'leader','peer','get','shutdown-poll')) == ended
     first, repeated = [call.args[0] for call in rpc.await_args_list]
     assert first == repeated
     assert first['commandParams']['requester'] == {'id':'subject','issuer':'issuer'}
+
+
+def test_peer_postgres_migrates_receipts_and_keeps_terminal_scope(pg_database):
+    import hashlib
+    import json
+    from wit.acps.aip.base import AipContext
+    from avatar.protocols.transport.delegated import delegated, record_command, record_result
+
+    ctx = AipContext('local','peer')
+    old_stamp = '2024-01-01T00:00:00+00:00'
+    command = dict(command='start',taskId='T',sessionId='S',id='first',dataItems=['原文'])
+    fields = ('command','taskId','sessionId','groupId','commandParams','dataItems','mentions')
+    semantic = {k:command.get(k) for k in fields}
+    digest = hashlib.sha256(json.dumps(semantic,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+    with pg_database.connect(write=True) as db:
+        db.execute('INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at) VALUES(?,?,?,?)',
+                   ('local','peer','first',old_stamp))
+        db.execute('INSERT INTO agent_wire_receipts(local_aic,peer_aic,command_id,fingerprint) VALUES(?,?,?,?)',
+                   ('peer','local','first',digest))
+        with pytest.raises(ValueError, match='ID reused'):
+            record_command(db, dict(command, dataItems=['changed']), ctx)
+        assert record_command(db, command, ctx)['sentAt'] == old_stamp
+    def response(key,state,stamp):
+        return dict(id=key,taskId='T',sessionId='S',status=dict(state=state,stateChangedAt=stamp))
+    latest = response('new','awaiting-completion','2026-01-02T00:00:00Z')
+    stale = response('old','awaiting-input','2026-01-01T12:00:00+08:00')
+    terminal = response('end','completed','2026-01-03T00:00:00Z')
+    group = AipContext('local','peer','another-group')
+    for message in (latest,stale,terminal,dict(latest,id='too-late')):
+        record_result(pg_database,'owner',ctx,message)
+    record_result(pg_database,'owner',group,stale)
+    with pytest.raises(ValueError, match='Result ID reused'):
+        record_result(pg_database,'owner',ctx,dict(terminal,sessionId='other'))
+    with pg_database.connect() as db:
+        assert delegated(db, ctx,'T',session_id='S') == terminal
+        assert delegated(db, group,'T',session_id='S') == stale
+        assert delegated(db, ctx,'T',session_id='other') is None
+        assert db.execute('SELECT COUNT(*) FROM agent_wire_delegated_results').fetchone()[0] == 3
 
 
 def test_peer_transport_polls_accepted_task_without_resending(context):
@@ -132,6 +197,25 @@ def supplemented_task(context,monkeypatch):
     async def no_controls(*args):pass
     monkeypatch.setattr(service.recovery,'flush_controls',no_controls)
     return service,users,identifier
+
+
+def test_peer_time_retention_preserves_referenced_commands(supplemented_task):
+    from avatar.protocols.transport.delegated import prune_peer_command_times
+    service, _, task_id = supplemented_task
+    old = '2000-01-01T00:00:00+00:00'
+    with service.database.connect(write=True) as db:
+        for local, remote, key, stamp, task in [
+                ('L','P','orphan',old,None), ('L','P','recent',now(),None),
+                ('L','P','history',old,task_id), ('peer-0','peer-1','active-legacy',old,None),
+                ('L','P','old-control',old,None), ('L','P','old-generation',old,None)]:
+            db.execute('INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at,task_id) VALUES(?,?,?,?,?)',
+                       (local,remote,key,stamp,task))
+        db.execute("INSERT INTO agent_wire_receipts VALUES('P','L','old-control','hash','{}')")
+        db.execute("INSERT INTO agent_wire_results VALUES('old-generation','P','L','session','other','completed','{}')")
+    prune_peer_command_times(service.database)
+    with service.database.connect() as db:
+        keys = {row[0] for row in db.execute('SELECT command_id FROM agent_wire_command_times')}
+    assert keys == {'recent','history','active-legacy','old-control','old-generation'}
 
 
 def test_peer_public_material_staging_reuses_verified_receipt(context, supplemented_task):
@@ -1228,7 +1312,7 @@ def test_react_entry_checkpoints_keep_proofs_written_before_model(context, suppl
 def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_path):
     from uuid import uuid4
     from wit.acps.aip.base import AipContext
-    from wit_acps_task_runtime import TASK_RUNTIME
+    from avatar.protocols.transport.delegated import delegated
     from avatar.core.config import Settings
     from avatar.protocols.registration.entity import entity_identity_paths
     from avatar.runtime.personal_aip import PersonalAipRuntime
@@ -1267,8 +1351,8 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_p
             assert initial['products'][0]['dataItems'][0]['text'] == payload
             assert await transport.send(job,'bob','alice','start','start-id') == initial
             final = await transport.send(job,'bob','alice','complete','complete-id')
-            tracker = runtime.instances['bob'][1].context.get(TASK_RUNTIME)
-            assert tracker.delegated(job['id'], AipContext(bob.aic,alice.aic), session_id=job['session_id']) == final
+            with pg_database.connect() as db:
+                assert delegated(db, AipContext(bob.aic,alice.aic), job['id'], session_id=job['session_id']) == final
             assert final['status']['state'] == 'completed'
         finally:
             await runtime.stop()

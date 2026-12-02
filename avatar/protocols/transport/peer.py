@@ -3,15 +3,17 @@ import uuid
 import json
 import asyncio
 import httpx
+import logging
+from psycopg_pool import PoolClosed
 from avatar.protocols.transport.directory import CertificateStatusRateLimited
 from fastapi import HTTPException
 from wit.acps.aip.base import AipContext
 from wit.acps.aip.direct import DIRECT_LEADER
 from wit.acps.identity import use_local_entity
-from wit_acps_task_runtime import TASK_RUNTIME
 from avatar.core.db import now
 from avatar.core.execution import AgentNeedsInput, run_blocking
 from avatar.protocols.transport.endpoints import entity_oidc_identity
+from avatar.protocols.transport.delegated import record_command, record_result
 
 
 from avatar.conversation.collaboration.transport import PeerEndpointUnavailable, current_protocol
@@ -42,25 +44,26 @@ class PeerAcpsTransport:
         command={'type':'task-command','id':command_id,'senderRole':'leader','senderId':local[0],
                  'mentions':[remote[0]],'command':operation,'taskId':job['id'],'sessionId':job['session_id'],
                  'dataItems':[{'type':'data','data':{'peerDialogueTask':job['id']}}] if operation in ('start','continue') else []}
-        def requester():
-            with self.runtime.database.connect(write=True, account_scope=leader_id) as db:
-                owner = entity_oidc_identity(self.runtime.settings, leader_id, db=db)
-                # A lost RPC response must replay the exact wire document across sender restarts.
-                stamp = db.execute("""INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at)
-                    VALUES(?,?,?,?) ON CONFLICT(local_aic,peer_aic,command_id) DO UPDATE
-                    SET sent_at=agent_wire_command_times.sent_at RETURNING sent_at""",
-                    (local[0],remote[0],command_id,now())).fetchone()[0]
-                return owner, stamp
-        owner, command['sentAt'] = await run_blocking(requester)
-        command['commandParams']={'requester':{'id':owner['keycloakSubject'],'issuer':owner['keycloakIssuer']}}
         context=AipContext(local_aic=local[0],peer_aic=remote[0])
+        def prepare():
+            with self.runtime.database.connect(write=operation!='get', account_scope=leader_id) as db:
+                owner = entity_oidc_identity(self.runtime.settings, leader_id, db=db)
+                command['commandParams']={'requester':{'id':owner['keycloakSubject'],'issuer':owner['keycloakIssuer']}}
+                if operation == 'get':
+                    return dict(command, sentAt=now())
+                return record_command(db, command, context)
+        command = await run_blocking(prepare)
         with use_local_entity(entity):
             method=getattr(local[1].context.get(DIRECT_LEADER),{'start':'start_task','continue':'continue_task','complete':'complete_task','cancel':'cancel_task','get':'get_task'}[operation])
-            tracker = local[1].context.get(TASK_RUNTIME)
-            tracker.record_command(command, context)
             result = await method(command,context=context,endpoint=remote[3])
-            tracker.record_result(result, context)
-            return result
+        if result.get('taskId') != job['id'] or result.get('sessionId') != job['session_id'] or result.get('groupId') != context.group_id:
+            raise HTTPException(502,'对端响应的任务或会话与原命令不一致')
+        if operation != 'get' or result['status']['state'] not in ('accepted','working'):
+            try:
+                await run_blocking(record_result,self.runtime.database,leader_id,context,result)
+            except PoolClosed:
+                logging.getLogger(__name__).warning('PostgreSQL pool closed after peer acknowledged a command')
+        return result
 
     async def exchange(self,job,leader_id,partner_id):
         def command_scope():

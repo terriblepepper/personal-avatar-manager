@@ -9,11 +9,11 @@ from wit.acps.aip.direct import BaseDirectLeaderComponent, DirectAuthorizationEr
 from wit.acps.aip.direct.protocol import validate_direct_request, validate_jsonrpc_response, validate_result
 from wit.acps.identity import current_local_entity, peer_aic_from_certificate
 
-from avatar.protocols.transport.access import publish_access
+from avatar.protocols.transport.access import DirectAccessContext, publish_access
 from avatar.protocols.transport.tls_listener import load_cert_chain
 
 
-class DirectLeaderComponent(BaseDirectLeaderComponent):
+class DirectLeaderComponent(DirectAccessContext, BaseDirectLeaderComponent):
     def __init__(self, directory):
         super().__init__()
         self.directory = directory
@@ -41,10 +41,10 @@ class DirectLeaderComponent(BaseDirectLeaderComponent):
         try:
             result = await self._send(command, context, endpoint, address, entity)
         except Exception as exc:
-            await publish_access(self._require_active(), entity, 'outbound', context.peer_aic,
+            await publish_access(self._access_context, entity, 'outbound', context.peer_aic,
                                  command, 'error', type(exc).__name__)
             raise
-        await publish_access(self._require_active(), entity, 'outbound', context.peer_aic, command, 'success')
+        await publish_access(self._access_context, entity, 'outbound', context.peer_aic, command, 'success')
         return result
 
     async def _send(self, command, context, endpoint, address, entity):

@@ -1157,9 +1157,8 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
     from avatar.core.db import now
     from avatar.protocols.tasks import management
     from wit.acps.aip import AipContext
-    from wit_acps_task_runtime import TaskRuntime, TaskStore
     from unittest.mock import AsyncMock
-    from avatar.runtime.system_partner import SystemTaskRunnerComponent
+    from avatar.protocols.tasks.store import SystemTaskStore
 
     profile = {'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
                'organization': '私密机构', 'visibility': {'organization': 'private'}}
@@ -1207,10 +1206,9 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
         })
         service = management.SystemManagementService(pg_database, 'https://platform.test',
             SimpleNamespace(generate=generate), SimpleNamespace(decrypt=lambda _: 'model-key'))
-        store = TaskStore(tmp_path / 'task-state')
         audit = AsyncMock()
-        runner = SystemTaskRunnerComponent(service)
-        runtime = TaskRuntime(store, runner.run, audit=audit)
+        runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+        await runtime.open()
         context = AipContext('system', 'peer')
         task = {'type': 'task-command', 'sentAt': now(), 'senderRole': 'leader', 'senderId': context.peer_aic,
                 'mentions': [context.local_aic], 'sessionId': 'session', 'taskId': 'task', 'id': 'start', 'command': 'start',
@@ -1230,18 +1228,23 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
             await asyncio.gather(*runtime.workers.values())
             result = await get()
             assert result['status']['state'] == 'awaiting-completion' and '_history' not in result
+            from wit.acps.aip.direct import DirectRpcError
+            bad = {**task, 'command':'continue', 'id':'invalid', 'dataItems':[]}
+            with pytest.raises(DirectRpcError) as invalid:
+                await runtime.execute(bad, context)
+            assert invalid.value.error['code'] == -32602
+            unchanged = await get()
+            assert unchanged['status'] == result['status'] and unchanged['products'] == result['products']
+            audit.assert_any_await(bad, context, 'rejected', 'rejected')
             data = result['products'][0]['dataItems'][1]['data']
             assert data['total'] == 1 and data['items'] == [{
                 'aic': 'AIC-public', 'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
             }]
             assert data['text'] == '公开分身研究数值分析。'
 
-            # Reopen the actual store with a fresh runner. The previous question and reply survive.
             await runtime.close()
-            store.close()
-            store = TaskStore(tmp_path / 'task-state')
-            runner = SystemTaskRunnerComponent(service)
-            runtime = TaskRuntime(store, runner.run, audit=audit)
+            runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+            await runtime.open()
             continuation = {**task, 'id': 'next', 'command': 'continue', 'dataItems': [{'type': 'text', 'text': '怎么提交？'}]}
             accepted = await runtime.execute(continuation, context)
             assert accepted['status']['state'] == 'working'
@@ -1281,11 +1284,11 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
             await runtime.execute(shutdown, context)
             await asyncio.wait_for(started.wait(), 3)
             await runtime.close()
+            runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+            await runtime.open()
             assert (await get('shutdown'))['status']['state'] == 'failed'
-            audit.assert_any_await(shutdown, context, 'outcome', 'interrupted')
-            assert list(store.items('audit-failure')) == []
+            assert any(call.args[0]['id'] == 'shutdown' and call.args[-1] == 'interrupted' for call in audit.await_args_list)
         finally:
             await runtime.close()
-            store.close()
 
     asyncio.run(check())
