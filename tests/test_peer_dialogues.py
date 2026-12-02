@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
-from avatar.core.db import now
+from avatar.core.db import dump, now
 from avatar.conversation.schemas import ChatRequest
 from avatar.protocols.tasks.dialogues import PeerDialogueTasks
 from avatar.protocols.tasks.store import ManagementTaskError
@@ -216,6 +216,40 @@ def test_peer_time_retention_preserves_referenced_commands(supplemented_task):
     with service.database.connect() as db:
         keys = {row[0] for row in db.execute('SELECT command_id FROM agent_wire_command_times')}
     assert keys == {'recent','history','active-legacy','old-control','old-generation'}
+
+
+def test_prune_old_delegated_snapshots_and_unreferenced_timestamps(supplemented_task):
+    from avatar.protocols.transport.delegated import prune_peer_command_times
+    service, _, linked = supplemented_task
+    old = '2000-01-01T00:00:00+00:00'
+    with service.database.connect(write=True) as db:
+        for task, group, session, result, state, timestamp, latest in (
+            ('ended', 'group', 'a', 'ended-old', 'working', old, False),
+            ('ended', 'group', 'a', 'ended-last', 'completed', old, True),
+            ('ended', 'group', 'other', 'other-last', 'working', old, True),
+            ('recent', '', 'a', 'recent-last', 'completed', now(), True),
+            (linked, '', 'a', 'linked-old', 'working', old, False),
+            (linked, '', 'a', 'linked-last', 'completed', old, True),
+        ):
+            db.execute('''INSERT INTO agent_wire_delegated_results(local_aic,peer_aic,group_id,
+                session_id,task_id,result_id,document,is_latest) VALUES('L','P',?,?,?,?,?,?<>0)''',
+                (group,session,task,result,dump({'sentAt':timestamp,'status':{'state':state}}),int(latest)))
+        for task in ('ended','recent',linked):
+            db.execute('''INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at,task_id)
+                VALUES('L','P',?,?,?)''', (task,old,task))
+        db.execute('''INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at,task_id)
+            VALUES('other','P','other-owner',?,'ended')''', (old,))
+    prune_peer_command_times(service.database)
+    with service.database.connect(write=True) as db:
+        assert {row[0] for row in db.execute('SELECT result_id FROM agent_wire_delegated_results')} == {
+            'other-last','recent-last','linked-last'}
+        assert {row[0] for row in db.execute('SELECT command_id FROM agent_wire_command_times')} == {
+            'ended','recent',linked}
+        db.execute("DELETE FROM agent_wire_delegated_results WHERE result_id='other-last'")
+    prune_peer_command_times(service.database)
+    with service.database.connect() as db:
+        assert {row[0] for row in db.execute('SELECT command_id FROM agent_wire_command_times')} == {
+            'recent',linked}
 
 
 def test_peer_public_material_staging_reuses_verified_receipt(context, supplemented_task):

@@ -1,6 +1,6 @@
 """PostgreSQL admission, command receipts and signed outcomes for personal mTLS."""
 import asyncio
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 import hashlib
 import json
@@ -13,7 +13,7 @@ from wit.acps.aip import AipContext
 from wit_acps_task_runtime.store import encode
 
 from avatar.core.db import dump
-from avatar.core.execution import finish_on_cancel, run_blocking
+from avatar.core.execution import blocking_context, finish_on_cancel, run_blocking
 from avatar.protocols.tasks.guest_maintenance import expired_guest
 from avatar.protocols.tasks import personal_turns as turns
 from avatar.protocols.tasks.store import ManagementTaskError
@@ -116,9 +116,12 @@ class PersonalDirect:
             return await finish_on_cancel(self.mutate(command, context, owner, target, principal, scope, fingerprint, audit))
 
     async def mutate(self, command, context, owner, target, principal, scope, fingerprint, audit):
-        await audit(command, context, 'intent', None)
-        action, scope, payload, receipt = await run_blocking(self.admit, command, context, owner, target,
-                                                             principal, scope, fingerprint)
+        # Match the account write lock without making concurrent admissions wait in worker threads.
+        async with self.locks.setdefault(owner, asyncio.Lock()):
+            async with blocking_context(self.admit(command, context, owner, target, principal, scope, fingerprint)) as result:
+                action, scope, payload, receipt = result
+                if action is not None:
+                    await audit(command, context, 'intent', None)
         if action == 'start':
             job, *_ = self.tasks._after_commit(action, scope, payload, context, principal)
             self.track(job, scope[0], audit)
@@ -140,12 +143,15 @@ class PersonalDirect:
         self.workers[watcher] = aic
         watcher.add_done_callback(self.workers.pop)
 
+    @contextmanager
     def admit(self, command, context, owner, target, principal, scope, fingerprint):
         op = command['command']
-        with ExitStack() as cleanup, self.tasks.database.connect(write=True, account_scope=owner) as db:
+        cleanup = ExitStack()
+        with self.tasks.database.connect(write=True, account_scope=owner) as db:
             row, receipt = self.inspect(db, command, scope, context.peer_aic, fingerprint)
             if receipt is not None:
-                return None, scope, None, receipt
+                yield None, scope, None, receipt
+                return
             if op == 'start' and row:
                 raise ManagementTaskError(-32002, '任务已存在')
             if op != 'start' and not row:
@@ -171,7 +177,9 @@ class PersonalDirect:
                        fingerprint,document,operation,settled,outcome) VALUES(?,?,?,?,?,?,?,?,?<>0,?)""",
                        (rowid, scope[0], context.peer_aic, scope[2], command['id'], fingerprint, dump(receipt), op,
                         action != 'start', None if action=='start' else state))
-            return action, scope, payload, receipt
+            # A failed signature rolls back the task, receipt and any visitor charge.
+            yield action, scope, payload, receipt
+        cleanup.close()
 
     def pending(self, aic):
         with self.tasks.database.connect() as db:

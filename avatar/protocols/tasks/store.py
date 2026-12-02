@@ -43,6 +43,11 @@ def initialize_system_tasks(db):
         FOREIGN KEY(local_aic,peer_aic,group_id,session_key,task_id)
             REFERENCES system_management_tasks ON DELETE CASCADE)""")
     db.execute("ALTER TABLE system_management_tasks ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ")
+    # Older WIT imports kept the original command history but omitted its skill lock.
+    db.execute("""UPDATE system_management_tasks SET document=jsonb_set(document::jsonb, '{_skill}',
+        document::jsonb#>'{commandHistory,0,commandParams,skillId}')::text
+        WHERE document::jsonb->'_skill' IS NULL AND document::jsonb#>>'{commandHistory,0,command}'='start'
+        AND jsonb_typeof(document::jsonb#>'{commandHistory,0,commandParams,skillId}')='string'""")
     db.execute("""UPDATE system_management_tasks
         SET finished_at=COALESCE((document::jsonb->'status'->>'stateChangedAt')::timestamptz,CURRENT_TIMESTAMP)
         WHERE finished_at IS NULL AND document::jsonb->'status'->>'state' IN ('completed','canceled','failed','rejected')""")
@@ -98,10 +103,15 @@ def set_answer(document, prompt, data):
     set_status(document, 'awaiting-completion')
 
 
-def save(db, key, document, deadline=None):
+def save(db, key, document, deadline=None, *, active=None):
     finished = document['sentAt'] if document['status']['state'] in TERMINAL else None
-    db.execute(f'UPDATE system_management_tasks SET document=?,deadline=?,finished_at=? WHERE {KEY}',
-               (dump(document), deadline, finished, *key))
+    condition = KEY
+    values = (dump(document), deadline, finished, *key)
+    if active is not None:
+        condition += " AND document::jsonb->>'_active'=? AND document::jsonb#>>'{status,state}' IN ('accepted','working')"
+        values += (active,)
+    return db.execute(f'UPDATE system_management_tasks SET document=?,deadline=?,finished_at=? WHERE {condition}',
+                      values).rowcount == 1
 
 
 class SystemTaskStore:
@@ -195,10 +205,12 @@ class SystemTaskStore:
         state = document['status']['state']
         deadline = time.time() + 300 if state == 'awaiting-completion' else time.time() + 120 if state == 'working' else None
         with self._transaction(write=True) as db:
-            save(db, key, document, deadline)
+            if not save(db, key, document, deadline, active=document['_active']):
+                return False
             if outcome:
                 db.execute(f'UPDATE system_management_receipts SET pending_outcome=? WHERE {COMMAND_KEY}',
                            (outcome, *key[:3], document['_active']))
+        return True
 
     def _pending(self, key=None):
         with self._transaction() as db:
@@ -319,9 +331,11 @@ class SystemTaskStore:
 
     async def _run(self, key, document, command):
         try:
-            async with self.lock:
-                set_status(document, 'working')
-                await run_blocking(self._write_turn, key, document)
+            if document['status']['state'] == 'accepted':
+                async with self.lock:
+                    set_status(document, 'working')
+                    if not await run_blocking(self._write_turn, key, document):
+                        return
             try:
                 prompt = self.service.prompt(command.get('dataItems'))
             except ValueError as error:
@@ -339,8 +353,8 @@ class SystemTaskStore:
                     log.warning('系统管理任务执行失败（%s）', type(error).__name__)
                     set_status(document, 'failed', '本轮未能生成回复，请重新发起任务')
             async with self.lock:
-                await run_blocking(self._write_turn, key, document, document['status']['state'])
-                await self._flush(key)
+                if await run_blocking(self._write_turn, key, document, document['status']['state']):
+                    await self._flush(key)
         except Exception as error:
             log.error('系统任务持久化或审计待核验（%s）', type(error).__name__)
 
