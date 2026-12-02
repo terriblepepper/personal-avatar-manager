@@ -79,7 +79,7 @@ async def answer_town(chat, files, target, context, session, *, principal=None, 
         if not config.get('_direct_chat'):
             attempted = model[0].get('_agent_checkpoint',{}).get('sandbox_attempted')
             events = [{'group':'sandbox'}] if attempted else ()
-            reply = reply_with_artifacts(reply, outputs, events)
+            reply = reply_with_artifacts(reply, outputs, events, sources=model[0].get('_sandbox_sources', ()))
             reply = re.sub(r'\[\[attachment:[^\]\r\n]+\]\]', '', reply).strip()
         if not reply and (outputs or originals):
             reply = '文件已随本轮答复交付。'

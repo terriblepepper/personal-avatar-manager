@@ -254,7 +254,7 @@ class SessionFiles:
             if not permitted:
                 result['sandbox'] = '原件尚未获准进入沙箱。请先将该文件设为会话引用。'
             else:
-                result['sandbox'] = ('可将本 ID 放入 Python 沙箱的 input_file_ids 处理原件。' if sandbox else
+                result['sandbox'] = ('可将本 ID 放入 run_python 或 run_bash 的 input_file_ids 处理原件。' if sandbox else
                                      '当前执行通道无法用 Python 处理此原件。')
         if vision and row['content_type'].startswith('image/'):
             from base64 import b64encode

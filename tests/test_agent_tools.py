@@ -71,12 +71,12 @@ def test_distinct_actions_stop_at_task_attempt_cap():
         return {'status':'success','stdout':'','files':[]}
     tool=AtomicPython(SimpleNamespace(execute=execute),{},owner='owner',conversation='c1',inputs=dict)
     async def run():
-        for index in range(16):
+        for index in range(24):
             await tool.execute(PythonArguments(code=f'print({index})'))
-        with pytest.raises(ValueError,match='十六次'):
-            await tool.execute(PythonArguments(code='print(16)'))
+        with pytest.raises(ValueError,match='二十四次'):
+            await tool.execute(PythonArguments(code='print(24)'))
     asyncio.run(run())
-    assert len(calls)==16
+    assert len(calls)==24
 
 
 @pytest.mark.parametrize('interrupted', ['execution', 'confirmation'])
@@ -185,86 +185,104 @@ def test_live_sandbox_limits_apply_when_a_slot_is_granted():
     from avatar.sandbox.limits import SandboxConcurrencyLimiter
 
     async def run():
+        from contextlib import AsyncExitStack
         old = SandboxBudget(concurrency=1)
-        larger = SandboxBudget(concurrency=2, storage_mib=128)
+        larger = SandboxBudget(per_user=2, storage_mib=128)
         limiter = SandboxConcurrencyLimiter(old)
-        async with limiter.acquire('a') as first:
-            queued = limiter.acquire('b')
+        async with AsyncExitStack() as slots:
+            for n in range(40):
+                assert await asyncio.wait_for(slots.enter_async_context(limiter.acquire(str(n))), 1) == old
+            queued = limiter.acquire('0')
             waiting = asyncio.create_task(queued.__aenter__())
             await asyncio.sleep(0)
             assert not waiting.done()
             limiter.configure(larger)
             assert await asyncio.wait_for(waiting, 1) == larger
-            assert first == old
-            limiter.configure(old)
-            next_slot = limiter.acquire('a')
-            pending = asyncio.create_task(next_slot.__aenter__())
-            await asyncio.sleep(0)
-            assert not pending.done()
             await queued.__aexit__(None, None, None)
-            assert not pending.done()
-        assert await asyncio.wait_for(pending, 1) == old
-        await next_slot.__aexit__(None, None, None)
-        assert not limiter.active and not limiter.waiting and not limiter.users
+        assert not limiter.accounts
 
     asyncio.run(run())
 
 
 def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
-    import hashlib
+    from hashlib import sha256
+    import base64
+    import json
+    import httpx
     from avatar.core.config import Settings
     from avatar.sandbox import opensandbox_backend as sdk
     from avatar.sandbox.backend import SandboxExecutionError, SandboxUnavailable
     from opensandbox.exceptions import SandboxConnectionException
-    settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_api_key='fixture')
+
+    settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_api_key='fixture', sandbox_pool_enabled=False)
     backend = sdk.OpenSandboxBackend(settings)
-    sent = []
-    events = []
+    sent, boxes, events = [], [], []
+    staging_users = []
+    user_workspace = sdk.user_workspace
+    def stage(root, user):
+        staging_users.append(user)
+        return user_workspace(root, user)
+    monkeypatch.setattr(sdk, 'user_workspace', stage)
     waiting = asyncio.Event()
     mode = 'success'
+    output = bytearray(b'v1')
     result = SimpleNamespace(exit_code=0, error=None)
-    body = b'[]'
-
-    async def commands(argv, *, handlers):
-        if argv[3] == 'guard':
-            await handlers.on_stdout(SimpleNamespace(text=str(5120 * 1024**2)))
-            return result
-        if argv[3] == 'export':
-            await handlers.on_stdout(SimpleNamespace(text=hashlib.sha256(body).hexdigest()))
-            return result
-        assert events[-1] == 'authorize'
-        if mode in ('lost','oom'):
-            raise SandboxConnectionException('lost')
-        if mode == 'oversize':
-            await handlers.on_stdout(SimpleNamespace(text='x'*(1024**2+1)))
-        if mode == 'wait':
-            waiting.set()
-            await asyncio.Event().wait()
-        await handlers.on_stdout(SimpleNamespace(text='6\n'))
-        return result
-
-    async def write(entries):
-        assert [(e.path, e.mode) for e in entries] == [('/workspace/task.py', 600)]
-        events.append('write')
-
-    async def read(path):
-        assert path.startswith('/workspace/_runtime/')
-        async def stream():
-            yield body
-        return stream()
-
-    box = SimpleNamespace(commands=SimpleNamespace(run=commands),
-                          files=SimpleNamespace(write_files=write, read_bytes_stream=read),
-                          get_info=AsyncMock(return_value=SimpleNamespace(status=SimpleNamespace(reason='',message=''))),
-                          kill=AsyncMock(), close=AsyncMock())
 
     async def create(image, **options):
         sent.append(options)
         if mode == 'offline':
             raise SandboxConnectionException('refused')
+
+        async def run(argv, *, handlers):
+            if argv[3] == 'guard':
+                await handlers.on_stdout(SimpleNamespace(text=f'avatar-report-v1 {5120 * 1024**2}'))
+            else:
+                assert events[-1] == 'authorize'
+                if mode == 'api-unknown':
+                    raise sdk.SandboxApiException('unknown status')
+                if mode in ('lost', 'oom'):
+                    raise SandboxConnectionException('lost')
+                if mode == 'oversize':
+                    await handlers.on_stdout(SimpleNamespace(text='x'*(1024**2+1)))
+                if mode == 'wait':
+                    waiting.set()
+                    await asyncio.Event().wait()
+                assert argv[3] == 'run-report'
+                await handlers.on_stdout(SimpleNamespace(text='6\n'))
+                listing = []
+                if mode in ('delta','corrupt-file'):
+                    row = ['result.txt', len(output), sha256(output).hexdigest()]
+                    if mode == 'corrupt-file':
+                        row[2] = '0' * 64
+                    if output == b'v1':
+                        row.append(base64.b64encode(output).decode())
+                    listing.append(row)
+                if mode != 'missing-frame':
+                    await handlers.on_stdout(SimpleNamespace(text=f'\nAVATAR-REPORT-{argv[5]} '+json.dumps(listing)+'\n'))
+            return result
+
+        async def write(entries):
+            assert all(e.mode == 400 and e.path.startswith(sdk.DISK) for e in entries)
+            events.append('write')
+            writes.extend(e.path for e in entries)
+
+        async def download(path):
+            assert path == '/workspace/outputs/result.txt'
+            async def contents():
+                yield bytes(output)
+            return contents()
+
+        writes = []
+        box = SimpleNamespace(commands=SimpleNamespace(run=run), writes=writes,
+                              files=SimpleNamespace(write_files=write, read_bytes_stream=download),
+                              get_info=AsyncMock(return_value=SimpleNamespace(status=SimpleNamespace(
+                                  reason='OOMKilled' if mode == 'oom' else '', message=''))),
+                              kill=AsyncMock(), close=AsyncMock())
+        boxes.append(box)
         return box
 
     monkeypatch.setattr(sdk.Sandbox, 'create', create)
+
     async def invoke(timeout=10):
         return await backend.execute('../account', {'task.py': b'print(6)'}, 'task.py', [],
                                      timeout=timeout, authorize=lambda: events.append('authorize'))
@@ -272,11 +290,12 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
     async def check():
         nonlocal mode
         assert (await invoke())['stdout'] == ['6']
+        assert staging_users == []
         policy = sent[0]['network_policy']
         assert policy.default_action == 'deny' and policy.egress == []
         assert sent[0]['resource'] == {'cpu': '1', 'memory': '512Mi', 'ephemeral-storage': '5120Mi'}
-        assert 'volumes' not in sent[0] and 'PATH' not in sent[0]['env'] and 'DATABASE_URL' not in sent[0]['env']
-        assert events == ['authorize','write','authorize']
+        assert 'volumes' not in sent[0] and 'DATABASE_URL' not in sent[0]['env']
+        assert events == ['authorize', 'write', 'authorize', 'authorize']
         mode = 'offline'
         with pytest.raises(SandboxUnavailable):
             await invoke()
@@ -284,8 +303,17 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match='执行回执未确认') as lost:
             await invoke()
         assert not isinstance(lost.value, SandboxExecutionError)
+        mode = 'api-unknown'
+        with pytest.raises(RuntimeError, match='执行回执未确认'):
+            await invoke()
+        mode = 'missing-frame'
+        with pytest.raises(RuntimeError, match='产物回执未确认'):
+            await invoke()
+        mode = 'corrupt-file'
+        with pytest.raises(RuntimeError, match='产物.*回执未确认') as corrupted:
+            await invoke()
+        assert not isinstance(corrupted.value, SandboxExecutionError)
         mode = 'oom'
-        box.get_info.return_value.status.reason = 'OOMKilled'
         with pytest.raises(SandboxExecutionError, match='内存'):
             await invoke()
         mode = 'oversize'
@@ -300,9 +328,40 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert box.kill.await_count == box.close.await_count == 6
-        assert not backend.tasks and not backend.limiter.users
+        mode = 'delta'
+        session = await backend.open_session('account', 'run')
+        authorize = lambda: events.append('authorize')
+        for expected in ([b'v1'], [], [b'v2']):
+            if expected == [b'v2']:
+                output[:] = b'v2'
+            await session.sync_inputs({'step.py': b'pass', 'inputs/a': b'original'})
+            step = await session.run_python('step.py', [], authorize=authorize)
+            assert step['stdout'] == ['6'] and [f['data'] for f in step['files']] == expected
+        assert boxes[-1].writes.count(sdk.DISK + 'inputs/a') == 1
+        assert len(set(boxes[-1].writes)) == 4
+        assert staging_users == ['account']  # Only the streamed v2 output needed disk staging.
+        original = b'original'
+        verified = sdk.VerifiedInput(len(original), lambda sink: sink.write(original), sha256(original).hexdigest())
+        await session.sync_inputs({'inputs/new': verified})
+        await session.sync_inputs({'inputs/new': verified})
+        assert staging_users == ['account','account'] and boxes[-1].writes.count(sdk.DISK+'inputs/new') == 1
+        assert not list(settings.sandbox_data_dir.glob('workspaces/*/run-*'))
+        await session.aclose()
+        assert not backend.tasks and not backend.limiter.accounts
+        probe = SimpleNamespace(connection_config=backend.connection(), id='f44047f0-7f65-4151-8d46-768424acd53e')
+        response_status = 204
+        def control(request):
+            assert request.headers['OPEN-SANDBOX-API-KEY'] == 'fixture'
+            return httpx.Response(response_status)
+        backend.control = httpx.AsyncClient(transport=httpx.MockTransport(control))
+        for response_status,message in ((401,'权限'),(403,'权限'),(404,'过期'),(409,'冲突'),(413,'大小')):
+            with pytest.raises(SandboxExecutionError,match=message):
+                await backend._control_put(probe,'avatar-code/nonce/python',content=b'sample')
+        response_status = 404
+        with pytest.raises(httpx.HTTPStatusError):
+            await backend._control_put(probe,'avatar-lease',json={})
         await backend.aclose()
+        assert len(boxes) == 10 and all(box.kill.await_count == box.close.await_count == 1 for box in boxes)
 
     asyncio.run(check())
 
@@ -685,3 +744,63 @@ def test_town_scan_reads_first_page_without_a_sandbox(tmp_path):
                     mimeType='application/vnd.openxmlformats-officedocument.wordprocessingml.document')
     word = files.read('scan', 0, 1, vision=True, sandbox=False)
     assert word['image_page'] == 1 and 'Readable legacy document' in word['pages'][0]['text']
+
+
+def test_bash_policy_validates_workdir_and_offline_commands():
+    from avatar.sandbox.bash_policy import validate_bash
+
+    validate_bash('jq . inputs/data.json | sort > outputs/result.txt', '.')
+    validate_bash('pip install --no-index --find-links=/opt/wheelhouse --user localpkg', '/workspace')
+    for command, directory in [('pwd', '../parent'), ('pwd', '/workspace/_runtime'),
+                               ('cat /proc/1/status', '.'), ('wget https://example.org', '.'),
+                               ('pip install localpkg', '.'), ('中' * 5334, '.')]:
+        with pytest.raises(ValueError):
+            validate_bash(command, directory)
+
+
+def test_sandbox_metadata_pins_workspace_inode_and_recognizes_dead_notification(tmp_path):
+    import ctypes
+    import errno
+    import os
+    import stat
+    from sandbox.runner_metadata import MetadataService
+
+    work = tmp_path / 'work'
+    work.mkdir()
+    item = work / 'item'
+    renamed = work / 'renamed'
+    protected = tmp_path / 'input'
+    for file in (item, protected):
+        file.write_text('value')
+        file.chmod(0o400)
+    service = MetadataService.__new__(MetadataService)
+    service.roots = (work,)
+    service.device = work.stat().st_dev
+    service.fd = 0
+    calls = []
+    def swap_name(*_):
+        item.rename(renamed)
+        item.symlink_to(protected)
+        calls.append(True)
+        return 0
+    service.lib = SimpleNamespace(seccomp_notify_id_valid=swap_name)
+    proc = os.open('/proc/self', os.O_PATH)
+    mem = os.memfd_create('metadata-test')
+    try:
+        os.write(mem, os.fsencode(item) + b'\0')
+        args = (ctypes.c_uint64 * 6)(0, 0o600)
+        service.apply_at(proc, mem, 'chmod', args, 1)
+        assert calls == [True] and stat.S_IMODE(renamed.stat().st_mode) == 0o600
+        assert stat.S_IMODE(protected.stat().st_mode) == 0o400
+        with pytest.raises(OSError) as denied:
+            service.apply_at(proc, mem, 'chmod', args, 1)
+        assert denied.value.errno == errno.EPERM
+        os.pwrite(mem, os.fsencode(renamed) + b'\0', 0)
+        args[1] = 0o700
+        service.lib = SimpleNamespace(seccomp_notify_id_valid=lambda *_: -errno.ENOENT)
+        with pytest.raises(OSError) as expired:
+            service.apply_at(proc, mem, 'chmod', args, 1)
+        assert expired.value.errno == errno.ESRCH and stat.S_IMODE(renamed.stat().st_mode) == 0o600
+    finally:
+        os.close(mem)
+        os.close(proc)

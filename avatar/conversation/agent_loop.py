@@ -141,6 +141,9 @@ async def run_agent(rag, context, question, *, progress=None, on_delta=None):
     except BaseException:
         discard()
         raise
+    finally:
+        if close := config.get('_close_sandbox_session'):
+            await close()
     if on_delta and not progress and result.text:
         on_delta(result.text)
     trace.point('final', {'finish_reason':result.finish_reason}, {'reply_chars':len(result.text)})

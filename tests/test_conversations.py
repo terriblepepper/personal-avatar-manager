@@ -352,6 +352,64 @@ def test_success_commit_releases_lease_before_generator_closes(context,jobs):
     with store.database.connect() as db:assert db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(cid,)).fetchone()[0]==0
 
 
+def test_sandbox_zip_upload_stays_in_the_authorized_chat(context, tmp_path, monkeypatch):
+    from io import BytesIO
+    from zipfile import ZipFile
+    from tests.support import upload_profile
+
+    app, client, other = context
+    cid = client.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
+    path = f'/api/conversations/{cid}/files'
+    content = BytesIO()
+    with ZipFile(content, 'w') as archive:
+        archive.writestr('numbers.csv', 'name,value\na,3')
+    body = content.getvalue()
+    uploaded = client.post(path, files={'file': ('numbers.zip', body)})
+    assert uploaded.status_code == 201, uploaded.text
+    result = uploaded.json()
+    item = next(row for row in result['items'] if row['id'] == result['file_id'])
+    assert item['content_type'] == 'application/zip'
+    with app.state.database.connect() as db:
+        stored = db.execute('SELECT extraction_status,extracted_text FROM chat_files WHERE id=?', (item['id'],)).fetchone()
+    assert stored['extraction_status'] == 'metadata_only' and stored['extracted_text'] == ''
+    assert client.get(item['download_url']).content == body
+    assert other.get(item['download_url']).status_code in (403, 404)
+    assert client.post(path, files={'file': ('invalid.zip', b'no archive')}).status_code == 415
+    assert upload_profile(client, 'numbers.zip', body).status_code == 415
+
+    from pathlib import Path
+    from uuid import uuid4
+    from avatar.sandbox.limits import validate_exported_files
+
+    sandbox_code = Path(__file__).resolve().parents[1] / 'sandbox'
+    monkeypatch.syspath_prepend(str(sandbox_code))
+    import runner
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, 'capacity', lambda: 1024**2)
+    output = tmp_path / 'outputs'
+    output.mkdir()
+    (output / 'result.zip').write_bytes(body)
+    (output / '.fuse_hidden0000002a00000009').write_bytes(b'temporary')
+    (output / '.fuse_hidden-note.txt').write_text('keep')
+    listing = runner.exports()
+    assert {name for name, *_ in listing} == {'result.zip','.fuse_hidden-note.txt'}
+    artifacts = validate_exported_files([(name, (output / name).read_bytes()) for name, *_ in listing], 1024**2)
+    with pytest.raises(ValueError, match='ZIP'):
+        validate_exported_files([('result.zip', b'invalid')], 1024**2)
+    for entry in artifacts:
+        entry['id'] = str(uuid4())
+    owner = client.get('/api/auth/me').json()['user']['id']
+    with app.state.database.connect(write=True, account_scope=owner) as db:
+        with app.state.chat.chat_files.storing_outputs(db, owner, cid, None, artifacts):
+            pass
+    result_id = next(entry['id'] for entry in artifacts if entry['filename'] == 'result.zip')
+    response = client.get(f'{path}/{result_id}')
+    assert response.status_code == 200 and response.headers['content-type'] == 'application/octet-stream'
+    assert 'attachment' in response.headers['content-disposition']
+    assert next(row for row in client.get(path).json() if row['id'] == result_id)['content_type'] == 'application/zip'
+    assert response.content == body and other.get(f'{path}/{result_id}').status_code in (403,404)
+
+
 def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch):
     import asyncio,json
     from avatar.conversation.jobs.pipeline import generation_scope
@@ -365,14 +423,20 @@ def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch)
     captured={}
     async def memory(session,modified,context,*args,**kwargs):return context
     async def skills(uid,context,*args,**kwargs):return context
-    async def execute(owner,resources,script,args,**kwargs):
-        kwargs['authorize']()
-        captured.update({key: value() if callable(value) else value for key, value in resources.items()})
-        return {'status':'success','stdout':'original','files':[]}
+    async def open_session(owner, run_id):
+        class Session:
+            async def sync_inputs(self, resources, https_inputs=None):
+                captured.update({key: value() if callable(value) else value for key, value in resources.items()})
+            async def run_python(self, script, args, *, authorize):
+                authorize()
+                return {'status':'success','stdout':'original','files':[]}
+            async def aclose(self):
+                pass
+        return Session()
     monkeypatch.setattr(chat.memory,'prepare',memory)
     monkeypatch.setattr(chat.memory,'needs_compression',lambda *args:False)
     monkeypatch.setattr(chat.skills,'load_context',skills)
-    monkeypatch.setattr(chat.sandbox,'execute',execute)
+    monkeypatch.setattr(chat.sandbox,'open_session',open_session)
     overview={'agent':{'user_id':user['id'],'aic':'aic','last_modified_at':''},'_private_context':True}
     session={'id':cid,'parent_id':None}
     context=({'context_tokens':32768,'max_tokens':16},'key','system\n'+json.dumps({'available_skills':[]}),[])

@@ -275,7 +275,7 @@ async function promote(value:FilePromotion) {
   <button v-if="!readOnly" type="button" class="button small" :disabled="busy||working||!conversationId" @click="uploadInput?.click()">上传本地文件</button>
   <button v-if="!readOnly" type="button" class="button small" :disabled="busy||working||!conversationId" @click="openLibrary">{{ temporary ? '从资料库添加' : '从资料库引用' }}</button>
   <button v-if="uploadController" type="button" class="button small" @click="uploadController.abort()">取消上传</button>
-  <input ref="uploadInput" hidden type="file" multiple :accept="UPLOAD_ACCEPT" :disabled="busy||working||!conversationId" @change="upload">
+  <input ref="uploadInput" hidden type="file" multiple :accept="`${UPLOAD_ACCEPT},.zip`" :disabled="busy||working||!conversationId" @change="upload">
 </div>
 <p v-if="!readOnly" class="sub">{{ temporary?'发送选中的原件副本，最多五份。':'后续提问最多同时引用五份，超过时可继续上传。其他会话临时文件需先转存为资料；索引与检索使用模型额度。' }} 本地上传每个文件最多 100 MiB。</p>
 <p v-if="status" class="sub" role="status">{{ status }}</p>

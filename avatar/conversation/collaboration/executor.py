@@ -13,7 +13,7 @@ from avatar.conversation.loop.peer import PeerTurn, check_peer_style, speaker as
 from avatar.conversation.collaboration.inbox import notify
 from avatar.conversation.collaboration.tools import TASK_TOOLS, task_tool_result
 from avatar.conversation.tools.activity import without_false_tool_footer, ToolActivity, memory_evidence
-from avatar.sandbox.python_tool import AtomicPython
+from avatar.sandbox.tool import AtomicSandbox
 from avatar.conversation.collaboration.results import confirmed_message
 from avatar.conversation.collaboration.preparation import prepare_turn, build_prompt
 from avatar.conversation.loop.entry_tools import bind_entry_tools, EntryToolContext, SessionFileAccess
@@ -289,7 +289,7 @@ class PeerTurnExecutor:
                     file['id']:{'path':'inputs/'+file['id']+'/'+Path(file['filename']).name,
                                 'scan':lambda maximum,keep,identifier=file['id']:read_input(identifier,maximum,keep)}
                     for file in [*turn.files,*turn.saved]}}
-            return AtomicPython(self.chat.sandbox, context[0], owner=speaker_id, conversation=turn.workspace,
+            return AtomicSandbox(self.chat.sandbox, context[0], owner=speaker_id, conversation=turn.workspace,
                                 caller=job['user_id'], parent=turn.workspace, inputs=catalog, progress=progress)
         if not turn.ordinary:
             tools=TASK_TOOLS
@@ -322,7 +322,8 @@ class PeerTurnExecutor:
             if context[0].get('_sandbox_succeeded'):
                 text=without_false_tool_footer(text)
         outputs=[*context[0].get('_generated_files',()), *context[0].get('_react_public_files',())]
-        text = reply_with_artifacts(without_source_footer(text), outputs, events, saved=turn.saved)
+        text = reply_with_artifacts(without_source_footer(text), outputs, events, saved=turn.saved,
+                                    sources=context[0].get('_sandbox_sources', ()))
         if action:action['arguments']['content']=text
         if validate_sandbox := context[0].get('_validate_sandbox'):
             await run_blocking(validate_sandbox)

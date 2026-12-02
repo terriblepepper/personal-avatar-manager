@@ -1,4 +1,4 @@
-"""Application contract for a single authorized Python execution."""
+"""Application contracts for authorized, run-scoped code execution."""
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import BinaryIO, Protocol
@@ -9,6 +9,7 @@ from avatar.core.resource_budget import SandboxBudget
 class VerifiedInput:
     size: int
     read: Callable[[BinaryIO | bool], bytes | None]
+    digest: str | None = None
 
     def __call__(self):
         return self.read(True)
@@ -20,10 +21,19 @@ class SandboxExecutionError(RuntimeError):
 
 class SandboxUnavailable(SandboxExecutionError):
     def __init__(self):
-        super().__init__('服务器的 Python 沙箱运行环境尚未就绪，请联系管理员检查 OpenSandbox。')
+        super().__init__('服务器的代码与命令沙箱运行环境尚未就绪，请联系管理员检查 OpenSandbox。')
 
 
-class PythonSandboxBackend(Protocol):
+class SandboxSession(Protocol):
+    async def sync_inputs(self, resources, https_inputs=None) -> None: ...
+    async def run_python(self, script, args, *, timeout=None, authorize=None) -> dict: ...
+    async def run_bash(self, command, *, workdir='.', timeout=None, authorize=None) -> dict: ...
+    async def aclose(self) -> None: ...
+
+
+class SandboxBackend(Protocol):
+    async def start(self, pressure_provider=None) -> None: ...
+    async def open_session(self, user_id: str, run_id: str) -> SandboxSession: ...
     @property
     def policy(self) -> SandboxBudget: ...
     def configure(self, policy: SandboxBudget) -> None: ...
@@ -32,3 +42,6 @@ class PythonSandboxBackend(Protocol):
                       https_inputs: list[str] | None = None, authorize: Callable[[], None] | None = None) -> dict: ...
     async def healthcheck(self) -> dict: ...
     async def aclose(self) -> None: ...
+
+
+PythonSandboxBackend = SandboxBackend

@@ -14,7 +14,7 @@ from avatar.files.conversation.resources import scan_input, validate_output
 from avatar.files.conversation.session_files import DOCUMENT_SUFFIXES, SessionFiles, read_document_page, usable_text
 from avatar.files.library.delivery import SavedMaterials
 from avatar.files.parsing import PLAIN_TEXT_EXTENSIONS
-from avatar.sandbox.python_tool import AtomicPython
+from avatar.sandbox.tool import AtomicSandbox
 from avatar.files.parsing.images import jpeg_bytes
 
 
@@ -83,7 +83,7 @@ class TemporarySessionFiles(SessionFiles):
                               image_input={'mime_type':'image/jpeg','data':b64encode(jpeg_bytes(path)).decode('ascii')})
         if not result['has_content']:
             result['coverage'] = 'metadata_only'
-            result['sandbox'] = '可以将文件 ID 交给 Python 在容器存储配额内读取原件。'
+            result['sandbox'] = '可将文件 ID 交给 run_bash 或 run_python 在独占工作区处理原件。'
         return result
 
     def html(self, identifier, sha256):
@@ -143,7 +143,7 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
         return inputs
 
     def sandbox(_):
-        return AtomicPython(chat.sandbox, config, owner=owner, conversation=conversation['id'], caller=caller,
+        return AtomicSandbox(chat.sandbox, config, owner=owner, conversation=conversation['id'], caller=caller,
                             parent=conversation['id'], inputs=sandbox_catalog, progress=progress)
 
     config.update(_html_enabled=True,_sandbox_https_enabled=False)

@@ -1,0 +1,269 @@
+"""Blank sandboxes are guarded before admission and consumed exactly once."""
+import asyncio
+from bisect import insort_right
+from collections import deque
+from dataclasses import dataclass
+import logging
+import math
+from operator import attrgetter
+from time import monotonic
+
+from avatar.sandbox.backend import SandboxUnavailable
+
+
+log = logging.getLogger(__name__)
+
+
+class AsyncSandboxReaper:
+    def __init__(self, destroy):
+        self.destroy = destroy
+        self.queue = deque()
+        self.workers = set()
+
+    def enqueue(self, box):
+        self.queue.append(box)
+        if len(self.workers) < 4:
+            worker = asyncio.create_task(self._drain(), name='avatar-sandbox-reaper')
+            self.workers.add(worker)
+
+    async def _drain(self):
+        try:
+            while self.queue:
+                box = self.queue.popleft()
+                try:
+                    await self.destroy(box)
+                except Exception:
+                    log.exception('沙箱回收未获确认，等待控制端 TTL 清理')
+        finally:
+            self.workers.discard(asyncio.current_task())
+
+    async def join(self):
+        while self.workers:
+            await asyncio.gather(*self.workers)
+
+
+@dataclass
+class WarmBox:
+    box: object
+    fingerprint: str
+    expires: float
+
+
+@dataclass
+class Demand:
+    bucket: int
+    peak: int
+    misses: int
+
+
+class SandboxWarmPool:
+    def __init__(self, settings, policy, *, create, claim, destroy, pressure=None):
+        self.settings = settings
+        self.policy = policy
+        self.fingerprint = policy.policy_fingerprint()
+        self.create = create
+        self.claim = claim
+        self.reaper = AsyncSandboxReaper(destroy)
+        self.pressure = pressure
+        self.minimum = settings.sandbox_pool_min_warm
+        self.maximum = settings.sandbox_pool_max_warm
+        self.ttl = settings.sandbox_pool_idle_ttl
+        self.window = settings.sandbox_pool_scale_window
+        if (not 0 <= self.minimum <= self.maximum or not math.isfinite(self.ttl) or self.ttl <= 0
+                or not math.isfinite(self.window) or self.window <= 0):
+            raise ValueError('沙箱预热池的水位或时间配置无效')
+        self.bucket_seconds = self.window / 60
+        self.demand = deque()
+        self.ready = deque()
+        self.leases = {}
+        self.refills = set()
+        self.pending = set()
+        self.hits = self.misses = 0
+        self.maintainer = self.closing = None
+        self.changed = asyncio.Event()
+        self.retry_at = 0.
+        self.refill_after = 0.
+        self.failures = 0
+        self.closed = False
+
+    async def start(self):
+        if self.closed:
+            raise SandboxUnavailable()
+        if self.settings.sandbox_pool_enabled and self.minimum and self.maintainer is None:
+            self.maintainer = asyncio.create_task(self._maintain(), name='avatar-sandbox-prewarm')
+
+    def configure(self, policy):
+        fingerprint = policy.policy_fingerprint()
+        if fingerprint != self.fingerprint:
+            self.fingerprint = fingerprint
+            while self.ready:
+                self.reaper.enqueue(self.ready.popleft().box)
+            self.retry_at = self.refill_after = 0.
+            self.failures = 0
+        self.policy = policy
+        self.changed.set()
+
+    def _bucket(self, now):
+        return math.floor(now / self.bucket_seconds)
+
+    def _record_demand(self, now, missed):
+        bucket = self._bucket(now)
+        count = len(self.leases) + len(self.pending) + 1
+        if not self.demand or self.demand[-1].bucket != bucket:
+            self.demand.append(Demand(bucket, count, int(missed)))
+        else:
+            last = self.demand[-1]
+            last.peak = max(last.peak, count)
+            last.misses += int(missed)
+
+    def _target(self, now):
+        cutoff = self._bucket(now) - 60
+        while self.demand and self.demand[0].bucket <= cutoff:
+            self.demand.popleft()
+        if self.pressure:
+            try:
+                if self.pressure():
+                    return 0
+            except Exception:
+                log.warning('主机压力采样不可用，暂停补充沙箱', exc_info=True)
+                return 0
+        peak = max((d.peak for d in self.demand), default=0)
+        misses = sum(d.misses for d in self.demand)
+        return min(self.maximum, max(self.minimum, math.ceil(peak * 1.5) + misses))
+
+    async def _refill(self, policy, fingerprint):
+        started = monotonic()
+        try:
+            if self.closed or fingerprint != self.fingerprint:
+                return
+            ttl = math.ceil(self.ttl + self.settings.sandbox_ready_timeout + 30)
+            box = await self.create(policy, ttl, None, None)
+            now = monotonic()
+            if (self.closed or fingerprint != self.fingerprint or started + self.ttl <= now
+                    or len(self.ready) >= self._target(now)):
+                self.reaper.enqueue(box)
+            else:
+                insort_right(self.ready, WarmBox(box, fingerprint, started + self.ttl), key=attrgetter('expires'))
+            if fingerprint == self.fingerprint:
+                self.failures = 0
+        except Exception:
+            if fingerprint == self.fingerprint:
+                self.failures = min(6, self.failures + 1)
+                self.retry_at = monotonic() + min(30., 2 ** (self.failures - 1))
+            log.warning('空白沙箱创建或隔离自检失败，稍后重试', exc_info=True)
+        finally:
+            self.refills.discard(asyncio.current_task())
+            self.changed.set()
+
+    def _expire(self, now):
+        while self.ready and self.ready[0].expires <= now:
+            self.reaper.enqueue(self.ready.popleft().box)
+
+    async def _maintain(self):
+        while not self.closed:
+            self.changed.clear()
+            now = monotonic()
+            self._expire(now)
+            target = self._target(now)
+            while len(self.ready) > target:
+                self.reaper.enqueue(self.ready.popleft().box)
+            needed = min(target - len(self.ready) - len(self.refills), 4 - len(self.refills))
+            if now >= self.refill_after:
+                self.refill_after = 0.
+            if not self.refill_after and now >= self.retry_at:
+                for _ in range(needed):
+                    worker = asyncio.create_task(self._refill(self.policy, self.fingerprint),
+                                                 name='avatar-sandbox-refill')
+                    self.refills.add(worker)
+            tick = max(.01, min(1., self.ttl / 2, self.window / 2))
+            if self.refill_after:
+                tick = min(tick, self.refill_after - now)
+            try:
+                await asyncio.wait_for(self.changed.wait(), tick)
+            except TimeoutError:
+                pass
+
+    async def _allocate(self, warm, user_id, run_id, policy, ttl):
+        if warm is None:
+            box = await self.create(policy, ttl, user_id, run_id)
+        else:
+            box = warm.box
+            try:
+                await self.claim(box, user_id, run_id, ttl)
+            except BaseException as exc:
+                self.reaper.enqueue(box)
+                status = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
+                if self.closed or status not in (404, 410):
+                    raise
+                # A controller may expire an otherwise valid ready entry before the claim reaches it.
+                self.hits -= 1
+                self.misses += 1
+                self.refill_after = 0.
+                self._record_demand(monotonic(), True)
+                self.changed.set()
+                box = await self.create(policy, ttl, user_id, run_id)
+        if self.closed:
+            self.reaper.enqueue(box)
+            raise SandboxUnavailable()
+        self.leases[id(box)] = box
+        return box
+
+    def _abandon(self, allocation):
+        if not allocation.cancelled() and allocation.exception() is None:
+            self.discard(allocation.result())
+
+    async def acquire(self, user_id, run_id, policy, ttl_seconds):
+        if self.closed:
+            raise SandboxUnavailable()
+        if not user_id or not run_id:
+            raise ValueError('沙箱认领需要账户与执行编号')
+        now = monotonic()
+        self._expire(now)
+        warm = None
+        if self.ready and self.fingerprint == policy.policy_fingerprint():
+            warm = self.ready.popleft()
+            self.hits += 1
+        else:
+            self.misses += 1
+        if self.maintainer is not None:
+            # Give the hit its first disk writes before background Docker creates contend for I/O.
+            if warm is None:
+                self.refill_after = 0.
+            elif not self.refill_after:
+                self.refill_after = now + .75
+            self._record_demand(now, warm is None)
+            self.changed.set()
+        job = asyncio.create_task(self._allocate(warm, user_id, run_id, policy, ttl_seconds))
+        self.pending.add(job)
+        job.add_done_callback(self.pending.discard)
+        try:
+            box = await asyncio.shield(job)
+            if self.closed:
+                self.discard(box)
+                raise SandboxUnavailable()
+            return box
+        except asyncio.CancelledError:
+            # The controller can complete a create after cancellation of its HTTP caller.
+            job.add_done_callback(self._abandon)
+            raise
+
+    def discard(self, box):
+        if self.leases.pop(id(box), None) is not None:
+            self.reaper.enqueue(box)
+
+    async def _close(self):
+        if self.maintainer is not None:
+            await self.maintainer
+        while self.ready:
+            self.reaper.enqueue(self.ready.popleft().box)
+        for box in list(self.leases.values()):
+            self.discard(box)
+        await asyncio.gather(*self.refills, *self.pending, return_exceptions=True)
+        await self.reaper.join()
+
+    async def aclose(self):
+        if self.closing is None:
+            self.closed = True
+            self.changed.set()
+            self.closing = asyncio.create_task(self._close())
+        await asyncio.shield(self.closing)

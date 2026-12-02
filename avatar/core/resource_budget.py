@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict
 from avatar.core.resource_limits import ResourceSample, sample_resources
+from hashlib import sha256
 import json
 import math
 import time
@@ -22,18 +23,22 @@ class SandboxBudget(BaseModel):
     memory_mib: int = Field(default=512, ge=64, le=65536)
     storage_mib: int = Field(default=5120, ge=16, le=65536)
     timeout_seconds: float = Field(default=60, ge=1, le=3600)
-    concurrency: int = Field(default=4, ge=1, le=32)
-    per_user: int = Field(default=1, ge=1, le=32)
+    per_user: int = Field(default=1, ge=1, le=256)
 
     @property
     def storage_bytes(self):
         return self.storage_mib * 1024**2
 
-    @model_validator(mode='after')
-    def bounds(self):
-        if self.per_user > self.concurrency:
-            raise ValueError('单账户并发不能超过沙箱全局并发')
-        return self
+    @model_validator(mode='before')
+    @classmethod
+    def read_legacy_concurrency(cls, values):
+        if isinstance(values, dict) and 'concurrency' in values:
+            return {k: v for k, v in values.items() if k != 'concurrency'}
+        return values
+
+    def policy_fingerprint(self):
+        encoded = json.dumps([self.cpu, self.memory_mib, self.storage_mib]).encode()
+        return sha256(encoded).hexdigest()[:24]
 
     @classmethod
     def from_settings(cls, settings):
@@ -48,7 +53,7 @@ class SandboxBudget(BaseModel):
         power = ' KMGT'.index(unit[0]) if unit != 'B' else 0
         mib = int(Decimal(match[1]) * (1024 if unit.endswith('i') else 1000)**power / 1024**2)
         return cls(cpu=cpu, memory_mib=mib, timeout_seconds=settings.sandbox_timeout,
-                   concurrency=settings.sandbox_concurrency)
+                   storage_mib=settings.sandbox_storage_mib, per_user=settings.sandbox_per_user)
 
 
 class ResourcePolicy(BaseModel):

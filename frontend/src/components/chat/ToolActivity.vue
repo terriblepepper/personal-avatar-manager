@@ -31,6 +31,7 @@ const actions: Record<string, string> = {
   contact_avatar: '准备分身联络草稿',
   require_conversation_tool: '检查所需工具是否开启',
   run_python: '运行 Python 沙箱',
+  run_bash: '运行受限 Bash 沙箱',
   ask_user: '确认需要补充的信息',
   wait_for_user: '等待任务参与者补充信息',
   end_task: '提交任务结果',
@@ -143,12 +144,13 @@ function toggleItem(id: string, event: Event) {
   else expanded.value.delete(id)
 }
 const sandboxCode = (event: ToolEvent) => {
-  const code = record(event.input).code
+  const { code, command } = record(event.input)
+  if (event.group === 'sandbox' && typeof command === 'string') return command
   return event.group === 'sandbox' && typeof code === 'string' ? code : ''
 }
 function inputDetails(event: ToolEvent) {
   if (!sandboxCode(event)) return event.input
-  const { code, ...fields } = record(event.input)
+  const { code, command, source_preview, ...fields } = record(event.input)
   return fields
 }
 const states: Record<string, string> = {
@@ -195,7 +197,7 @@ const text = (value: unknown) => typeof value === 'string' ? value : JSON.string
             <strong v-if="debug">输入</strong>
             <pre>{{ text(inputDetails(item)) }}</pre>
             <details v-if="sandboxCode(item)" class="sandbox-source">
-              <summary>沙箱代码</summary>
+              <summary>{{ typeof record(item.input).command === 'string' ? '沙箱命令' : '沙箱代码' }}</summary>
               <pre><code>{{ sandboxCode(item) }}</code></pre>
             </details>
           </template>

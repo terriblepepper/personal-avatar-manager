@@ -122,7 +122,7 @@ class Settings:
     sandbox_url: str = 'http://127.0.0.1:8090'
     sandbox_api_key: str = field(default='', repr=False)
     sandbox_data_dir: Path | None = None
-    sandbox_image: str = 'avatar-sandbox-python:1.2'
+    sandbox_image: str = 'avatar-sandbox:2.0'
     sandbox_use_server_proxy: bool = False
     sandbox_network_policy: str = 'deny'
     sandbox_cpu: str = '1'
@@ -130,6 +130,13 @@ class Settings:
     sandbox_pids_limit: int = 128
     sandbox_timeout: float = 60
     sandbox_concurrency: int = 4
+    sandbox_storage_mib: int = 5120
+    sandbox_per_user: int = 1
+    sandbox_pool_enabled: bool = True
+    sandbox_pool_min_warm: int = 2
+    sandbox_pool_max_warm: int = 12
+    sandbox_pool_idle_ttl: float = 600
+    sandbox_pool_scale_window: float = 300
     sandbox_ready_timeout: float = 45
 
     def __post_init__(self):
@@ -149,7 +156,7 @@ class Settings:
             sandbox_url=env.get('AVATAR_SANDBOX_URL') or 'http://127.0.0.1:8090',
             sandbox_api_key=env.get('AVATAR_SANDBOX_API_KEY', ''),
             sandbox_data_dir=env.get('AVATAR_SANDBOX_DATA_DIR') or None,
-            sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox-python:1.2'),
+            sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox:2.0'),
             sandbox_use_server_proxy=env.get('AVATAR_SANDBOX_USE_SERVER_PROXY', '0') == '1',
             sandbox_network_policy=env.get('AVATAR_SANDBOX_NETWORK_POLICY', 'deny'),
             sandbox_cpu=env.get('AVATAR_SANDBOX_CPU', '1'),
@@ -157,6 +164,13 @@ class Settings:
             sandbox_pids_limit=int(env.get('AVATAR_SANDBOX_PIDS_LIMIT', '128')),
             sandbox_timeout=float(env.get('AVATAR_SANDBOX_TIMEOUT', '60')),
             sandbox_concurrency=int(env.get('AVATAR_SANDBOX_CONCURRENCY', '4')),
+            sandbox_storage_mib=int(env.get('AVATAR_SANDBOX_STORAGE_MIB', '5120')),
+            sandbox_per_user=int(env.get('AVATAR_SANDBOX_PER_USER', '1')),
+            sandbox_pool_enabled=env.get('AVATAR_SANDBOX_POOL_ENABLED', '1') == '1',
+            sandbox_pool_min_warm=int(env.get('AVATAR_SANDBOX_POOL_MIN_WARM', '2')),
+            sandbox_pool_max_warm=int(env.get('AVATAR_SANDBOX_POOL_MAX_WARM', '12')),
+            sandbox_pool_idle_ttl=float(env.get('AVATAR_SANDBOX_POOL_IDLE_TTL', '600')),
+            sandbox_pool_scale_window=float(env.get('AVATAR_SANDBOX_POOL_SCALE_WINDOW', '300')),
             sandbox_ready_timeout=float(env.get('AVATAR_SANDBOX_READY_TIMEOUT', '45')),
         )
 

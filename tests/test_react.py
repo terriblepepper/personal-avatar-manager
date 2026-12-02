@@ -146,8 +146,8 @@ def test_unknown_sandbox_preserves_context_and_usage():
     from avatar.conversation.loop.store import MemoryRunStore
 
     store=MemoryRunStore()
-    store.merge({'schema_version':2,'phase':'running','unlocked_tools':['run_python']})
-    config={'_run_store':store,'_entry_tools':[_react_probe_definition('run_python')],'context_tokens':32768}
+    store.merge({'schema_version':2,'phase':'running','unlocked_tools':['run_bash']})
+    config={'_run_store':store,'_entry_tools':[_react_probe_definition('run_bash')],'context_tokens':32768}
     attempts = []
 
     async def tool(name, args):
@@ -156,10 +156,11 @@ def test_unknown_sandbox_preserves_context_and_usage():
         raise AgentNeedsInput.from_context('沙箱结果未确认',config)
 
     async def stream(*args):
-        yield _react_probe_receipt(_react_probe_call('clock','get_current_time',{}),_react_probe_call('python','run_python',{'code':'print(1)'}),
+        yield _react_probe_receipt(_react_probe_call('clock','get_current_time',{}),_react_probe_call('bash','run_bash',{'command':'wc -c example.txt'}),
                       _react_probe_call('skipped','get_current_time',{}))
 
     config['_execute_entry_tool']=tool
+    config['_close_sandbox_session']=AsyncMock()
     with pytest.raises(AgentNeedsInput) as paused:
         asyncio.run(_run_react_probe(stream,config))
     state=store.load()
@@ -167,9 +168,10 @@ def test_unknown_sandbox_preserves_context_and_usage():
     assert paused.value.usage==state['usage'] and state['usage']['total_tokens']==3
     assert state['sandbox']['in_flight']=='unconfirmed'
     rows=[r for r in state['trajectory'] if r['role']=='tool']
-    assert [r['tool_call_id'] for r in rows]==['clock','python','skipped']
+    assert [r['tool_call_id'] for r in rows]==['clock','bash','skipped']
     assert [r['is_error'] for r in rows]==[False,True,True]
-    assert attempts==['run_python']
+    assert attempts==['run_bash']
+    config['_close_sandbox_session'].assert_awaited_once()
 
 
 def test_draft_continues_after_four_productive_truncations_without_phantom_text():
@@ -505,6 +507,9 @@ def test_react_checkpoint_rehydrates_legacy_artifacts_and_fences_receipt_writer(
 
         second = RunStore(*key, 'new-writer')
         fresh = second.acquire()
+        assert second.load_part('phase') == fresh['phase']
+        with pytest.raises(RunConflict):
+            first.load_part('phase')
         with pytest.raises(RunConflict):
             first.archive('stale', b'evidence', patch={})
         manager = ReActContextManager([], '继续', store=second, checkpoint=fresh)
@@ -596,4 +601,81 @@ def test_react_recovery_republishes_held_question_without_model_call():
         assert checkpoint['phase'] == 'running' and checkpoint['trajectory'] == []
         assert '旧任务回执' in checkpoint['legacy_summary']
 
+    asyncio.run(run())
+
+
+def test_sandbox_run_keeps_only_its_own_workspace_and_replays_bash_receipts():
+    from avatar.core.execution import current_tool_call
+    from avatar.conversation.loop.store import MemoryRunStore
+    from avatar.conversation.tools.reply_artifacts import reply_with_artifacts
+    from avatar.sandbox.tool import AtomicSandbox, BashArguments, PythonArguments
+
+    leases = []
+
+    class Session:
+        def __init__(self):
+            self.closed = False
+            self.calls = []
+
+        async def sync_inputs(self, resources, https_inputs=None):
+            self.resources = resources
+
+        async def run_bash(self, command, *, workdir, authorize):
+            authorize()
+            self.calls.append(('bash', command, workdir))
+            return {'status': 'success', 'stdout': ['ready'], 'files': []}
+
+        async def run_python(self, script, args, *, authorize):
+            authorize()
+            assert self.calls and self.resources[script] == b'print(42)'
+            self.calls.append(('python', script))
+            return {'status': 'success', 'stdout': ['42'], 'files': []}
+
+        async def aclose(self):
+            self.closed = True
+
+    async def open_session(owner, run_id):
+        assert owner == 'visitor' and run_id
+        leases.append(Session())
+        return leases[-1]
+
+    store = MemoryRunStore()
+
+    def no_inputs():
+        raise AssertionError('无文件来源的计算无需枚举账户资料')
+
+    def tool():
+        return AtomicSandbox(SimpleNamespace(open_session=open_session), {'_run_store': store},
+                             owner='avatar', caller='visitor', conversation='conv', inputs=no_inputs)
+
+    async def run():
+        action = BashArguments(command='wc -c /workspace/sample.txt')
+        runtime = tool()
+        token = current_tool_call.set((1, 'first', False))
+        try:
+            receipt = await runtime.execute(action)
+            assert (await runtime.execute(PythonArguments(code='print(42)')))['stdout'] == '42'
+            assert len(leases) == 1 and len(leases[0].calls) == 2
+            await runtime.aclose()
+            assert leases[0].closed
+            current_tool_call.set((1, 'first', True))
+            recovered = tool()
+            assert await recovered.execute(action) == receipt and len(leases) == 1
+            await recovered.aclose()
+        finally:
+            current_tool_call.reset(token)
+        events = [{'group': 'sandbox', 'input': {'command': action.command}}]
+        answer = '生成完毕。\n\n```sh\n' + action.command + '\n```'
+        assert reply_with_artifacts(answer, [], events) == '生成完毕。'
+        from avatar.conversation.tools.activity import memory_evidence, public_event
+        from avatar.models.trace import model_io_scope, private_preview
+        event = {'group':'sandbox', 'status':'completed', 'input':{'command':action.command}, 'output':{}}
+        assert 'command' not in public_event(event).get('input', {})
+        with model_io_scope(lambda _: None, private=False):
+            assert private_preview(action.command) is None
+        with model_io_scope(lambda _: None, private=True):
+            assert private_preview('echo fixture-key', 'fixture-key') != 'echo fixture-key'
+            event['input'] = {'source_preview':True, 'command':private_preview(action.command)}
+        assert public_event(public_event(event))['input']['command'] == action.command
+        assert action.command not in memory_evidence([event])
     asyncio.run(run())

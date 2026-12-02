@@ -1,6 +1,7 @@
 """Prepare managed OpenSandbox and verify offline execution before marking it ready."""
 import argparse
 import asyncio
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -65,37 +66,68 @@ def managed_config(settings, *, running):
     return tomllib.loads(template)
 
 
+BASE_IMAGE = 'python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3'
+CLI_PACKAGES = 'jq gawk file sqlite3 bc diffutils zip unzip xz-utils poppler-utils libseccomp2'
+
+
+def build_inputs(root):
+    requirements = ROOT / 'sandbox/requirements.txt'
+    identity = sha256((BASE_IMAGE + CLI_PACKAGES).encode() + requirements.read_bytes()).hexdigest()[:20]
+    cache = root / 'build-cache'
+    cache.mkdir(mode=0o700, exist_ok=True)
+    location = cache / identity
+    if location.is_dir():
+        return location
+    font = Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
+    if not font.is_file():
+        raise RuntimeError('构建镜像需要 fonts-noto-cjk；也可用 docker load 预载完整镜像')
+    with TemporaryDirectory(dir=cache, prefix='prepare-') as temporary:
+        stage = Path(temporary) / 'inputs'
+        for name in ('debs', 'wheels', 'cjk'):
+            (stage / name).mkdir(parents=True)
+        shutil.copyfile(font, stage / 'cjk' / font.name)
+        # Download signed Debian packages with the exact target distribution and existing host proxy.
+        proxy_env = [part for name in ('http_proxy', 'https_proxy', 'no_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY')
+                     if name in os.environ for part in ('--env', name)]
+        apt = ('sed -i s,http://deb.debian.org,https://deb.debian.org,g /etc/apt/sources.list.d/debian.sources; '
+               'apt-get -q -o APT::Update::Error-Mode=any update; '
+               'apt-get -y --no-install-recommends --download-only install ' + CLI_PACKAGES +
+               '; cp /var/cache/apt/archives/*.deb /out/')
+        subprocess.run(['docker', 'run', '--rm', '--network=host', *proxy_env, '--mount',
+                        f'type=bind,source={stage / "debs"},target=/out', BASE_IMAGE, 'sh', '-ec', apt], check=True)
+        subprocess.run([sys.executable, '-m', 'pip', 'download', '--only-binary=:all:', '--python-version',
+                        '3.13', '--implementation', 'cp', '--abi', 'cp313', '--platform', 'manylinux_2_28_x86_64',
+                        '--platform', 'manylinux_2_27_x86_64', '--platform', 'manylinux2014_x86_64',
+                        '--platform', 'manylinux_2_17_x86_64', '-d', str(stage/'wheels'), '-r', str(requirements)],
+                       check=True)
+        stage.rename(location)
+    return location
+
+
 def prepare_images(settings, config):
-    root = settings.sandbox_data_dir
-    for image in (config['runtime']['execd_image'], config['egress']['image'], settings.sandbox_image):
-        present = subprocess.run(['docker', 'image', 'inspect', image], stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL).returncode == 0
-        if present:
-            if image == settings.sandbox_image:
-                user = subprocess.check_output(['docker', 'image', 'inspect', '--format', '{{.Config.User}}',
-                                                image], text=True).strip()
-                if user.split(':')[0] != str(os.getuid()):
-                    raise RuntimeError('沙箱镜像的 SANDBOX_UID 与服务账户不同，请按本机 UID 重建')
-            continue
-        if image != settings.sandbox_image:
-            subprocess.run(['docker', 'pull', image], check=True)
-            continue
-        font = Path('/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc')
-        if not font.is_file():
-            raise RuntimeError('构建镜像需要 fonts-noto-cjk；也可用 docker load 预载完整镜像')
-        with TemporaryDirectory(dir=root, prefix='build-') as location:
-            build = Path(location)
-            wheels = build / 'wheels'
-            fonts = build / 'fonts'
-            fonts.mkdir()
-            shutil.copyfile(font, fonts / font.name)
-            subprocess.run([sys.executable, '-m', 'pip', 'download', '--only-binary=:all:', '--python-version',
-                            '3.13', '--implementation', 'cp', '--abi', 'cp313', '--platform', 'manylinux_2_28_x86_64',
-                            '--platform', 'manylinux_2_27_x86_64', '--platform', 'manylinux2014_x86_64',
-                            '--platform', 'manylinux_2_17_x86_64', '-d', str(wheels),
-                            '-r', str(ROOT / 'sandbox/requirements.txt')], check=True)
-            subprocess.run(['docker', 'build', '--network=none', '--build-arg', f'SANDBOX_UID={os.getuid()}', '--build-context', f'wheels={wheels}',
-                            '--build-context', f'cjk={fonts}', '-t', image, str(ROOT/'sandbox')], check=True)
+    for program in ('findmnt', 'mkfs.ext4', 'debugfs', 'fusermount3'):
+        if not shutil.which(program):
+            raise RuntimeError(f'托管沙箱缺少 {program}')
+    execd = config['runtime']['execd_image']
+    for image in (execd, config['egress']['image'], settings.sandbox_image):
+        inspected = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True)
+        if inspected.returncode != 0:
+            if image != settings.sandbox_image:
+                subprocess.run(['docker', 'pull', image], check=True)
+                continue
+            cache = build_inputs(settings.sandbox_data_dir)
+            contexts = [arg for name in ('debs', 'wheels', 'cjk')
+                        for arg in ('--build-context', f'{name}={cache/name}')]
+            subprocess.run(['docker', 'build', '--network=none', '--build-arg', f'SANDBOX_UID={os.getuid()}',
+                            *contexts, '-t', image, str(ROOT/'sandbox')], check=True)
+            inspected = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True, check=True)
+        if image == settings.sandbox_image:
+            cfg = json.loads(inspected.stdout)[0]['Config']
+            if cfg['User'].split(':')[0] != str(os.getuid()):
+                raise RuntimeError('沙箱镜像的 SANDBOX_UID 与服务账户不同，请按本机 UID 重建')
+            label = (cfg.get('Labels') or {}).get('avatar.execd.baked')
+            if (image == 'avatar-sandbox:2.0' or label) and label != execd:
+                raise RuntimeError('镜像烘焙的 execd 版本与控制端不符')
 
 
 async def check(settings):

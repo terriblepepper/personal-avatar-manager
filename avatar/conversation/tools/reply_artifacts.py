@@ -7,6 +7,7 @@ FENCE = re.compile(
 )
 PAGE_START = re.compile(r'(?i)<!doctype\s+html\b|<html(?=[\s>])')
 HTML_LANGUAGES = {'html', 'htm'}
+SHELL_LANGUAGES = {'bash', 'sh', 'shell', 'zsh'}
 PYTHON_LANGUAGES = {'python', 'python3', 'py', 'py3'}
 HTML_SOURCE_LANGUAGES = HTML_LANGUAGES | PYTHON_LANGUAGES | {'css', 'javascript', 'js', 'typescript', 'ts'}
 RAW_PAGE = re.compile(r'(?ims)^ {0,3}(?=<!doctype\s+html\b|<html(?=[\s>])).*?(?:</html\s*>|\Z)')
@@ -24,11 +25,15 @@ def is_html_output(item):
     return not item.get('public_material_id') and item['filename'].lower().endswith(('.html', '.htm'))
 
 
-def reply_with_artifacts(text, outputs, events, *, saved=()):
+def reply_with_artifacts(text, outputs, events, *, saved=(), sources=()):
     html_files = [item for item in [*saved, *outputs] if is_html_output(item)]
     sandbox = [event for event in events if event.get('group') == 'sandbox']
-    scripts = [code.strip() for event in sandbox if isinstance(event.get('input'), dict)
-               and isinstance(code := event['input'].get('code'), str) and code.strip()]
+    scripts = {source.strip() for source in sources if source.strip()}
+    for event in sandbox:
+        details = event.get('input')
+        if isinstance(details, dict):
+            scripts.update(value.strip() for k in ('code', 'command')
+                           if isinstance(value := details.get(k), str) and value.strip())
     removed = False
 
     def drop_code(match):
@@ -42,7 +47,7 @@ def reply_with_artifacts(text, outputs, events, *, saved=()):
             removed = True
             return '\n'
         elif not (html_files and language in HTML_SOURCE_LANGUAGES
-                  or sandbox and (language in PYTHON_LANGUAGES
+                  or (sandbox or scripts) and (language in PYTHON_LANGUAGES | SHELL_LANGUAGES
                                   or code and any(code in script or script in code for script in scripts))):
             return match[0]
         removed = True
@@ -53,10 +58,10 @@ def reply_with_artifacts(text, outputs, events, *, saved=()):
         removed = True
         return '\n'
 
-    if '<' in text or sandbox or html_files or re.search(r'(?im)^ {0,3}(?:`{3,}|~{3,})\s*html?\b', text):
+    if '<' in text or sandbox or scripts or html_files or re.search(r'(?im)^ {0,3}(?:`{3,}|~{3,})\s*html?\b', text):
         text = FENCE.sub(drop_code, text)
         text = RAW_PAGE.sub(drop_raw_page, text)
-        for script in scripts:
+        for script in sorted(scripts, key=len, reverse=True):
             if '\n' in script and script in text:
                 text = text.replace(script, '')
                 removed = True

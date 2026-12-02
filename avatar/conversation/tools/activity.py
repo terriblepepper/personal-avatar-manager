@@ -16,7 +16,7 @@ _INDEPENDENT = {'agent_trace','agent_receipt', *IO_GROUPS}
 _PUBLIC_ACTIONS = frozenset("""find_material send_material search_materials read_material
     find_public_material send_public_material create_html edit_html append_html_draft
     list_avatars contact_avatar read_session_file read_step_receipt require_conversation_tool
-    run_python ask_user get_current_time wait_for_user end_task send_message enable_tools""".split())
+    run_python run_bash ask_user get_current_time wait_for_user end_task send_message enable_tools""".split())
 
 
 def public_event(event):
@@ -45,6 +45,10 @@ def public_event(event):
         for key in ('tools','tool_names'):
             if isinstance(data.get(key),list):
                 fields[key]=[tool for tool in data[key] if isinstance(tool,str) and tool in _PUBLIC_ACTIONS]
+        if section == 'input' and event.get('group') == 'sandbox' and data.get('source_preview') is True:
+            # The execution owner's trace policy has already redacted these bounded previews.
+            fields['source_preview'] = True
+            fields.update({k:data[k] for k in ('command','code') if isinstance(data.get(k), str)})
         if fields:public[section]=fields
     return public
 
@@ -63,7 +67,13 @@ def had_successful_sandbox(records):
 
 
 def memory_evidence(events):
-    records = [{key: item[key] for key in ('name', 'phase', 'status', 'input', 'output') if key in item}
+    def evidence(item):
+        record = {key:item[key] for key in ('name','phase','status','input','output') if key in item}
+        if item.get('group') == 'sandbox' and isinstance(record.get('input'), dict):
+            record['input'] = {k:v for k,v in record['input'].items() if k not in ('code','command','source_preview')}
+        return record
+
+    records = [evidence(item)
                for item in events
                if item.get('status') != 'running' and item.get('group') not in IO_GROUPS and
                (item.get('group') in ('agent_trace', 'agent_receipt') or 'output' in item)]

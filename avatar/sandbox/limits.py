@@ -1,6 +1,7 @@
 """Per-account execution budgets and private, short-lived host staging."""
 import asyncio
-from collections import Counter
+from collections import deque
+from dataclasses import dataclass, field
 import hashlib
 import os
 from contextlib import asynccontextmanager, contextmanager
@@ -83,49 +84,45 @@ def user_workspace(root: Path, user_id: str):
         yield Path(directory)
 
 
+@dataclass
+class AccountQueue:
+    active: int = 0
+    waiting: deque = field(default_factory=deque)
+
+
 class SandboxConcurrencyLimiter:
     def __init__(self, policy):
         self.policy = policy
-        self.active = Counter()
-        self.users = Counter()
-        self.waiting = {}
-        self.changed = asyncio.Event()
+        self.accounts = {}
 
-    def notify(self):
-        self.changed.set()
-        self.changed = asyncio.Event()
+    def _grant(self, queue):
+        while queue.waiting and queue.active < self.policy.per_user:
+            ticket = queue.waiting.popleft()
+            if not ticket.done():
+                queue.active += 1
+                ticket.set_result(self.policy)
 
     def configure(self, policy):
         self.policy = policy
-        self.notify()
+        for queue in self.accounts.values():
+            self._grant(queue)
 
     @asynccontextmanager
     async def acquire(self, user):
-        if self.users[user] >= self.policy.per_user + 1 or self.users.total() >= 32:
-            raise SandboxExecutionError('沙箱任务排队已满，请稍后再试')
-        ticket = object()
-        self.waiting[ticket] = user
-        self.users[user] += 1
-        started = False
+        queue = self.accounts.setdefault(user, AccountQueue())
+        if len(queue.waiting) >= max(2, self.policy.per_user * 2):
+            raise SandboxExecutionError('本账户沙箱任务排队已满，请稍后再试')
+        ticket = asyncio.get_running_loop().create_future()
+        queue.waiting.append(ticket)
+        self._grant(queue)
         try:
-            while True:
-                first = next((key for key, owner in self.waiting.items()
-                              if self.active[owner] < self.policy.per_user), None)
-                if first is ticket and self.active.total() < self.policy.concurrency:
-                    break
-                await self.changed.wait()
-            self.waiting.pop(ticket)
-            self.active[user] += 1
-            started = True
-            self.notify()
-            yield self.policy
+            yield await ticket
         finally:
-            self.waiting.pop(ticket, None)
-            if started:
-                self.active[user] -= 1
-                if not self.active[user]:
-                    del self.active[user]
-            self.users[user] -= 1
-            if not self.users[user]:
-                del self.users[user]
-            self.notify()
+            if ticket.cancelled():
+                if ticket in queue.waiting:
+                    queue.waiting.remove(ticket)
+            else:
+                queue.active -= 1
+            self._grant(queue)
+            if not queue.waiting and not queue.active:
+                self.accounts.pop(user, None)
