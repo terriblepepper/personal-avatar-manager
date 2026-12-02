@@ -1,6 +1,6 @@
 # EverOS 记忆桥
 
-固定源码位于 `vendor/EverOS`（1.5.1，提交及来源见其 `UPSTREAM.json`），保留 Apache-2.0 LICENSE/NOTICE。平台、RAG 和 EverOS 共用根目录 `.venv`、`pyproject.toml` 与 `uv.lock`，推荐 Python 3.13：
+固定源码位于 `vendor/EverOS`（1.5.1，提交及来源见其 `UPSTREAM.json`），保留 Apache-2.0 LICENSE/NOTICE。平台、RAG 和 EverOS 共用根目录 `.venv`、`pyproject.toml` 与 `uv.lock`，使用 Python 3.14：
 
 ```bash
 uv sync --locked

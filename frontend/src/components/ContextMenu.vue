@@ -4,6 +4,7 @@ import AppIcon from './AppIcon.vue'
 
 type Action = { label:string; icon:string; run:()=>void }
 const props=defineProps<{ label:string }>()
+const nativePopover=typeof HTMLElement.prototype.showPopover==='function'
 const actions=shallowRef<Action[]>([]), panel=ref<HTMLElement>(), target=shallowRef<Element>(document.body)
 const position=ref({left:'0px',top:'0px'})
 let trigger:HTMLElement|null=null
@@ -63,7 +64,7 @@ defineExpose({open,close})
 
 <template>
   <Teleport :to="target"><Transition name="menu-pop">
-    <div v-if="actions.length" ref="panel" popover="manual" class="chat-material-menu file-context-menu" :style="position" role="menu" :aria-label="props.label" @keydown="navigate">
+    <div v-if="actions.length" ref="panel" :popover="nativePopover ? 'manual' : undefined" class="chat-material-menu file-context-menu" :style="position" role="menu" :aria-label="props.label" @keydown="navigate">
       <button v-for="action in actions" :key="action.label" type="button" role="menuitem" tabindex="-1" @click="choose(action)"><AppIcon :name="action.icon" :size="16"/>{{ action.label }}</button>
     </div>
   </Transition></Teleport>
