@@ -7,6 +7,7 @@ from avatar.accounts.management import AccountManagement
 from avatar.models.client import ModelClient, ModelResolver
 from avatar.protocols.registration.base import RegistrationProvider, build_provider
 from avatar.accounts.auth import bootstrap
+from avatar.sandbox.factory import create_sandbox_backend
 from avatar.conversation.chat import AvatarChat
 from avatar.core.config import Settings
 from avatar.core.db import Database
@@ -50,7 +51,7 @@ class ApplicationServices:
     # 输入：settings 为启动配置，provider、model_client 可注入已实现接口的隔离测试对象。
     # 结果与约束：返回共享服务对象；兼容初始化数据库与根账户，不启动任务、不发起正式注册或模型请求。
     @classmethod
-    def create(cls, settings: Settings, provider=None, model_client=None):
+    def create(cls, settings: Settings, provider=None, model_client=None, sandbox=None):
         database = Database(settings.data_dir, settings.database_url, schema=install_schema)
         database.initialize()
         try:
@@ -61,7 +62,7 @@ class ApplicationServices:
             model_client = model_client or ModelClient(
                 proxy=settings.model_proxy, resolver=ModelResolver(settings.model_dns_aliases))
             profiles = AvatarService(database, provider, vault, model_changed)
-            chat = AvatarChat(profiles, model_client)
+            chat = AvatarChat(profiles, model_client, sandbox if sandbox is not None else create_sandbox_backend(settings))
             chat.memory.policy = MemoryPolicy(
                 recent_messages=settings.memory_recent_messages)
             return cls(database, vault, provider, model_client, profiles,

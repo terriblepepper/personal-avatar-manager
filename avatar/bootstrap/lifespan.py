@@ -45,6 +45,7 @@ async def lifespan(app):
     async with AsyncExitStack() as stack:
         stack.push_async_callback(asyncio.to_thread, state.database.close)
         stack.push_async_callback(asyncio.to_thread, state.chat.rag.store.close)
+        stack.push_async_callback(state.chat.sandbox.aclose)
         stack.push_async_callback(asyncio.to_thread, text_worker.close)
         stack.push_async_callback(asyncio.to_thread, state.pending_reviews.close)
         for service in (state.chat.model_client, state.oidc, town.authorization.oidc,

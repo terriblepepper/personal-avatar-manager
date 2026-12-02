@@ -41,7 +41,7 @@ from avatar.models.embedding import EmbeddingSettings
 from avatar.models.limits import check_context
 from avatar.rag.service import MaterialRag
 from avatar.sandbox.python_tool import AtomicPython
-from avatar.sandbox.sandbox import LocalPythonSandbox
+from avatar.sandbox.backend import PythonSandboxBackend
 
 
 # 职责：统一处理本地申请引导和真实分身模型回答。
@@ -52,12 +52,12 @@ class AvatarChat:
     # 职责：初始化对话协调依赖与进程内会话锁。
     # 输入：service 为 AvatarService，model_client 为可替换模型调用接口。
     # 结果与约束：创建记忆服务、本人技能服务和调度器，锁与数据库租约配合防止同一会话并行生成。
-    def __init__(self, service, model_client):
+    def __init__(self, service, model_client, sandbox: PythonSandboxBackend):
         self.service, self.model_client, self.locks = service, model_client, WeakValueDictionary()
         self.session_skills=SessionSkills(service.database)
         self.dialogues = None
         self.skills = UserSkills(service.database)
-        self.sandbox = LocalPythonSandbox()
+        self.sandbox = sandbox
         self.chat_files = ChatFiles(service.database,service.attachments)
         self.tools=ConversationTools(self.chat_files)
         self.memory = ConversationMemory(service.database)

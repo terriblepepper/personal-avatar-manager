@@ -1,9 +1,6 @@
 """按需工具授权、执行幂等和离线沙箱。"""
 import asyncio
 import json
-import runpy
-import stat
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -27,6 +24,7 @@ def test_repeated_python_action_keeps_result():
     checkpoint={}
     files={'original':b'original'}
     async def execute(owner,resources,script,args,**kwargs):
+        assert owner == 'visitor'
         calls.append(resources[script])
         return {'status':'success','stdout':['1986569672'],'files':[]}
     def merge(patch, *, expected):
@@ -37,7 +35,7 @@ def test_repeated_python_action_keeps_result():
     def inputs():
         return {'original':{'path':'inputs/original/file.txt','read':lambda: files['original']}}
     def new_tool(config):
-        return AtomicPython(runtime,config,owner='owner',conversation='c1',inputs=inputs)
+        return AtomicPython(runtime,config,owner='owner',caller='visitor',conversation='c1',inputs=inputs)
     args=PythonArguments(code='print(17348 * 114514)',input_file_ids=['original'])
 
     async def invoke(tool, step, call_id, replay=False):
@@ -121,43 +119,135 @@ def test_unknown_sandbox_operation_preserves_intent(interrupted):
     assert runs==[b'print(1)']
 
 
-# Keep the offline Deno command and permissions stable across Python dependency updates
+def test_opensandbox_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
+    from avatar.sandbox.limits import collect_inputs, user_workspace
+    for name in ('../a', '/root', 'https/item', '_runtime/meta', 'x/../a', 'a\\b'):
+        with pytest.raises(ValueError):
+            collect_inputs({name: b'x'}, {})
+    with pytest.raises(ValueError):
+        collect_inputs({'a': b'x' * (8 * 1024**2 + 1)}, {})
+    with user_workspace(tmp_path, '../account-a') as a, user_workspace(tmp_path, 'account-b') as b:
+        assert a.parent != b.parent and a.parent.parent == b.parent.parent == tmp_path / 'workspaces'
+        (a / 'same.txt').write_bytes(b'a')
+        assert not (b / 'same.txt').exists()
+        assert a.stat().st_mode & 0o777 == 0o700
+    assert not a.exists() and not b.exists()
 
-def test_offline_command_with_legacy_ready_and_no_python_wrapper(tmp_path, monkeypatch):
-    module = Path(__file__).resolve().parents[1] / 'avatar/sandbox/sandbox.py'
-    monkeypatch.setitem(sys.modules, 'langchain_sandbox', None)
-    monkeypatch.delenv('AVATAR_SANDBOX_RUNTIME', raising=False)
-    monkeypatch.setattr(sys, 'prefix', str(tmp_path))
-    sandbox = runpy.run_path(str(module))['LocalPythonSandbox']()
-    runtime = tmp_path / 'share/avatar-sandbox'
-    cache = runtime / 'cache'
-    cache.mkdir(parents=True)
-    (runtime / 'ready').write_text('langchain-sandbox=0.0.6; pyodide=0.27.8\n')
-    observed = []
 
-    async def capture(*command, cwd, env, stdout, stderr, start_new_session):
-        binary_dir = tmp_path / 'bin'
-        source = Path(cwd) / 'request.py'
-        assert command == (
-            '/usr/bin/prlimit', '--cpu=60', '--', str(binary_dir / 'deno'), 'run',
-            '--no-prompt', '--cached-only', '--no-lock', '--deny-net', '--deny-env',
-            '--deny-run', '--deny-ffi', '--deny-write', '--deny-import',
-            f'--allow-read={cache}/npm/registry.npmjs.org/pyodide/0.27.8,{source}',
-            '--node-modules-dir=none', '--v8-flags=--max-old-space-size=512',
-            str(module.with_name('runtime.ts')), str(source),
-        )
-        assert env == {'DENO_DIR': str(Path(cwd) / 'cache'), 'PATH': f'{binary_dir}:/usr/bin:/bin', 'HOME': cwd}
-        assert stdout == stderr == asyncio.subprocess.PIPE
-        assert start_new_session is True
-        assert source.read_text() == 'print(42)'
-        assert stat.S_IMODE(source.stat().st_mode) == 0o600
-        observed.append(source)
-        raise OSError('test launch')
+def test_opensandbox_stream_and_export_budgets():
+    from avatar.sandbox import opensandbox_backend as sdk
+    from avatar.sandbox.limits import MIB, validate_exported_files
+    block = b'x' * MIB
+    async def raw():
+        for _ in range(31):
+            yield block
+    async def consume():
+        async for _ in sdk.BoundedStream(raw()):
+            pass
+    with pytest.raises(sdk.SandboxExecutionError, match='30 MiB'):
+        asyncio.run(consume())
+    with pytest.raises(ValueError):
+        validate_exported_files([('unsafe.sh', b'')])
+    with pytest.raises(sdk.SandboxExecutionError):
+        validate_exported_files([('large.txt', block*11)])
+    with pytest.raises(sdk.SandboxExecutionError):
+        validate_exported_files([('a.txt', block*8)]*3)
 
-    monkeypatch.setattr(asyncio, 'create_subprocess_exec', capture)
-    with pytest.raises(OSError, match='test launch'):
-        asyncio.run(sandbox.run('print(42)', 5))
-    assert len(observed) == 1 and not observed[0].parent.exists()
+
+def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
+    import hashlib
+    from avatar.core.config import Settings
+    from avatar.sandbox import opensandbox_backend as sdk
+    from avatar.sandbox.backend import SandboxExecutionError, SandboxUnavailable
+    from opensandbox.exceptions import SandboxConnectionException
+    settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_api_key='fixture')
+    backend = sdk.OpenSandboxBackend(settings)
+    sent = []
+    events = []
+    waiting = asyncio.Event()
+    mode = 'success'
+    result = SimpleNamespace(exit_code=0, error=None)
+    body = b'[]'
+
+    async def commands(argv, *, handlers):
+        if argv[3] == 'guard':
+            return result
+        if argv[3] == 'export':
+            await handlers.on_stdout(SimpleNamespace(text=hashlib.sha256(body).hexdigest()))
+            return result
+        assert events[-1] == 'authorize'
+        if mode in ('lost','oom'):
+            raise SandboxConnectionException('lost')
+        if mode == 'oversize':
+            await handlers.on_stdout(SimpleNamespace(text='x'*(1024**2+1)))
+        if mode == 'wait':
+            waiting.set()
+            await asyncio.Event().wait()
+        await handlers.on_stdout(SimpleNamespace(text='6\n'))
+        return result
+
+    async def write(entries):
+        assert [(e.path, e.mode) for e in entries] == [('/workspace/task.py', 600)]
+        events.append('write')
+
+    async def read(path):
+        assert path.startswith('/workspace/_runtime/')
+        async def stream():
+            yield body
+        return stream()
+
+    box = SimpleNamespace(commands=SimpleNamespace(run=commands),
+                          files=SimpleNamespace(write_files=write, read_bytes_stream=read),
+                          get_info=AsyncMock(return_value=SimpleNamespace(status=SimpleNamespace(reason='',message=''))),
+                          kill=AsyncMock(), close=AsyncMock())
+
+    async def create(image, **options):
+        sent.append(options)
+        if mode == 'offline':
+            raise SandboxConnectionException('refused')
+        return box
+
+    monkeypatch.setattr(sdk.Sandbox, 'create', create)
+    async def invoke(timeout=10):
+        return await backend.execute('../account', {'task.py': b'print(6)'}, 'task.py', [],
+                                     timeout=timeout, authorize=lambda: events.append('authorize'))
+
+    async def check():
+        nonlocal mode
+        assert (await invoke())['stdout'] == ['6']
+        policy = sent[0]['network_policy']
+        assert policy.default_action == 'deny' and policy.egress == []
+        assert sent[0]['resource'] == {'cpu': '1', 'memory': '512Mi'}
+        assert 'volumes' not in sent[0] and 'PATH' not in sent[0]['env'] and 'DATABASE_URL' not in sent[0]['env']
+        assert events == ['authorize','write','authorize']
+        mode = 'offline'
+        with pytest.raises(SandboxUnavailable):
+            await invoke()
+        mode = 'lost'
+        with pytest.raises(RuntimeError, match='执行回执未确认') as lost:
+            await invoke()
+        assert not isinstance(lost.value, SandboxExecutionError)
+        mode = 'oom'
+        box.get_info.return_value.status.reason = 'OOMKilled'
+        with pytest.raises(SandboxExecutionError, match='内存'):
+            await invoke()
+        mode = 'oversize'
+        with pytest.raises(SandboxExecutionError, match='1 MiB'):
+            await invoke()
+        mode = 'wait'
+        with pytest.raises(SandboxExecutionError, match='已终止'):
+            await invoke(.05)
+        waiting.clear()
+        task = asyncio.create_task(invoke())
+        await waiting.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert box.kill.await_count == box.close.await_count == 6
+        assert not backend.tasks and not backend.limiter.users
+        await backend.aclose()
+
+    asyncio.run(check())
 
 
 def test_disclosure_schema_compaction_preserves_constraints_and_property_names():
