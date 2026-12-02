@@ -23,10 +23,9 @@ def copy_release_dependencies(staging):
     for name in ('redis', 'wit', 'acps-sdk'):
         wheel, = packages[name]['wheels']
         wheels.append(wheel)
-    for abi in ('cp312-cp312', 'cp313-cp313'):
-        wheel, = [w for w in packages['confluent-kafka']['wheels']
-                  if w['url'].endswith(f'{abi}-manylinux_2_28_x86_64.whl')]
-        wheels.append(wheel)
+    wheel, = [w for w in packages['confluent-kafka']['wheels']
+              if w['url'].endswith('cp314-cp314-manylinux_2_28_x86_64.whl')]
+    wheels.append(wheel)
     for wheel in wheels:
         filename = wheel.get('filename') or wheel['url'].rsplit('/', 1)[1]
         source = ROOT / 'vendor' / 'wheels' / filename

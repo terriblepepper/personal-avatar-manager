@@ -415,7 +415,8 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
-    assert len(wheels) == 5
+    assert len(wheels) == 4
+    assert any(name.endswith("cp314-cp314-manylinux_2_28_x86_64.whl") for name in wheels)
     assert {f.name for f in (tmp_path / 'redis').iterdir()} == {'redis.conf', 'service.sh'}
     assert os.access(tmp_path / 'redis' / 'service.sh', os.X_OK)
     package = next(p for p in tomllib.loads((ROOT / 'uv.lock').read_text())['package'] if p['name'] == 'redis')
