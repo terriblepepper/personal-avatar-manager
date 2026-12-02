@@ -112,7 +112,11 @@ class PeerDialogueTasks:
                 raise
 
     async def flush_audits(self, aic, audit):
-        await self.audits.flush(aic, audit)
+        # Lifecycle retries may defer committed rows; live command admission still requires a signed intent.
+        try:
+            await self.audits.flush(aic, audit)
+        except Exception as error:
+            logging.getLogger(__name__).warning('Peer task audit pending: aic=%s error=%s', aic, type(error).__name__)
 
     async def retry_audits(self, instances):
         await self.audits.retry(instances)

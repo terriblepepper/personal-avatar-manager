@@ -439,30 +439,30 @@ def test_rag_catalog_reads_are_bounded_and_recheck_permissions(pg_database, monk
     asyncio.run(stream_with_revocation(final_event=True))
 
 
-def test_system_runtime_rules_receipts_and_scope(pg_database, tmp_path):
+def test_system_runtime_rules_receipts_and_scope(pg_database):
     import asyncio
     from wit.acps.aip import AipContext
     from wit.acps.aip.direct import DirectRpcError
-    from wit_acps_task_runtime import TaskRuntime, TaskStore
     from wit_acps_task_runtime.authorization import AipAuthorization
     from unittest.mock import AsyncMock
+    from avatar.core.db import now
     from avatar.protocols.identity.system import build_system_acs
-    from avatar.runtime.system_partner import SystemTaskRunnerComponent
+    from avatar.protocols.tasks.store import SystemTaskStore
 
     service = SystemManagementService(pg_database, 'https://example.invalid')
-    runner = SystemTaskRunnerComponent(service)
     acs = build_system_acs('https://example.invalid', 'https://example.invalid/aip/rpc')
     directory = SimpleNamespace(select=AsyncMock(return_value=SimpleNamespace(
         aic='system', material=SimpleNamespace(acs=acs))))
     context = AipContext('system', 'peer')
-    command = {'type': 'task-command', 'senderRole': 'leader', 'sentAt': '2026-01-01T00:00:00Z',
+    command = {'type': 'task-command', 'senderRole': 'leader', 'sentAt': now(),
                'senderId': 'peer', 'command': 'start', 'taskId': 'rules', 'id': 'first',
                'commandParams': {'skillId': 'avatar.manager.settings'},
                'dataItems': [{'type': 'text', 'text': '在哪配置模型？'}]}
 
     async def check():
-        store = TaskStore(tmp_path / 'task-state')
-        runtime = TaskRuntime(store, runner.run, authorization=AipAuthorization(directory=directory))
+        audit = AsyncMock()
+        runtime = SystemTaskStore(service, 'system', audit, AipAuthorization(directory=directory))
+        await runtime.open()
         try:
             replies = await asyncio.gather(*(runtime.execute(command, context) for _ in range(8)))
             assert all(reply == replies[0] for reply in replies)
@@ -471,8 +471,7 @@ def test_system_runtime_rules_receipts_and_scope(pg_database, tmp_path):
             get = {**command, 'id': 'get', 'command': 'get'}
             result = await runtime.execute(get, context)
             assert result['status']['state'] == 'awaiting-completion'
-            data = result['products'][0]['dataItems'][1]['data']
-            assert data['links']['模型配置'].endswith('/models')
+            assert result['products'][0]['dataItems'][1]['data']['links']['模型配置'].endswith('/models')
             for update, caller, code in (
                 ({'taskId': 'different'}, context, -32602),
                 ({'dataItems': [{'type': 'text', 'text': '修改载荷'}]}, context, -32602),
@@ -492,61 +491,136 @@ def test_system_runtime_rules_receipts_and_scope(pg_database, tmp_path):
             await runtime.execute(bad, context)
             await asyncio.gather(*runtime.workers.values())
             assert (await runtime.execute({**get, 'taskId': 'invalid'}, context))['status']['state'] == 'rejected'
+            with pg_database.connect(write=True) as db:
+                assert db.execute('SELECT count(*) FROM system_management_tasks').fetchone()[0] == 2
+                assert db.execute('SELECT count(*) FROM system_management_receipts').fetchone()[0] == 3
+                db.execute("UPDATE system_management_tasks SET finished_at=CURRENT_TIMESTAMP-INTERVAL '31 days' WHERE task_id='rules'")
+            await runtime.maintain()
+            with pg_database.connect() as db:
+                assert db.execute('SELECT count(*) FROM system_management_receipts').fetchone()[0] == 1
+            stale = {**command, 'sentAt': '2000-01-01T00:00:00Z'}
+            with pytest.raises(DirectRpcError) as error:
+                await runtime.execute(stale, context)
+            assert error.value.error['code'] == -32001
         finally:
             await runtime.close()
-            store.close()
 
     asyncio.run(check())
-    with pg_database.connect() as db:
-        assert db.execute('SELECT count(*) FROM system_management_tasks').fetchone()[0] == 0
-        assert db.execute('SELECT count(*) FROM system_management_continuations').fetchone()[0] == 0
 
 
-def test_system_task_runtime_recovers_interrupted_process(tmp_path):
+def test_system_recovers_legacy_pg_tasks_and_session_alias(pg_database):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from wit.acps.aip import AipContext
+    from wit.acps.aip.direct import DirectRpcError
+    from avatar.core.db import now
+    from avatar.protocols.tasks.store import SystemTaskStore
+
+    service = SystemManagementService(pg_database, 'https://example.invalid')
+    context = AipContext('system', 'peer')
+    command = {'type': 'task-command', 'id': 'old', 'sentAt': now(), 'taskId': 'old-task',
+               'senderRole': 'leader', 'senderId': 'peer', 'command': 'start',
+               'dataItems': [{'type': 'text', 'text': '怎么配置模型？'}]}
+    with pg_database.connect(write=True) as db:
+        for task, state in [('old-task', 'awaiting-completion'), ('crash', 'working')]:
+            document = {'id': task, 'type': 'task-result', 'senderId': 'system', 'senderRole': 'partner',
+                        'sentAt': now(), 'sessionId': 'assigned', 'taskId': task, 'products': [],
+                        'status': {'state': state, 'stateChangedAt': now()},
+                        '_history': [{'role': 'user', 'content': '旧问题'}, {'role': 'assistant', 'content': '旧答复'}]}
+            db.execute("""INSERT INTO system_management_tasks(local_aic,peer_aic,group_id,session_key,session_id,
+                task_id,command_id,document,deadline) VALUES('system','peer','','','assigned',?,?,?,4102444800)""",
+                       (task, 'old' if task == 'old-task' else 'interrupted', json.dumps(document)))
+
+    async def check():
+        audit = AsyncMock()
+        runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+        await runtime.open()
+        try:
+            with pytest.raises(DirectRpcError) as conflict:
+                await runtime.execute(command, context)
+            assert conflict.value.error['code'] == -32602
+            get = {**command, 'id': 'get', 'command': 'get', 'sessionId': 'assigned'}
+            assert (await runtime.execute(get, context))['status']['state'] == 'awaiting-completion'
+            pending = await runtime.execute({**get, 'id': 'new', 'command': 'continue'}, context)
+            assert pending['status']['state'] == 'working'
+            await asyncio.gather(*runtime.workers.values())
+            reply = await runtime.execute(get, context)
+            assert reply['products'] and '_history' not in reply
+            crash = await runtime.execute({**get, 'taskId': 'crash'}, context)
+            assert crash['status']['state'] == 'failed'
+            assert any(call.args[-1] == 'interrupted' for call in audit.await_args_list)
+            with pg_database.connect() as db:
+                assert db.execute('SELECT count(*) FROM system_management_continuations').fetchone()[0] == 1
+        finally:
+            await runtime.close()
+
+    asyncio.run(check())
+
+
+def test_system_task_runtime_recovers_interrupted_process(pg_database, tmp_path):
     import asyncio
     import subprocess
     import sys
     from textwrap import dedent
+    from unittest.mock import AsyncMock
     from wit.acps.aip import AipContext
-    from wit_acps_task_runtime import TaskRuntime, TaskStore
+    from avatar.core.db import now
+    from avatar.protocols.tasks.store import SystemTaskStore
 
-    command = {'type': 'task-command', 'senderRole': 'leader', 'senderId': 'peer',
-               'sentAt': '2026-01-01T00:00:00Z', 'command': 'start', 'taskId': 'crash',
-               'id': 'start', 'dataItems': [{'type': 'text', 'text': '如何申请？'}]}
-    root = tmp_path / 'task-state'
+    command = {'type': 'task-command', 'id': 'aborted-turn', 'sentAt': now(), 'taskId': 'aborted',
+               'senderRole': 'leader', 'senderId': 'peer', 'command': 'start',
+               'dataItems': [{'type': 'text', 'text': '如何申请？'}]}
     child = dedent("""
         import asyncio, json, os, sys
+        from unittest.mock import AsyncMock
         from wit.acps.aip import AipContext
-        from wit_acps_task_runtime import TaskRuntime, TaskStore
+        from avatar.core.db import Database
         from avatar.protocols.tasks.management import SystemManagementService
-        from avatar.runtime.system_partner import SystemTaskRunnerComponent
-
-        class InterruptedService(SystemManagementService):
-            def model(self):
-                return {'model': 'interrupted'}
-
-            async def answer(self, prompt, config, history):
-                os._exit(17)
+        from avatar.protocols.tasks.store import SystemTaskStore
+        from pathlib import Path
 
         async def main():
-            service = InterruptedService(None, 'https://example.invalid')
-            runtime = TaskRuntime(TaskStore(sys.argv[1]), SystemTaskRunnerComponent(service).run)
-            await runtime.execute(json.loads(sys.argv[2]), AipContext('system', 'peer'))
+            dsn, directory, command = json.load(sys.stdin)
+            service = SystemManagementService(Database(Path(directory), dsn), 'https://example.invalid')
+            service.model = lambda: {'model': 'interrupted'}
+            async def abort(*_):
+                os._exit(17)
+            service.answer = abort
+            runtime = SystemTaskStore(service, 'system', AsyncMock(), AsyncMock())
+            await runtime.open()
+            await runtime.execute(command, AipContext('system', 'peer'))
             await asyncio.gather(*runtime.workers.values())
 
         asyncio.run(main())
     """)
-    process = subprocess.run([sys.executable, '-c', child, str(root), json.dumps(command)],
-                             capture_output=True, text=True, timeout=20)
+    process = subprocess.run([sys.executable, '-c', child], text=True, capture_output=True, timeout=20,
+                             input=json.dumps([pg_database.pool.conninfo, str(tmp_path), command]))
     assert process.returncode == 17, process.stderr
-    with closing(TaskStore(root)) as store:
-        assert store.items('task')[0][1]['status']['state'] == 'working'
-        runtime = TaskRuntime(store)
-        query = {**command, 'id': 'get', 'command': 'get'}
-        result = asyncio.run(runtime.execute(query, AipContext('system', 'peer')))
-        assert result['status']['state'] == 'failed'
-        assert len(result['products']) == 0
-        asyncio.run(runtime.close())
+    with pg_database.connect() as db:
+        assert json.loads(db.execute('SELECT document FROM system_management_tasks').fetchone()[0])['status']['state'] == 'working'
+
+    async def check():
+        service = SystemManagementService(pg_database, 'https://example.invalid')
+        retry = SystemTaskStore(service, 'system', AsyncMock(side_effect=OSError('audit unavailable')), AsyncMock())
+        with pytest.raises(OSError):
+            await retry.open()
+        with pg_database.connect() as db:
+            assert db.execute('SELECT pending_outcome FROM system_management_receipts').fetchone()[0] == 'interrupted'
+        audit = AsyncMock()
+        runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+        await runtime.open()
+        try:
+            query = {**command, 'id': 'after-restart', 'command': 'get'}
+            recovered = await runtime.execute(query, AipContext('system', 'peer'))
+            assert recovered['status']['state'] == 'failed' and not recovered['products']
+            audit.assert_awaited_once_with(command, AipContext('system', 'peer'), 'outcome', 'interrupted')
+            blocked = SystemTaskStore(service, 'system', AsyncMock(), AsyncMock())
+            with pytest.raises(RuntimeError, match='已运行'):
+                await blocked.open()
+        finally:
+            await runtime.close()
+
+    asyncio.run(check())
 
 
 # The application must reject missing PostgreSQL before touching identity files

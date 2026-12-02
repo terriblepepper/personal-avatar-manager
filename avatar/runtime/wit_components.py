@@ -10,6 +10,7 @@ from avatar.accounts.auth import bootstrap
 from avatar.conversation.chat import AvatarChat
 from avatar.core.config import Settings
 from avatar.core.db import Database
+from avatar.protocols.tasks.wit_migration import migrate_wit_tasks
 from avatar.runtime.schema import install_schema
 from avatar.runtime.model_changes import model_changed
 from avatar.conversation.memory import MemoryPolicy
@@ -53,6 +54,7 @@ class ApplicationServices:
         database = Database(settings.data_dir, settings.database_url, schema=install_schema)
         database.initialize()
         try:
+            migrate_wit_tasks(database)
             bootstrap(database, settings.data_dir)
             provider = provider or build_provider(settings.provider, settings, database)
             vault = SecretVault(settings.data_dir, database)

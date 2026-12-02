@@ -1,54 +1,82 @@
-"""Personal WIT task ownership survives restarts and protects all controls."""
+"""PostgreSQL admission, replay and isolation for personal mTLS tasks."""
 import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from wit.acps.aip import AipContext
-from wit.acps.aip.direct import DirectRpcError
-from wit_acps_task_runtime import TaskReply, TaskRuntime, TaskStore
 
-from avatar.protocols.tasks.personal_runner import PersonalTaskRunnerComponent
+from avatar.core.db import now
+from avatar.protocols.tasks.personal import PersonalTaskService
+from avatar.protocols.tasks.store import ManagementTaskError
 
 
 def command(op, **extra):
     return {'id':uuid4().hex, 'type':'task-command', 'senderRole':'leader', 'senderId':'leader',
-            'sentAt':'2026-01-02T03:04:05Z', 'sessionId':'session', 'taskId':'task',
-            'mentions':['local'], 'command':op, 'dataItems':[{'type':'text','text':'hello'}] if op in ('start','continue') else [],
-            **extra}
+            'sentAt':now(), 'sessionId':'session', 'taskId':'task', 'mentions':['local'], 'command':op,
+            'dataItems':[{'type':'text','text':'hello'}] if op in ('start','continue') else [], **extra}
 
 
-def test_persistent_owner_and_original_peer(tmp_path):
+@pytest.fixture
+def endpoint(context):
+    app, client, _ = context
+    owner = client.get('/api/auth/me').json()['user']['id']
+    service = PersonalTaskService(app.state.chat, app.state.settings)
+    with service.database.connect(write=True) as db:
+        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
+                    VALUES(?, 'local','{}','{}',?,?,?,'active')""", (owner,now(),now(),now()))
+    return service, owner
+
+
+async def allow(*args):
+    pass
+
+
+async def send(service, owner, message, *, identity='first', audit=allow, authorize=allow):
+    wire = AipContext('local','leader',None)
+    return await service.direct.execute(message, wire, owner, service.target(owner,'local'),
+                                        {'visitor_id':identity}, authorize, audit)
+
+
+def test_pg_replay_is_owned_and_preserves_the_original_receipt(endpoint, monkeypatch):
+    service, owner = endpoint
+    stages = []
+    async def audit(message, wire, phase, state=None):
+        assert wire.peer_aic == 'leader'
+        stages.append((message['id'],phase,state))
+    async def answer(target, wire, session, *, commit, **kwargs):
+        with service.database.connect(write=True, account_scope=owner) as db:
+            commit(db,'原答复')
+    monkeypatch.setattr(service,'answer',answer)
     async def run():
-        service = SimpleNamespace(question=lambda items, skills, selected: 'hello',
-                                  approved_skills=lambda target, selected: [])
-        runner = PersonalTaskRunnerComponent(service,'owner','local')
-        context = AipContext('local','leader',None)
-        async def answer(request):
-            assert request.leader_aic == 'leader'
-            return TaskReply(products=[{'id':'product','dataItems':[{'type':'text','text':'hello'}]}])
-        async def ready(runtime):
-            while runtime.workers:
-                await asyncio.sleep(.01)
         start = command('start')
-        for iteration in range(2):
-            store = TaskStore(tmp_path/'tasks')
-            runtime = TaskRuntime(store, runner=answer)
-            runner.bind(runtime)
-            try:
-                if iteration == 0:
-                    accepted = await runner.execute(start,context,{}, {'visitor_id':'first'})
-                    assert accepted['status']['state']=='accepted'
-                    await ready(runtime)
-                assert (await runner.execute(start,context,{}, {'visitor_id':'first'}))['status']['state']=='accepted'
-                for op in ('get','start','continue','cancel','complete'):
-                    with pytest.raises(DirectRpcError) as forbidden:
-                        await runner.execute(command(op),context,{}, {'visitor_id':'other'})
-                    assert forbidden.value.error['code'] == -32009
-                assert (await runner.execute(command('get'),context,{}, {'visitor_id':'first'}))['status']['state']=='awaiting-completion'
-            finally:
-                await runtime.close()
-                store.close()
+        result = await send(service,owner,start,audit=audit)
+        assert result['status']['state']=='accepted'
+        await asyncio.gather(*tuple(service.running))
+        second = PersonalTaskService(service.chat, service.settings)
+        def removed(*args, **kwargs):
+            raise AssertionError('已受理的命令不能再次解析技能')
+        monkeypatch.setattr(second,'question',removed)
+        assert await send(second,owner,start,audit=audit) == result
+        for op in ('get','start','continue','cancel','complete'):
+            with pytest.raises(ManagementTaskError) as forbidden:
+                await send(second,owner,command(op),identity='other')
+            assert forbidden.value.code == -32009
+        with pytest.raises(ManagementTaskError) as altered:
+            await send(second,owner,{**start,'sentAt':now()})
+        assert altered.value.code == -32602
+        get = await send(second,owner,command('get'),audit=audit)
+        assert get['status']['state']=='awaiting-completion'
+        complete = command('complete')
+        receipt = await send(second,owner,complete,audit=audit)
+        assert receipt['status']['state']=='completed'
+        assert await send(second,owner,complete,audit=audit) == receipt
+        assert stages.count((start['id'],'intent',None)) == 1
+        assert stages.count((start['id'],'outcome','awaiting-completion')) == 1
+        with service.database.connect() as db:
+            assert db.execute("SELECT count(*) FROM town_visitor_requests WHERE owner_id=?", (owner,)).fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM avatar_direct_receipts").fetchone()[0] == 2
     asyncio.run(run())
 
 
@@ -79,26 +107,19 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
     monkeypatch.setattr(service.chat.model_client, 'generate', generate)
 
     async def run():
-        wire = AipContext('local', 'leader', None)
-        principal = {'visitor_id':'first'}
-        runner = PersonalTaskRunnerComponent(service,owner,'local')
-        store = TaskStore(tmp_path/'tasks')
-        runtime = TaskRuntime(store, runner=runner.run)
-        runner.bind(runtime)
-        target = service.target(owner,'local')
-        async def send(op, **kw):
-            return await runner.execute(command(op, **kw),wire,target,principal)
+        async def issue(op, **kw):
+            return await send(service, owner, command(op, **kw))
         try:
-            assert (await send('start'))['status']['state']=='accepted'
+            assert (await issue('start'))['status']['state']=='accepted'
             await asyncio.wait_for(issued.wait(), 4)
-            progress = await send('get')
+            progress = await issue('get')
             assert progress['status']['state']=='working' and progress['status']['dataItems']
             with service.database.connect() as db:
                 session = db.execute("SELECT id,lease_until FROM chat_conversations WHERE user_id=? AND platform='town-public'", (owner,)).fetchone()
                 assert session['lease_until'] > 0
             unblock.set()
-            await asyncio.gather(*runtime.workers.values())
-            result = await service.present({'command':'get'}, await send('get'))
+            await asyncio.gather(*tuple(service.running))
+            result = await service.present({'command':'get'}, await issue('get'))
             assert result['status']['state']=='awaiting-completion', result['status']
             text, file = result['products'][0]['dataItems']
             assert 'report</html>' in text['text']
@@ -111,69 +132,25 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
                 assert (bill['user_id'],bill['caller_id'])==(owner,'visitor:first')
             issued.clear()
             unblock.clear()
-            assert (await send('continue'))['status']['state']=='working'
+            assert (await issue('continue'))['status']['state']=='working'
             await asyncio.wait_for(issued.wait(), 4)
-            assert (await send('cancel'))['status']['state']=='canceled'
+            def temporary_failure(*args):
+                raise OSError('模拟目录暂时不可用')
+            monkeypatch.setattr(service.files,'discard_previous',temporary_failure)
+            cancel = command('cancel')
+            closed = await send(service,owner,cancel)
+            assert closed['status']['state']=='canceled' and await send(service,owner,cancel)==closed
             with service.database.connect() as db:
                 assert db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(session['id'],)).fetchone()[0] == 0
                 assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE owner_id=?', (owner,)).fetchone()[0] == 2
                 assert db.execute("SELECT count(*) FROM agent_loop_runs WHERE owner=? AND scope='protocol'",(owner,)).fetchone()[0] == 0
-            assert not service.files.folder(int(row), token).exists()
             with pytest.raises(HTTPException):
                 service.files.download(int(row), token, identifier)
+            service.files.reap()
+            assert not service.files.folder(int(row), token).exists()
         finally:
-            await runtime.close()
-            await runner.teardown(None)
-            store.close()
+            await service.direct.stop('local')
     asyncio.run(run())
-
-
-def test_restart_reclaims_interrupted_domain_resources(context, tmp_path):
-    from avatar.core.db import dump, now
-    from avatar.protocols.tasks.personal import PersonalTaskService
-    from avatar.protocols.tasks.personal_workspace import resource_scope
-    from wit_acps_task_runtime.runtime import task_key
-
-    app, client, _ = context
-    owner = client.get('/api/auth/me').json()['user']['id']
-    service = PersonalTaskService(app.state.chat, app.state.settings)
-    identity = ['public','visitor']
-    wire = AipContext('local','leader',None)
-    start = command('start')
-    key = task_key(start, wire)
-    timestamp = now()
-    lease = 100.5
-    scope = resource_scope(key, identity)
-    with service.database.connect(write=True) as db:
-        db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at,lease_until)
-            VALUES('conversation',?,'acps','local','visitor:visitor','town-public','test',?,?,?)""", (owner,timestamp,timestamp,lease))
-        db.execute('INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document,deadline) VALUES(?,?,?,?,?,?,?,?)',
-                   (*scope, start['id'], dump({'_wit':{'lease':['conversation',lease]}, 'sentAt':timestamp}), lease))
-    root = tmp_path/'tasks'
-    store = TaskStore(root)
-    with store.transaction():
-        store.put('personal-owner',key,identity)
-        store.put('personal-resources',key,identity)
-        store.put('task',key,dict(id='writer',taskId='task',sessionId='session',status={'state':'working'},
-                                  sentAt=timestamp,statusHistory=[],commandHistory=[start],products=[]))
-    store.close()
-    async def reboot():
-        store = TaskStore(root)
-        runtime = TaskRuntime(store)
-        runner = PersonalTaskRunnerComponent(service,owner,'local')
-        runner.bind(runtime)
-        try:
-            await runner.recover()
-            assert store.get('task',key)['status']['state']=='failed'
-            assert store.get('personal-owner',key) == identity
-            assert store.get('personal-resources',key) is None
-            with service.database.connect() as db:
-                assert db.execute("SELECT lease_until FROM chat_conversations WHERE id='conversation'").fetchone()[0] == 0
-                assert not db.execute('SELECT 1 FROM avatar_aip_tasks WHERE command_id=?',(start['id'],)).fetchone()
-        finally:
-            await runtime.close()
-            store.close()
-    asyncio.run(reboot())
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -217,4 +194,69 @@ def test_town_http_uses_pg_with_either_personal_listener_setting(context, monkey
         with service.database.connect() as db:
             row = db.execute('SELECT peer_aic,document FROM avatar_aip_tasks WHERE task_id=?',('same-task',)).fetchone()
             assert row['peer_aic'].startswith('town-http#guest:') and '_wit' not in row['document']
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('kind, message', [
+    ('business', '原任务的资料或授权已改变，请重新发起任务'),
+    ('timeout', '此次模型或工具调用超时，请重新发起任务'),
+    ('unexpected', '模型问答失败，请检查目标分身的模型配置或稍后再试'),
+])
+def test_wit_personal_reports_safe_failures(endpoint, monkeypatch, kind, message):
+    from fastapi import HTTPException
+    service, owner = endpoint
+    failures = {
+        'business': HTTPException(409, message),
+        'timeout': TimeoutError('private gateway'),
+        'unexpected': ValueError('private provider response'),
+    }
+    async def fail(*args, **kwargs):
+        raise failures[kind]
+    monkeypatch.setattr(service,'answer',fail)
+    async def run():
+        await send(service, owner, command('start'))
+        await asyncio.gather(*tuple(service.running))
+        result = await send(service, owner, command('get'))
+        assert result['status']['state']=='failed'
+        assert result['status']['dataItems'] == [{'type':'text','text':message}]
+    asyncio.run(run())
+
+
+def test_omitted_session_alias_and_expired_receipt_retention(endpoint, monkeypatch):
+    from avatar.core.db import dump
+    from avatar.protocols.tasks.personal_direct import prune_direct
+    service, owner = endpoint
+    async def answer(target, wire, session, *, commit, **kwargs):
+        with service.database.connect(write=True, account_scope=owner) as db:
+            commit(db,'已保存')
+    monkeypatch.setattr(service,'answer',answer)
+    async def run():
+        start = command('start')
+        start.pop('sessionId')
+        accepted = await send(service,owner,start)
+        await asyncio.gather(*tuple(service.running))
+        session = accepted['sessionId']
+        get = command('get',sessionId=session)
+        assert (await send(service,owner,get))['status']['state']=='awaiting-completion'
+        with pytest.raises(ManagementTaskError) as denied:
+            await send(service,owner,get,identity='other')
+        assert denied.value.code == -32009
+        control = command('complete',sessionId=session)
+        final = await send(service,owner,control)
+        assert await send(service,owner,control) == final
+        old = (datetime.now(UTC) - timedelta(days=31)).isoformat()
+        with service.database.connect(write=True) as db:
+            doc = {**final,'sentAt':old}
+            db.execute('UPDATE avatar_aip_tasks SET document=? WHERE direct_peer=?',(dump(doc),'leader'))
+            db.execute("UPDATE avatar_direct_receipts SET outcome='completed' WHERE command_id=?", (control['id'],))
+        prune_direct(service.database)
+        with service.database.connect() as db:
+            assert db.execute('SELECT count(*) FROM avatar_direct_receipts').fetchone()[0] == 2
+        await service.direct.flush('local',allow)
+        prune_direct(service.database)
+        with service.database.connect() as db:
+            assert db.execute('SELECT count(*) FROM avatar_direct_receipts').fetchone()[0] == 0
+        with pytest.raises(ManagementTaskError) as expired:
+            await send(service,owner,{**start,'sentAt':old})
+        assert expired.value.code == -32001
     asyncio.run(run())

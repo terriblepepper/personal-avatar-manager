@@ -20,7 +20,6 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from wit.acps.aip import AipContext
 from wit.acps.aip.direct import DIRECT_LEADER, DirectRemoteError, DirectRequest
 from wit.acps.identity import use_local_entity
-from wit_acps_task_runtime import TASK_RUNTIME
 
 from avatar.core.config import Settings
 from avatar.protocols.identity.ontology import build_avatar_ontology_acs
@@ -145,13 +144,13 @@ def signing_leaves(identity, audit):
     return leaves
 
 
-def test_system_mtls_audits_rotation_and_shutdown(tmp_path, monkeypatch):
+def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeypatch):
     ca = issue('Ephemeral test CA')
     system = Identity(system_identity_paths(tmp_path), new_aic(1), ca, SYSTEM_ENTITY_ID)
     peer = Identity(entity_identity_paths(tmp_path, 'caller'), new_aic(2), ca, 'caller')
     settings = Settings(data_dir=tmp_path, system_aip_enabled=True, system_aip_aic=system.aic,
                         system_aip_bind_address='127.0.0.1', system_aip_port=system.port, system_aip_public_url=system.url)
-    runtime = SystemAipRuntime(settings, None)
+    runtime = SystemAipRuntime(settings, pg_database)
     question, token = 'private-question-' + uuid4().hex, 'private-bearer-' + uuid4().hex
     started, finish = asyncio.Queue(), asyncio.Event()
 
@@ -179,8 +178,17 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, monkeypatch):
                 if task == 'finishes':
                     second = system.rotate()
                     finish.set()
-                    task_runtime = runtime.agent.context.get(TASK_RUNTIME)
-                    await asyncio.wait_for(asyncio.gather(*task_runtime.workers.values()), 3)
+                    # The listener may still present the prior certificate until its next refresh.
+                    async with asyncio.timeout(5):
+                        while True:
+                            with pg_database.connect() as db:
+                                row = db.execute("""SELECT document FROM system_management_tasks
+                                    WHERE local_aic=? AND peer_aic=? AND task_id=?""", (system.aic, peer.aic, task)).fetchone()
+                            state = json.loads(row['document'])['status']['state']
+                            if state == 'awaiting-completion':
+                                break
+                            assert state in ('accepted', 'working')
+                            await asyncio.sleep(0.05)
                     finish.clear()
                     # Startup reloads the endpoint TLS context from the new committed generation.
                     await runtime.stop()
@@ -209,14 +217,30 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, monkeypatch):
         assert {r.get('correlationId') for r in access if r['body']['direction'] == 'inbound'} >= {'finishes', 'stops'}
         await runtime.start()
         try:
-            task_runtime = runtime.agent.context.get(TASK_RUNTIME)
-            assert not task_runtime.store.items('audit-failure')
+            with pg_database.connect() as db:
+                rows = db.execute("""SELECT task_id,document FROM system_management_tasks
+                                    WHERE local_aic=? AND peer_aic=?""", (system.aic, peer.aic)).fetchall()
+                assert {r['task_id']:json.loads(r['document'])['status']['state'] for r in rows} == {
+                    'finishes':'awaiting-completion', 'stops':'failed'}
+                pending = db.execute("""SELECT COUNT(*) FROM system_management_receipts
+                    WHERE local_aic=? AND pending_outcome IS NOT NULL""", (system.aic,)).fetchone()[0]
+                assert pending == 0
             result = await rpc(peer, system, command(peer, system, 'stops', 'get'))
             assert result['result']['status']['state'] == 'failed'
         finally:
             await runtime.stop()
 
     asyncio.run(check())
+
+
+def add_personal_identity(db, identity, owner):
+    db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user','now')", (owner, owner))
+    db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                  VALUES(?,?,'{}','{}','now','now','now')""", (owner, identity.aic))
+    db.execute("""INSERT INTO oidc_identities(issuer,subject,user_id,username)
+                  VALUES('https://issuer.example.test',?,?,?)""", (owner, owner, owner))
+    db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
+
 
 def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, monkeypatch):
     ca = issue('Ephemeral test CA')
@@ -227,12 +251,7 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
     chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
     runtime = PersonalAipRuntime(settings, chat)
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','unused','user','now')")
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-                      VALUES('owner',?,'{}','{}','now','now','now')""", (identity.aic,))
-        db.execute("""INSERT INTO oidc_identities(issuer,subject,user_id,username)
-                      VALUES('https://issuer.example.test','owner','owner','owner')""")
-        db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES('owner',?)", (identity.port,))
+        add_personal_identity(db, identity, 'owner')
 
     async def answer(*args, commit, **kwargs):
         with pg_database.connect(write=True, account_scope='owner') as db:
@@ -258,19 +277,35 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
             with use_local_entity(await runtime.directories['owner'].select(identity.aic)):
                 result = await agent.context.get(DIRECT_LEADER).start_task(start, context=context, endpoint=identity.url)
             assert result['status']['state'] == 'accepted'
-            await asyncio.wait_for(asyncio.gather(*agent.context.get(TASK_RUNTIME).workers.values()), 5)
             query = command(identity, identity, 'personal-task', 'get')
-            result = await rpc(identity, identity, query, visitor)
+            async with asyncio.timeout(5):
+                while True:
+                    result = await rpc(identity, identity, query, visitor)
+                    state = result['result']['status']['state']
+                    if state == 'awaiting-completion':
+                        break
+                    assert state in ('accepted', 'working')
+                    await asyncio.sleep(0.05)
             assert result['result']['products'][0]['dataItems'][0]['text'] == 'Synthetic response'
             with pg_database.connect(write=True) as db:
+                row = db.execute("""SELECT direct_peer,document FROM avatar_aip_tasks
+                    WHERE local_aic=? AND task_id='personal-task'""", (identity.aic,)).fetchone()
+                assert row['direct_peer'] == identity.aic
+                assert json.loads(row['document'])['status']['state'] == 'awaiting-completion'
                 db.execute("UPDATE oidc_identities SET username='renamed' WHERE user_id='owner'")
             await runtime.sync()
             assert runtime.instances['owner'][1] is not agent
             assert runtime.instances['owner'][2].serving
             result = await rpc(identity, identity, query, visitor)
             assert result['result']['status']['state'] == 'awaiting-completion'
-            result = await rpc(identity, identity, query, {**visitor, 'x-avatar-visitor-session':token})
-            assert result['error']['code'] == -32009
+            stranger = {**visitor, 'x-avatar-visitor-session':token}
+            for operation in ('get', 'cancel'):
+                denied = await rpc(identity, identity, command(identity, identity, 'personal-task', operation), stranger)
+                assert denied['error']['code'] == -32009
+            complete = command(identity, identity, 'personal-task', 'complete')
+            result = await rpc(identity, identity, complete, visitor)
+            assert result['result']['status']['state'] == 'completed'
+            assert (await rpc(identity, identity, complete, visitor))['result'] == result['result']
         finally:
             await runtime.stop()
         audits = records(identity, 'audit', question, token)
@@ -282,5 +317,67 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
         assert sorted((b['direction'], b['outcome']) for b in starts) == [('inbound','success'), ('outbound','success')]
         directions = [r['body']['direction'] for r in access if r.get('correlationId') == health['taskId']]
         assert sorted(directions) == ['inbound', 'outbound']
+
+    asyncio.run(check())
+
+
+def test_revoked_certificate_preserves_peer_audit_and_other_endpoints(tmp_path, pg_database, monkeypatch):
+    from avatar.protocols.tasks.dialogues import PeerDialogueTasks
+    from avatar.runtime import personal_aip
+
+    ca = issue('Ephemeral topology CA')
+    first = Identity(entity_identity_paths(tmp_path, 'first'), new_aic(4), ca, 'first')
+    second = Identity(entity_identity_paths(tmp_path, 'second'), new_aic(5), ca, 'second')
+    settings = Settings(data_dir=tmp_path, entity_aip_enabled=True, entity_aip_port=min(first.port, second.port),
+                        entity_aip_port_end=max(first.port, second.port), system_aip_bind_address='127.0.0.1',
+                        system_aip_public_url='https://127.0.0.1:10000/aip/rpc')
+    chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
+    runtime = PersonalAipRuntime(settings, chat)
+    peer = PeerDialogueTasks(SimpleNamespace(database=pg_database), settings)
+    runtime.tasks.peer_dialogues = peer
+    with pg_database.connect(write=True) as db:
+        add_personal_identity(db, first, 'first')
+
+    async def check():
+        try:
+            await runtime.sync()
+            assert 'first' in runtime.instances
+            with pg_database.connect(write=True) as db:
+                db.execute("""INSERT INTO agent_wire_results(command_id,local_aic,peer_aic,session_id,task_id,state,document)
+                              VALUES('cmd',?,?,'session','peer-task','working','{}')""", (first.aic, second.aic))
+                db.execute("UPDATE avatar_records SET identity_status='revoked' WHERE user_id='first'")
+                add_personal_identity(db, second, 'second')
+            first.state['certificates'][0]['status'] = 'revoked'
+            (first.paths.certificates / 'atr-state.json').write_text(json.dumps(first.state))
+
+            stop = personal_aip.stop_entity_agent
+            async def stop_with_cleanup_error(*args):
+                await stop(*args)
+                raise OSError('temporary test cleanup failure')
+            with monkeypatch.context() as patch:
+                patch.setattr(personal_aip, 'stop_entity_agent', stop_with_cleanup_error)
+                await runtime.sync()
+            assert set(runtime.instances) == set(runtime.directories) == {'second'}
+            assert runtime.instances['second'][2].serving
+            assert [row['outcome'] for row in peer.audits.pending(first.aic, None)] == ['interrupted']
+
+            first.rotate()
+            with pg_database.connect(write=True) as db:
+                db.execute("UPDATE avatar_records SET identity_status='active' WHERE user_id='first'")
+            async def storage_offline(*args):
+                raise OSError('temporary test store failure')
+            with monkeypatch.context() as patch:
+                patch.setattr(peer.audits, 'flush', storage_offline)
+                await runtime.sync()
+                assert runtime.instances['first'][2].serving
+                assert first.aic in peer.audits.pending_entities()
+
+            await peer.retry_audits(runtime.instances)
+            assert not peer.audits.pending_entities()
+            audit = records(first, 'audit')
+            assert [r['body']['taskState'] for r in audit] == ['interrupted']
+            assert signing_leaves(first, audit) == [first.leaf]
+        finally:
+            await runtime.stop()
 
     asyncio.run(check())

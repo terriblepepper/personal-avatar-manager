@@ -4,7 +4,7 @@ import json
 import logging
 from urllib.parse import urlsplit
 from avatar.core.dispatch import begin_work, wait_work
-from avatar.core.execution import run_blocking
+from avatar.core.execution import finish_on_cancel, run_blocking
 from wit import WitAgent
 from avatar.protocols.transport.access import LoggedDirectPartnerComponent
 from wit.acps.aip.direct import DirectRpcError, DIRECT_MTLS_SERVER
@@ -14,9 +14,10 @@ from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.registration.entity import entity_identity_paths
 from avatar.protocols.transport.endpoints import entity_endpoint, registered_oidc_matches
 from avatar.protocols.errors import RegistrationFailure
-from avatar.protocols.transport.components import install_task_components, stop_entity_agent
-from avatar.protocols.tasks.personal_runner import PersonalTaskRunnerComponent
-from wit_acps_task_runtime import TASK_RUNTIME, TASK_AUDIT
+from avatar.protocols.transport.components import install_amp_components, stop_entity_agent
+from wit_acps_task_runtime import TASK_AUDIT
+from wit_acps_task_runtime.authorization import AipAuthorization
+from wit_acps_amp import EMITTER
 from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
 from avatar.protocols.identity.document import LocalEntityDirectory
 from avatar.protocols.tasks.personal import PersonalTaskService
@@ -31,21 +32,25 @@ log = logging.getLogger(__name__)
 # 结果与约束：不允许消息修改目标或冒充 peer，不能调用管理功能，也不执行账号绑定。
 class PersonalPartnerHandler(LoggedDirectPartnerComponent):
     name = 'personal-avatar-partner'
-    requires = (TASK_RUNTIME, TASK_AUDIT)
+    requires = (TASK_AUDIT, EMITTER)
 
     # 职责：绑定一个个人分身的目标和端点配置。
     # 输入：service、user_id、aic 由服务端提供，kwargs 为框架公开监听参数。
     # 结果与约束：所有请求永远使用同一目标账户。
-    def __init__(self, service, user_id, aic, runner, admission_directory=None, **kwargs):
+    def __init__(self, service, user_id, aic, admission_directory=None, **kwargs):
         super().__init__(**kwargs)
         self.service, self.user_id, self.aic = service, user_id, aic
         self.admission_directory=admission_directory
-        self.runner = runner
 
     async def _setup(self, ctx):
+        await super()._setup(ctx)
         self.audit = ctx.get(TASK_AUDIT)
-        self.runner.bind(ctx.get(TASK_RUNTIME))
-        await self.runner.recover()
+        self.service.direct.stopping.discard(self.aic)
+        emitter = ctx.get(EMITTER)
+        async def decision(body):
+            await emitter.emit_audit(body.model_dump(by_alias=True, exclude_none=True))
+        self.authorize = AipAuthorization(directory=self.admission_directory, audit=decision)
+        await self.service.direct.flush(self.aic, self.audit)
         peer = getattr(self.service, 'peer_dialogues', None)
         if peer is not None:
             await peer.flush_audits(self.aic, self.audit)
@@ -53,6 +58,7 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
     async def _teardown(self, ctx):
         peer = getattr(self.service, 'peer_dialogues', None)
         try:
+            await self.service.direct.stop(self.aic)
             if peer is not None and hasattr(self, 'audit'):
                 await peer.stop(self.aic, audit=self.audit)
         finally:
@@ -80,7 +86,12 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
                     return await peer.handle(command, context, self.user_id, audit=self.audit)
                 except ManagementTaskError as exc:
                     raise DirectRpcError({'code':exc.code, 'message':exc.message}) from None
-            result = await self.runner.execute(command, context, target, principal)
+            try:
+                result = await self.service.direct.execute(command, context, self.user_id, target, principal,
+                                                           self.authorize, self.audit)
+            except DirectRpcError:
+                await self.audit(command, context, 'rejected', 'rejected')
+                raise
             return await self.service.present(command, result)
         except ManagementTaskError as exc:
             await self.audit(command, context, 'rejected', 'rejected')
@@ -127,14 +138,13 @@ class PersonalAipRuntime:
         if any(urlsplit(item[3]).port == parsed.port for item in self.instances.values()):
             raise ValueError('重复的个人端口，拒绝覆盖其他实体绑定')
         agent = WitAgent(metadata={'application': 'personal-avatar-manager', 'entry': 'personal-avatar'})
-        runner = PersonalTaskRunnerComponent(self.tasks, row['user_id'], row['aic'])
         identity_root = entity_identity_paths(self.settings.data_dir, row['user_id']).root
-        install_task_components(agent, directory, row['aic'], identity_root, self.settings, runner)
+        install_amp_components(agent, directory, row['aic'], identity_root, self.settings)
         agent.install(DirectLeaderComponent(directory=directory), required=True)
         listener=PassiveTlsListener(directory,local_aic=row['aic'],
             bind_address=self.settings.system_aip_bind_address,bind_port=parsed.port,
             max_connections=128,max_streams=1,request_timeout=180,max_body_bytes=65536)
-        handler = await run_blocking(PersonalPartnerHandler, self.tasks, row['user_id'], row['aic'], runner,
+        handler = await run_blocking(PersonalPartnerHandler, self.tasks, row['user_id'], row['aic'],
                                      admission_directory=directory, server_name=parsed.hostname,
                                      base_path='/aip', public_endpoint=endpoint['url'], listener=listener)
         agent.install(handler, required=True)
@@ -189,11 +199,16 @@ class PersonalAipRuntime:
         for uid in list(self.instances):
             if current.get(uid)!=previous.get(uid):
                 aic, agent, _, _ = self.instances[uid]
-                await stop_entity_agent(agent, self.directories[uid], aic)
-                self.instances.pop(uid)
-                self.directories.pop(uid)
-                self.failures.pop(uid,None)
-                self.health_checks.pop(uid,None)
+                try:
+                    await finish_on_cancel(stop_entity_agent(agent, self.directories[uid], aic))
+                except Exception as error:
+                    log.warning('个人协议停止时回收异常：user=%s type=%s', uid, type(error).__name__)
+                finally:
+                    self.instances.pop(uid, None)
+                    self.directories.pop(uid, None)
+                    self.failures.pop(uid, None)
+                    self.failure_reasons.pop(uid, None)
+                    self.health_checks.pop(uid, None)
         for uid in list(self.failures):
             if current.get(uid)!=previous.get(uid):
                 self.failures.pop(uid,None)
@@ -229,6 +244,8 @@ class PersonalAipRuntime:
                         await run_blocking(self.tasks.recover)
                         recovered = True
                     await self.sync()
+                    for aic, agent, _, _ in tuple(self.instances.values()):
+                        await self.tasks.direct.flush(aic, agent.context.get(TASK_AUDIT))
                     peer = getattr(self.tasks, 'peer_dialogues', None)
                     if peer is not None and self.instances:
                         await peer.retry_audits(self.instances)

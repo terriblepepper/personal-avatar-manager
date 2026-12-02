@@ -34,6 +34,8 @@ def expire_guests(database, memory, batch_size):
         db.execute("""DELETE FROM avatar_aip_tasks WHERE task_number IN (
             SELECT task_number FROM avatar_aip_tasks WHERE strpos(peer_aic,'#guest:')>0
             AND document::jsonb->>'sentAt'<? AND (deadline IS NULL OR deadline<=?)
+            AND NOT EXISTS (SELECT 1 FROM avatar_direct_receipts r WHERE r.task_number=avatar_aip_tasks.task_number
+                            AND (r.outcome IS NOT NULL OR NOT r.settled))
             ORDER BY document::jsonb->>'sentAt' LIMIT ?)""", (cutoff, current, batch_size))
         old_requests = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
         db.execute("""DELETE FROM town_visitor_requests WHERE ctid IN (

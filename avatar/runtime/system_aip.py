@@ -13,8 +13,8 @@ from avatar.protocols.identity.system import (
     SYSTEM_ENTITY_ID,
 )
 from avatar.protocols.tasks.management import SystemManagementService
-from avatar.runtime.system_partner import SystemPartnerHandler, SystemTaskRunnerComponent
-from avatar.protocols.transport.components import install_task_components, stop_entity_agent
+from avatar.runtime.system_partner import SystemPartnerHandler
+from avatar.protocols.transport.components import install_amp_components, stop_entity_agent
 from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
 from avatar.protocols.identity.document import LocalEntityDirectory
@@ -82,10 +82,9 @@ class SystemAipRuntime:
             listener = PassiveTlsListener(directory, local_aic=selected_aic,
                                                       bind_address=settings.system_aip_bind_address, bind_port=settings.system_aip_port,
                                                       max_connections=64, max_streams=1, request_timeout=15.0, max_body_bytes=65536)
-            install_task_components(agent, directory, selected_aic, paths.root, settings,
-                                    SystemTaskRunnerComponent(self.management),
-                                    sample_interval=settings.amp_sample_interval)
-            agent.install(SystemPartnerHandler(directory,
+            install_amp_components(agent, directory, selected_aic, paths.root, settings,
+                                   sample_interval=settings.amp_sample_interval)
+            agent.install(SystemPartnerHandler(directory, selected_aic, self.management,
                                                server_name=parsed.hostname, base_path='/aip', public_endpoint=endpoint['url'],
                                                listener=listener), required=True)
             await agent.start()
