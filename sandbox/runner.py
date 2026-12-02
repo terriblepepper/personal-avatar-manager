@@ -14,7 +14,7 @@ import sys
 from tempfile import NamedTemporaryFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from runner_limits import GUEST, LIBC, RUNTIME, WORK, checked, restrict, seccomp_lib
+from runner_limits import GUEST, LIBC, RUNTIME, WORK, checked, managed_unix_ipc, restrict, seccomp_lib
 from runner_metadata import MetadataService
 
 NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -84,7 +84,7 @@ def exports(*, inline=False):
     return listing
 
 
-def guard(pids, expected):
+def guard(pids, expected, managed_ipc):
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
     mounts = {parts[4]: (parts[parts.index('-') + 1], parts[5].split(',')) for line in Path('/proc/self/mountinfo').read_text().splitlines()
               if (parts := line.split())}
@@ -101,7 +101,16 @@ def guard(pids, expected):
             or any(os.stat(path).st_dev != os.stat('/workspace').st_dev for path in ('/tmp', '/var/tmp'))):
         raise RuntimeError('容器隔离配置无效')
     # Verify both an allowed operation and a denied one inside the real notification path.
-    check_metadata = """import os, sys
+    check_metadata = """import asyncio, os, socket, sys
+async def local_ipc():
+    left, right = socket.socketpair()
+    with left, right:
+        left.setblocking(False)
+        right.setblocking(False)
+        loop = asyncio.get_running_loop()
+        await loop.sock_sendall(left, b'ok')
+        assert await loop.sock_recv(right, 2) == b'ok'
+asyncio.run(local_ipc())
 os.chmod(sys.argv[1], 0o600)
 try:
     os.chmod(sys.argv[2], 0o400)
@@ -112,7 +121,7 @@ else:
 """
     with NamedTemporaryFile(dir=WORK / '.tmp') as writable, NamedTemporaryFile(dir=RUNTIME) as private:
         probe = [sys.executable, '-I', '-c', check_metadata, writable.name, private.name]
-        if supervise(probe, Path(__file__).resolve(), False, GUEST, {'PATH': '/usr/bin:/bin'}):
+        if supervise(probe, Path(__file__).resolve(), False, GUEST, {'PATH': '/usr/bin:/bin'}, managed_ipc):
             raise RuntimeError('沙箱进程过滤器未就绪')
     gateway = next(bytes.fromhex(r.split()[2])[::-1] for r in Path('/proc/net/route').read_text().splitlines()[1:]
                    if r.split()[1] == '00000000')
@@ -161,7 +170,7 @@ def trusted_source(value, python):
     return source
 
 
-def step(python, source, directory, args):
+def step(python, source, directory, args, managed_ipc):
     # The supervisor remains outside the child's signal domain and reaps orphaned grandchildren.
     checked(LIBC.prctl(36, 1, 0, 0, 0))  # PR_SET_CHILD_SUBREAPER
     command = ([sys.executable, str(source), *args] if python else
@@ -171,10 +180,10 @@ def step(python, source, directory, args):
            'PYTHONUSERBASE': '/workspace/.local', 'PYTHONPATH': '/workspace', 'OPENBLAS_NUM_THREADS': '1', 'MPLBACKEND': 'Agg',
            'MPLCONFIGDIR': '/tmp/matplotlib', 'PIP_NO_INDEX': '1', 'PIP_FIND_LINKS': '/opt/wheelhouse',
            'PIP_DISABLE_PIP_VERSION_CHECK': '1', 'PIP_CACHE_DIR': '/tmp/pip-cache'}
-    return supervise(command, source, python, directory, env)
+    return supervise(command, source, python, directory, env, managed_ipc)
 
 
-def supervise(command, source, python, directory, env):
+def supervise(command, source, python, directory, env, managed_ipc):
     def interrupted(signum, _frame):
         raise SystemExit(128 + signum)
     termination = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
@@ -187,7 +196,7 @@ def supervise(command, source, python, directory, env):
         previous = signal.pthread_sigmask(signal.SIG_BLOCK, termination)
         def prepare_child():
             signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-            restrict(source, python, broker)
+            restrict(source, python, broker, managed_ipc)
         try:
             child = subprocess.Popen(command, cwd=directory, env=env, stdin=subprocess.DEVNULL, umask=0o077,
                                      start_new_session=True, close_fds=True, preexec_fn=prepare_child)
@@ -220,16 +229,27 @@ def manifest(*, inline=False):
     return body
 
 
-def reported(python, source, directory, args, nonce):
+def reported(python, source, directory, args, nonce, managed_ipc):
     if not re.fullmatch('[0-9a-f]{32}', nonce):
         raise ValueError('沙箱步骤标识无效')
-    code = step(python, source, directory, args)
-    if code:
-        return code
-    try:
-        body = manifest(inline=True)
-    except (OSError, ValueError):
-        body = b'{"error":"export"}'
+    # A shell may itself exit normally even when the kernel killed one of its children.
+    def oom_kills():
+        counters = dict(line.split() for line in Path('/sys/fs/cgroup/memory.events').read_text().splitlines())
+        return int(counters['oom_kill'])
+
+    before = oom_kills()
+    code = step(python, source, directory, args, managed_ipc)
+    if oom_kills() > before:
+        body = b'{"error":"oom"}'
+    elif code < 0:
+        return 128 - code
+    elif code:
+        body = json.dumps({'exit_code': code}).encode('ascii')
+    else:
+        try:
+            body = b'{"exit_code":0,"files":' + manifest(inline=True) + b'}'
+        except (OSError, ValueError):
+            body = b'{"error":"export"}'
     # Only the trusted supervisor writes this boundary, after collecting all descendants.
     sys.stdout.buffer.write(b'\nAVATAR-REPORT-' + nonce.encode('ascii') + b' ' + body + b'\n')
     return 0
@@ -237,18 +257,22 @@ def reported(python, source, directory, args, nonce):
 
 if __name__ == '__main__':
     os.chdir('/workspace')
+    requested = sys.argv[1:2] == ['--managed-unix-ipc']
+    if requested:
+        del sys.argv[1]
+    managed_ipc = managed_unix_ipc(requested)
     action = sys.argv[1]
     if action == 'guard':
-        guard(int(sys.argv[2]), int(sys.argv[3]))
-        print(f'avatar-report-v1 {capacity()}')
+        guard(int(sys.argv[2]), int(sys.argv[3]), managed_ipc)
+        print(f'avatar-report-v2 {capacity()}')
     elif action == 'run-report':
-        sys.exit(reported(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[4:], sys.argv[3]))
+        sys.exit(reported(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[4:], sys.argv[3], managed_ipc))
     elif action == 'bash-report':
-        sys.exit(reported(False, trusted_source(sys.argv[3], False), safe_workdir(sys.argv[2]), [], sys.argv[4]))
+        sys.exit(reported(False, trusted_source(sys.argv[3], False), safe_workdir(sys.argv[2]), [], sys.argv[4], managed_ipc))
     elif action == 'run':
-        sys.exit(step(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[3:]))
+        sys.exit(step(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[3:], managed_ipc))
     elif action == 'bash':
-        sys.exit(step(False, trusted_source(sys.argv[3], False), safe_workdir(sys.argv[2]), []))
+        sys.exit(step(False, trusted_source(sys.argv[3], False), safe_workdir(sys.argv[2]), [], managed_ipc))
     elif action == 'export':
         body = manifest()
         if len(sys.argv) == 2:

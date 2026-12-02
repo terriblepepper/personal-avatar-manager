@@ -8,6 +8,8 @@ import pytest
 from fastapi import HTTPException
 from avatar.models.client import ModelClient
 from avatar.core.execution import AgentNeedsInput
+from avatar.core.resource_budget import SandboxBudget
+from avatar.sandbox.pool import SandboxWarmPool
 from avatar.sandbox.python_tool import AtomicPython, PythonArguments
 from tests.support import (
     _react_probe_call,
@@ -17,7 +19,8 @@ from tests.support import (
 )
 
 
-def test_repeated_python_action_keeps_result():
+@pytest.mark.parametrize('exit_code', [None, 17], ids=['legacy-success', 'guest-error'])
+def test_repeated_python_action_keeps_result(exit_code):
     from avatar.core.execution import current_tool_call
 
     calls=[]
@@ -26,7 +29,9 @@ def test_repeated_python_action_keeps_result():
     async def execute(owner,resources,script,args,**kwargs):
         assert owner == 'visitor'
         calls.append(resources[script])
-        return {'status':'success','stdout':['1986569672'],'files':[]}
+        if exit_code is None:
+            return {'status':'success','stdout':['1986569672'],'files':[]}
+        return {'status':'error','exit_code':exit_code,'stdout':['1986569672'],'stderr':['message'],'files':[]}
     def merge(patch, *, expected):
         assert checkpoint.get('sandbox')==expected['sandbox']
         checkpoint.update(patch)
@@ -49,6 +54,10 @@ def test_repeated_python_action_keeps_result():
     async def run():
         receipt=await invoke(new_tool(config),1,'provider-call')
         assert receipt['stdout']=='1986569672'
+        if exit_code is None:
+            assert 'exit_code' not in receipt
+        else:
+            assert receipt['exit_code']==exit_code and receipt['stderr']=='message' and not receipt['outputs']
         resumed=new_tool({'_run_store':store})
         assert await invoke(resumed,1,'provider-call',replay=True)==receipt
         with pytest.raises(ValueError,match='已有回执'):
@@ -61,7 +70,7 @@ def test_repeated_python_action_keeps_result():
         assert rejected.value.status_code==409
     asyncio.run(run())
     assert calls==[args.code.encode()]
-    assert config['_sandbox_succeeded'] and config['_generated_files']==[]
+    assert bool(config.get('_sandbox_succeeded')) == (exit_code is None) and config['_generated_files']==[]
 
 
 def test_distinct_actions_stop_at_task_attempt_cap():
@@ -117,6 +126,29 @@ def test_unknown_sandbox_operation_preserves_intent(interrupted):
 
     asyncio.run(run())
     assert runs==[b'print(1)']
+
+
+def test_external_warm_lease_uses_sdk_metadata_and_checks_owner(tmp_path):
+    from avatar.core.config import Settings
+    from avatar.sandbox.backend import SandboxExecutionError
+    from avatar.sandbox.opensandbox_backend import OpenSandboxBackend, lease_labels
+
+    backend = OpenSandboxBackend(Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_managed=False))
+    labels = lease_labels('user', 'run')
+    box = SimpleNamespace(patch_metadata=AsyncMock(return_value=SimpleNamespace(metadata=dict(labels))),
+                          renew=AsyncMock(), _avatar_expires=0.)
+
+    async def run():
+        await backend._claim(box, 'user', 'run', 120)
+        box.patch_metadata.assert_awaited_once_with(labels)
+        box.renew.assert_awaited_once()
+        box.patch_metadata.return_value = SimpleNamespace(metadata=lease_labels('other', 'run'))
+        with pytest.raises(SandboxExecutionError, match='租约'):
+            await backend._claim(box, 'user', 'run', 120)
+        assert backend.control is None
+        await backend.aclose()
+
+    asyncio.run(run())
 
 
 def test_opensandbox_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
@@ -204,7 +236,8 @@ def test_live_sandbox_limits_apply_when_a_slot_is_granted():
     asyncio.run(run())
 
 
-def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
+@pytest.mark.parametrize('managed', [False, True], ids=['external', 'managed'])
+def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch, managed):
     from hashlib import sha256
     import base64
     import json
@@ -214,7 +247,8 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
     from avatar.sandbox.backend import SandboxExecutionError, SandboxUnavailable
     from opensandbox.exceptions import SandboxConnectionException
 
-    settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_api_key='fixture', sandbox_pool_enabled=False)
+    settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_api_key='fixture', sandbox_pool_enabled=False,
+                        sandbox_managed=managed, sandbox_image='avatar-sandbox:approved-candidate')
     backend = sdk.OpenSandboxBackend(settings)
     sent, boxes, events = [], [], []
     disposed = []
@@ -240,8 +274,13 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
             raise SandboxConnectionException('refused')
 
         async def run(argv, *, handlers):
-            if argv[3] == 'guard':
-                await handlers.on_stdout(SimpleNamespace(text=f'avatar-report-v1 {5120 * 1024**2}'))
+            prefix = ['/usr/local/bin/python', '-I', sdk.RUNNER]
+            if managed:
+                prefix.append('--managed-unix-ipc')
+            assert argv[:len(prefix)] == prefix
+            action, *arguments = argv[len(prefix):]
+            if action == 'guard':
+                await handlers.on_stdout(SimpleNamespace(text=f'avatar-report-v2 {5120 * 1024**2}'))
             else:
                 assert events[-1] == 'authorize'
                 if mode == 'api-unknown':
@@ -253,7 +292,8 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
                 if mode == 'wait':
                     waiting.set()
                     await asyncio.Event().wait()
-                assert argv[3] == 'run-report'
+                assert action in ('run-report', 'bash-report')
+                nonce = arguments[1] if action == 'run-report' else arguments[2]
                 await handlers.on_stdout(SimpleNamespace(text='6\n'))
                 listing = []
                 if mode in ('delta','corrupt-file'):
@@ -264,7 +304,15 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
                         row.append(base64.b64encode(output).decode())
                     listing.append(row)
                 if mode != 'missing-frame':
-                    await handlers.on_stdout(SimpleNamespace(text=f'\nAVATAR-REPORT-{argv[5]} '+json.dumps(listing)+'\n'))
+                    report = {'exit_code': 0, 'files': listing}
+                    if mode in ('user-nonzero', 'supervisor-failure', 'invalid-exit'):
+                        report = {'exit_code': False if mode == 'invalid-exit' else 17}
+                        await handlers.on_stderr(SimpleNamespace(text='diagnostic\n'))
+                    if mode == 'reported-oom':
+                        report = {'error': 'oom'}
+                    await handlers.on_stdout(SimpleNamespace(text=f'\nAVATAR-REPORT-{nonce} '+json.dumps(report)+'\n'))
+                    if mode == 'supervisor-failure':
+                        return SimpleNamespace(exit_code=17, error=SimpleNamespace(name='CommandExecError'))
             return result
 
         async def write(entries):
@@ -319,9 +367,13 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match='产物.*回执未确认') as corrupted:
             await invoke()
         assert not isinstance(corrupted.value, SandboxExecutionError)
-        mode = 'oom'
-        with pytest.raises(SandboxExecutionError, match='内存'):
-            await invoke()
+        for mode in ('supervisor-failure','invalid-exit'):
+            with pytest.raises(RuntimeError, match='回执未确认') as unconfirmed:
+                await invoke()
+            assert not isinstance(unconfirmed.value, SandboxExecutionError)
+        for mode in ('oom','reported-oom'):
+            with pytest.raises(SandboxExecutionError, match='内存'):
+                await invoke()
         mode = 'oversize'
         with pytest.raises(SandboxExecutionError, match='1 MiB'):
             await invoke()
@@ -338,6 +390,13 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         session = await backend.open_session('account', 'run')
         authorize = lambda: events.append('authorize')
         for expected in ([b'v1'], [], [b'v2']):
+            if expected == []:
+                mode = 'user-nonzero'
+                failed = await session.run_python('step.py', [], authorize=authorize)
+                assert failed == dict(status='error', exit_code=17, error='沙箱命令退出码 17',
+                                      stdout=['6'], stderr=['diagnostic'], files=[])
+                assert not session.closed
+                mode = 'delta'
             if expected == [b'v2']:
                 output[:] = b'v2'
             await session.sync_inputs({'step.py': b'pass', 'inputs/a': b'original'})
@@ -346,6 +405,9 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         assert boxes[-1].writes.count(sdk.DISK + 'inputs/a') == 1
         assert len(set(boxes[-1].writes)) == 4
         assert staging_users == ['account']  # Only the streamed v2 output needed disk staging.
+        mode = 'success'
+        session._write_code = AsyncMock()
+        assert (await session.run_bash('printf 6', authorize=authorize))['stdout'] == ['6']
         original = b'original'
         verified = sdk.VerifiedInput(len(original), lambda sink: sink.write(original), sha256(original).hexdigest())
         await session.sync_inputs({'inputs/new': verified})
@@ -367,10 +429,26 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch):
         with pytest.raises(httpx.HTTPStatusError):
             await backend._control_put(probe,'avatar-lease',json={})
         await backend.aclose()
-        assert disposed == [True] + [False] * 9
-        assert len(boxes) == 10 and all(box.kill.await_count == box.close.await_count == 1 for box in boxes)
+        assert disposed == [True] + [False] * 12
+        assert len(boxes) == 13 and all(box.kill.await_count == box.close.await_count == 1 for box in boxes)
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize('failed', ['python','bash'])
+def test_opensandbox_healthcheck_requires_successful_commands(failed, tmp_path):
+    from avatar.core.config import Settings
+    from avatar.sandbox.backend import SandboxExecutionError
+    from avatar.sandbox.opensandbox_backend import OpenSandboxBackend
+
+    backend = OpenSandboxBackend(Settings(data_dir=tmp_path, sandbox_pool_enabled=False))
+    session = SimpleNamespace(sync_inputs=AsyncMock(), aclose=AsyncMock(), run_python=AsyncMock(return_value={
+        'status':'error' if failed=='python' else 'success', 'stdout':['6'], 'files':[{'filename':'probe.txt','data':b'avatar'}],
+    }), run_bash=AsyncMock(return_value={'status':'error' if failed=='bash' else 'success', 'stdout':['avatar'], 'files':[]}))
+    backend.open_session = AsyncMock(return_value=session)
+    with pytest.raises(SandboxExecutionError, match='自检失败'):
+        asyncio.run(backend.healthcheck())
+    session.aclose.assert_awaited_once_with(completed=False)
 
 
 def test_disclosure_schema_compaction_preserves_constraints_and_property_names():
@@ -811,3 +889,493 @@ def test_sandbox_metadata_pins_workspace_inode_and_recognizes_dead_notification(
     finally:
         os.close(mem)
         os.close(proc)
+
+
+class SandboxPoolRuntime:
+    def __init__(self):
+        self.created = []
+        self.claimed = []
+        self.destroyed = []
+        self.pressure = False
+        self.create_gate = asyncio.Event()
+        self.create_gate.set()
+        self.claim_gate = asyncio.Event()
+        self.claim_gate.set()
+        self.destroy_gate = asyncio.Event()
+        self.destroy_gate.set()
+
+    async def create(self, policy, ttl, user, run):
+        box = object()
+        self.created.append((box, policy, ttl, user, run))
+        await self.create_gate.wait()
+        return box
+
+    async def claim(self, box, user, run, ttl):
+        self.claimed.append((box, user, run))
+        await self.claim_gate.wait()
+
+    async def destroy(self, box):
+        await self.destroy_gate.wait()
+        self.destroyed.append(box)
+
+    def pool(self, *, minimum=1, maximum=2, ttl=60, window=300):
+        settings = SimpleNamespace(sandbox_pool_enabled=True, sandbox_pool_min_warm=minimum,
+                                   sandbox_pool_max_warm=maximum, sandbox_pool_idle_ttl=ttl,
+                                   sandbox_pool_scale_window=window, sandbox_ready_timeout=2)
+        return SandboxWarmPool(settings, SandboxBudget(), create=self.create, claim=self.claim,
+                               destroy=self.destroy, pressure=lambda: self.pressure)
+
+
+async def wait_for_pool(predicate):
+    async with asyncio.timeout(4):
+        while not predicate():
+            await asyncio.sleep(.005)
+
+
+def test_claim_is_one_use_and_reaping_does_not_block():
+    async def check():
+        runtime = SandboxPoolRuntime()
+        pool = runtime.pool()
+        policy = SandboxBudget()
+        await pool.start()
+        try:
+            await wait_for_pool(lambda: pool.ready)
+            runtime.destroy_gate.clear()
+            first = await pool.acquire('a', '1', policy, 120)
+            pool.discard(first)
+            pool.discard(first)
+            other = await pool.acquire('b', '2', policy, 120)
+            assert first is not other and runtime.claimed[0] == (first, 'a', '1')
+            assert not runtime.destroyed
+            pool.discard(other)
+            assert pool.hits >= 1
+        finally:
+            runtime.destroy_gate.set()
+            await pool.aclose()
+        assert sorted(map(id, runtime.destroyed)) == sorted(id(item[0]) for item in runtime.created)
+    asyncio.run(check())
+
+
+def test_pool_replaces_policy_and_rejects_stale_refills():
+    async def check():
+        runtime = SandboxPoolRuntime()
+        runtime.create_gate.clear()
+        pool = runtime.pool()
+        old = SandboxBudget()
+        new = SandboxBudget(memory_mib=768)
+        await pool.start()
+        try:
+            await wait_for_pool(lambda: runtime.created)
+            pool.configure(new)
+            runtime.create_gate.set()
+            await wait_for_pool(lambda: pool.ready)
+            assert runtime.created[0][1] == old
+            box = await pool.acquire('a', 'one', new, 60)
+            assert box is not runtime.created[0][0]
+            assert next(x[1] for x in runtime.created if x[0] is box) == new
+            await wait_for_pool(lambda: runtime.created[0][0] in runtime.destroyed)
+            pool.discard(box)
+            await wait_for_pool(lambda: pool.ready)
+            previous = len(runtime.created)
+            pool.configure(new.model_copy(update={'per_user': 4}))
+            assert pool.ready and len(runtime.created) == previous
+            runtime.pressure = True
+            await wait_for_pool(lambda: not pool.ready)
+        finally:
+            await pool.aclose()
+    asyncio.run(check())
+
+
+def test_cancelled_cold_create_and_hot_claim_are_reaped_on_close():
+    async def check():
+        for hot in (False, True):
+            runtime = SandboxPoolRuntime()
+            pool = runtime.pool(minimum=int(hot), maximum=int(hot))
+            await pool.start()
+            if hot:
+                await wait_for_pool(lambda: pool.ready)
+                runtime.claim_gate.clear()
+            else:
+                runtime.create_gate.clear()
+            task = asyncio.create_task(pool.acquire('user', 'run', SandboxBudget(), 120))
+            await wait_for_pool(lambda: runtime.claimed if hot else runtime.created)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            close = asyncio.create_task(pool.aclose())
+            await asyncio.sleep(0)
+            runtime.claim_gate.set()
+            runtime.create_gate.set()
+            await asyncio.wait_for(close, 3)
+            assert sorted(map(id, runtime.destroyed)) == sorted(id(x[0]) for x in runtime.created)
+    asyncio.run(check())
+
+
+def test_expiry_and_pressure_recover_without_new_requests():
+    async def check():
+        runtime = SandboxPoolRuntime()
+        runtime.pressure = True
+        pool = runtime.pool(ttl=.08)
+        await pool.start()
+        try:
+            await asyncio.sleep(.02)
+            assert not runtime.created
+            runtime.pressure = False
+            await wait_for_pool(lambda: len(runtime.created) >= 2)
+            await wait_for_pool(lambda: runtime.created[0][0] in runtime.destroyed)
+        finally:
+            await pool.aclose()
+    asyncio.run(check())
+
+def test_evicted_ready_box_falls_back_cold_once_and_recovers():
+    async def check():
+        runtime = SandboxPoolRuntime()
+        pool = runtime.pool()
+        class Gone(Exception):
+            status_code = 404
+
+        async def evicted(box, user, run, ttl):
+            raise Gone()
+
+        pool.claim = evicted
+        await pool.start()
+        try:
+            await wait_for_pool(lambda: pool.ready)
+            first = pool.ready[0].box
+            box = await pool.acquire('u', 'r', SandboxBudget(), 120)
+            assert box is not first
+            assert next(row[3:] for row in runtime.created if row[0] is box) == ('u', 'r')
+            assert (pool.hits, pool.misses) == (0, 1)
+            pool.discard(box)
+        finally:
+            await pool.aclose()
+        assert first in runtime.destroyed
+    asyncio.run(check())
+
+def test_ready_expiry_uses_start_time_across_out_of_order_guards(monkeypatch):
+    async def check():
+        import avatar.sandbox.pool as module
+        runtime = SandboxPoolRuntime()
+        clock = [100.]
+        monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+        pool = runtime.pool(minimum=2, maximum=2, ttl=10)
+        gates = [asyncio.Event(), asyncio.Event()]
+
+        async def create(policy, ttl, user, run):
+            box = await runtime.create(policy, ttl, user, run)
+            i = len(runtime.created) - 1
+            if i < 2:
+                clock[0] = 105.
+                await gates[i].wait()
+            return box
+
+        pool.create = create
+        await pool.start()
+        try:
+            await wait_for_pool(lambda: len(runtime.created) == 2)
+            first, second = [x[0] for x in runtime.created]
+            gates[1].set()
+            await wait_for_pool(lambda: len(pool.ready) == 1)
+            gates[0].set()
+            await wait_for_pool(lambda: len(pool.ready) == 2)
+            clock[0] = 111.
+            pool._expire(clock[0])
+            assert [x.box for x in pool.ready] == [second]
+            assert await pool.acquire('u', 'r', SandboxBudget(), 60) is second
+            await wait_for_pool(lambda: first in runtime.destroyed)
+            assert first not in [x.box for x in pool.ready]
+        finally:
+            await pool.aclose()
+    asyncio.run(check())
+
+
+def test_concurrent_shutdown_waiters_can_cancel_without_losing_cleanup():
+    async def check():
+        runtime = SandboxPoolRuntime()
+        pool = runtime.pool(minimum=0, maximum=0)
+        await pool.start()
+        box = await pool.acquire('u', 'r', SandboxBudget(), 120)
+        runtime.destroy_gate.clear()
+        first = asyncio.create_task(pool.aclose())
+        second = asyncio.create_task(pool.aclose())
+        await wait_for_pool(lambda: pool.closed)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not second.done()
+        runtime.destroy_gate.set()
+        await second
+        await pool.aclose()
+        assert runtime.destroyed == [box] and not pool.leases
+    asyncio.run(check())
+
+
+def test_optional_refill_yields_to_hit_but_cold_miss_wakes_it():
+    async def check():
+        runtime = SandboxPoolRuntime()
+        pool = runtime.pool(minimum=1, maximum=1)
+        await pool.start()
+        try:
+            await wait_for_pool(lambda: pool.ready)
+            first = await pool.acquire('a', '1', SandboxBudget(), 60)
+            await asyncio.sleep(.02)
+            assert len(runtime.created) == 1
+            cold = await pool.acquire('b', '2', SandboxBudget(), 60)
+            await asyncio.wait_for(wait_for_pool(lambda: pool.ready), .3)
+            assert pool.misses == 1
+            second = await pool.acquire('c', '3', SandboxBudget(), 60)
+            await wait_for_pool(lambda: pool.ready)
+            assert {first, cold, second} == set(pool.leases.values())
+        finally:
+            await pool.aclose()
+    asyncio.run(check())
+
+
+def test_only_completed_leases_can_wait_briefly_for_reaping(monkeypatch):
+    async def check():
+        import avatar.sandbox.pool as module
+        monkeypatch.setattr(module, 'SUCCESS_REAP_GRACE', .08)
+        runtime = SandboxPoolRuntime()
+        pool = runtime.pool(minimum=2, maximum=2)
+        budget = SandboxBudget()
+        await pool.start()
+        try:
+            await wait_for_pool(lambda: len(pool.ready) == 2)
+            a = await pool.acquire('a', '1', budget, 60)
+            pool.discard(a, completed=True)
+            assert a not in pool.leases.values() and a not in runtime.destroyed
+            b = await pool.acquire('b', '2', budget, 60)
+            assert a is not b
+            pool.discard(b, completed=True)
+            await wait_for_pool(lambda: a in runtime.destroyed and b in runtime.destroyed)
+            c = await pool.acquire('c', '3', budget, 60)
+            pool.discard(c, completed=True)
+            await wait_for_pool(lambda: c in runtime.destroyed)
+            urgent = await pool.acquire('d', '4', budget, 60)
+            runtime.pressure = True
+            pool.discard(urgent, completed=True)
+            await asyncio.sleep(0)
+            assert urgent in runtime.destroyed
+        finally:
+            await pool.aclose()
+        assert all(runtime.destroyed.count(x[0]) == 1 for x in runtime.created)
+    asyncio.run(check())
+
+
+def test_zero_minimum_pool_warms_on_demand_and_returns_to_idle():
+    async def check():
+        runtime = SandboxPoolRuntime()
+        pool = runtime.pool(minimum=0, maximum=2, window=.1)
+        await pool.start()
+        try:
+            await asyncio.sleep(.02)
+            assert not runtime.created
+            cold = await pool.acquire('a', 'run', SandboxBudget(), 60)
+            assert runtime.created[0][3:] == ('a', 'run')
+            pool.discard(cold)
+            await asyncio.wait_for(wait_for_pool(lambda: len(pool.ready) == 2), .5)
+            await asyncio.wait_for(wait_for_pool(lambda: not pool.ready), .5)
+        finally:
+            await pool.aclose()
+        assert len(runtime.destroyed) == len(runtime.created) == 3
+    asyncio.run(check())
+
+
+def test_pool_rotates_before_real_expiry_and_keeps_old_slots_until_replacements_pass(monkeypatch):
+    async def check():
+        import avatar.sandbox.pool as module
+        runtime = SandboxPoolRuntime()
+        clock = [100.]
+        monkeypatch.setattr(module, 'monotonic', lambda: clock[0])
+        pool = runtime.pool(minimum=2, maximum=2, ttl=600)
+        gate = asyncio.Event()
+
+        async def create(policy, ttl, user, run):
+            box = SimpleNamespace(_avatar_expires=clock[0] + 20)
+            runtime.created.append((box, policy, ttl, user, run))
+            if len(runtime.created) > 2 and user is None:
+                await gate.wait()
+            return box
+
+        pool.create = create
+        await pool.start()
+        try:
+            await wait_for_pool(lambda: len(pool.ready) == 2)
+            original_ids = {id(s.box) for s in pool.ready}
+            for step in range(1, 80):
+                clock[0] = 100 + step / 4
+                pool.changed.set()
+                await asyncio.sleep(.001)
+                if len(runtime.created) > 2:
+                    break
+            assert len(runtime.created) == 3 and clock[0] < 120
+            assert {id(s.box) for s in pool.ready} == original_ids
+            gate.set()
+            await wait_for_pool(lambda: len(runtime.destroyed) == 1)
+            assert len(pool.ready) == 2 and len(runtime.created) == 3
+            gate.clear()
+            clock[0] = 119.9
+            pool.changed.set()
+            await wait_for_pool(lambda: len(runtime.created) == 4)
+            clock[0] = 120.01
+            box = await pool.acquire('a', 'run', SandboxBudget(), 60)
+            assert id(box) not in original_ids and pool.hits == 1
+            await wait_for_pool(lambda: original_ids <= {id(b) for b in runtime.destroyed})
+        finally:
+            gate.set()
+            await pool.aclose()
+    asyncio.run(check())
+
+
+def test_reaper_timer_release_wakes_pending_pool_refill(monkeypatch):
+    async def check():
+        import avatar.sandbox.pool as module
+        monkeypatch.setattr(module, 'SUCCESS_REAP_GRACE', .06)
+        runtime = SandboxPoolRuntime()
+        runtime.pressure = True
+        pool = runtime.pool()
+        await pool.start()
+        try:
+            await asyncio.sleep(.01)
+            pool.reaper.postpone(object())
+            runtime.pressure = False
+            pool.changed.set()
+            await asyncio.wait_for(wait_for_pool(lambda: pool.ready), .4)
+        finally:
+            await pool.aclose()
+    asyncio.run(check())
+
+
+def test_runner_local_ipc_and_landlock_domains(tmp_path):
+    import subprocess
+
+    probe = r"""
+import array, asyncio, errno, fcntl, multiprocessing, os, socket, sys, termios
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import runner_limits as limits
+root = Path(sys.argv[2])
+limits.WORK, limits.GUEST = root, root / 'work'
+for name in ('work', 'inputs', 'https', '.tmp'):
+    (root / name).mkdir()
+os.chdir(limits.GUEST)
+outside = socket.socket(socket.AF_UNIX)
+outside.bind(''); outside.listen(1)
+outside_path = socket.socket(socket.AF_UNIX)
+outside_path.bind('outside.sock'); outside_path.listen(1)
+master, slave = os.openpty()
+abi = limits.landlock_abi()
+limits.landlock(root / 'inputs', False, abi)
+
+def denied(connect):
+    try: connect()
+    except PermissionError: return
+    raise AssertionError('expected an isolated socket endpoint')
+
+with socket.socket(socket.AF_UNIX) as client:
+    denied(lambda: client.connect(outside.getsockname()))
+lib = limits.seccomp_lib()
+ctx = lib.seccomp_init(0x7fff0000)
+assert ctx
+try:
+    limits.ipc_rules(lib, ctx, abi)
+    assert lib.seccomp_load(ctx) == 0
+finally:
+    lib.seccomp_release(ctx)
+denied(lambda: socket.socket(socket.AF_INET))
+denied(lambda: socket.socket(socket.AF_INET6))
+assert termios.tcgetattr(slave) and len(fcntl.ioctl(slave, termios.TIOCGWINSZ, bytes(8))) == 8
+os.close(master); os.close(slave)
+if abi < 9:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.setblocking(False)
+        denied(lambda: client.connect('outside.sock'))
+        denied(lambda: client.bind('inside.sock'))
+    denied(lambda: socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM))
+    denied(lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM))
+else:
+    with socket.socket(socket.AF_UNIX) as client, socket.socket(socket.AF_UNIX) as local:
+        denied(lambda: client.connect('outside.sock'))
+        local.bind('inside.sock'); local.listen(1)
+        client.connect('inside.sock')
+        peer, _ = local.accept()
+        with peer:
+            client.sendall(b'p'); assert peer.recv(1) == b'p'
+
+async def run():
+    left, right = socket.socketpair()
+    with left, right:
+        left.setblocking(False); right.setblocking(False)
+        fcntl.ioctl(right, termios.FIONCLEX)
+        assert not fcntl.fcntl(right, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
+        fcntl.ioctl(right, termios.FIOCLEX)
+        assert fcntl.fcntl(right, fcntl.F_GETFD) & fcntl.FD_CLOEXEC
+        loop = asyncio.get_running_loop()
+        await loop.sock_sendall(left, b'ok')
+        count = array.array('i', [0])
+        fcntl.ioctl(right, termios.FIONREAD, count, True)
+        assert count[0] == 2 and await loop.sock_recv(right, 2) == b'ok'
+        try: fcntl.ioctl(right, termios.TIOCOUTQ, count, True)
+        except OSError as error: assert error.errno == errno.ENOTTY
+        else: raise AssertionError('unexpected ioctl capability')
+asyncio.run(run())
+context = multiprocessing.get_context('fork')
+def echo(conn):
+    conn.send(conn.recv() + 1)
+left, right = context.Pipe()
+with left, right:
+    child = context.Process(target=echo, args=(right,))
+    child.start()
+    left.send(41)
+    assert left.poll(5) and left.recv() == 42
+    child.join(5)
+    assert child.exitcode == 0
+"""
+    subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', probe, str(Path('sandbox').resolve()),
+                    str(tmp_path.resolve())], check=True, timeout=15)
+
+
+def test_managed_unix_ipc_requires_private_mounts(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path('sandbox').resolve()))
+    import runner_limits as limits
+
+    marker = tmp_path / 'marker'
+    marker.write_bytes(b'avatar-managed-unix-ipc-v1\n')
+    marker.chmod(0o444)
+    monkeypatch.setattr(limits, 'IPC_MARKER', marker)
+    hosts = [str(tmp_path / name) for name in ('hosts', 'hostname', 'resolv.conf')]
+    for host in hosts:
+        Path(host).touch()
+    monkeypatch.setattr(limits, 'DOCKER_FILES', frozenset(hosts))
+    rows = [('/', '/', 'ro', 'overlay'), ('/proc', '/', 'rw', 'proc'), ('/dev', '/', 'rw', 'tmpfs'),
+            ('/dev/pts', '/', 'rw', 'devpts'), ('/sys', '/', 'ro', 'sysfs'),
+            ('/sys/fs/cgroup', '/', 'ro', 'cgroup2'), ('/mnt/avatar-disk', '/run1', 'ro', 'ext4'),
+            (str(limits.WORK), '/', 'rw,nosuid,nodev,noexec', 'fuse.fuse2fs'),
+            (str(marker), '/trusted/marker', 'ro', 'ext4'),
+            *((target, '/docker/' + Path(target).name, 'ro', 'ext4') for target in hosts)]
+    info = tmp_path / 'mountinfo'
+    monkeypatch.setattr(limits, 'MOUNTINFO', info)
+
+    def mounts(topology):
+        info.write_text(''.join(f'{i} 1 0:1 {root} {target} {flags} - {fs} unused rw\n'
+                                for i, (target, root, flags, fs) in enumerate(topology)))
+
+    mounts(rows)
+    assert limits.managed_unix_ipc(True)
+    assert not limits.managed_unix_ipc(False)
+    for extra in [('/opt/wheelhouse', '/wheels', 'ro', 'ext4'),
+                  ('/sys', '/other', 'ro', 'sysfs'), ('/dev/mqueue', '/share', 'rw', 'tmpfs')]:
+        mounts([*rows, extra])
+        assert not limits.managed_unix_ipc(True)
+    mounts([*rows[:7], (str(limits.WORK), '/', 'rw,nosuid,nodev,noexec', 'ext4'), *rows[8:]])
+    assert not limits.managed_unix_ipc(True)
+    mounts([row for row in rows if row[0] != str(marker)])
+    assert not limits.managed_unix_ipc(True)
+    mounts(rows)
+    marker.chmod(0o644)
+    marker.write_bytes(b'avatar-managed-unix-ipc-v1\nunexpected')
+    assert not limits.managed_unix_ipc(True)
+    marker.unlink()
+    assert not limits.managed_unix_ipc(True)
+    marker.symlink_to(hosts[0])
+    assert not limits.managed_unix_ipc(True)
