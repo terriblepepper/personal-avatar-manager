@@ -279,7 +279,7 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
         store, state = run.open()
         assert state['schema_version'] == 3
         config = {}
-        bind_public_material_tools(app.state.chat, config, library, owner, store, state,
+        bind_public_material_tools(app.state.chat, config, library, owner, state,
                                    workspace=run.workspace, task_id=task_id)
         return store, config
 
@@ -295,18 +295,20 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
     migrated = asyncio.run(load_checkpoint(store))
     assert migrated['schema_version'] == 3 and migrated['trajectory'] == []
     assert migrated['legacy_summary'] == '核对旧附件' and not migrated.get('peer_export')
-    tools = config['_react_handlers']
-    send = tools['deliver_materials']
+    turn = config['_tool_turn']
+    send = turn.tools['deliver_materials'].execute
     with pytest.raises(ValueError, match='可见'):
         asyncio.run(send({'file_ids':[public]}))
-    found = asyncio.run(config['_browse_materials']({}))
+    found = asyncio.run(turn.browse_materials({}))
     assert [row['file_id'] for row in found['items']] == [public]
     with pytest.raises(ValueError, match='可见'):
         asyncio.run(send({'file_ids':[private]}))
     receipt = asyncio.run(send({'file_ids':[public,public]}))
+    assert 'public_files' not in store.load()
+    store.merge(turn.checkpoint_patch())
 
     store, config = bind()
-    repeated = asyncio.run(config['_react_handlers']['deliver_materials']({'file_ids':[public]}))
+    repeated = asyncio.run(config['_tool_turn'].tools['deliver_materials'].execute({'file_ids':[public]}))
     assert receipt == repeated
     output, = store.load()['public_files']
     assert output['id'] == receipt['files'][0]['id']
@@ -352,11 +354,11 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
             config = {'_run_store':store}
             await bind_town_tools(chat, (config,'key','test\n{}',[]), {'id':owner,'aic':'peer-1'}, 'town',
                                   {'id':'town-session'}, slot, store, None, {})
-            assert {'search_materials', 'deliver_materials'} <= {tool['name'] for tool in config['_entry_tools']}
-            handlers = config['_react_handlers']
-            assert [row['file_id'] for row in (await config['_browse_materials']({}))['items']] == [public]
-            receipt = await handlers['deliver_materials']({'file_ids':[public]})
-            original, = config['_react_public_files']
+            turn = config['_tool_turn']
+            assert {'search_materials', 'deliver_materials'} <= turn.tools.keys()
+            assert [row['file_id'] for row in (await turn.browse_materials({}))['items']] == [public]
+            receipt = await turn.tools['deliver_materials'].execute({'file_ids':[public]})
+            original, = turn.public_exports
             assert receipt['files'][0]['marker'] == '[[attachment:'+original['id']+']]'
             assert not config['_generated_files']
             html = {'id':str(uuid4()), 'filename':'town.html', 'data':b'<!doctype html><html>town</html>'}

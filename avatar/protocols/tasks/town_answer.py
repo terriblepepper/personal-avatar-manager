@@ -13,6 +13,7 @@ from avatar.conversation.tools.reply_artifacts import reply_with_artifacts, with
 from avatar.protocols.tasks.guest_maintenance import guest_cutoff
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.conversation.loop.town import bind_town_tools
+from avatar.conversation.loop.runtime_context import public_exports
 from avatar.models.trace import model_io_scope
 
 
@@ -74,7 +75,7 @@ async def answer_town(chat, files, target, context, session, *, principal=None, 
         if validate_sandbox:
             await run_blocking(validate_sandbox)
         outputs = model[0].get('_generated_files',())
-        originals = model[0].get('_react_public_files',())
+        originals = public_exports(model[0])
         reply = without_source_footer(result.text)
         if not config.get('_direct_chat'):
             attempted = model[0].get('_agent_checkpoint',{}).get('sandbox_attempted')

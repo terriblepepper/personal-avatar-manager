@@ -126,7 +126,7 @@ class MaterialDiscovery:
                 continue
             item=self.catalog[identifier]
             result.append({'file_id':identifier,'filename':item['filename'],'relative_path':item['relative_path'],
-                           'description':item['description'],'content_type':item['content_type'],'exact':hit[0],
+                           'description':item['description'],'content_type':item['content_type'],'source':item['source'],'exact':hit[0],
                            **({'title':item['title'],'tags':item['tags']} if item.get('title') else {}),
                            **({'document_date':dates[identifier][0],'date_source':dates[identifier][1]} if latest and dates[identifier][0] else {}),
                            **({'evidence':hit[5]} if hit[5] else {})})

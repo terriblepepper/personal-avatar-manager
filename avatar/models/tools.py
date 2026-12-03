@@ -322,7 +322,9 @@ def wire_messages(fmt, history):
         if fmt == 'openai':
             wire = {'role': role, 'content': content}
             if media:
-                wire['content'] = [*_content_blocks(content, {'type':'text'}), *media]
+                text = _content_blocks(content, {'type':'text'}) if content and (
+                    not isinstance(content, str) or content.strip()) else []
+                wire['content'] = [*text, *media]
             if role == 'tool':
                 wire['tool_call_id'] = row['tool_call_id']
             if role == 'assistant':
@@ -370,20 +372,21 @@ def wire_messages(fmt, history):
                 if row.get('is_error'):
                     part['is_error'] = True
         else:
-            if not (content and content.strip()) and not media:
+            parts = ([{**text_tag, 'text':content}] if content and content.strip() else []) + media
+            if not parts:
                 continue
-            part = {**text_tag, 'text': content}
         if not rows or rows[-1]['role'] != 'user':
-            value = content if fmt == 'anthropic' and role == 'user' and not media else [part, *media]
+            value = [part] if role == 'tool' else content if fmt == 'anthropic' and not media else parts
             rows.append({'role': 'user', key: value})
             continue
-        parts = rows[-1][key] = _content_blocks(rows[-1][key], text_tag)
+        previous = rows[-1][key] = _content_blocks(rows[-1][key], text_tag)
         if role == 'tool':
-            # Keep the corresponding result blocks directly after the assistant's tool calls.
-            first_text = next((index for index, block in enumerate(parts) if 'text' in block), len(parts))
-            parts.insert(first_text, part)
+            # Result blocks must precede text and media following the assistant's calls.
+            first_input = next((index for index, block in enumerate(previous)
+                                if 'functionResponse' not in block and block.get('type') != 'tool_result'), len(previous))
+            previous.insert(first_input, part)
         else:
-            parts.extend([part, *media])
+            previous.extend(parts)
 
     return rows
 

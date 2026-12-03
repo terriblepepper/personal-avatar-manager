@@ -33,11 +33,12 @@ def draft_byte_limit(name, binary=False):
 
 
 class RunStore:
-    def __init__(self, database, owner, scope, scope_id, run_id, writer, validate=None):
+    def __init__(self, database, owner, scope, scope_id, run_id, writer, validate=None, *, stream_scope=None):
         if scope not in _SCOPE_ACCESS or not all(isinstance(s, str) and s for s in (owner, scope_id, run_id, writer)):
             raise ValueError('无效的分身任务标识')
         self.database, self.owner, self.scope, self.scope_id = database, owner, scope, scope_id
         self.run_id, self.writer, self.validate = run_id, writer, validate
+        self.stream_scope = stream_scope
         self._key = (owner, scope, scope_id, run_id)
         self._id = self._revision = self._settlement_revision = None
         self._gate = RLock()
@@ -47,6 +48,15 @@ class RunStore:
         row = db.execute('SELECT state FROM agent_loop_runs WHERE owner=? AND scope=? AND scope_id=? AND run_id=?',
                          (owner, scope, scope_id, run_id)).fetchone()
         return row[0] if row else None
+
+    @staticmethod
+    def archive_reader_in(db, owner, scope, scope_id, run_id):
+        def read(name):
+            return db.execute("""SELECT string_agg(convert_from(c.content, 'UTF8'), '' ORDER BY c.start_byte)
+                FROM agent_loop_runs r JOIN agent_loop_chunks c ON c.run=r.id
+                WHERE r.owner=? AND r.scope=? AND r.scope_id=? AND r.run_id=? AND c.draft=? AND NOT c.is_binary""",
+                              (owner, scope, scope_id, run_id, name)).fetchone()[0]
+        return read
 
     @staticmethod
     def clear_in(db, owner, scope, scope_id, run_id):
@@ -145,10 +155,17 @@ class RunStore:
         with self._read():
             pass
 
-    def check_writer(self):
+    def check_writer(self, authority=None):
+        conditions = [(f'EXISTS ({_SCOPE_ACCESS[self.scope]})', (self.scope_id, self.owner))]
+        conditions.extend(condition for condition in (self.stream_scope, authority) if condition is not None)
+        sql = """SELECT 1 FROM agent_loop_runs r JOIN users u ON u.id=r.owner
+                 WHERE r.id=? AND r.writer=? AND r.revision IN (?,?) AND u.account_status='active'"""
+        params = [self._id, self.writer, self._revision, self._settlement_revision]
+        for clause, args in conditions:
+            sql += f' AND ({clause})'
+            params.extend(args)
         with self._gate, self.database.connect() as db:
-            row = db.execute('SELECT 1 FROM agent_loop_runs WHERE id=? AND writer=? AND revision IN (?,?)',
-                             (self._id, self.writer, self._revision, self._settlement_revision)).fetchone()
+            row = db.execute(sql, params).fetchone()
             if row is None:
                 raise RunConflict('任务已结束或已由其他执行者接管')
 

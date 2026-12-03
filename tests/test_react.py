@@ -287,13 +287,66 @@ def test_tool_media_survives_truncation_and_finish_gate_correction():
     config['_execute_entry_tool']=tool
     assert asyncio.run(_run_react_probe(stream,config)).text=='已核对素材。'
     assert all(settings['_image_inputs']==[image] and settings['_audio_inputs']==[audio] for settings,_ in requests[1:-1])
-    assert requests[-1][0]['_image_inputs']==[image,replacement] and requests[-1][0]['_audio_inputs']==[audio]
+    assert requests[-1][0]['_image_inputs']==[replacement] and not requests[-1][0]['_audio_inputs']
     hint=[row['content'] for row in requests[2][1] if row['role']=='user']
     assert any('未声明' in text for text in hint)
     assert requests[2][0]['_recover_thinking'] is True
     assert not requests[3][0].get('_recover_thinking')
     assert not any(row['role']=='assistant' and not row['content'] and not row.get('tool_calls')
                    for _,history in requests for row in history)
+
+
+@pytest.mark.parametrize(('kind', 'limit', 'tool'), [('images', 5, 'read_session_file'), ('audio', 1, 'read_material')])
+def test_new_tool_media_replaces_prior_batch(kind, limit, tool):
+    from avatar.conversation.loop.types import ToolOutcome
+
+    setting = '_image_inputs' if kind == 'images' else '_audio_inputs'
+    mime = 'image/png' if kind == 'images' else 'audio/wav'
+    config = {'context_tokens':32768, '_entry_tools':[_react_probe_definition(tool)],
+              '_has_session_files':True, '_material_sources':[{'file_id':'original'}]}
+    received = []
+
+    async def execute(name, args):
+        return ToolOutcome({'page':args['page']}, media={kind:[{'mime_type':mime, 'data':str(args['page'])}]})
+
+    async def stream(settings, *_):
+        received.append([item['data'] for item in settings[setting]])
+        if len(received) <= limit + 1:
+            index = len(received)
+            yield _react_probe_receipt(_react_probe_call(str(index), tool, {'page':index}))
+        else:
+            yield {'type':'delta', 'text':'完成'}
+            yield _react_probe_receipt(reason='stop')
+
+    config['_execute_entry_tool'] = execute
+    assert asyncio.run(_run_react_probe(stream, config)).text == '完成'
+    assert received == [[], *[[str(page)] for page in range(1, limit + 2)]]
+
+
+def test_stream_guard_interrupts_while_provider_is_silent(monkeypatch):
+    from fastapi import HTTPException
+    from avatar.conversation.loop import turns
+    from avatar.core.execution import execution_guard
+
+    monkeypatch.setattr(turns, '_STREAM_CHECK_SECONDS', 0.01, raising=False)
+    sent = []
+    revoked = False
+
+    def guard():
+        if revoked:
+            raise HTTPException(409, '任务已取消')
+
+    async def source():
+        nonlocal revoked
+        yield {'type':'delta', 'text':'正在生成'}
+        revoked = True
+        await asyncio.Event().wait()
+
+    async def run():
+        with execution_guard(guard), pytest.raises(HTTPException, match='任务已取消'):
+            await asyncio.wait_for(turns.stream_final(source(), sent.append, None, check_writer=lambda: None), 1)
+    asyncio.run(run())
+    assert sent == ['正在生成']
 
 
 def test_full_media_capacity_keeps_valid_tool_receipt():
@@ -321,6 +374,43 @@ def test_full_media_capacity_keeps_valid_tool_receipt():
     rows=[row for row in history if row['role']=='tool']
     assert len(rows)==4 and all(not row['is_error'] for row in rows)
     assert all(json.loads(row['content'])['result']['text']=='正文读取成功' for row in rows)
+
+
+def test_stream_writer_checks_running_job_and_account_in_postgres(pg_database):
+    from avatar.conversation.jobs.pipeline import generation_running
+    from avatar.conversation.loop.store import RunConflict, RunStore
+    from avatar.core.db import now
+    from avatar.core.execution import check_stream_execution, execution_guard
+
+    with pg_database.connect(write=True) as db:
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('stream-owner','stream-owner','x','user',?)", (now(),))
+        db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
+            VALUES('stream-chat','stream-owner','personal','avatar','stream-owner','web','测试',?,?)""", (now(), now()))
+        db.execute("""INSERT INTO chat_generation_jobs(task_id,user_id,request_id,conversation_id,fingerprint,payload,
+                       authorization,state,snapshot,created_at,updated_at)
+                       VALUES('stream-job','stream-owner','ask','stream-chat','f','{}',?,'running','{}',1,1)""",
+                   ('{"claim_token":"test-claim"}',))
+    store = RunStore(pg_database, 'stream-owner', 'chat', 'stream-chat', 'stream-job', 'writer')
+    store.acquire()
+    job = {'task_id':'stream-job','user_id':'stream-owner','authorization':'{"claim_token":"test-claim"}'}
+
+    def full_guard():
+        pytest.fail('流式生产守卫不应运行全量校验')
+
+    async def check():
+        with execution_guard(full_guard, stream_authority=generation_running(job)):
+            await check_stream_execution(store.check_writer)
+
+    asyncio.run(check())
+    with pg_database.connect(write=True) as db:
+        db.execute("UPDATE chat_generation_jobs SET state='cancelled' WHERE task_id='stream-job'")
+    with pytest.raises(RunConflict):
+        asyncio.run(check())
+    with pg_database.connect(write=True) as db:
+        db.execute("UPDATE chat_generation_jobs SET state='running' WHERE task_id='stream-job'")
+        db.execute("UPDATE users SET account_status='disabled' WHERE id='stream-owner'")
+    with pytest.raises(RunConflict):
+        asyncio.run(check())
 
 
 def test_native_html_draft_survives_truncation_and_writer_change(pg_database):

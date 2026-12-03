@@ -23,7 +23,7 @@ def stop_reason(reason, tool_calls=()):
         return 'cancelled'
     if tag == 'interrupted':
         return 'interrupted'
-    if tag in ('tool_calls', 'tool_use', 'function_call', 'tool_required'):
+    if tag in ('tool_calls', 'tool_use', 'function_call'):
         return 'tool'
     if tag in ('', 'stop', 'end_turn', 'stop_sequence'):
         return 'tool' if tool_calls else 'stop'

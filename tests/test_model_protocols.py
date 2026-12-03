@@ -255,6 +255,16 @@ def test_native_tool_keeps_media_only_user_message():
     assert all('text' not in part or part['text'].strip() for part in user['parts'])
 
 
+@pytest.mark.parametrize('fmt', ('anthropic', 'gemini', 'openai'))
+def test_native_media_only_has_no_empty_text_block(fmt):
+    from avatar.models.tools import wire_messages
+
+    image = {'mime_type':'image/png','data':'YQ=='}
+    user, = wire_messages(fmt, [{'role':'user','content':'  ', '_native_media':{'images':[image]}}])
+    block, = user['parts' if fmt == 'gemini' else 'content']
+    assert 'text' not in block
+
+
 def test_native_tool_html_response_and_idle_budgets_use_the_same_policy():
     from avatar.core.artifact_limits import MAX_ENVELOPE_BYTES
     from avatar.models.client import generation_deadline, generation_http_timeout, response_limit

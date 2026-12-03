@@ -114,6 +114,19 @@ class PeerTurn:
         if files and self.validate_session_files:
             self.validate_session_files(db,lock=True)
 
+    def stream_authority(self):
+        task = self.task
+        clause = """EXISTS (SELECT 1 FROM agent_dialogues d JOIN users u ON u.id=d.user_id
+                   JOIN users t ON t.id=d.target_user_id WHERE d.id=? AND d.status='running' AND d.revision=?
+                   AND d.next_speaker=? AND (d.accepted=1 OR d.delivery_mode='message')
+                   AND u.account_status='active' AND t.account_status='active')"""
+        values = (task['id'], task['revision'], task['next_speaker'])
+        if key := task.get('_wire_key'):
+            clause += """ AND EXISTS (SELECT 1 FROM agent_wire_results WHERE local_aic=? AND peer_aic=?
+                          AND command_id=? AND task_id=? AND session_id=? AND state='working')"""
+            values += (*key, task['id'], task['session_id'])
+        return clause, values
+
     def check(self):
         with self.service.database.connect() as db:
             self.commit(db,files=False)
@@ -128,15 +141,16 @@ class PeerTurn:
                 and bool(export.get('receipts')) and not (state.get('sandbox') or {}).get('in_flight'))
 
     @staticmethod
-    def resume_safe(state, *, automatic=False, initial=False):
-        return PeerTurn._legacy_staged_public(state) or resume_safe(state, automatic=automatic, initial=initial)
+    def resume_safe(state, *, automatic=False, initial=False, read_batch=None):
+        return PeerTurn._legacy_staged_public(state) or resume_safe(state, automatic=automatic, initial=initial,
+                                                                      read_batch=read_batch)
 
     def open(self):
         store = RunStore(self.service.database, self.owner, 'dialogue', self.task['id'], 'turn', self.writer, self.validate)
         state = store.acquire()
         if state and state.get('peer_source') != self.source:
             raise HTTPException(409, '分身资料或工具授权已改变，原草稿已停止使用')
-        if not self.resume_safe(state, initial=not state):
+        if not self.resume_safe(state, initial=not state, read_batch=store.read):
             raise HTTPException(409, '原操作结果尚未确认，请核对后结束任务')
         self.active = store
         fields = {'peer_source':self.source, 'peer_style':self.style, 'peer_workspace':self.workspace}
@@ -181,7 +195,8 @@ class PeerTurn:
                 return False
             if (state and state.get('peer_source') != current) or (known and receipt.get('authority') != current):
                 return False
-        safe = PeerTurn.resume_safe(state, automatic=True)
+        read = RunStore.archive_reader_in(db, owner, 'dialogue', task['id'], 'turn')
+        safe = PeerTurn.resume_safe(state, automatic=True, read_batch=read)
         if task['transport_mode'] == 'acps':
             command_id = wire_id(db, task, owner)
             wire = db.execute('SELECT state FROM agent_wire_results WHERE task_id=? AND session_id=? AND command_id=? '

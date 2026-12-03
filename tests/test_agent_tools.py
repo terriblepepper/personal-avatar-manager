@@ -546,6 +546,11 @@ def test_v2_old_pending_batch_requires_safety_review():
     ]}}}
     assert not resume_safe(state, automatic=True)
     assert resume_safe({**state, 'pending_batch':None})
+    archived = {**state, 'pending_batch':{'ref':'react-batch-legacy'}}
+    assert not resume_safe(archived, automatic=True)
+    assert not resume_safe(archived, automatic=True, read_batch=lambda _:json.dumps(state['pending_batch']))
+    current = {'assistant':{'tool_calls':[_react_probe_call('pending','deliver_materials',{'file_ids':['original']})]}}
+    assert resume_safe(archived, automatic=True, read_batch=lambda _:json.dumps(current))
 
 
 def test_independent_read_tools_overlap_with_receipts_in_call_order():
@@ -689,6 +694,44 @@ def test_disclosure_batches_keep_stable_prefix_and_native_wire_pairs():
             parts = [part for row in body['contents'] for part in row['parts']]
             assert any(part.get('functionResponse',{}).get('name')=='enable_tools' for part in parts)
             assert any(tool['name']=='enable_tools' for tool in body['tools'][0]['functionDeclarations'])
+
+
+def test_guest_material_directory_unlocks_original_with_revision():
+    from avatar.conversation.agent_loop import run_agent
+    from avatar.conversation.loop.entry_tools import EntryToolContext, bind_entry_tools
+    from avatar.rag.service import MaterialRag
+    from avatar.rag.reading import MaterialToolResult
+
+    rag = object.__new__(MaterialRag)
+    rag.documents = lambda *_, **kw: [dict(id='public', source='profile', user_id='owner',
+                                           sha256='digest', filename='公开.pdf', relative_path='共享/公开.pdf')]
+    rag.read_tool = AsyncMock(return_value=MaterialToolResult({'text':'已读原件'}, [], []))
+    config = {'context_tokens':32768}
+    requests = []
+
+    async def stream(settings, key, system, history, message):
+        names = {tool['name'] for tool in settings['_tools']}
+        requests.append(names)
+        if len(requests) == 1:
+            assert 'read_material' not in names
+            yield _react_probe_receipt(_react_probe_call('list','search_materials',{'mode':'files'}))
+        elif len(requests) == 2:
+            assert 'read_material' in names and 'deliver_materials' not in names
+            assert config['_rag_access']['revisions'][0][0] == ('profile','public')
+            yield _react_probe_receipt(_react_probe_call('read','read_material',{'file_id':'public'}))
+        else:
+            yield {'type':'delta','text':'已读取。'}
+            yield _react_probe_receipt(reason='stop')
+
+    rag.chat = SimpleNamespace(rag=rag, model_client=SimpleNamespace(stream=stream))
+
+    async def run():
+        context = await bind_entry_tools(rag.chat, (config,'key','测试',[]),
+                                         EntryToolContext('owner','aic',{'id':'session'},[]))
+        assert (await run_agent(rag, context, '读取公开原件')).text == '已读取。'
+        rag.read_tool.assert_awaited_once()
+
+    asyncio.run(run())
 
 
 def test_disclosure_search_unlocks_verified_materials_and_archived_receipts():
@@ -932,7 +975,7 @@ def test_session_pdf_images_follow_requested_page_and_resume(context):
         from avatar.conversation.loop.entry_tools import SessionFileRequest
 
         async def fetch(page):
-            return await config['_execute_entry_tool']('read_session_file', SessionFileRequest(file_id=file['id'], page=page))
+            return await config['_tool_turn'].tools['read_session_file'].execute(SessionFileRequest(file_id=file['id'], page=page))
 
         report = await fetch(2)
         assert report.value['has_content'] and report.value['image_page'] == 2
@@ -940,8 +983,8 @@ def test_session_pdf_images_follow_requested_page_and_resume(context):
         second, = report.media['images']
         assert second != first and config['_image_inputs'] == [first]
         turn = config['_tool_turn']
-        turn.media.references.append({'name':'read_session_file', 'arguments':{'file_id':file['id'], 'page':2}})
-        store.merge(turn.checkpoint_patch())
+        ref = {'name':'read_session_file', 'arguments':{'file_id':file['id'], 'page':2}}
+        store.merge({**turn.checkpoint_patch(), 'tool_media_refs':[ref]})
         resumed = await bind()
         assert resumed['_image_inputs'] == [first]
         assert resumed['_tool_turn'].media.tool['images'] == [second]

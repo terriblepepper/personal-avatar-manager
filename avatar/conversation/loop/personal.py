@@ -5,6 +5,7 @@ import uuid
 from fastapi import HTTPException
 
 from avatar.conversation.jobs.pipeline import validate_authorization
+from avatar.conversation.loop.runtime_context import turn_context
 from avatar.conversation.loop.runtime import prepare_checkpoint, resume_safe
 from avatar.conversation.loop.store import RunStore
 from avatar.knowledge.learning import auto_style_advance
@@ -131,8 +132,11 @@ def attach(chat, user, original, parent, session, overview, context, job, held, 
     binding.update(provider=model.get('provider'),model=model.get('model'))
     sources = overview['_run_sources']
     automatic = bool(job and json.loads(job['authorization']).get('resume_run'))
-    if previous and not resume_safe(previous, initial=True, automatic=automatic):
-        raise HTTPException(409,'上次操作结果未确认，请核对已有结果后结束任务')
+    if previous:
+        with chat.service.database.connect() as db:
+            read = RunStore.archive_reader_in(db,user['id'],'chat',parent['id'],run_id)
+            if not resume_safe(previous, initial=True, automatic=automatic, read_batch=read):
+                raise HTTPException(409,'上次操作结果未确认，请核对已有结果后结束任务')
     prior = None
     if held and held.get('sources'):
         if any(held[key]!=binding[key] for key in ('owner','aic','session_id')):
@@ -167,13 +171,18 @@ def attach(chat, user, original, parent, session, overview, context, job, held, 
             raise HTTPException(409,'原任务已停止')
         if not (job and job.get('_source_guard')):
             check(db)
-    store = RunStore(chat.service.database,user['id'],'chat',parent['id'],run_id,uuid.uuid4().hex,validate)
+    stream_scope = ("""EXISTS (SELECT 1 FROM chat_conversations c JOIN users a ON a.id=?
+                            WHERE c.id=? AND c.user_id=? AND c.lease_until=? AND a.account_status='active')""",
+                    (binding['owner'], parent['id'], user['id'], lease))
+    store = RunStore(chat.service.database,user['id'],'chat',parent['id'],run_id,uuid.uuid4().hex,validate,
+                     stream_scope=stream_scope)
     state = store.acquire(expected=previous)
     state = prepare_checkpoint(store, state, fields={'binding':binding,'sources':sources}, automatic=automatic)
     config = dict(context[0])
     config.update(_run_store=store,_run_input_id=(job or {}).get('task_id') or original.request_id or original.agent_pause_id or run_id,
                   _run_supplement=original.message.strip() if original.agent_control=='continue' else '',
-                  _resume_sandbox=bool(state.get('sandbox')), _run_snapshot=state)
+                  _resume_sandbox=bool(state.get('sandbox')))
+    turn_context(config).checkpoint = state
     overview['_run_store'] = store
     overview['_source_guard'] = check
     if job:

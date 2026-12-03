@@ -10,6 +10,7 @@ from avatar.conversation.loop.engine import ReActEngine
 from avatar.conversation.loop.file_context import explicit_file_context
 from avatar.conversation.loop.runtime import LoopState, load_checkpoint, restore_files, restore_materials, resume_safe
 from avatar.conversation.loop.store import MemoryRunStore, RunCapacity
+from avatar.conversation.loop.runtime_context import public_exports
 from avatar.conversation.loop.types import LoopPolicy
 from avatar.conversation.tools.activity import AgentSteps
 from avatar.conversation.tools.material_delivery import MaterialDelivery
@@ -55,7 +56,9 @@ async def run_agent(rag, context, question, *, progress=None, on_delta=None):
     turn = config.get('_tool_turn')
     state = await load_checkpoint(store, automatic=automatic, allow_question=allow_question,
                                   snapshot=turn.checkpoint if turn else None)
-    if not resume_safe(state, initial=True, automatic=automatic, allow_question=allow_question):
+    safe = await run_blocking(resume_safe, state, initial=True, automatic=automatic,
+                              allow_question=allow_question, read_batch=store.read)
+    if not safe:
         raise AgentNeedsInput.from_context('此前操作尚未确认。请核对执行结果后继续。', config, state.get('usage'))
     await restore_files(store, state, config)
     journal = LoopState(store, state)
@@ -104,7 +107,7 @@ async def run_agent(rag, context, question, *, progress=None, on_delta=None):
         prompt += '用户已开启「制作动画」，本轮需要生成实际 HTML 动画并取得文件回执。'
     original = explicit_file_context(config, prompt, question)
     file_ids = [{k:item[k] for k in ('id','filename') if k in item}
-                for group in (outputs, config.get('_agent_saved_files', ()), config.get('_react_public_files', ()))
+                for group in (outputs, config.get('_agent_saved_files', ()), public_exports(config))
                 for item in group]
     if state.get('drafts'):
         prompt += '\n已确认的草稿续写位置（数据）：'+json.dumps(await drafts.resume_receipts(),ensure_ascii=False)

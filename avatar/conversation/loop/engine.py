@@ -43,7 +43,6 @@ class ReActEngine:
             self.seen.pop(identity, None)
         self.prefix = self.state.get('text_prefix', '')
         self.turn = config.get('_tool_turn') or TurnContext()
-        self.gen_media = self.turn.media.tool
         self.budget_cache = {}
         self.preview_prefix = False
 
@@ -91,7 +90,7 @@ class ReActEngine:
             await self.journal.save(**self.fields(pending_batch=batch))
             return batch
         name = BATCH_PREFIX + uuid4().hex
-        ref = {'ref':name}
+        ref = {'ref':name, 'resumable':not obsolete_calls(batch)}
         fields = self.fields(pending_batch=ref)
         await run_blocking(self.journal.store.archive, name, data, patch=fields)
         self.state.update(fields)
@@ -109,11 +108,15 @@ class ReActEngine:
             del self.trajectory[:omitted]
             self.invalidate_seen('read_step_receipt')
 
+    def explicit_media(self):
+        return {kind:list(self.config.get(setting, ()))[:MEDIA_LIMITS[kind]]
+                for kind, setting in (('images','_image_inputs'), ('audio','_audio_inputs'))}
+
     def media(self, kind):
         values = []
         setting = '_image_inputs' if kind=='images' else '_audio_inputs'
         for item in (*self.config.get(setting, ()),
-                     *self.gen_media.get(kind, ())):
+                     *self.turn.media.tool.get(kind, ())):
             if item not in values:
                 values.append(item)
         return values
@@ -143,15 +146,11 @@ class ReActEngine:
                 break
         settings = {**settings, '_image_inputs':self.media('images')[:MEDIA_LIMITS['images']],
                     '_audio_inputs':self.media('audio')[:MEDIA_LIMITS['audio']]}
-        settings['_wire_media_in_history'] = True
         for row in history:
             if row.get('_turn_input'):
-                row['_native_media'] = {'images':self.config.get('_image_inputs', ())[:MEDIA_LIMITS['images']],
-                                        'audio':self.config.get('_audio_inputs', ())[:MEDIA_LIMITS['audio']]}
+                row['_native_media'] = self.explicit_media()
                 break
-        if any(self.gen_media.values()):
-            tail = {kind:[value for value in values if value in self.media(kind)[:MEDIA_LIMITS[kind]]]
-                    for kind,values in self.gen_media.items()}
+        if tail := self.turn.media.tool:
             history.append({'role':'user','content':'此处为本轮工具读取的授权原件媒体。请结合对应文件回执使用。',
                             '_native_media':tail})
         headroom = check_context(settings, prompt, history, None)

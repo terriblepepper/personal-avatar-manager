@@ -93,7 +93,8 @@ class PeerDialogueTasks:
         if not failed.get('products'):
             return False
         state=RunStore.inspect_in(db,owner,'dialogue',task['id'],'turn') or {}
-        return PeerTurn.resume_safe(state,initial=not state)
+        read = RunStore.archive_reader_in(db,owner,'dialogue',task['id'],'turn')
+        return PeerTurn.resume_safe(state,initial=not state,read_batch=read)
 
     # start/continue 生成一方发言；command id 去重使网络重试不会重复调用模型。
     async def handle(self,command,context,user_id,*,audit=None):

@@ -15,6 +15,7 @@ from avatar.rag.indexing.service import FileRag,revision
 from avatar.rag.invalidation import signature
 from avatar.files.library.catalog import fit_catalog, fit_text_rows
 from avatar.rag.query import FileQuery, file_catalog
+from avatar.conversation.tools.material_search import MaterialDiscovery
 from avatar.files.library.folders import with_folder_captions
 
 
@@ -98,6 +99,16 @@ class MaterialRag(FileRag):
         return MaterialToolResult({'evidence':evidence, 'catalog':catalog, 'notices':notices},
                                   revisions, list(sources.values()))
 
+    async def browse_tool(self, scope, request):
+        rows = await run_blocking(self.documents, *scope, originals=True)
+        found = await MaterialDiscovery(rows, self.retrieve).page(request)
+        keys = {(item['source'], item['file_id']) for item in found['items']}
+        revisions = [((row['source'], row['id']), _read_revision(row)) for row in rows
+                     if (row['source'], row['id']) in keys]
+        if revisions:
+            await run_blocking(self._validate_revisions, scope, revisions, originals=True)
+        return MaterialToolResult(found, revisions, [])
+
     async def read_tool(self, scope, arguments, *, vision=False, audio=False):
         request = arguments if isinstance(arguments, ReadRequest) else ReadRequest.model_validate(arguments)
         rows = await run_blocking(self.documents, *scope,
@@ -131,7 +142,7 @@ class MaterialRag(FileRag):
         else:
             answer = await self.chat.model_client.generate(*context, message)
         await self.validate_async(context)
-        if getattr(answer,'contact_draft',None) is not None or answer.finish_reason=='tool_required' or getattr(answer,'material_delivery',None) is not None:
+        if getattr(answer,'contact_draft',None) is not None or getattr(answer,'material_delivery',None) is not None:
             return answer
         return replace(answer,text=answer.text+self.source_footer(context),material_sources=tuple(context[0].get('_material_sources',[])))
 
@@ -178,7 +189,7 @@ class MaterialRag(FileRag):
                 await self.validate_async(context)
                 if progress:
                     progress({'type':'status', 'stage':'result_ready',
-                              'message':'需要开启会话工具' if result.finish_reason=='tool_required' else '结果已生成'})
+                              'message':'结果已生成'})
                 if getattr(result, 'contact_draft', None) is not None:
                     events.put_nowait({'type':'contact_draft', 'document':result.contact_draft})
                 if result.material_delivery is not None:
