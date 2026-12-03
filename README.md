@@ -25,7 +25,7 @@ cp -n .env.example .env
 
 首次启动会在 `data/initial-admin.txt` 写入根管理员密码。
 打开 `$AVATAR_PUBLIC_URL/admin` 登录后即可开始配置。用 `./service.sh stop` 停止。
-前端构建产物由 FastAPI 提供。根目录 `redis/` 提供可选的待审计数缓存，服务不可用时接口回源 PostgreSQL。旧部署升级前先按[迁移与恢复说明](docs/PostgreSQL运行.md)冻结并导入历史本地存储。
+前端构建产物由 FastAPI 提供。默认使用项目 Redis 套接字。Debian/Ubuntu 缺少服务端时，启动脚本从系统软件源提取到项目目录。离线部署可预置原生程序或指定已有套接字。启动检查 Redis PING；运行中缓存失联时读请求回源 PostgreSQL。旧部署升级前先按[迁移与恢复说明](docs/PostgreSQL运行.md)冻结并导入历史本地存储。
 
 开发时分别运行以下两个进程；环境变量由 shell 导出，直接 Uvicorn 不自动读取 `.env`：
 

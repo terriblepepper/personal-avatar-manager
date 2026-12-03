@@ -20,6 +20,11 @@ check_sandbox() {
 }
 if [[ "$action" == check-sandbox ]]; then check_sandbox; exit; fi
 [[ "$action" == stop || -x .venv/bin/python ]] || uv sync --locked
+# First-time dependency downloads must finish before the HTTP readiness deadline starts.
+if [[ "$action" == start || "$action" == restart ]]; then
+  ./redis/service.sh start
+  ./kafka/service.sh start
+fi
 if [[ "${AVATAR_SANDBOX_ENABLED:-1}" != 0 && ( "$action" == start || "$action" == restart ) &&
       ( "${AVATAR_SANDBOX_MANAGED:-0}" == 1 || -f "${AVATAR_DATA_DIR:-data}/sandbox/ready" ) ]]; then check_sandbox; fi
 

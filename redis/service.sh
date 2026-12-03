@@ -4,14 +4,13 @@ set -eu
 umask 077
 action="${1:-}"
 case "$action" in
-  start) [[ "${AVATAR_REDIS_SOCKET:-}" == redis/redis.sock ]] || exit 0 ;;
+  start) [[ "${AVATAR_REDIS_SOCKET-redis/redis.sock}" == redis/redis.sock ]] || exit 0 ;;
   stop) ;;
   *) echo '用法：redis/service.sh start|stop' >&2; exit 2 ;;
 esac
 cd -- "$(dirname -- "$(readlink -f -- "$0")")"
 exec 8>redis.lock
-warn() { echo "Redis：$*；应用可回源数据库。" >&2; }
-flock -w 3 8 || { warn "等待服务锁超时"; exit 0; }
+flock -w 30 8 || { echo "Redis 等待服务锁超时" >&2; exit 1; }
 
 if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
   key="$(printf '%s' "$PWD" | sha256sum)"
@@ -37,11 +36,37 @@ if [[ -n "$native" && -r redis.pid ]] && read -r pid <redis.pid &&
 fi
 
 [[ "$action" == start ]] || exit 0
-[[ -n "$native" ]] || { warn '请安装原生 redis-server 并配置 PATH'; exit 0; }
 # An operator-managed listener on the same socket takes precedence.
 if [[ -S redis.sock ]] && python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(.2); s.connect("redis.sock")' 2>/dev/null; then
-  warn '套接字已由其他进程监听'
+  echo '使用已有 Redis 套接字。'
   exit 0
+fi
+if [[ -z "$native" ]]; then
+  command -v apt-get >/dev/null && command -v dpkg-deb >/dev/null || {
+    echo 'Redis 缺少服务端，请安装 redis-server 或配置已有 Redis 的 Unix 套接字。' >&2
+    exit 1
+  }
+  # Extract distribution packages as the service user; never install a system-wide daemon.
+  stage="$(mktemp -d "$PWD/.redis-install.XXXXXXXX")"
+  trap 'rm -rf -- "$stage"' EXIT
+  (
+    cd "$stage"
+    apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 download redis-server redis-tools liblzf1 libjemalloc2
+    mkdir unpacked
+    for package in ./*.deb; do dpkg-deb -x "$package" unpacked; done
+    mkdir bin lib
+    for name in redis-server redis-cli; do install -m 0755 "unpacked/usr/bin/$name" "bin/$name"; done
+    for library in liblzf.so.1 libjemalloc.so.2; do
+      file="$(find unpacked -name "$library" -print -quit)"
+      install -m 0644 "$file" "lib/$library"
+    done
+    LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" bin/redis-server --version
+  )
+  mkdir -p bin lib
+  for file in "$stage"/lib/*; do mv -f -- "$file" lib/; done
+  mv -f -- "$stage/bin/redis-cli" bin/
+  mv -f -- "$stage/bin/redis-server" bin/
+  native="$PWD/bin/redis-server"
 fi
 if [[ -d lib ]]; then export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
 if [[ -n "$unit" ]]; then
