@@ -4,32 +4,27 @@ set -euo pipefail
 cd -- "$(dirname -- "$(readlink -f -- "$0")")"
 umask 077
 action="${1:---help}"
-[[ $# -le 1 ]] || { echo '用法：./service.sh start|restart|stop|install|check-sandbox'; exit 2; }
+usage='用法：./service.sh start|restart|stop|install|check-sandbox'
+[[ $# -le 1 ]] || { echo "$usage" >&2; exit 2; }
 case "$action" in
-  -h|--help) echo '用法：./service.sh start|restart|stop|install|check-sandbox'; exit 0 ;;
+  -h|--help) echo "$usage"; exit 0 ;;
   start|restart|stop|install|check-sandbox) ;;
-  *) echo '用法：./service.sh start|restart|stop|install|check-sandbox' >&2; exit 2 ;;
+  *) echo "$usage" >&2; exit 2 ;;
 esac
-if [[ "$action" != install && -f .env ]]; then set -a; source .env; set +a; fi
-service=personal-avatar.service
+source deploy/env.sh
+service="${AVATAR_SERVICE_UNIT:-personal-avatar.service}"
+[[ "$service" =~ ^personal-avatar(-[a-zA-Z0-9_-]+)?\.service$ ]] || { echo 'AVATAR_SERVICE_UNIT 名称无效。' >&2; exit 2; }
 service_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$service"
-check_sandbox() {
-  [[ -x .venv/bin/python ]] || { echo '沙箱检查失败：当前虚拟环境缺少 Python。' >&2; return 1; }
-  if [[ "${AVATAR_SANDBOX_MANAGED:-0}" == 1 ]]; then ./sandbox/service.sh start || return 1; fi
-  .venv/bin/python scripts/prepare_sandbox.py --mode check
-}
-if [[ "$action" == check-sandbox ]]; then check_sandbox; exit; fi
-[[ "$action" == stop || -x .venv/bin/python ]] || uv sync --locked
-# First-time dependency downloads must finish before the HTTP readiness deadline starts.
-if [[ "$action" == start || "$action" == restart ]]; then
-  ./redis/service.sh start
-  ./kafka/service.sh start
+python="${AVATAR_PYTHON:-$PWD/.venv/bin/python}"
+if [[ "$action" != stop && ! -x "$python" ]]; then
+  if [[ -z "${AVATAR_PYTHON:-}" && -f uv.lock ]] && command -v uv >/dev/null; then uv sync --locked; else
+    echo '缺少平台 Python，请先安装发布 wheel 或配置 AVATAR_PYTHON。' >&2; exit 1
+  fi
 fi
-if [[ "${AVATAR_SANDBOX_ENABLED:-1}" != 0 && ( "$action" == start || "$action" == restart ) &&
-      ( "${AVATAR_SANDBOX_MANAGED:-0}" == 1 || -f "${AVATAR_DATA_DIR:-data}/sandbox/ready" ) ]]; then check_sandbox; fi
+if [[ "$action" == check-sandbox ]]; then exec ./run.sh --check-sandbox; fi
 
 owned_process() {
-  [[ "$1" =~ ^[1-9][0-9]*$ ]] &&
+  [[ "$1" =~ ^[1-9][0-9]*$ && -O /proc/$1 ]] &&
     [[ "$(readlink /proc/"$1"/cwd 2>/dev/null)" == "$PWD" ]] || return 1
   local -a process_args
   mapfile -d '' -t process_args 2>/dev/null < /proc/"$1"/cmdline || return 1
@@ -37,73 +32,88 @@ owned_process() {
      "${process_args[3]:-}" == avatar.api.app:create_app ]]
 }
 
-pg_home="${AVATAR_PG_HOME:-$HOME/.local/pgsql-16}"
-pg_bin="$pg_home/usr/lib/postgresql/16/bin"
-pg_data="$PWD/data/pgsql"
-pg_log="$PWD/data/pgsql.startup.log"
-
-pg_start() {
-  [[ -x "$pg_bin/pg_ctl" && -d "$pg_data" ]] || return 0
-  export LD_LIBRARY_PATH="$pg_home/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-  "$pg_bin/pg_ctl" -D "$pg_data" status >/dev/null 2>&1 && return 0
-  "$pg_bin/pg_ctl" -D "$pg_data" -l "$pg_log" -w start ||
-    { echo 'PostgreSQL 启动失败，请检查 data/pgsql.startup.log。' >&2; exit 1; }
+stop_local() {
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo 'PID 文件无效。' >&2; return 1; }
+  if kill -0 "$pid" 2>/dev/null; then
+    owned_process "$pid" || { echo 'PID 与本项目进程不匹配，拒绝终止。' >&2; return 1; }
+    kill -TERM "$pid"
+    for attempt in {1..100}; do owned_process "$pid" || break; sleep .2; done
+    if owned_process "$pid"; then echo '进程尚未退出，请检查日志。' >&2; return 1; fi
+  fi
+  rm -f data/avatar.pid
+  pid=''
 }
 
+mkdir -p data
+exec 9>data/process.lock
+flock -x 9
+pid=''
+if [[ -f data/avatar.pid ]]; then read -r pid <data/avatar.pid || true; fi
+
+if [[ -f "$service_file" ]] && ! grep -Fxq -- "WorkingDirectory=$PWD" "$service_file"; then
+  echo '此用户服务已关联其他目录，请选择独立的 AVATAR_SERVICE_UNIT。' >&2; exit 1
+fi
+
 if [[ "$action" == install ]]; then
-  if [[ "$PWD" == *'%'* || "$PWD" == *'"'* || "$PWD" == *$'\n'* ]]; then
-    echo 'systemd 安装路径不能包含 %、双引号或换行。' >&2; exit 1
+  if [[ "$PWD" == *'%'* || "$PWD" == *'"'* || "$PWD" == *'$'* || "$PWD" == *'\'* || "$PWD" =~ [[:cntrl:]] || "$PWD" == *' ' ]]; then
+    echo 'systemd 安装路径不能包含 %、$、双引号、反斜杠、控制字符或末尾空格。' >&2; exit 1
   fi
+  systemctl --user show-environment >/dev/null || { echo '用户级 systemd 不可用。' >&2; exit 1; }
   mkdir -p -- "$(dirname -- "$service_file")"
-  .venv/bin/python - "$PWD" "$service_file" <<'PY'
+  unit_tmp=$(mktemp -- "$service_file.XXXXXXXX")
+  trap 'rm -f -- "$unit_tmp"' EXIT
+  "$python" - "$PWD" "$unit_tmp" <<'PY'
 from pathlib import Path
 import sys
-Path(sys.argv[2]).write_text(Path('deploy/personal-avatar.service.in').read_text().replace('@PROJECT_DIR@', sys.argv[1].replace('\\', '\\\\')))
+project, output = sys.argv[1:]
+Path(output).write_text(Path('deploy/personal-avatar.service.in').read_text().replace('@PROJECT_DIR@', project))
 PY
+  if [[ -f data/avatar.pid ]]; then stop_local; fi
+  mv -f -- "$unit_tmp" "$service_file"
   systemctl --user daemon-reload
   systemctl --user enable "$service"
-  exec ./service.sh start
+  action=start
 fi
 
 if [[ -f "$service_file" ]]; then
-  [[ "$action" == stop ]] || pg_start
   systemctl --user "$action" "$service"
   [[ "$action" != stop ]] || { echo 'systemd 服务已停止。'; exit 0; }
 else
-  mkdir -p data
-  exec 9>data/process.lock
-  flock -x 9
-  [[ "$action" != stop || -f data/avatar.pid ]] || { echo '系统未运行。'; exit 0; }
-  pid=''
-  if [[ -f data/avatar.pid ]]; then read -r pid <data/avatar.pid || true; fi
-  if [[ "$action" == stop || ( "$action" == restart && -f data/avatar.pid ) ]]; then
-    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo 'PID 文件无效。' >&2; exit 1; }
-    if kill -0 "$pid" 2>/dev/null; then
-      owned_process "$pid" || { echo 'PID 与本项目进程不匹配，拒绝终止。' >&2; exit 1; }
-      kill -TERM "$pid"
-      for attempt in {1..20}; do
-        owned_process "$pid" || break
-        sleep 1
-      done
-      owned_process "$pid" && { echo '进程尚未退出，请检查日志。' >&2; exit 1; }
-    fi
+  if [[ "$action" == stop || "$action" == restart ]] && [[ -f data/avatar.pid ]]; then stop_local; fi
+  if [[ "$action" == stop ]]; then echo '系统已停止。'; exit 0; fi
+  if [[ -f data/avatar.pid ]] && ! owned_process "$pid"; then
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$pid" 2>/dev/null || { echo 'PID 与本项目进程不匹配。' >&2; exit 1; }
     rm -f data/avatar.pid
-    if [[ "$action" == stop ]]; then
-      echo '系统已停止。'; exit 0
-    fi
     pid=''
   fi
-  owned_process "$pid" && { echo "系统已运行，PID=$pid"; exit 0; }
-  pg_start
-  nohup ./run.sh >>data/server.log 2>&1 9>&- </dev/null &
-  echo "$!" >data/avatar.pid
+  if [[ -z "$pid" ]]; then
+    ./run.sh --prepare 9>&-
+    nohup ./run.sh --serve >>data/server.log 2>&1 9>&- </dev/null &
+    pid=$!
+    echo "$pid" >data/avatar.pid
+  fi
 fi
+owns_listener() {
+  "$python" - "$1" "${AVATAR_PORT:-18080}" <<'PY'
+import sys
+import psutil
+try:
+    sockets = psutil.Process(int(sys.argv[1])).net_connections(kind='tcp')
+    ready = any(s.status == psutil.CONN_LISTEN and s.laddr.port == int(sys.argv[2]) for s in sockets)
+except (psutil.NoSuchProcess, psutil.AccessDenied):
+    ready = False
+sys.exit(0 if ready else 1)
+PY
+}
+
 for attempt in {1..30}; do
-  if curl -fsS --max-time 2 "http://127.0.0.1:${AVATAR_PORT:-18080}/api/health" >/dev/null 2>&1; then
+  if [[ -f "$service_file" ]]; then pid=$(systemctl --user show "$service" --property=MainPID --value); fi
+  if owned_process "$pid" && owns_listener "$pid" &&
+     curl -fsS --max-time 2 "http://127.0.0.1:${AVATAR_PORT:-18080}/api/health" >/dev/null 2>&1; then
     echo "系统已启动：${AVATAR_PUBLIC_URL:-http://127.0.0.1:${AVATAR_PORT:-18080}}"
     exit 0
   fi
   sleep 1
 done
-echo '启动未通过健康检查，请检查 journalctl --user -u personal-avatar 或 data/server.log。' >&2
+echo "启动未通过健康检查，请检查 journalctl --user -u $service 或 data/server.log。" >&2
 exit 1

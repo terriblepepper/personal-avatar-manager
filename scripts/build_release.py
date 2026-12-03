@@ -1,6 +1,7 @@
 """Build a shareable release from explicit inputs; never export a running instance."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -32,15 +33,21 @@ def copy_release_dependencies(staging):
         if 'sha256:' + hashlib.sha256(source.read_bytes()).hexdigest() != wheel['hash']:
             raise ValueError(f'{filename} 与 uv.lock 不符')
         shutil.copy2(source, staging / 'dependencies' / filename)
-    for service, config in (('redis', 'redis.conf'), ('kafka', 'broker.env')):
-        (staging / service).mkdir()
-        for filename in ('service.sh', config):
-            shutil.copy2(ROOT / service / filename, staging / service / filename)
-    (staging / 'sandbox').mkdir()
-    for filename in ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py'):
-        shutil.copy2(ROOT / 'sandbox' / filename, staging / 'sandbox' / filename)
-    (staging / 'scripts').mkdir()
-    shutil.copy2(ROOT / 'scripts/prepare_sandbox.py', staging / 'scripts/prepare_sandbox.py')
+    # Only public deployment inputs belong in the ZIP, even when building on a live host.
+    for folder, names in (
+        ('', ('run.sh', 'service.sh')),
+        ('deploy', ('env.sh', 'personal-avatar.service.in', 'town-integration.env.example', 'wit-identity.example.json')),
+        ('redis', ('service.sh', 'redis.conf')),
+        ('kafka', ('service.sh', 'broker.env')),
+        ('sandbox', ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py',
+                     'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py')),
+        ('scripts', ('prepare_sandbox.py', 'install_runtime.py', 'manage_accounts.py', 'manage_entities.py',
+                     'init_system_identity.py', 'wit_identity.py')),
+    ):
+        target = staging / folder
+        target.mkdir(exist_ok=True)
+        for name in names:
+            shutil.copy2(ROOT / folder / name, target / name)
 
 
 def main():
@@ -50,7 +57,8 @@ def main():
     if not npm:
         raise SystemExit('构建 Release 需要 Node.js >=22.12 和 npm；运行包无需 Node.js')
     subprocess.run([npm, 'ci', '--offline', '--no-audit', '--no-fund'], cwd=frontend, check=True)
-    subprocess.run([npm, 'run', 'build'], cwd=frontend, check=True)
+    subprocess.run([npm, 'run', 'build'], cwd=frontend, check=True,
+                   env={**os.environ, 'npm_config_offline': 'true'})
     version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
     output = ROOT / 'dist'
     output.mkdir(exist_ok=True)
@@ -64,7 +72,8 @@ def main():
         build(ROOT / 'vendor' / 'EverOS', wheels, '--wheel')
         shutil.copy2(ROOT / 'docs' / '打包与组件部署.md', staging / '安装说明.md')
         shutil.copy2(ROOT / '.env.example', staging / 'config.env.example')
-        shutil.copy2(ROOT / 'scripts' / 'install_runtime.py', staging / 'install_runtime.py')
+        for guide in ('PostgreSQL运行.md', '操作手册.md'):
+            shutil.copy2(ROOT / 'docs' / guide, staging / guide)
         files = sorted(path for path in staging.rglob('*') if path.is_file())
         checksums = '\n'.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.relative_to(staging).as_posix() for path in files)
         (staging / 'SHA256SUMS').write_text(checksums + '\n')
@@ -72,7 +81,13 @@ def main():
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as bundle:
             for path in sorted(staging.rglob('*')):
                 if path.is_file():
-                    bundle.write(path, path.relative_to(staging))
+                    info = zipfile.ZipInfo.from_file(path, path.relative_to(staging))
+                    info.create_system = 3
+                    executable = path.name in ('run.sh', 'service.sh')
+                    info.external_attr = (0o100755 if executable else 0o100644) << 16
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    with path.open('rb') as source, bundle.open(info, 'w') as member:
+                        shutil.copyfileobj(source, member)
         for path in staging.glob('personal_avatar_manager-*'):
             shutil.copy2(path, output / path.name)
         print(f'可分发包：{archive}')
