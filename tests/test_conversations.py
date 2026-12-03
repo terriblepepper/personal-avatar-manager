@@ -5,6 +5,7 @@ import pytest
 from fastapi import HTTPException
 from avatar.conversation.schemas import ChatRequest
 from avatar.core.chat_messages import existing_user_table, insert_message, message_query, table_name_for
+from tests.support import current_user_id, saved_file, upload_profile
 
 
 # Persistent generation identity and lifecycle; no external model requests
@@ -13,8 +14,8 @@ from avatar.core.chat_messages import existing_user_table, insert_message, messa
 def jobs(context):
     from avatar.conversation.jobs.store import GenerationStore
     app,user,other=context
-    owner=user.get('/api/auth/me').json()['user']['id']
-    stranger=other.get('/api/auth/me').json()['user']['id']
+    owner=current_user_id(user)
+    stranger=current_user_id(other)
     cid=user.post('/api/conversations',json={'channel':'assistant','title':'durable jobs'}).json()['id']
     return GenerationStore(app.state.database),{'id':owner},stranger,cid
 
@@ -260,7 +261,7 @@ def test_bad_job_does_not_stop_generation_runner(context,cleanup_failure,corrupt
     from contextlib import suppress
     from avatar.conversation.jobs.store import GenerationStore
     from avatar.conversation.jobs.runner import GenerationRunner
-    app,user,_=context;uid=user.get('/api/auth/me').json()['user']['id'];store=GenerationStore(app.state.database)
+    app,user,_=context;uid=current_user_id(user);store=GenerationStore(app.state.database)
     bad=user.post('/api/conversations',json={'channel':'assistant'}).json()['id']
     good=user.post('/api/conversations',json={'channel':'assistant'}).json()['id']
     store.submit({'id':uid},request(bad,'bad'));store.submit({'id':uid},request(good,'good'))
@@ -355,7 +356,6 @@ def test_success_commit_releases_lease_before_generator_closes(context,jobs):
 def test_sandbox_zip_upload_stays_in_the_authorized_chat(context, tmp_path, monkeypatch):
     from io import BytesIO
     from zipfile import ZipFile
-    from tests.support import upload_profile
 
     app, client, other = context
     cid = client.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
@@ -398,7 +398,7 @@ def test_sandbox_zip_upload_stays_in_the_authorized_chat(context, tmp_path, monk
         validate_exported_files([('result.zip', b'invalid')], 1024**2)
     for entry in artifacts:
         entry['id'] = str(uuid4())
-    owner = client.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(client)
     with app.state.database.connect(write=True, account_scope=owner) as db:
         with app.state.chat.chat_files.storing_outputs(db, owner, cid, None, artifacts):
             pass
@@ -413,7 +413,6 @@ def test_sandbox_zip_upload_stays_in_the_authorized_chat(context, tmp_path, monk
 def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch):
     import asyncio,json
     from avatar.conversation.jobs.pipeline import generation_scope
-    from tests.support import saved_file
     app,client,_=context;store,user,_,cid=jobs;chat=app.state.chat
     with app.state.database.connect(write=True) as db:
         db.execute('UPDATE chat_conversations SET tools_config=? WHERE id=?',('{"python":false}',cid))
@@ -583,7 +582,7 @@ def test_dispatch_title_and_save_respect_thread_and_account_boundaries(context, 
     app, client, admin = context
     chat = app.state.chat
     user = client.get('/api/auth/me').json()['user']
-    peer = admin.get('/api/auth/me').json()['user']['id']
+    peer = current_user_id(admin)
     cid = client.post('/api/conversations',json={'channel':'assistant'}).json()['id']
     parent = chat.session(user['id'],'assistant',cid)
     body = ChatRequest(channel='assistant',conversation_id=cid,message='选分身')
@@ -656,8 +655,8 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     from avatar.core.postgres import Connection
 
     app, client, admin = context
-    owner = client.get('/api/auth/me').json()['user']['id']
-    other = admin.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(client)
+    other = current_user_id(admin)
     cid = client.post('/api/conversations',json={'channel':'assistant'}).json()['id']
     with app.state.database.connect(write=True) as db:
         for task, source, peer in [('owned',owner,other),('foreign',other,owner)]:
@@ -670,7 +669,6 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     with pytest.raises(ForeignKeyViolation), app.state.database.connect(write=True) as db:
         insert_message(db, other, conversation_id=cid, channel='assistant', role='assistant',
                        content='', created_at=now(), task_event=dump({'kind':'start','task_id':'foreign'}))
-    from tests.support import upload_profile
     current=client.get('/api/auth/me').json()['user']
     data=b'history original'
     own_copy=upload_profile(client,'copy.txt',data).json()['id']

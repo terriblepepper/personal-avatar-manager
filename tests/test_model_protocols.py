@@ -5,6 +5,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from avatar.models.client import ModelClient
+from tests.support import current_user_id
 
 
 def test_platform_default_needs_original_vault_key(pg_database):
@@ -328,7 +329,7 @@ def test_model_direct_first_fallback_never_replays_submitted_requests():
 def test_unknown_capabilities_allow_correction_but_metadata_locks(context):
     from avatar.models.capabilities import automatic,remember
     app,user,_=context
-    uid=user.get('/api/auth/me').json()['user']['id']
+    uid=current_user_id(user)
     config={'provider':'custom','api_format':'openai','base_url':'https://gateway.example/v1','model':'custom-vision','vision_enabled':True,'audio_enabled':False}
     with app.state.database.connect() as db:
         corrected=automatic(db,uid,config)

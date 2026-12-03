@@ -10,6 +10,7 @@ from wit.acps.aip import AipContext
 from avatar.core.db import now
 from avatar.protocols.tasks.personal import PersonalTaskService
 from avatar.protocols.tasks.store import ManagementTaskError
+from tests.support import current_user_id
 
 
 def command(op, **extra):
@@ -21,7 +22,7 @@ def command(op, **extra):
 @pytest.fixture
 def endpoint(context):
     app, client, _ = context
-    owner = client.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(client)
     service = PersonalTaskService(app.state.chat, app.state.settings)
     with service.database.connect(write=True) as db:
         db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
@@ -86,7 +87,7 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
     from fastapi import HTTPException
 
     app, client, _ = context
-    owner = client.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(client)
     service = PersonalTaskService(app.state.chat, app.state.settings)
     with service.database.connect(write=True) as db:
         db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
@@ -163,7 +164,7 @@ def test_town_http_uses_pg_with_either_personal_listener_setting(context, monkey
     from avatar.protocols.tasks.personal import PersonalTaskService
 
     app, client, _ = context
-    owner = client.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(client)
     settings = replace(app.state.settings, entity_aip_enabled=enabled, town_public_enabled=True)
     monkeypatch.setattr(app.state, 'settings', settings)
     personal = app.state.personal_aip

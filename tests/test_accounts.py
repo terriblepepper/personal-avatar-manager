@@ -23,7 +23,7 @@ from avatar.protocols.registration.base import RegistrationPending
 from avatar.protocols.registration.entity import entity_identity_paths
 from avatar.runtime.worker import ProvisionWorker
 from scripts.manage_accounts import create_admin
-from tests.support import MODEL, PROFILE, approve, login, modified_at, submit
+from tests.support import MODEL, PROFILE, approve, current_user_id, login, modified_at, submit
 
 
 # 账户密码、联系方式、角色与管理权限
@@ -480,7 +480,7 @@ def test_oidc_new_account_keeps_its_own_onboarding_progress(context):
 def test_profile_entry_can_finish_guide_and_open_only_the_user_manual(context):
     from avatar.accounts.auth import issue_session
     app, user, _ = context
-    user_id = user.get('/api/auth/me').json()['user']['id']
+    user_id = current_user_id(user)
     with app.state.database.connect(write=True) as db:
         token, csrf, _ = issue_session(db, user_id, access_scope='profile')
     entry = TestClient(app)
@@ -739,7 +739,7 @@ def test_unread_count_projects_visible_events_and_follows_read_state(context):
         assert result.json() == {'unread': visible['total']}
         return visible['items']
 
-    account = user.get('/api/auth/me').json()['user']['id']
+    account = current_user_id(user)
     with app.state.database.connect(write=True) as db:
         token, *_ = issue_session(db, account, access_scope='profile')
     assert user.get(path, headers={'cookie': 'avatar_session=' + token}).status_code == 403
@@ -975,7 +975,7 @@ def test_local_identity_loader_rejects_inactive_state_without_network(tmp_path,m
 def test_failed_endpoint_activation_waits_for_manual_health(provisioned_context,monkeypatch):
     from dataclasses import replace
     app, user, admin = provisioned_context
-    uid=user.get('/api/auth/me').json()['user']['id']
+    uid=current_user_id(user)
     with app.state.database.connect(write=True) as db:db.execute("UPDATE avatar_records SET aic='TEST-FORMAL',identity_status='active' WHERE user_id=?",(uid,))
     runtime=app.state.personal_aip
     runtime.settings=replace(runtime.settings,entity_aip_enabled=True)

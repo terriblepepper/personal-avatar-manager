@@ -10,6 +10,7 @@ from everos.core.persistence import MemoryRoot
 
 from avatar.core.chat_messages import insert_message
 from tools.everos import worker
+from tests.support import MODEL, current_user_id, login, word_document
 
 
 # everos resume
@@ -704,7 +705,6 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
     from avatar.knowledge import model_refresh
     from avatar.knowledge.soul_document import FIELDS
     from avatar.models.client import ModelResult
-    from tests.support import MODEL
 
     app, client, _ = context
     database, knowledge, runner = app.state.database, app.state.knowledge, app.state.soul_builds
@@ -1053,10 +1053,9 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
     from fastapi.testclient import TestClient
     from avatar.core.db import dump, now
     from avatar.knowledge.soul_document import FIELDS
-    from tests.support import login, word_document
 
     app, source, admin = context
-    source_id = source.get('/api/auth/me').json()['user']['id']
+    source_id = current_user_id(source)
     state = app.state
     stamp = now()
     source_asset = source.post('/api/me/knowledge/assets', files={'file':('shared.txt',b'portable example','text/plain')}).raise_for_status().json()
@@ -1072,7 +1071,7 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
                        'email':'target@example.com','phone':'13800000002'}
         target.post('/api/auth/register',json=credentials).raise_for_status()
         login(target,credentials['username'],credentials['password'])
-        target_id = target.get('/api/auth/me').json()['user']['id']
+        target_id = current_user_id(target)
         target.put('/api/me/embedding-settings',json={'provider':'siliconflow','model':'BAAI/bge-m3',
             'dimensions':128,'api_key':'other-embedding-key'}).raise_for_status()
         target_asset = target.post('/api/me/knowledge/assets',files={'file':('existing.txt',b'portable example','text/plain')},
@@ -1208,7 +1207,6 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
 def test_explicit_asset_selection_and_long_owned_style_samples(context):
     from avatar.core.db import dump, now
     from avatar.knowledge.soul_document import FIELDS
-    from tests.support import MODEL
 
     app, user, _ = context
     actor = user.get('/api/auth/me').json()['user']

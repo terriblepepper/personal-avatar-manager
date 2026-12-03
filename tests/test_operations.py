@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from tests.support import current_user_id, login, upload_profile, word_document
 
 
 # 运维入口的离线帮助、隔离安装与发行版本一致性
@@ -52,7 +53,6 @@ def test_environment_provider_controls_runtime_and_admin_mode(monkeypatch, tmp_p
         assert type(app.state.service.provider).__name__ == adapter, 'Environment must select the active adapter'
         assert client.get('/api/health').json()['mode'] == mode, 'Health must report the configured mode'
         password = (tmp_path / 'initial-admin.txt').read_text().split('password: ')[1].strip()
-        from tests.support import login
         login(client, 'admin', password)
         result = client.get('/api/admin/settings')
         assert result.status_code == 200, result.text
@@ -900,7 +900,6 @@ def test_original_reader_runs_as_an_isolated_module(tmp_path):
 
 
 def test_word_pdf_is_read_by_the_isolated_reader_and_upload_rejects_macros(tmp_path):
-    from tests.support import word_document
     from avatar.files.word_pdfs import prepare_word_pdf
     import zipfile
 
@@ -1187,10 +1186,9 @@ def test_conversation_upload_limits_declared_and_streamed_wire_bytes(monkeypatch
 
 
 def test_word_preview_repairs_legacy_and_reuses_verified_copies(context):
-    from tests.support import upload_profile, word_document
 
     app, user, admin = context
-    owner = user.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(user)
     cid = user.post('/api/conversations', json={'channel':'assistant'}).json()['id']
     files = '/api/conversations/' + cid + '/files'
     profile = upload_profile(user, 'legacy.docx', word_document('legacy body')).json()
@@ -1225,10 +1223,9 @@ def test_word_preview_repairs_legacy_and_reuses_verified_copies(context):
 
 def test_orphan_cleanup_respects_owner_age_and_file_type(context, tmp_path):
     import uuid
-    from tests.support import upload_profile
 
     app, user, _ = context
-    uid = user.get('/api/auth/me').json()['user']['id']
+    uid = current_user_id(user)
     saved = upload_profile(user,'saved.txt',b'keep').json()
     library = app.state.service.attachments.directory.folder(uid)
     original = library / (saved['id'] + '.blob')
@@ -1302,10 +1299,9 @@ def test_small_upload_chunks_are_batched_and_word_errors_keep_the_reason(tmp_pat
 
 def test_legacy_shared_word_keeps_download_when_conversion_will_retry(context, monkeypatch):
     import uuid
-    from tests.support import word_document
 
     app, user, _ = context
-    owner = user.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(user)
     old, new = [user.post('/api/conversations', json={'channel':'assistant'}).json()['id'] for _ in range(2)]
     content = word_document('legacy source')
     old_id = user.post(f'/api/conversations/{old}/files', files={'file':('legacy.docx',content)}).json()['file_id']
