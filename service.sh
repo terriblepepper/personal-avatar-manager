@@ -72,10 +72,16 @@ import sys
 project, output = sys.argv[1:]
 Path(output).write_text(Path('deploy/personal-avatar.service.in').read_text().replace('@PROJECT_DIR@', project))
 PY
+  already_active=0
+  if [[ -f "$service_file" ]] && systemctl --user is-active --quiet "$service"; then already_active=1; fi
   if [[ -f data/avatar.pid ]]; then stop_local; fi
   mv -f -- "$unit_tmp" "$service_file"
   systemctl --user daemon-reload
   systemctl --user enable "$service"
+  if (( already_active )); then
+    echo '服务单元已安装。当前进程仍在运行，执行 ./service.sh restart 应用配置。'
+    exit 0
+  fi
   action=start
 fi
 
@@ -113,7 +119,15 @@ PY
 # The first import in a fresh uv environment can compile modules before opening the port.
 deadline=$((SECONDS + 120))
 while (( SECONDS < deadline )); do
-  if [[ -f "$service_file" ]]; then pid=$(systemctl --user show "$service" --property=MainPID --value); fi
+  if [[ -f "$service_file" ]]; then
+    if [[ $(systemctl --user show "$service" --property=ActiveState --value) == failed ]]; then
+      echo "服务启动失败，请检查 journalctl --user -u $service。" >&2; exit 1
+    fi
+    pid=$(systemctl --user show "$service" --property=MainPID --value)
+  elif ! kill -0 "$pid" 2>/dev/null; then
+    rm -f data/avatar.pid
+    echo '应用进程已退出，请检查 data/server.log。' >&2; exit 1
+  fi
   if owned_process "$pid" && owns_listener "$pid" &&
      curl -fsS --max-time 2 "http://127.0.0.1:${AVATAR_PORT:-18080}/api/health" >/dev/null 2>&1; then
     echo "系统已启动：${AVATAR_PUBLIC_URL:-http://127.0.0.1:${AVATAR_PORT:-18080}}"

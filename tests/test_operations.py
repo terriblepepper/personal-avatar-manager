@@ -146,7 +146,7 @@ def test_controller_uses_native_uv_and_reports_offline_install_failure(tmp_path,
         install_server(venv, offline=True)
     commands = [json.loads(line) for line in probe.read_text().splitlines()]
     assert commands == [
-        ['venv', '--allow-existing', '--python', sys.executable, str(venv)],
+        ['venv', '--allow-existing', '--offline', '--no-python-downloads', '--python', sys.executable, str(venv)],
         ['pip', 'install', '--python', str(venv / 'bin/python'), '--offline', '--no-index',
          '--find-links', str(wheelhouse), 'opensandbox-server==' + SERVER_VERSION],
     ]
@@ -336,6 +336,68 @@ elif 'stop' in args and pid_file.exists():
                     os.kill(int(pid), 15)
 
 
+def test_project_paths_and_reloading_an_exported_environment(service_workspace):
+    ws = service_workspace
+    env = dict(ws.env, AVATAR_KAFKA_MANAGED='0')
+    env.pop('AVATAR_PYTHON')
+    first = "AVATAR_PORT=18081\nAVATAR_HOST=old\nAVATAR_PYTHON=.venv/bin/python\nAVATAR_UV=bin/uv\nAVATAR_SANDBOX_WHEELHOUSE=wheels\n"
+    (ws.root / '.env').write_text(first)
+    (ws.root / 'bin/uv').symlink_to(sys.executable)
+    script = r'''source deploy/env.sh
+        (cd redis && test "$(avatar_native_tool "$AVATAR_PYTHON")" = "$AVATAR_ENV_ROOT/.venv/bin/python")
+        (cd redis && export AVATAR_PYTHON=.venv/bin/python && test "$(avatar_native_tool "$AVATAR_PYTHON")" = "$AVATAR_ENV_ROOT/.venv/bin/python")
+        (cd kafka && test "$(avatar_native_tool uv)" = "$AVATAR_ENV_ROOT/bin/uv")
+        test "$AVATAR_SANDBOX_WHEELHOUSE" = "$PWD/wheels"
+        printf '%s\n' AVATAR_PORT=18082 AVATAR_KAFKA_MANAGED=1 AVATAR_REDIS_SOCKET=redis/redis.sock >.env
+        bash -ec 'source deploy/env.sh; test "$AVATAR_PORT" = 18082 && test -z "${AVATAR_HOST+x}" &&
+            test "$AVATAR_KAFKA_MANAGED" = 0 && test -z "$AVATAR_REDIS_SOCKET"'
+        AVATAR_PORT=18083 bash -ec 'source deploy/env.sh; test "$AVATAR_PORT" = 18083'
+        rm .env
+        bash -ec 'source deploy/env.sh; test -z "${AVATAR_PORT+x}"'
+    '''
+    result = subprocess.run(['bash', '-ec', script], cwd=ws.root, env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize('initial', ['failed', 'deactivating', 'active'])
+def test_transient_unit_recovery_respects_live_services(service_workspace, initial):
+    ws = service_workspace
+    manager = ws.root / 'bin/systemctl'
+    manager.write_text("""#!/bin/bash
+case "$2" in
+  show) echo "$UNIT_STATE" ;;
+  stop|reset-failed) echo "$2" >>calls ;;
+  *) exit 2 ;;
+esac
+""")
+    result = subprocess.run(['bash', '-ec', 'source deploy/env.sh; avatar_prepare_unit test.service'],
+                            cwd=ws.root, env={**ws.env, 'UNIT_STATE': initial}, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    log = ws.root / 'calls'
+    if initial == 'active':
+        assert result.stdout.strip() == 'active' and not log.exists()
+    else:
+        assert result.stdout.strip() == 'inactive' and log.read_text().splitlines() == ['stop', 'reset-failed']
+
+
+def test_systemd_start_reports_failed_unit(service_workspace):
+    ws = service_workspace
+    unit = ws.root / 'config/systemd/user/personal-avatar.service'
+    unit.parent.mkdir(parents=True)
+    unit.write_text(f'WorkingDirectory={ws.root}\n')
+    (ws.root / 'bin/systemctl').write_text('#!/bin/bash\nif [[ "$*" == *ActiveState* ]]; then echo failed; fi\n')
+    result = ws.call('start')
+    assert result.returncode != 0 and 'journalctl' in result.stderr
+
+
+def test_local_start_reports_a_crashed_process(service_workspace):
+    ws = service_workspace
+    (ws.root / 'uvicorn.py').write_text('raise SystemExit(3)\n')
+    result = ws.call('start')
+    assert result.returncode != 0 and 'server.log' in result.stderr
+    assert not (ws.root / 'data/avatar.pid').exists()
+
+
 def test_service_help_and_invalid_command_have_no_side_effects(service_workspace):
     workspace = service_workspace
     marker = workspace.root / 'data/env-loaded'
@@ -461,6 +523,10 @@ def test_service_install_preserves_path_and_starts_systemd_once(service_workspac
     assert 'NoNewPrivileges=true' in text
     assert workspace.calls().count(['--user', 'start', 'personal-avatar.service']) == 1
     assert (workspace.root / 'data/uvicorn.ready').exists()
+    manager_pid = (workspace.root / 'data/manager.pid').read_text()
+    result = workspace.call('install')
+    assert result.returncode == 0 and './service.sh restart' in result.stdout
+    assert (workspace.root / 'data/manager.pid').read_text() == manager_pid
     assert workspace.call('stop').returncode == 0
     assert ['--user', 'stop', 'personal-avatar.service'] in workspace.calls()
 

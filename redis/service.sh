@@ -43,16 +43,12 @@ PING
 if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
   key="$(printf '%s' "$PWD" | sha256sum)"
   unit="personal-avatar-redis-${key:0:16}.service"
-  state="$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null || true)"
-  case "$state" in
-    active|activating|reloading)
-      if [[ "$action" == stop ]]; then systemctl --user stop "$unit"; else wait_ready; fi
-      exit 0 ;;
-    failed|deactivating)
-      systemctl --user stop "$unit"
-      # --collect can unload the transient unit as soon as stop completes.
-      systemctl --user reset-failed "$unit" 2>/dev/null || true ;;
-  esac
+  if [[ "$action" == start ]]; then
+    state=$(avatar_prepare_unit "$unit")
+    if [[ "$state" == active ]]; then wait_ready; exit 0; fi
+  elif [[ $(systemctl --user show "$unit" -p LoadState --value) != not-found ]]; then
+    systemctl --user stop "$unit"
+  fi
 else
   unit=''
 fi

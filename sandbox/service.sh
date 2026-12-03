@@ -19,10 +19,12 @@ exec 9>"$root/server.lock"
 flock -x 9
 cd "$root"
 unit=''
+state=inactive
 unit_pid=0
 if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
   key=$(printf '%s' "$root" | sha256sum)
   unit="personal-avatar-sandbox-${key:0:16}.service"
+  if [[ "$action" == start ]]; then state=$(avatar_prepare_unit "$unit"); fi
   unit_pid=$(systemctl --user show "$unit" --property=MainPID --value)
 fi
 pid=''
@@ -93,6 +95,7 @@ case "$action" in
       controller_health || { echo '控制端健康检查失败' >&2; exit 1; }
       exit 0
     fi
+    if [[ "$state" == active ]]; then echo 'OpenSandbox 单元正在运行，但无法确认控制端 PID。' >&2; exit 1; fi
     if controller_health >/dev/null 2>&1; then
       echo '托管地址已有其他健康控制端，请检查 AVATAR_SANDBOX_URL 和数据目录。' >&2
       exit 1

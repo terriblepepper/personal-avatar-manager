@@ -1,27 +1,64 @@
 # Source from the deployment root. Keep explicit service settings, including empty values.
-avatar_load_env() {
-  local name
-  local -A supplied=()
-  while IFS= read -r name; do
-    case "$name" in
-      AVATAR_*|DATABASE_URL|WIT_*) supplied["$name"]=${!name} ;;
-    esac
-  done < <(compgen -e)
-  set -a
-  source ./.env
-  set +a
-  for name in "${!supplied[@]}"; do
-    export "$name=${supplied[$name]}"
+avatar_paths() {
+  local name value
+  export AVATAR_DATA_DIR="${AVATAR_DATA_DIR:-$PWD/data}"
+  for name in AVATAR_DATA_DIR AVATAR_PYTHON AVATAR_UV AVATAR_SANDBOX_WHEELHOUSE; do
+    value=${!name-}
+    if [[ -n "$value" && "$value" != /* && ( "$value" == */* || "$name" == AVATAR_DATA_DIR || "$name" == AVATAR_SANDBOX_WHEELHOUSE ) ]]; then
+      export "$name=$PWD/$value"
+    fi
   done
 }
 
-if [[ ${AVATAR_ENV_ROOT:-} != "$PWD" && -f .env ]]; then
-  avatar_load_env
-fi
-unset -f avatar_load_env
-export AVATAR_ENV_ROOT="$PWD"
-export AVATAR_DATA_DIR="${AVATAR_DATA_DIR:-$PWD/data}"
-if [[ "$AVATAR_DATA_DIR" != /* ]]; then export AVATAR_DATA_DIR="$PWD/$AVATAR_DATA_DIR"; fi
+avatar_config_names() {
+  local name
+  while IFS= read -r name; do
+    case "$name" in
+      AVATAR_ENV_*) ;;
+      AVATAR_*|DATABASE_URL|WIT_*) printf '%s\n' "$name" ;;
+    esac
+  done < <(compgen -e)
+}
+
+avatar_load_env() {
+  local revision=missing name digest old_flags=$-
+  local -A supplied=()
+  if [[ -f .env ]]; then revision=$(/usr/bin/sha256sum < .env) || return 1; fi
+  if [[ ${AVATAR_ENV_ROOT:-} == "$PWD" && ${AVATAR_ENV_REVISION:-} == "$revision" ]]; then
+    avatar_paths
+    avatar_clean_path
+    return
+  fi
+  # Forget unchanged file values before reloading, including keys removed from .env.
+  while IFS= read -r name; do
+    if [[ " ${AVATAR_ENV_IMPORTED:-}" == *" $name="* ]]; then
+      digest=$(printf '%s' "${!name}" | /usr/bin/sha256sum)
+      if [[ " $AVATAR_ENV_IMPORTED" == *" $name=${digest%% *} "* ]]; then
+        unset "$name"
+        continue
+      fi
+    fi
+    supplied["$name"]=${!name}
+  done < <(avatar_config_names)
+  if [[ -v AVATAR_ENV_BASE_PATH && "${AVATAR_ENV_CLEAN_PATH:-}" == "$PATH" ]]; then PATH=$AVATAR_ENV_BASE_PATH; fi
+  export AVATAR_ENV_BASE_PATH=$PATH
+  if [[ -f .env ]]; then
+    set -a
+    source ./.env
+    if [[ "$old_flags" != *a* ]]; then set +a; fi
+  fi
+  for name in "${!supplied[@]}"; do export "$name=${supplied[$name]}"; done
+  avatar_paths
+  AVATAR_ENV_IMPORTED=''
+  while IFS= read -r name; do
+    if [[ ! -v 'supplied[$name]' ]]; then
+      digest=$(printf '%s' "${!name}" | /usr/bin/sha256sum)
+      AVATAR_ENV_IMPORTED+="$name=${digest%% *} "
+    fi
+  done < <(avatar_config_names)
+  avatar_clean_path
+  export AVATAR_ENV_IMPORTED AVATAR_ENV_REVISION="$revision" AVATAR_ENV_ROOT="$PWD" AVATAR_ENV_CLEAN_PATH="$PATH"
+}
 
 # Snap and Flatpak export command shims into PATH, sometimes through directory symlinks.
 avatar_packaged_path() {
@@ -60,8 +97,8 @@ avatar_native_tool() {
     path=$(type -P -- "$tool") && paths=("$path")
   fi
   for path in "${paths[@]}"; do
+    [[ "$path" == /* ]] || path="$AVATAR_ENV_ROOT/$path"
     [[ -f "$path" && -x "$path" ]] || continue
-    [[ "$path" == /* ]] || path="$PWD/$path"
     resolved=$(/usr/bin/realpath -e -- "$path") || return 1
     if avatar_packaged_path "$path" || avatar_packaged_path "$resolved" ||
        [[ "${resolved##*/}" == snap || "${resolved##*/}" == flatpak ]]; then continue; fi
@@ -75,5 +112,22 @@ avatar_native_tool() {
   return 1
 }
 
-avatar_clean_path
-unset -f avatar_clean_path
+avatar_load_env
+unset -f avatar_paths avatar_config_names avatar_load_env avatar_clean_path
+
+# Called under the component lock. Wait for teardown before reusing a transient name.
+avatar_prepare_unit() {
+  local unit=$1 state
+  state=$(systemctl --user show "$unit" --property=ActiveState --value) || return 1
+  case "$state" in
+    failed|deactivating)
+      systemctl --user stop "$unit" || [[ $(systemctl --user show "$unit" --property=LoadState --value) == not-found ]] || return 1
+      # --collect can unload the transient unit before reset-failed.
+      systemctl --user reset-failed "$unit" 2>/dev/null || [[ $(systemctl --user show "$unit" --property=LoadState --value) == not-found ]] || return 1
+      state=inactive ;;
+    activating|reloading)
+      systemctl --user start "$unit" || return 1
+      state=active ;;
+  esac
+  printf '%s\n' "$state"
+}
