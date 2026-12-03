@@ -1,7 +1,6 @@
 """Per-account execution budgets and private, short-lived host staging."""
 import asyncio
-from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import os
 from contextlib import asynccontextmanager, contextmanager
@@ -87,42 +86,53 @@ def user_workspace(root: Path, user_id: str):
 @dataclass
 class AccountQueue:
     active: int = 0
-    waiting: deque = field(default_factory=deque)
+    waiting: int = 0
 
 
 class SandboxConcurrencyLimiter:
     def __init__(self, policy):
         self.policy = policy
         self.accounts = {}
+        self.waiting = {}
+        self.active = 0
 
-    def _grant(self, queue):
-        while queue.waiting and queue.active < self.policy.per_user:
-            ticket = queue.waiting.popleft()
-            if not ticket.done():
-                queue.active += 1
-                ticket.set_result(self.policy)
+    def _grant(self):
+        if self.active >= self.policy.concurrency:
+            return
+        # Keep FIFO among eligible accounts without letting a saturated account block another.
+        for ticket, queue in list(self.waiting.items()):
+            if ticket.cancelled() or queue.active >= self.policy.per_user:
+                continue
+            del self.waiting[ticket]
+            queue.waiting -= 1
+            queue.active += 1
+            self.active += 1
+            ticket.set_result(self.policy)
+            if self.active >= self.policy.concurrency:
+                break
 
     def configure(self, policy):
         self.policy = policy
-        for queue in self.accounts.values():
-            self._grant(queue)
+        self._grant()
 
     @asynccontextmanager
     async def acquire(self, user):
         queue = self.accounts.setdefault(user, AccountQueue())
-        if len(queue.waiting) >= max(2, self.policy.per_user * 2):
+        if queue.waiting >= max(2, self.policy.per_user * 2):
             raise SandboxExecutionError('本账户沙箱任务排队已满，请稍后再试')
         ticket = asyncio.get_running_loop().create_future()
-        queue.waiting.append(ticket)
-        self._grant(queue)
+        self.waiting[ticket] = queue
+        queue.waiting += 1
+        self._grant()
         try:
             yield await ticket
         finally:
-            if ticket.cancelled():
-                if ticket in queue.waiting:
-                    queue.waiting.remove(ticket)
+            if ticket in self.waiting:
+                del self.waiting[ticket]
+                queue.waiting -= 1
             else:
                 queue.active -= 1
-            self._grant(queue)
+                self.active -= 1
             if not queue.waiting and not queue.active:
                 self.accounts.pop(user, None)
+            self._grant()
