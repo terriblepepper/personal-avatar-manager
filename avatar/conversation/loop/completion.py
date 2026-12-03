@@ -24,8 +24,10 @@ class FinishGate:
         if self.drafts.active and (not action or action['name'] in ('send_message','end_task')):
             if not action or not action['arguments'].get('stop_requested'):
                 return '仍有未完成的 HTML 草稿。请按最后确认的字节游标续写并保存后再回复。'
-        files = {item['id'] for group in ('_generated_files','_agent_saved_files','_react_public_files')
-                 for item in self.config.get(group, ())}
+        groups = ['_generated_files', '_agent_saved_files']
+        if not action or action['name'] != 'wait_for_user':
+            groups.append('_react_public_files')
+        files = {item['id'] for group in groups for item in self.config.get(group, ())}
         if self.delivery:
             files.update(item['id'] for item in self.delivery.prepared)
         if not valid_reply(text, files):

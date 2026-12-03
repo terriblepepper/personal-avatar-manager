@@ -7,13 +7,14 @@ import unicodedata
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
+from avatar.conversation.tools.schemas import ToolArguments
 from avatar.contracts.profile_fields import public_profile
 from avatar.core.db import now, dump
 
 
-class QueryArguments(BaseModel):
+class QueryArguments(ToolArguments):
     """目录与旧助手目标选择共用的公开搜索输入。"""
-    model_config=ConfigDict(extra='forbid', str_strip_whitespace=True)
+    model_config=ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
     query: str=Field(default='', max_length=200)
 
 

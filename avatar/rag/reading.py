@@ -5,11 +5,12 @@ from io import BytesIO
 from pathlib import Path
 import subprocess
 from fastapi import HTTPException
-from pydantic import BaseModel,ConfigDict,Field,model_validator
+from pydantic import Field, model_validator
 from typing import Literal
 from avatar.files.parsing.text_worker import read_original
 from avatar.core.execution import run_blocking
 from avatar.core.text_budget import AgentText
+from avatar.conversation.tools.schemas import ToolArguments
 from avatar.files.parsing.images import jpeg_bytes
 from avatar.files.word_pdfs import WORD_SUFFIXES
 from avatar.files.parsing.media_commands import command, probe
@@ -19,8 +20,7 @@ def read_has_content(item):
     return any((page.get('text') or '').strip() for page in item.get('pages', ()))
 
 
-class ReadRequest(BaseModel):
-    model_config=ConfigDict(extra='forbid')
+class ReadRequest(ToolArguments):
     file_id:str=Field(min_length=1,max_length=80)
     mode:Literal['pages','range','search','full']='pages'
     start:int=Field(default=1,ge=1,le=100000)

@@ -173,7 +173,7 @@ def attach(chat, user, original, parent, session, overview, context, job, held, 
     config = dict(context[0])
     config.update(_run_store=store,_run_input_id=(job or {}).get('task_id') or original.request_id or original.agent_pause_id or run_id,
                   _run_supplement=original.message.strip() if original.agent_control=='continue' else '',
-                  _resume_sandbox=bool(state.get('sandbox')))
+                  _resume_sandbox=bool(state.get('sandbox')), _run_snapshot=state)
     overview['_run_store'] = store
     overview['_source_guard'] = check
     if job:

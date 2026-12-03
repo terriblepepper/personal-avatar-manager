@@ -1,10 +1,11 @@
 """受限自查询：模型只构造语义查询和元数据条件，权限范围始终由业务库决定。"""
+from avatar.conversation.tools.schemas import ToolArguments
 from avatar.core.text_budget import AgentText, fits_text_budget, budget_error
 from avatar.files.library.catalog import model_animation_metadata
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
-from pydantic import BaseModel,ConfigDict,Field,model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
 from fastapi import HTTPException
 from avatar.files.library.folders import validate_path
 from avatar.files.formats import TYPES
@@ -16,7 +17,7 @@ FileType = StrEnum('FileType', {
 })
 
 
-class FileQuery(BaseModel):
+class FileQuery(ToolArguments):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
     query:AgentText=Field(min_length=1)
     alternatives:list[str]=Field(default_factory=list,max_length=2)
@@ -28,6 +29,11 @@ class FileQuery(BaseModel):
     page_start:int|None=Field(default=None,ge=1,le=100000)
     page_end:int|None=Field(default=None,ge=1,le=100000)
     source:Literal['','profile','chat']=''
+
+    @field_validator('file_type', mode='before')
+    @classmethod
+    def parse_file_type(cls, value):
+        return FileType(value) if isinstance(value, str) else value
 
     @model_validator(mode='after')
     def bounds(self):

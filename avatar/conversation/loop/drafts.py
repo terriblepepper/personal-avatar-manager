@@ -5,7 +5,9 @@ import re
 from hashlib import sha256
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import Field
+
+from avatar.conversation.tools.schemas import ToolArguments
 
 from avatar.conversation.loop.store import RunConflict
 from avatar.conversation.tools.html import HtmlFile, checked_args, create_html
@@ -17,18 +19,12 @@ from avatar.files.conversation.resources import validate_output
 _APPEND_ORDER = '按 draft_id、offset、done、chunk 的顺序填写，源码 chunk 放最后。'
 
 
-class AppendHtmlDraft(BaseModel):
-    model_config = ConfigDict(extra='forbid', strict=True)
+class AppendHtmlDraft(ToolArguments):
     draft_id: str = Field(pattern=r'^draft-[a-f0-9]{32}$', description='首先填写最近回执中的草稿 ID。')
     offset: int = Field(ge=0, description='随后填写该草稿回执中的 UTF-8 字节游标。')
     done: bool = Field(description='在 chunk 前填写。本段追加后是否发布完整作品。')
     chunk: str = Field(max_length=MAX_SOURCE_BYTES, description='最后填写紧接草稿尾部的 HTML 源码。')
 
-    @field_validator('offset', mode='before')
-    @classmethod
-    def integer_offset(cls, value):
-        # Gemini's typed numberValue may encode an integer as a floating-point number.
-        return int(value) if type(value) is float and value.is_integer() else value
 
 
 APPEND_HTML_DRAFT = {
@@ -260,7 +256,7 @@ class HtmlDrafts:
         active = self.state.get('drafts', {})
         drafts = {name:draft for name,draft in active.items() if draft['filename'] != item['filename']}
         self._check_quota(candidates, drafts)
-        outcome = {key:item[key] for key in ('id','filename')}
+        outcome = {key:item[key] for key in ('id','filename')} | {'sha256':sha256(item['data']).hexdigest()}
         patch = {'drafts':drafts}
         if append_call:
             patch['html_append'] = {'call':append_call, 'artifact':outcome}
@@ -269,7 +265,7 @@ class HtmlDrafts:
             name = active[request.draft_id]['name'] if request else 'artifact-' + item['id']
             data = item['data']
             receipt = {key:item[key] for key in ('id','filename','html_mode')} | {
-                'draft':name, 'size':len(data), 'sha256':sha256(data).hexdigest(),
+                'draft':name, 'size':len(data), 'sha256':outcome['sha256'],
             }
             patch['files'] = [*self.state.get('files', ()), receipt]
             text = request.chunk if request else arguments['html']

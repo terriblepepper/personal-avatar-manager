@@ -37,11 +37,12 @@ class BashArguments(SandboxInputs):
 
 
 class AtomicSandbox:
-    def __init__(self, sandbox, config, *, owner, conversation, caller=None, parent=None, inputs, progress=None):
+    def __init__(self, sandbox, config, *, owner, conversation, caller=None, parent=None, inputs=None, inputs_by_id=None, progress=None):
         self.sandbox = sandbox
         self.config = config
         self.scope = [owner, caller or owner, conversation, parent]
         self.inputs = inputs
+        self.inputs_by_id = inputs_by_id
         self.progress = progress
         self.store = config.get('_run_store')
         self.journal = None
@@ -52,6 +53,7 @@ class AtomicSandbox:
         self.run_id = getattr(self.store, 'run_id', None) or uuid4().hex
         self.lock = asyncio.Lock()
         self.sources = config.setdefault('_sandbox_sources', [])
+        self.start_failures = 0
 
     async def aclose(self, *, completed=True):
         session, self.session = self.session, None
@@ -74,8 +76,9 @@ class AtomicSandbox:
     def receipts(self):
         return self.journal.receipts if self.journal else self.local_receipts
 
-    def _catalog(self):
-        return {**self.inputs(), **self.generated}
+    def _catalog(self, ids):
+        inputs = self.inputs_by_id(ids) if self.inputs_by_id is not None else self.inputs()
+        return {**inputs, **self.generated}
 
     def _verify(self, sources, catalog=None):
         check_execution()
@@ -85,7 +88,7 @@ class AtomicSandbox:
         if urls and not self.config.get('_sandbox_https_enabled', True):
             raise HTTPException(409, '当前会话未授权使用沙箱 HTTPS 资源')
         ids = {fid for source in sources for fid in source['files']}
-        files = file_versions(catalog if catalog is not None else self._catalog(), ids) if ids else {}
+        files = file_versions(catalog if catalog is not None else self._catalog(ids), ids) if ids else {}
         resources = https_versions(urls)
         for source in sources:
             if not (source['files'].items() <= files.items() and source['https'].items() <= resources.items()):
@@ -123,7 +126,8 @@ class AtomicSandbox:
         persisted = set(self.config.get('_agent_persisted_file_ids', ()))
         def recover():
             self.journal.check_current()
-            catalog = self._catalog() if any(r['sources']['files'] for r in self.receipts) else {}
+            ids = {identifier for receipt in self.receipts for identifier in receipt['sources']['files']}
+            catalog = self._catalog(ids) if ids else {}
             return self.journal.restore(catalog, lambda source: self._verify([source], catalog), saved, persisted)
         records, files = await run_blocking(recover)
         self._adopt(files)
@@ -169,7 +173,7 @@ class AtomicSandbox:
                 # Only confirmed artifacts survive a pause; their IDs remain stable in the new workspace.
                 for receipt in self.receipts:
                     upload_ids.update(item['id'] for item in receipt['record'].get('outputs', ()))
-            catalog = self._catalog() if upload_ids else {}
+            catalog = self._catalog(upload_ids) if upload_ids else {}
             if any(fid not in catalog for fid in ids):
                 raise ValueError('脚本请求了未授权文件，请使用当前可见的文件 ID')
             budget = getattr(self.sandbox, 'policy', None) or SandboxBudget()
@@ -195,7 +199,8 @@ class AtomicSandbox:
         prior = {receipt['token'] for receipt in self.receipts} | set(checkpoint.get('sandbox_actions', ()))
         if token in prior:
             raise ValueError('相同沙箱操作已有回执，请复用已有结果或修改参数')
-        if len(prior) >= 24:
+        start_failures = (self.journal.state or {}).get('start_failures', 0) if self.journal else self.start_failures
+        if len(prior) + start_failures >= 24:
             raise ValueError('此任务已累计尝试二十四次沙箱操作。请复用已有结果或改用其他工具。')
         sources = await run_blocking(prepare)
         if self.journal:
@@ -218,17 +223,20 @@ class AtomicSandbox:
             self.progress({**activity, 'status': 'running', 'input': info,
                            'steps': [{'time': now(), 'message': '正在运行' + label}]})
             self.progress({'type': 'status', 'stage': 'skill_execution', 'message': '正在运行' + label})
+        started = False
         try:
             await run_blocking(authorize)
             if hasattr(self.sandbox, 'open_session'):
                 if self.session is None:
                     self.session = await self.sandbox.open_session(self.scope[1], self.run_id)
                 await self.session.sync_inputs(resources, https_inputs=https)
+                started = True
                 if bash:
                     result = await self.session.run_bash(source, workdir=arguments.workdir, authorize=authorize)
                 else:
                     result = await self.session.run_python('__task__.py', [], authorize=authorize)
             elif not bash:
+                started = True
                 result = await self.sandbox.execute(self.scope[1], resources, '__task__.py', [],
                                                     https_inputs=https, authorize=authorize)
             else:
@@ -238,7 +246,7 @@ class AtomicSandbox:
             result = {'status': 'error', 'error': str(exc)[:2000]}
         except (RuntimeError, OSError) as exc:
             await self.aclose(completed=False)
-            if self.journal:
+            if self.journal and started:
                 raise AgentNeedsInput.from_context('沙箱操作未返回可确认的结果，已暂停等待核对', self.config) from exc
             result = {'status': 'error', 'error': str(exc)[:2000]}
         await run_blocking(authorize)
@@ -251,8 +259,7 @@ class AtomicSandbox:
             await self.aclose(completed=False)
         files = [{**file, 'id': str(uuid4())} for file in files]
         record = {'name': label, 'status': result['status'], 'error': result.get('error', ''),
-                  'outputs': [{'id': item['id'], 'filename': item['filename'],
-                               'download_url': f"/api/conversations/{self.scope[3]}/files/{item['id']}"} for item in files]}
+                  'outputs': [{'id': item['id'], 'filename': item['filename']} for item in files]}
         if 'exit_code' in result:
             record['exit_code'] = result['exit_code']
         for field in ('stdout', 'stderr'):
@@ -260,14 +267,20 @@ class AtomicSandbox:
             record[field] = '\n'.join(map(str, value)) if isinstance(value, list) else value
         if self.journal:
             try:
-                await run_blocking(self.journal.confirm, token, record, files, None)
+                if started:
+                    await run_blocking(self.journal.confirm, token, record, files, None)
+                else:
+                    await run_blocking(self.journal.abandon_unstarted, token)
             except HTTPException:
                 raise
             except Exception as exc:
                 raise AgentNeedsInput.from_context('沙箱回执未能确认，已暂停等待核对', self.config) from exc
-        else:
+        elif started:
             self.local_receipts.append({'token': token, 'action_kind': kind, 'sources': sources, 'record': record,
                                         'sizes': [len(item['data']) for item in files]})
+        if not started:
+            self.start_failures += 1
+            self.config['_agent_checkpoint']['sandbox_actions'] = sorted(prior)
         self._adopt(files)
         self.config['_validate_sandbox'] = self.validate
         if result['status'] == 'success':

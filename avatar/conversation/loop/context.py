@@ -2,6 +2,9 @@
 import hashlib
 import json
 
+from pydantic import Field
+
+from avatar.conversation.tools.schemas import ToolArguments
 from avatar.conversation.loop.store import MemoryRunStore, RunConflict
 from avatar.core.execution import run_blocking
 from avatar.core.tokens import estimate
@@ -9,15 +12,32 @@ from avatar.models.context_budget import bounded_excerpt, compression_budget, in
 from avatar.models.limits import history_row_tokens
 
 
+class ReceiptArguments(ToolArguments):
+    receipt: int = Field(ge=0)
+    offset: int = Field(default=0, ge=0)
+
+
 READ_STEP_RECEIPT = {
     'name': 'read_step_receipt',
     'description': '按编号和字节偏移读取工具回执。编号 0 列目录。',
-    'parameters': {'type': 'object', 'properties': {
-        'receipt': {'type': 'integer', 'minimum': 0}, 'offset': {'type': 'integer', 'minimum': 0}},
-        'required': ['receipt'], 'additionalProperties': False},
+    'parameters': ReceiptArguments.model_json_schema(),
 }
 _PAGE = 4096
 _RECEIPT_BYTES = 12 * 1024
+
+
+def sanitize_tool_text(content):
+    return content.replace(chr(0), '').encode('utf-8', errors='replace').decode('utf-8')
+
+
+def sanitize_tool_value(value):
+    if isinstance(value, str):
+        return sanitize_tool_text(value)
+    if isinstance(value, dict):
+        return {sanitize_tool_text(key): sanitize_tool_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_tool_value(item) for item in value]
+    return value
 
 
 def _json(value):
@@ -57,6 +77,7 @@ class ReActContextManager:
         self.omitted_count = 0
 
     async def archive(self, content, *, force=False):
+        content = sanitize_tool_text(content)
         data = content.encode('utf-8')
         if not force and len(data) <= _RECEIPT_BYTES:
             return content, None
@@ -71,10 +92,9 @@ class ReActContextManager:
                       'hint': '可用 read_step_receipt 分页读取完整回执。'}), number
 
     async def read_receipt(self, args):
-        number, offset = args.get('receipt'), args.get('offset', 0)
-        if (set(args) - {'receipt', 'offset'} or type(number) is not int or type(offset) is not int
-                or number < 0 or offset < 0):
-            raise ValueError('无效的回执编号或偏移')
+        if not isinstance(args, ReceiptArguments):
+            args = ReceiptArguments.model_validate(args)
+        number, offset = args.receipt, args.offset
         if number == 0:
             await run_blocking(self.store.check)
             keys = sorted(self.receipt_refs, key=int)[offset:offset + 16]
@@ -151,7 +171,7 @@ class ReActContextManager:
                     self.summary['objective'] = previous
                 if previous.get('text'):
                     objective = bounded_excerpt('当前用户要求摘要：\n' + previous['text'], goal_limit)
-        user = {'role': 'user', 'content': objective}
+        user = {'role': 'user', 'content': objective, '_turn_input': True}
         base_cost = background_cost + history_row_tokens(user)
         hard -= base_cost
         soft -= base_cost

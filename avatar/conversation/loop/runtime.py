@@ -13,6 +13,24 @@ from avatar.models.client import ModelResult
 from avatar.models.context_budget import bounded_excerpt
 
 
+CHECKPOINT_VERSION = 3
+SUPPORTED_CHECKPOINTS = frozenset((2, CHECKPOINT_VERSION))
+_TOOL_RENAMES = {
+    'find_material': 'search_materials',
+    'find_public_material': 'search_materials',
+    'send_material': 'deliver_materials',
+    'send_public_material': 'deliver_materials',
+}
+
+
+def obsolete_calls(batch):
+    return any(call.get('name') in (*_TOOL_RENAMES, 'require_conversation_tool')
+               or (call.get('name') == 'read_session_file' and 'query' in call.get('arguments', {}))
+               or (call.get('name') == 'edit_html' and any('field' in edit for edit in
+                   call.get('arguments', {}).get('edits', ()) if isinstance(edit, dict)))
+               for call in batch.get('assistant', {}).get('tool_calls', ()))
+
+
 _LEGACY_SAFE = {'planning', 'decision', 'writing', 'artifact_receipt'}
 _LEGACY_BINDINGS = (
     'binding', 'sources', 'files', 'sandbox', 'peer_source', 'peer_style', 'peer_workspace',
@@ -40,7 +58,9 @@ def resume_safe(state, *, automatic=False, initial=False, allow_question=True):
     if (state.get('sandbox') or {}).get('in_flight'):
         return False
     phase = state.get('phase')
-    if state.get('schema_version') == 2:
+    if state.get('schema_version') in SUPPORTED_CHECKPOINTS:
+        if obsolete_calls(state.get('pending_batch') or {}):
+            return False
         if phase == 'paused' and state.get('user_question') is not None:
             return allow_question and _valid_held_question(state['user_question'])
         return phase in ('running', 'completed') or not automatic and phase in ('paused', 'retry')
@@ -62,13 +82,21 @@ def _legacy_summary(state):
 def prepare_checkpoint(store, state, *, fields=None, automatic=False, allow_question=True):
     if not resume_safe(state, initial=True, automatic=automatic, allow_question=allow_question):
         return state
-    if state.get('schema_version') == 2:
-        if fields:
-            store.merge(fields)
-            return {**state, **fields}
-        return state
+    if state.get('schema_version') in SUPPORTED_CHECKPOINTS:
+        patch = dict(fields or {})
+        if state['schema_version'] != CHECKPOINT_VERSION:
+            tools = []
+            for name in state.get('unlocked_tools', ()):
+                if name == 'read_session_file':
+                    tools.append('list_session_files')
+                if name != 'require_conversation_tool':
+                    tools.append(_TOOL_RENAMES.get(name, name))
+            patch.update(schema_version=CHECKPOINT_VERSION, unlocked_tools=list(dict.fromkeys(tools)))
+        if store is not None and patch:
+            store.merge(patch)
+        return {**state, **patch}
     fresh = {key: state[key] for key in _LEGACY_BINDINGS if key in state}
-    fresh.update(schema_version=2, phase='retry' if state.get('phase') == 'retry' else 'running',
+    fresh.update(schema_version=CHECKPOINT_VERSION, phase='retry' if state.get('phase') == 'retry' else 'running',
                  step=0, trajectory=[], drafts={}, receipt_refs={}, supplements=[], question_answers=[])
     if material := (state.get('entry_material') or {}).get('revisions'):
         fresh['entry_material'] = {'revisions':material}
@@ -89,9 +117,9 @@ def prepare_checkpoint(store, state, *, fields=None, automatic=False, allow_ques
     return fresh
 
 
-async def load_checkpoint(store, *, automatic=False, allow_question=True):
+async def load_checkpoint(store, *, automatic=False, allow_question=True, snapshot=None):
     def load():
-        state = store.load() if store is not None else {}
+        state = snapshot if snapshot is not None else store.load() if store is not None else {}
         return prepare_checkpoint(store, state, automatic=automatic, allow_question=allow_question)
     return await run_blocking(load)
 

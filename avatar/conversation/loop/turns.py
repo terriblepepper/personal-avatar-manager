@@ -4,15 +4,15 @@ from contextlib import aclosing
 
 from fastapi import HTTPException
 
-from avatar.core.execution import check_execution_async
+from avatar.core.execution import check_execution_async, run_blocking
 from avatar.models.client import ModelResult
 
 
-async def stream_final(source, emit, validate, progress=None):
+async def stream_final(source, emit, validate, progress=None, *, check_writer=None):
     # Expose the first delta immediately, then validate and emit batches instead of querying SQL per token.
     chunks, pending = [], []
     final = None
-    next_emit = 0
+    next_emit = next_check = 0
     try:
         async with aclosing(source):
             async for event in source:
@@ -34,7 +34,14 @@ async def stream_final(source, emit, validate, progress=None):
                     continue
                 else:
                     continue
-                await check_execution_async(validate)
+                if final is not None:
+                    await check_execution_async(validate)
+                elif time.monotonic() >= next_check:
+                    if check_writer:
+                        await run_blocking(check_writer)
+                    else:
+                        await check_execution_async()
+                    next_check = time.monotonic() + 1.5
                 if pending:
                     text = ''.join(pending)
                     chunks.append(text)

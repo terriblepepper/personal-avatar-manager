@@ -164,7 +164,7 @@ def build_request(config, api_key, system, history, message, streaming=True):
     audio=config.get('_audio_inputs',[])
     parts_key = 'parts' if fmt == 'gemini' else 'content'
     last_input = None
-    if images or audio:
+    if (images or audio) and not config.get('_wire_media_in_history'):
         if fmt in ('anthropic','gemini') and message is not None and not message.strip():
             if not conversation or conversation[-1]['role'] != 'user':
                 conversation.append({'role':'user', parts_key:[]})

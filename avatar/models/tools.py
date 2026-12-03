@@ -298,6 +298,19 @@ def _content_blocks(value, text_tag):
     return [{**text_tag, 'text':value}] if isinstance(value, str) else value
 
 
+def media_blocks(fmt, media):
+    images = media.get('images', ())
+    audio = media.get('audio', ())
+    if fmt == 'gemini':
+        return [{'inline_data': {'mime_type':item['mime_type'], 'data':item['data']}} for item in (*images, *audio)]
+    if fmt == 'anthropic':
+        return [{'type':'image','source':{'type':'base64','media_type':item['mime_type'],'data':item['data']}}
+                for item in images]
+    return ([{'type':'image_url','image_url':{'url':'data:'+item['mime_type']+';base64,'+item['data']}}
+             for item in images]
+            + [{'type':'input_audio','input_audio':{'data':item['data'],'format':'wav'}} for item in audio])
+
+
 def wire_messages(fmt, history):
     """Encode the unified transcript in each provider's native assistant and tool roles."""
     rows = []
@@ -305,8 +318,11 @@ def wire_messages(fmt, history):
     for row in history:
         role, content = row['role'], row['content']
         calls = row.get('tool_calls') or ()
+        media = media_blocks(fmt, row['_native_media']) if role == 'user' and row.get('_native_media') else []
         if fmt == 'openai':
             wire = {'role': role, 'content': content}
+            if media:
+                wire['content'] = [*_content_blocks(content, {'type':'text'}), *media]
             if role == 'tool':
                 wire['tool_call_id'] = row['tool_call_id']
             if role == 'assistant':
@@ -354,11 +370,11 @@ def wire_messages(fmt, history):
                 if row.get('is_error'):
                     part['is_error'] = True
         else:
-            if not content or not content.strip():
+            if not (content and content.strip()) and not media:
                 continue
             part = {**text_tag, 'text': content}
         if not rows or rows[-1]['role'] != 'user':
-            value = content if fmt == 'anthropic' and role == 'user' else [part]
+            value = content if fmt == 'anthropic' and role == 'user' and not media else [part, *media]
             rows.append({'role': 'user', key: value})
             continue
         parts = rows[-1][key] = _content_blocks(rows[-1][key], text_tag)
@@ -367,7 +383,7 @@ def wire_messages(fmt, history):
             first_text = next((index for index, block in enumerate(parts) if 'text' in block), len(parts))
             parts.insert(first_text, part)
         else:
-            parts.append(part)
+            parts.extend([part, *media])
 
     return rows
 

@@ -277,7 +277,7 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
     def bind():
         run = PeerTurn(service.executor, task, owner)
         store, state = run.open()
-        assert state['schema_version'] == 2
+        assert state['schema_version'] == 3
         config = {}
         bind_public_material_tools(app.state.chat, config, library, owner, store, state,
                                    workspace=run.workspace, task_id=task_id)
@@ -293,20 +293,20 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
     })
     store, config = bind()
     migrated = asyncio.run(load_checkpoint(store))
-    assert migrated['schema_version'] == 2 and migrated['trajectory'] == []
+    assert migrated['schema_version'] == 3 and migrated['trajectory'] == []
     assert migrated['legacy_summary'] == '核对旧附件' and not migrated.get('peer_export')
     tools = config['_react_handlers']
-    send = tools['send_public_material']
+    send = tools['deliver_materials']
     with pytest.raises(ValueError, match='可见'):
         asyncio.run(send({'file_ids':[public]}))
-    found = asyncio.run(tools['find_public_material']({}))
+    found = asyncio.run(config['_browse_materials']({}))
     assert [row['file_id'] for row in found['items']] == [public]
     with pytest.raises(ValueError, match='可见'):
         asyncio.run(send({'file_ids':[private]}))
     receipt = asyncio.run(send({'file_ids':[public,public]}))
 
     store, config = bind()
-    repeated = asyncio.run(config['_react_handlers']['send_public_material']({'file_ids':[public]}))
+    repeated = asyncio.run(config['_react_handlers']['deliver_materials']({'file_ids':[public]}))
     assert receipt == repeated
     output, = store.load()['public_files']
     assert output['id'] == receipt['files'][0]['id']
@@ -352,10 +352,10 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
             config = {'_run_store':store}
             await bind_town_tools(chat, (config,'key','test\n{}',[]), {'id':owner,'aic':'peer-1'}, 'town',
                                   {'id':'town-session'}, slot, store, None, {})
-            assert {'find_public_material', 'send_public_material'} <= {tool['name'] for tool in config['_entry_tools']}
+            assert {'search_materials', 'deliver_materials'} <= {tool['name'] for tool in config['_entry_tools']}
             handlers = config['_react_handlers']
-            assert [row['file_id'] for row in (await handlers['find_public_material']({}))['items']] == [public]
-            receipt = await handlers['send_public_material']({'file_ids':[public]})
+            assert [row['file_id'] for row in (await config['_browse_materials']({}))['items']] == [public]
+            receipt = await handlers['deliver_materials']({'file_ids':[public]})
             original, = config['_react_public_files']
             assert receipt['files'][0]['marker'] == '[[attachment:'+original['id']+']]'
             assert not config['_generated_files']
@@ -1298,7 +1298,7 @@ def test_react_entry_checkpoints_keep_proofs_written_before_model(context, suppl
              'entry_material':{'sources':[{'file_id':'source'}],'revisions':[[['profile','source'],'version']]}}
 
     async def assert_new(store):
-        assert store.load()['schema_version'] == 2
+        assert store.load()['schema_version'] == 3
         store.merge(proof)
         state = await load_checkpoint(store)
         assert {key:state[key] for key in proof} == proof

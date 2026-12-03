@@ -67,12 +67,23 @@ class MaterialRag(FileRag):
             raise HTTPException(409,'文件或访问权限已变化，请重发问题')
 
     async def search_tool(self, scope, arguments):
-        plan = SearchMaterialRequest.model_validate(arguments)
-        documents = await run_blocking(self.documents, *scope, originals=True)
+        plan = arguments if isinstance(arguments, FileQuery) else FileQuery.model_validate(arguments)
         catalog_filter = plan.model_copy(update={'section':'', 'page_start':None, 'page_end':None})
-        catalog = [item for item in file_catalog(documents, plan.query) if catalog_filter.matches(item)]
-        keys = {(item['source'], item['file_id']) for item in catalog}
-        documents = [row for row in documents if (row['source'], row['id']) in keys]
+
+        def candidates():
+            rows = self.documents(*scope)
+            catalog = []
+            visible = []
+            for row in rows:
+                item = file_catalog([row], plan.query)[0]
+                if catalog_filter.matches(item) and self.original_available(
+                    row['source'], row['user_id'], row['id'], row['size'], row.get('conversation_id')
+                ):
+                    visible.append(row)
+                    catalog.append(item)
+            return visible, catalog
+
+        documents, catalog = await run_blocking(candidates)
         matches, notices = await self.retrieve(documents, plan.query, plan.model_copy(update={'filename':''}))
         evidence = fit_text_rows([{'text':item.page_content, **item.metadata} for item in matches], 4096, 'text')
         catalog = fit_catalog(catalog, plan.query, 2048)
@@ -88,7 +99,7 @@ class MaterialRag(FileRag):
                                   revisions, list(sources.values()))
 
     async def read_tool(self, scope, arguments, *, vision=False, audio=False):
-        request = ReadRequest.model_validate(arguments)
+        request = arguments if isinstance(arguments, ReadRequest) else ReadRequest.model_validate(arguments)
         rows = await run_blocking(self.documents, *scope,
                                        file_keys={('profile', request.file_id), ('chat', request.file_id)},
                                        originals=True)
@@ -292,10 +303,13 @@ class MaterialRag(FileRag):
             if not groups:continue
             vectors=[];width=max(64,embedding_window(config)-128)
             try:
-                for text in queries:
-                    parts=[text[start:start+width] for start in range(0,len(text),width)]
-                    values=await self.vectors(uid,config,parts,purpose='rag_query')
-                    vectors.append([sum(items)/len(values) for items in zip(*values,strict=True)])
+                chunks = [[text[start:start+width] for start in range(0,len(text),width)] for text in queries]
+                values = await self.vectors(uid, config, [part for parts in chunks for part in parts], purpose='rag_query')
+                offset = 0
+                for parts in chunks:
+                    group = values[offset:offset + len(parts)]
+                    vectors.append([sum(items) / len(group) for items in zip(*group, strict=True)])
+                    offset += len(parts)
             except HTTPException as error:
                 if error.status_code not in (400,401,403,408,422,429,500,502,503,504):
                     raise

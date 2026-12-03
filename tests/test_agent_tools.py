@@ -471,6 +471,133 @@ def test_opensandbox_healthcheck_requires_successful_commands(failed, tmp_path):
     session.aclose.assert_awaited_once_with(completed=False)
 
 
+def test_tool_arguments_accept_only_integral_numeric_offsets():
+    from pydantic import ValidationError
+    from avatar.conversation.loop.context import ReceiptArguments
+    from avatar.conversation.tools.material_delivery import FindMaterial
+    from avatar.conversation.tools.html_revision import SourceEdit
+
+    assert ReceiptArguments(receipt=0.0).receipt == 0
+    assert FindMaterial(offset=2.0).offset == 2
+    assert SourceEdit(old=' a ', new=' b ', offset=1.0).old == ' a '
+    for offset in (True, '1', 1.3, float('inf')):
+        with pytest.raises(ValidationError):
+            FindMaterial(offset=offset)
+
+
+def test_reply_gate_keeps_api_examples_and_rejects_private_downloads():
+    from avatar.conversation.tools.material_delivery import valid_reply
+
+    assert valid_reply('例如 GET /api/users', ())
+    assert valid_reply('~~~js\nconst s = "blob:example"\n~~~', ())
+    assert not valid_reply('~~~\n/api/conversations/session/files/original\n~~~', ())
+    assert not valid_reply('[原件](sandbox:/a.txt)', ())
+
+
+def test_peer_task_controls_and_explicit_binary_attachment_disclosure():
+    from avatar.conversation.agent_loop import run_agent
+    from avatar.conversation.collaboration.tools import TASK_TOOLS, task_tool_result
+    from avatar.conversation.loop.entry_tools import EntryToolContext, bind_entry_tools
+    from avatar.sandbox.tool import AtomicSandbox
+
+    async def run(task, filename):
+        args = {'who':'target', 'content':'', 'reason':'请选择报告格式', 'options':['PDF', 'HTML']}
+
+        async def stream(settings, *_):
+            active = {tool['name'] for tool in settings['_tools']}
+            assert {'list_avatars', 'application_status'} <= active
+            assert ('ask_user' not in active) == task
+            assert ({'run_python','run_bash'} <= active) == filename.endswith(('.zip', '.csv'))
+            if task:
+                assert active.intersection({'send_message','end_task','wait_for_user'}) == {
+                    'send_message','end_task','wait_for_user'}
+                yield _react_probe_receipt(_react_probe_call('wait','wait_for_user',args))
+            else:
+                yield {'type':'delta','text':'完成。'}
+                yield _react_probe_receipt(reason='stop')
+
+        rag = SimpleNamespace(validate=lambda _:None)
+        chat = SimpleNamespace(rag=rag, model_client=SimpleNamespace(stream=stream))
+        rag.chat = chat
+        config = {'context_tokens':32768, **({'_tools':TASK_TOOLS} if task else {})}
+
+        def sandbox(inputs):
+            return AtomicSandbox(None, config, owner='owner', conversation='session', inputs=inputs)
+
+        context = await bind_entry_tools(chat, (config,'key','测试',[]),
+            EntryToolContext('owner','aic',{'id':'session'},[{'filename':filename, 'content_type':'text/csv' if filename.endswith('.csv') else ''}]),
+            sandbox=sandbox, directory_reply=lambda *_:'', status=lambda:'')
+        result = await run_agent(rag,context,'测试')
+        if task:
+            _, state, reason, required, action = task_tool_result(result.tool_calls)
+            assert (state, required) == ('awaiting_input', 2)
+            assert 'PDF' in reason and action['arguments']['options'] == ['PDF','HTML']
+
+    asyncio.run(run(True, 'data.zip'))
+    asyncio.run(run(True, 'data.csv'))
+    asyncio.run(run(False, 'data.txt'))
+
+
+def test_v2_old_pending_batch_requires_safety_review():
+    from avatar.conversation.loop.runtime import resume_safe
+
+    state = {'schema_version':2, 'phase':'running', 'pending_batch':{'assistant':{'tool_calls':[
+        _react_probe_call('pending', 'send_material', {'file_id':'original'}),
+    ]}}}
+    assert not resume_safe(state, automatic=True)
+    assert resume_safe({**state, 'pending_batch':None})
+
+
+def test_independent_read_tools_overlap_with_receipts_in_call_order():
+    requests = []
+    in_flight = set()
+    both = asyncio.Event()
+    config = {'context_tokens':32768, '_entry_tools':[_react_probe_definition('search_materials')]}
+
+    async def execute(name, args):
+        in_flight.add(args['query'])
+        if len(in_flight) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), 2)
+        return {'evidence':args['query']}
+
+    async def stream(settings, key, system, history, message):
+        requests.append(history)
+        if len(requests) == 1:
+            yield _react_probe_receipt(_react_probe_call('first','search_materials',{'query':'甲'}),
+                                       _react_probe_call('second','search_materials',{'query':'乙'}))
+        else:
+            assert [row['tool_call_id'] for row in history if row['role']=='tool'] == ['first','second']
+            yield {'type':'delta', 'text':'已完成'}
+            yield _react_probe_receipt(reason='stop')
+
+    config['_execute_entry_tool'] = execute
+    assert asyncio.run(_run_react_probe(stream, config)).text == '已完成'
+
+
+def test_sandbox_start_failure_can_retry_without_replaying_unknown_command():
+    from avatar.conversation.loop.store import MemoryRunStore
+    from avatar.sandbox.backend import SandboxExecutionError
+    from avatar.sandbox.tool import AtomicSandbox
+
+    session = SimpleNamespace(sync_inputs=AsyncMock(), run_python=AsyncMock(
+        return_value={'status':'success','stdout':'ok','files':[]}), aclose=AsyncMock())
+    runtime = SimpleNamespace(open_session=AsyncMock(side_effect=[SandboxExecutionError('容量不足'), session]))
+    store = MemoryRunStore()
+    tool = AtomicSandbox(runtime, {'_run_store':store}, owner='owner', conversation='c1', inputs=dict)
+
+    async def run():
+        args = PythonArguments(code='print(1)')
+        assert (await tool.execute(args))['status'] == 'error'
+        assert not store.load()['sandbox']['in_flight']
+        assert not store.load()['sandbox']['receipts']
+        assert (await tool.execute(args))['stdout'] == 'ok'
+        await tool.aclose()
+
+    asyncio.run(run())
+    session.run_python.assert_awaited_once()
+
+
 def test_disclosure_schema_compaction_preserves_constraints_and_property_names():
     from avatar.conversation.loop.drafts import APPEND_HTML_DRAFT
     from avatar.conversation.tools.html import CREATE_HTML
@@ -582,11 +709,11 @@ def test_disclosure_search_unlocks_verified_materials_and_archived_receipts():
         requests.append(active)
         if len(requests)==1:
             assert 'search_materials' in active
-            assert not {'read_material','send_material','read_step_receipt'} & set(active)
+            assert not {'read_material','deliver_materials','read_step_receipt'} & set(active)
             yield _react_probe_receipt(_react_probe_call('search','search_materials',{'query':'资料'}))
         elif len(requests)==2:
             assert active[:len(requests[0])]==requests[0]
-            assert {'read_material','send_material','read_step_receipt'} <= set(active)
+            assert {'read_material','deliver_materials','read_step_receipt'} <= set(active)
             search, = [row for row in history if row['role']=='tool']
             assert not search['is_error'] and search['receipt_ref']>0
             yield _react_probe_receipt(_react_probe_call('read','read_material',{'file_id':'doc'}))
@@ -802,17 +929,29 @@ def test_session_pdf_images_follow_requested_page_and_resume(context):
         first, = config['_image_inputs']
         explicit, = config['_explicit_session_files']
         assert explicit['image_page'] == 1 and explicit['next'] == {'start':2, 'offset':0}
-        report = json.loads(await config['_execute_entry_tool']('read_session_file', {'file_id':file['id'], 'page':2}))
-        assert report['has_content'] and report['image_page'] == 2 and report['image_order'] == 2
-        assert 'image_input' not in report and 'sandbox' not in report
-        assert len(config['_image_inputs']) == 2 and config['_image_inputs'][1] != first
+        from avatar.conversation.loop.entry_tools import SessionFileRequest
+
+        async def fetch(page):
+            return await config['_execute_entry_tool']('read_session_file', SessionFileRequest(file_id=file['id'], page=page))
+
+        report = await fetch(2)
+        assert report.value['has_content'] and report.value['image_page'] == 2
+        assert 'image_input' not in report.value and 'sandbox' not in report.value
+        second, = report.media['images']
+        assert second != first and config['_image_inputs'] == [first]
+        turn = config['_tool_turn']
+        turn.media.references.append({'name':'read_session_file', 'arguments':{'file_id':file['id'], 'page':2}})
+        store.merge(turn.checkpoint_patch())
         resumed = await bind()
-        assert resumed['_image_inputs'] == config['_image_inputs']
+        assert resumed['_image_inputs'] == [first]
+        assert resumed['_tool_turn'].media.tool['images'] == [second]
         for page in range(3, 7):
-            receipt = json.loads(await config['_execute_entry_tool']('read_session_file', {'file_id':file['id'], 'page':page}))
-            assert receipt['image_page'] == page and receipt['image_order'] == min(page, 5)
-        assert len(config['_image_inputs']) == 5 and config['_image_inputs'][0] == first
-        store.merge({'session_image_ids':[file['id']]})
+            receipt = await fetch(page)
+            assert receipt.value['image_page'] == page and receipt.media
+        assert config['_image_inputs'] == [first]
+        state = store.load()
+        state.pop('tool_media_refs')
+        store.save({**state, 'session_image_ids':[file['id']]})
         assert (await bind())['_image_inputs'] == [first]
         text_only = await bind(False)
         assert not text_only.get('_image_inputs')
