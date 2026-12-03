@@ -103,7 +103,11 @@ it('pauses registration polling and preserves the edited resource policy across 
     await select('资源与并发')
     expect(wrapper.text()).not.toContain('平台证书')
     expect(wrapper.findAll('legend').map(el => el.text())).toEqual(['主机与缓存','检索与索引','任务与排队','代码与命令沙箱'])
-    expect(wrapper.text()).not.toContain('沙箱全局并发')
+    const total = wrapper.findAll('label').find(label => label.text().includes('沙箱总并发上限'))!.get('input')
+    expect(total.attributes('max')).toBeUndefined()
+    expect(total.element.value).toBe('4')
+    await total.setValue('64')
+    expect(total.element.checkValidity()).toBe(true)
     const perUser = wrapper.findAll('label').find(label => label.text().includes('单账户沙箱并发'))!.get('input')
     expect(perUser.attributes('max')).toBe('256')
     const storage = wrapper.findAll('label').find(label => label.text().includes('单容器磁盘上限'))!.get('input')
@@ -123,6 +127,10 @@ it('pauses registration polling and preserves the edited resource policy across 
     expect(registrationReads()).toBe(2)
     await select('资源与并发')
     expect(jobs().element.value).toBe('12')
+    await wrapper.get('form').trigger('submit')
+    expect(request).toHaveBeenCalledWith('/admin/rag-resources','PUT',expect.objectContaining({
+      sandbox:expect.objectContaining({concurrency:64,per_user:1}),
+    }))
   } finally { wrapper.unmount(); vi.useRealTimers() }
 })
 

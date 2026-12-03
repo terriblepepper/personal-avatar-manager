@@ -65,6 +65,8 @@ class ApplicationServices:
             chat = AvatarChat(profiles, model_client, sandbox if sandbox is not None else create_sandbox_backend(settings))
             controller = chat.rag.resources
             budget = controller.policy.sandbox or chat.sandbox.policy
+            if 'concurrency' not in budget.model_fields_set:
+                budget = budget.model_copy(update={'concurrency': chat.sandbox.policy.concurrency})
             controller.policy = controller.policy.model_copy(update={'sandbox': budget})
             chat.sandbox.configure(budget)
             chat.memory.policy = MemoryPolicy(

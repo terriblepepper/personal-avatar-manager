@@ -138,9 +138,12 @@ def test_resource_settings_are_admin_only_and_save_atomically(context):
     assert result.json()['policy']['max_cpu_cores']==6
     path='/api/admin/rag-resources'
     assert original['sandbox']['storage_mib']==5120
-    sandbox={**original['sandbox'],'storage_mib':5120,'per_user':48}
+    sandbox={**original['sandbox'],'storage_mib':5120,'per_user':48,'concurrency':64}
     assert user.put(path,json={**original,'sandbox':sandbox}).status_code==403
-    assert admin.put(path,json={**original,'sandbox':{**sandbox,'concurrency':3}}).status_code==200
+    assert admin.put(path,json={**original,'sandbox':sandbox}).json()['policy']['sandbox']['concurrency']==64
+    assert admin.put(path,json={**original,'sandbox':{**sandbox,'concurrency':0}}).status_code==422
+    older_client={k:v for k,v in sandbox.items() if k!='concurrency'}
+    assert admin.put(path,json={**original,'sandbox':older_client}).json()['policy']['sandbox']==sandbox
     assert app.state.chat.sandbox.policy.storage_mib==5120
     legacy={k:v for k,v in result.json()['policy'].items() if k!='sandbox'}
     assert admin.put(path,json=legacy).json()['policy']['sandbox']==sandbox

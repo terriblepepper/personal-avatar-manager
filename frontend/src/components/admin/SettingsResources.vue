@@ -22,7 +22,7 @@ interface ResourceState {
   waiting: number
   pressure: boolean
 }
-type Field = [key: string, label: string, min: number, max: number, step: number | 'any']
+type Field = [key: string, label: string, min: number, max: number | undefined, step: number | 'any']
 const groups: { title: string; fields: Field[] }[] = [
   { title: '主机与缓存', fields: [
     ['max_cpu_cores','平台 CPU 预算（核）',.1,1024,'any'], ['max_memory_gib','平台内存预算（GiB）',1,4096,'any'],
@@ -43,7 +43,7 @@ const groups: { title: string; fields: Field[] }[] = [
 const sandboxFields: Field[] = [
   ['cpu','单容器 CPU（核）',.1,128,'any'], ['memory_mib','单容器内存（MiB）',64,65536,1],
   ['storage_mib','单容器磁盘上限（MiB）',16,65536,1], ['timeout_seconds','执行超时（秒）',1,3600,'any'],
-  ['per_user','单账户沙箱并发',1,256,1],
+  ['concurrency','沙箱总并发上限',1,undefined,1], ['per_user','单账户沙箱并发',1,256,1],
 ]
 const enforcement: Record<string,string> = {soft:'软预算（未设置系统硬限制）',systemd:'systemd 硬限制已生效',unavailable:'系统硬限制未生效',unconfirmed:'系统硬限制结果未确认'}
 const resources = ref<ResourceState>()
@@ -111,7 +111,7 @@ onBeforeUnmount(() => { disposed = true })
         </fieldset>
         <fieldset :disabled="busy">
           <legend>代码与命令沙箱</legend>
-          <p class="sub">输入、临时文件和输出共用独立磁盘配额。内存用于运行程序，磁盘上限可大于内存。按账户限制并发，预热池随主机负载调整。保存后对新启动的执行生效。</p>
+          <p class="sub">输入、临时文件和输出共用独立磁盘配额。内存用于运行程序，磁盘上限可大于内存。总并发限制所有账户正在执行的沙箱任务数，单账户并发再限制各账户的占用。空闲预热容器不占执行名额。保存后对新启动的执行生效。</p>
           <div class="formgrid">
             <label v-for="[key,label,min,max,step] in sandboxFields" :key="key" class="field">{{ label }}
               <input v-model.number="policy.sandbox[key]" class="form-control" type="number" :min="min" :max="max" :step="step" required

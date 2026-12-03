@@ -218,20 +218,40 @@ def test_live_sandbox_limits_apply_when_a_slot_is_granted():
 
     async def run():
         from contextlib import AsyncExitStack
-        old = SandboxBudget(concurrency=1)
-        larger = SandboxBudget(per_user=2, storage_mib=128)
+        old = SandboxBudget(concurrency=40)
+        larger = SandboxBudget(concurrency=41, per_user=2, storage_mib=128)
         limiter = SandboxConcurrencyLimiter(old)
         async with AsyncExitStack() as slots:
             for n in range(40):
                 assert await asyncio.wait_for(slots.enter_async_context(limiter.acquire(str(n))), 1) == old
-            queued = limiter.acquire('0')
-            waiting = asyncio.create_task(queued.__aenter__())
+            first, second = limiter.acquire('0'), limiter.acquire('extra')
+            a = asyncio.create_task(first.__aenter__())
+            b = asyncio.create_task(second.__aenter__())
             await asyncio.sleep(0)
-            assert not waiting.done()
+            assert not a.done() and not b.done()
             limiter.configure(larger)
-            assert await asyncio.wait_for(waiting, 1) == larger
-            await queued.__aexit__(None, None, None)
-        assert not limiter.accounts
+            assert await asyncio.wait_for(a, 1) == larger and not b.done()
+            limiter.configure(SandboxBudget(concurrency=1))
+            await first.__aexit__(None, None, None)
+            await asyncio.sleep(0)
+            assert not b.done()
+        assert (await asyncio.wait_for(b, 1)).concurrency == 1
+        waiting = asyncio.create_task(limiter.acquire('wait').__aenter__())
+        await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        await second.__aexit__(None, None, None)
+        limiter.configure(SandboxBudget(concurrency=2, per_user=1))
+        async with limiter.acquire('a'):
+            queued = limiter.acquire('a')
+            same = asyncio.create_task(queued.__aenter__())
+            await asyncio.sleep(0)
+            async with limiter.acquire('b'):
+                assert not same.done() and limiter.active == 2
+        await asyncio.wait_for(same, 1)
+        await queued.__aexit__(None, None, None)
+        assert not limiter.accounts and not limiter.waiting and limiter.active == 0
 
     asyncio.run(run())
 

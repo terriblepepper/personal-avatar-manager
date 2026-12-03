@@ -46,6 +46,10 @@ async def save(body:ResourcePolicy,request:Request,user=Depends(admin)):
     async with controller.settings_lock:
         if body.sandbox is None:
             body = body.model_copy(update={'sandbox': controller.policy.sandbox})
+        elif 'concurrency' not in body.sandbox.model_fields_set and controller.policy.sandbox is not None:
+            # Older clients omit the global field when saving unrelated sandbox settings.
+            sandbox = body.sandbox.model_copy(update={'concurrency': controller.policy.sandbox.concurrency})
+            body = body.model_copy(update={'sandbox': sandbox})
         sample=await asyncio.to_thread(controller.sampler)
         await finish_on_cancel(apply_and_save(sample))
     return controller.status()
