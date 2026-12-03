@@ -7,7 +7,7 @@ import socket
 import ssl
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -130,7 +130,9 @@ def records(identity, category, *private_values):
     path = identity.paths.root / 'amp-logs' / identity.aic / (category + '.log')
     lines = path.read_text()
     assert all(value not in lines for value in (*private_values, 'PRIVATE KEY'))
-    return [json.loads(line) for line in lines.splitlines()]
+    documents = [json.loads(line) for line in lines.splitlines()]
+    assert all(d['schemaVersion'] == '2.3.0' and UUID(d['logId']).version == 7 for d in documents)
+    return documents
 
 
 def signing_leaves(identity, audit):
@@ -171,6 +173,12 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeyp
                 while not runtime.status()['amp_heartbeat']['last_ok']:
                     await asyncio.sleep(.02)
             assert records(system, 'heartbeat')[0]['aic'] == system.aic
+            from avatar.api.system_routes import system_aip_status
+            state = SimpleNamespace(system_aip=runtime, system_registration=SimpleNamespace(
+                status=lambda: dict(enabled=True, running=True, phase='ready', updated_at=None)))
+            public = system_aip_status(SimpleNamespace(app=SimpleNamespace(state=state)))
+            assert public['amp_heartbeat'] == {'enabled': True, 'active': True}
+            assert runtime.heartbeat.summary()['system']['last_sent_at']
             unauthenticated = command(peer, system, 'no-client-cert', 'start', question=question)
             with pytest.raises((httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError)):
                 await rpc(None, system, unauthenticated)
@@ -410,9 +418,9 @@ def test_heartbeat_serving_delivery_recovery_and_rotation(tmp_path):
         scheduler.kafka.publish = AsyncMock(side_effect=TimeoutError)
         system = SimpleNamespace(serving=True)
         personal = SimpleNamespace(serving=True)
-        scheduler.register('system', 'system', 'system-aic', tmp_path, system)
-        scheduler.register('personal', 'user', 'user-aic', tmp_path, personal)
-        scheduler.register('personal', 'demo', 'DEMO-ignore', tmp_path, personal)
+        await scheduler.register('system', 'system', 'system-aic', tmp_path, system)
+        await scheduler.register('personal', 'user', 'user-aic', tmp_path, personal)
+        await scheduler.register('personal', 'demo', 'DEMO-ignore', tmp_path, personal)
 
         async def until(condition):
             async with asyncio.timeout(3):
@@ -451,9 +459,52 @@ def test_heartbeat_serving_delivery_recovery_and_rotation(tmp_path):
             protected.write_bytes(b'private')
             path.unlink()
             path.symlink_to(protected)
-            scheduler.register('personal', 'user', 'user-aic', tmp_path, personal)
+            await scheduler.register('personal', 'user', 'user-aic', tmp_path, personal)
             await until(lambda: scheduler.status('personal', 'user')['last_ok'] is False)
             assert protected.read_bytes() == b'private'
         finally:
             await scheduler.close()
+    asyncio.run(check())
+
+
+def test_replacing_heartbeat_target_drains_file_writer(tmp_path, monkeypatch):
+    from threading import Event
+    from unittest.mock import AsyncMock
+    from avatar.protocols.transport import heartbeat
+
+    entered, release = Event(), Event()
+    writers = []
+
+    def append(target, *_):
+        writers.append(target.listener)
+        if len(writers) == 1:
+            entered.set()
+            assert release.wait(5)
+
+    async def check():
+        scheduler = heartbeat.AmpHeartbeatScheduler(Settings(data_dir=tmp_path))
+        scheduler.kafka.publish = AsyncMock()
+        old, new = (SimpleNamespace(serving=True) for _ in range(2))
+        args = ('system', 'system', 'system-aic', tmp_path)
+        try:
+            await scheduler.register(*args, old)
+            assert await asyncio.to_thread(entered.wait, 2)
+            original = scheduler.targets['system', 'system']
+            await scheduler.register(*args, old)
+            assert scheduler.targets['system', 'system'] is original
+            replacement = asyncio.create_task(scheduler.register(*args, new))
+            await asyncio.sleep(0)
+            assert not replacement.done()
+            release.set()
+            await replacement
+            async with asyncio.timeout(2):
+                while not scheduler.status('system', 'system')['last_ok']:
+                    await asyncio.sleep(.01)
+            assert len(writers) == 2 and writers[0] is old and writers[1] is new
+            scheduler.kafka.publish.assert_awaited_once()
+        finally:
+            release.set()
+            await scheduler.close()
+
+    monkeypatch.setattr(heartbeat, 'append_heartbeat', append)
     asyncio.run(check())

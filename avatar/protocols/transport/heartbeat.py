@@ -101,6 +101,7 @@ class AmpHeartbeatScheduler:
         self.settings = settings
         self.interval = settings.amp_heartbeat_interval
         self.kafka = AmpKafka(settings.amp_kafka_brokers)
+        self.registration_lock = asyncio.Lock()
         self.targets = {}
         self.queue = []
         self.sequence = itertools.count()
@@ -114,17 +115,34 @@ class AmpHeartbeatScheduler:
         heapq.heappush(self.queue, (due, next(self.sequence), target))
         self.changed.set()
 
-    def register(self, kind, owner, aic, root, listener, *, batch_size=1):
-        if not self.interval or not aic or aic.startswith('DEMO-'):
-            return
-        target = Target(kind, owner, aic, root, listener)
-        self.targets[kind, owner] = target
-        spread = min(self.interval, max(1., batch_size * .05))
-        self._schedule(target, target.started + (random.uniform(0, spread) if kind == 'personal' else 0))
-        if self.worker is None:
-            self.worker = asyncio.create_task(self._run(), name='amp-heartbeats')
+    def start(self):
+        if self.kafka.closed:
+            self.kafka = AmpKafka(self.settings.amp_kafka_brokers)
+            self.changed = asyncio.Event()
+            self.registration_lock = asyncio.Lock()
+
+    async def register(self, kind, owner, aic, root, listener, *, batch_size=1):
+        async with self.registration_lock:
+            if self.kafka.closed:
+                raise RuntimeError('AMP heartbeat scheduler is closed')
+            previous = self.targets.get((kind, owner))
+            if previous and previous.aic == aic and previous.root == root and previous.listener is listener:
+                return
+            await self._remove(kind, owner)
+            if not self.interval or not aic or aic.startswith('DEMO-'):
+                return
+            target = Target(kind, owner, aic, root, listener)
+            self.targets[kind, owner] = target
+            spread = min(self.interval, max(1., batch_size * .05))
+            self._schedule(target, target.started + (random.uniform(0, spread) if kind == 'personal' else 0))
+            if self.worker is None:
+                self.worker = asyncio.create_task(self._run(), name='amp-heartbeats')
 
     async def unregister(self, kind, owner):
+        async with self.registration_lock:
+            await self._remove(kind, owner)
+
+    async def _remove(self, kind, owner):
         target = self.targets.pop((kind, owner), None)
         self.changed.set()
         if target and target.task:
@@ -217,20 +235,23 @@ class AmpHeartbeatScheduler:
                 'skipped_total': target.skipped if target else 0}
 
     def summary(self):
+        system = self.status('system', 'system')
         return {'enabled': bool(self.interval), 'interval_seconds': self.interval,
-                'schema_version': '2.3.0', 'system_active': self.status('system', 'system')['active'],
+                'schema_version': '2.3.0', 'system': system,
+                'system_active': system['active'],
                 'personal_active_count': sum(1 for t in tuple(self.targets.values())
                                              if t.kind == 'personal' and t.listener.serving),
                 'sent_total': self.sent, 'failed_total': self.failed, 'kafka_connected': self.kafka.connected}
 
     async def close(self):
-        self.targets.clear()
-        self.queue.clear()
-        tasks = list(self.running)
-        if self.worker is not None:
-            tasks.append(self.worker)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        self.worker = None
-        await self.kafka.close()
+        async with self.registration_lock:
+            self.targets.clear()
+            self.queue.clear()
+            tasks = list(self.running)
+            if self.worker is not None:
+                tasks.append(self.worker)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.worker = None
+            await self.kafka.close()

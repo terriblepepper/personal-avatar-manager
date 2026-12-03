@@ -1,6 +1,7 @@
 """One lazy, acknowledged AMP Kafka connection per application."""
 import asyncio
 import json
+import logging
 from time import monotonic
 
 from aiokafka import AIOKafkaProducer
@@ -15,37 +16,69 @@ class AmpKafka:
         self.connected = False
         self.lock = asyncio.Lock()
         self.retry_at = 0.
+        self.closed = False
+        self.pending = set()
+        self.stopping = set()
+
+    def _retire(self, producer, receipts):
+        async def drain():
+            await asyncio.gather(*receipts)
+            try:
+                await producer.stop()
+            except Exception as exc:
+                logging.getLogger(__name__).warning('AMP Kafka stop failed (%s)', type(exc).__name__)
+
+        task = asyncio.create_task(drain())
+        self.stopping.add(task)
+        task.add_done_callback(self.stopping.discard)
+        return task
+
+    def _detach(self):
+        # Called under lock. New writes cannot join the detached producer.
+        if self.producer is not None:
+            self._retire(self.producer, tuple(self.pending))
+        self.producer = None
+        self.connected = False
+        self.pending.clear()
 
     async def _connection(self):
-        async with self.lock:
-            if self.producer is None:
-                if monotonic() < self.retry_at:
-                    raise ConnectionError('AMP Kafka reconnect pending')
-                producer = AIOKafkaProducer(bootstrap_servers=list(self.brokers),
-                                            enable_idempotence=True, request_timeout_ms=10000)
-                try:
-                    await producer.start()
-                except BaseException:
-                    self.retry_at = monotonic() + 1
-                    await producer.stop()
-                    raise
-                self.producer = producer
-            return self.producer
+        cleanup = None
+        try:
+            async with self.lock:
+                if self.closed:
+                    raise RuntimeError('AMP Kafka publisher is closed')
+                if self.producer is None:
+                    if monotonic() < self.retry_at:
+                        raise ConnectionError('AMP Kafka reconnect pending')
+                    producer = AIOKafkaProducer(bootstrap_servers=list(self.brokers),
+                                                enable_idempotence=True, request_timeout_ms=10000)
+                    try:
+                        await producer.start()
+                    except BaseException:
+                        self.retry_at = monotonic() + 1
+                        cleanup = self._retire(producer, ())
+                        raise
+                    self.producer = producer
+                receipt = asyncio.get_running_loop().create_future()
+                self.pending.add(receipt)
+                return self.producer, receipt
+        finally:
+            if cleanup is not None:
+                await asyncio.shield(cleanup)
 
     async def publish(self, topic, aic, payload):
         if not self.brokers:
             return
-        producer = await self._connection()
+        producer, receipt = await self._connection()
         try:
             await producer.send_and_wait(topic, payload, key=aic.encode())
         except (KafkaError, RuntimeError) as exc:
-            if self.producer is producer:
-                self.connected = False
-                # aiokafka reconnects retriable failures on the same producer.
-                if not getattr(exc, 'retriable', False):
-                    self.producer = None
-                    self.retry_at = monotonic() + 1
-                    await producer.stop()
+            async with self.lock:
+                if self.producer is producer:
+                    self.connected = False
+                    if not getattr(exc, 'retriable', False):
+                        self._detach()
+                        self.retry_at = monotonic() + 1
             raise
         except asyncio.CancelledError:
             if self.producer is producer:
@@ -54,12 +87,17 @@ class AmpKafka:
         else:
             if self.producer is producer:
                 self.connected = True
+        finally:
+            receipt.set_result(None)
+            self.pending.discard(receipt)
 
     async def close(self):
-        if self.producer is not None:
-            await self.producer.stop()
-        self.producer = None
-        self.connected = False
+        async with self.lock:
+            self.closed = True
+            self._detach()
+            stopping = tuple(self.stopping)
+        if stopping:
+            await asyncio.shield(asyncio.gather(*stopping))
 
 
 class PublishedAmpStore(BaseAmpStore):
