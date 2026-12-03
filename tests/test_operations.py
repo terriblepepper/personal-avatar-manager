@@ -124,28 +124,41 @@ def test_preparation_help_exits_before_any_subprocess(name, monkeypatch, tmp_pat
     assert not list(tmp_path.iterdir()), '帮助命令不得写运行目录'
 
 
-def test_unusable_uv_falls_back_to_offline_pip_and_reports_install_failure(tmp_path, monkeypatch):
+def test_controller_uses_native_uv_and_reports_offline_install_failure(tmp_path, monkeypatch):
     from scripts.prepare_sandbox import SERVER_VERSION, install_server
 
     uv = tmp_path / 'uv'
-    uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$UV_PROBE"\nexit 1\n')
+    uv.write_text(f'#!{sys.executable}\n'
+                  'import json,os,sys\n'
+                  'with open(os.environ["UV_PROBE"], "a") as stream:\n'
+                  '    print(json.dumps(sys.argv[1:]), file=stream)\n'
+                  'sys.exit(17 if sys.argv[1] == "pip" else 0)\n')
     uv.chmod(0o755)
     probe = tmp_path / 'probe'
     wheelhouse = tmp_path / 'wheelhouse'
     wheelhouse.mkdir()
+    monkeypatch.setenv('AVATAR_UV', str(uv))
     monkeypatch.setenv('UV_PROBE', str(probe))
     monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
-    monkeypatch.setenv('PIP_NO_INDEX', '1')
-    monkeypatch.setenv('PIP_CONFIG_FILE', os.devnull)
     monkeypatch.setenv('AVATAR_SANDBOX_WHEELHOUSE', str(wheelhouse))
     venv = tmp_path / 'venv'
     with pytest.raises(subprocess.CalledProcessError) as failure:
         install_server(venv, offline=True)
-    assert probe.read_text().splitlines() == ['--version']
-    command = failure.value.cmd
-    assert command[:4] == [str(venv / 'bin/python'), '-m', 'pip', 'install']
-    assert '--no-index' in command and command[-1] == 'opensandbox-server==' + SERVER_VERSION
-    assert command[command.index('--find-links') + 1] == str(wheelhouse)
+    commands = [json.loads(line) for line in probe.read_text().splitlines()]
+    assert commands == [
+        ['venv', '--allow-existing', '--python', sys.executable, str(venv)],
+        ['pip', 'install', '--python', str(venv / 'bin/python'), '--offline', '--no-index',
+         '--find-links', str(wheelhouse), 'opensandbox-server==' + SERVER_VERSION],
+    ]
+    assert failure.value.returncode == 17, 'Controller installation must propagate the resolver error'
+    wrapper = tmp_path / 'transitional-uv'
+    wrapper.write_text('#!/bin/sh\nexec /usr/bin/snap run uv "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv('AVATAR_UV', str(wrapper))
+    with pytest.raises(subprocess.CalledProcessError):
+        install_server(venv, offline=True)
+    assert not venv.exists(), 'A packaged launcher must not trigger a pip fallback'
+
 
 
 def test_running_controller_detects_image_and_initial_storage_changes(tmp_path, capsys):

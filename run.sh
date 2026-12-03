@@ -6,12 +6,15 @@ source deploy/env.sh
 python="${AVATAR_PYTHON:-$PWD/.venv/bin/python}"
 [[ -x "$python" ]] || { echo '缺少平台 Python，请先安装发布 wheel 或执行 uv sync --locked。' >&2; exit 1; }
 
+python=$(avatar_native_tool "$python")
+
 pg_start() (
   local home="${AVATAR_PG_HOME:-$HOME/.local/pgsql-16}"
   local bin="$home/usr/lib/postgresql/16/bin"
   local data="$AVATAR_DATA_DIR/pgsql"
   [[ -d "$data" ]] || return 0
   [[ -x "$bin/pg_ctl" ]] || { echo '存在自管 PostgreSQL 数据目录，但找不到 pg_ctl，请检查 AVATAR_PG_HOME。' >&2; return 1; }
+  avatar_native_tool "$bin/pg_ctl" >/dev/null
   local log="$AVATAR_DATA_DIR/pgsql.startup.log"
   export LD_LIBRARY_PATH="$home/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   exec 8>"$AVATAR_DATA_DIR/pgsql.start.lock"

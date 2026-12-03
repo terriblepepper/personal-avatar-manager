@@ -10,13 +10,16 @@
 
 ### 方式一：源码直接跑（开发 / 自托管）
 
+平台与托管沙箱控制端的 Python 环境统一由 Astral 官方原生 uv 管理。托管 Redis 使用官方原生发行包，托管 Kafka 使用 Apache 官方镜像，容器宿主使用原生 Docker Engine。Snap、Flatpak 包或其启动器不适用。离线部署的程序、wheel 和镜像清单见[打包与组件部署](docs/打包与组件部署.md)。
+
 ```bash
-# 需要 Node.js >=22.12、npm、uv、Python 3.14、PostgreSQL 16+，以及 Docker 或已有 Kafka
+# 前端构建需要 Node.js >=22.12、npm。后端需要原生 uv、Python 3.14 和 PostgreSQL 16+。
 cd frontend
 npm ci
 npm run build
 cd ..
-uv sync --locked
+uv_bin=$(source deploy/env.sh && avatar_native_tool uv) || exit 1
+"$uv_bin" sync --locked
 # 仅新部署复制模板；已有部署保留自己的 .env
 cp -n .env.example .env
 # 按 docs/PostgreSQL运行.md 初始化数据库、设置 DATABASE_URL

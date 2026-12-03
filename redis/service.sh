@@ -11,11 +11,14 @@ cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
 source deploy/env.sh
 if [[ "$action" == start && "${AVATAR_REDIS_SOCKET-redis/redis.sock}" != redis/redis.sock ]]; then exit 0; fi
 cd redis
+if [[ "$action" == start ]]; then
+  python=$(avatar_native_tool "${AVATAR_PYTHON:-python3}") || { echo 'Redis 就绪检查需要原生 Python。' >&2; exit 1; }
+fi
 exec 8>redis.lock
 flock -w 30 8 || { echo "Redis 等待服务锁超时" >&2; exit 1; }
 
 wait_ready() {
-  python3 - <<'PING'
+  "$python" - <<'PING'
 import socket
 import time
 
@@ -70,7 +73,7 @@ fi
 
 [[ "$action" == start ]] || exit 0
 # An operator-managed listener on the same socket takes precedence.
-if [[ -S redis.sock ]] && python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(.2); s.connect("redis.sock")' 2>/dev/null; then
+if [[ -S redis.sock ]] && "$python" -c 'import socket; s=socket.socket(socket.AF_UNIX); s.settimeout(.2); s.connect("redis.sock")' 2>/dev/null; then
   wait_ready
   echo '使用已有 Redis 套接字。'
   exit 0
@@ -103,6 +106,7 @@ if [[ -z "$native" ]]; then
   mv -f -- "$stage/bin/redis-server" bin/
   native="$PWD/bin/redis-server"
 fi
+native=$(avatar_native_tool "$native")
 if [[ -d lib ]]; then export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
 if [[ -n "$unit" ]]; then
   systemd-run --user --unit="$unit" --collect --property=Type=exec --property=Restart=on-failure \

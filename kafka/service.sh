@@ -14,7 +14,7 @@ key="$(printf '%s' "$PWD" | sha256sum)"
 name="personal-avatar-kafka-${key:0:16}"
 exec 8>kafka.lock
 flock -w 90 8 || { echo "Kafka 等待服务锁超时" >&2; exit 1; }
-command -v docker >/dev/null || { echo 'Kafka 需要 Docker' >&2; exit 1; }
+avatar_native_tool docker >/dev/null || { echo 'Kafka 需要原生 Docker。' >&2; exit 1; }
 
 owner="$(docker container inspect --format '{{ index .Config.Labels "personal-avatar.kafka-dir" }}' "$name" 2>/dev/null || true)"
 if [[ -n "$owner" && "$owner" != "$PWD" ]]; then
@@ -66,7 +66,8 @@ if [[ "$owner" == "$PWD" ]]; then
 fi
 mkdir -p data logs
 if [[ ! -s data/cluster.id ]]; then
-  python3 -c 'import base64, uuid; print(base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip("="))' >data/cluster.id
+  python=$(avatar_native_tool "${AVATAR_PYTHON:-python3}")
+  "$python" -c 'import base64, uuid; print(base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip("="))' >data/cluster.id
 fi
 docker run -d --pull=missing --name "$name" --label "personal-avatar.kafka-dir=$PWD" \
   --label "personal-avatar.kafka-config=$config" \

@@ -17,10 +17,14 @@ service="${AVATAR_SERVICE_UNIT:-personal-avatar.service}"
 service_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$service"
 python="${AVATAR_PYTHON:-$PWD/.venv/bin/python}"
 if [[ "$action" != stop && ! -x "$python" ]]; then
-  if [[ -z "${AVATAR_PYTHON:-}" && -f uv.lock ]] && command -v uv >/dev/null; then uv sync --locked; else
+  if [[ -z "${AVATAR_PYTHON:-}" && -f uv.lock ]]; then
+    uv=$(avatar_native_tool uv)
+    "$uv" sync --locked
+  else
     echo '缺少平台 Python，请先安装发布 wheel 或配置 AVATAR_PYTHON。' >&2; exit 1
   fi
 fi
+if [[ "$action" != stop ]]; then python=$(avatar_native_tool "$python"); fi
 if [[ "$action" == check-sandbox ]]; then exec ./run.sh --check-sandbox; fi
 
 owned_process() {
