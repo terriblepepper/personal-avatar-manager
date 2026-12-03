@@ -6,7 +6,7 @@ import uuid
 from fastapi import HTTPException
 
 from avatar.core.db import dump, now
-from avatar.conversation.loop.runtime import prepare_checkpoint, resume_safe
+from avatar.conversation.loop.runtime import SUPPORTED_CHECKPOINTS, prepare_checkpoint, resume_safe
 from avatar.conversation.loop.store import RunStore
 from avatar.knowledge.learning import auto_style_advance
 
@@ -122,7 +122,7 @@ class PeerTurn:
     def _legacy_staged_public(state):
         # The old export receipt was written after local preparation, before publishing the peer reply.
         export = state.get('peer_export')
-        return (state.get('schema_version') != 2 and state.get('phase') == 'external_handoff'
+        return (state.get('schema_version') not in SUPPORTED_CHECKPOINTS and state.get('phase') == 'external_handoff'
                 and (state.get('handoff') or {}).get('name') == 'send_public_material'
                 and isinstance(export, dict) and isinstance(export.get('exports'), list)
                 and bool(export.get('receipts')) and not (state.get('sandbox') or {}).get('in_flight'))

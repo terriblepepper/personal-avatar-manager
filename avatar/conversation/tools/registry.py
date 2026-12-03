@@ -1,6 +1,6 @@
 # 模块说明：会话工具目录、授权设置及模型可见状态；新增工具时在目录注册，不接收客户端代码或工具定义。
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fastapi import HTTPException
 from avatar.core.db import dump, now
 from avatar.models.effort import levels
@@ -19,8 +19,8 @@ class ConversationTools:
         self.files=files
 
     # 职责：返回目录和开关快照；未知工具不被历史配置意外启用。
-    def get(self, user_id, conversation_id):
-        with self.files.database.connect() as db:
+    def get(self, user_id, conversation_id, *, db=None):
+        with (self.files.database.connect() if db is None else nullcontext(db)) as db:
             row=self.files.session(db,user_id,conversation_id)
             saved=json.loads(row['tools_config'])
             agent_enabled=EmbeddingSettings.configured(db,user_id)

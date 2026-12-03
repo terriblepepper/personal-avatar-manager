@@ -145,6 +145,13 @@ class RunStore:
         with self._read():
             pass
 
+    def check_writer(self):
+        with self._gate, self.database.connect() as db:
+            row = db.execute('SELECT 1 FROM agent_loop_runs WHERE id=? AND writer=? AND revision IN (?,?)',
+                             (self._id, self.writer, self._revision, self._settlement_revision)).fetchone()
+            if row is None:
+                raise RunConflict('任务已结束或已由其他执行者接管')
+
     def load(self):
         with self._read() as db:
             return db.execute('SELECT state FROM agent_loop_runs WHERE id=?', (self._id,)).fetchone()[0]

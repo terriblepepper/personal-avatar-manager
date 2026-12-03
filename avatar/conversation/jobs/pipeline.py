@@ -63,12 +63,15 @@ def validate_authorization(db,job=None,*,lock=False):
         require_skills_enabled()
 
 
-def sandbox_inputs(chat,user_id,parent_id,files,saved=(),pause_id=None,*,include_profile=True):
+def sandbox_inputs(chat,user_id,parent_id,files,saved=(),pause_id=None,*,include_profile=True, identifiers, digests):
     database=chat.service.database;scope=authorization();job=current_generation.get()
     profile=[]
-    if include_profile:
+    identifiers = set(identifiers)
+    profile_ids = identifiers if scope is None else identifiers.intersection(scope.get('materials', ()))
+    if include_profile and profile_ids:
         with database.connect() as db:
-            profile=[dict(row) for row in db.execute('SELECT id,filename FROM attachments WHERE user_id=?',(user_id,))]
+            profile=[dict(row) for row in db.execute('SELECT id,filename FROM attachments WHERE user_id=? AND id=ANY(?::text[])',
+                                                     (user_id,list(profile_ids)))]
     def read(source,identifier,directory,maximum,keep):
         with database.connect() as db:
             validate_authorization(db,job)
@@ -84,12 +87,14 @@ def sandbox_inputs(chat,user_id,parent_id,files,saved=(),pause_id=None,*,include
             try:
                 path=(directory.new(user_id,identifier+'.blob') if source=='profile'
                       else directory.path(user_id,parent_id,identifier+'.blob'))
-                with path.open('rb') as stream:return scan_input(stream,maximum,keep=keep)
+                with path.open('rb') as stream:return scan_input(stream,maximum,keep=keep,cache=digests)
             except FileNotFoundError:raise HTTPException(404,'文件原件已删除') from None
     inputs={}
     for source,items,directory,permission in [('chat',files,chat.chat_files.directory,'files'),('profile',profile,chat.service.attachments.directory,'materials'),('generated',saved,chat.chat_files.directory,None)]:
         for item in items:
             identifier=item['id']
+            if identifier not in identifiers:
+                continue
             if permission and scope is not None and identifier not in scope.get(permission,[]):continue
             inputs[identifier]={'path':'inputs/'+identifier+'/'+Path(item['filename']).name,
                                 'scan':lambda maximum,keep,source=source,identifier=identifier,directory=directory:

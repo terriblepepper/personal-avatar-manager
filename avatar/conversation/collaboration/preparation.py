@@ -80,8 +80,7 @@ def build_prompt(executor, turn, job, speaker_id):
     config, system = turn.config, turn.system
     tools = turn.preferences['items']
     prefix,raw=system.split('\n',1)
-    config={**config,'_mermaid_enabled':True,'_avatar_agent':True,'_conversation_tools':tools,'_html_enabled':True,
-            '_conversation_tool_owner':'initiator' if speaker_id==job['user_id'] else 'target'}
+    config={**config,'_mermaid_enabled':True,'_avatar_agent':True,'_conversation_tools':tools,'_html_enabled':True}
     checkpoint=json.loads(job['agent_checkpoint']) if job.get('agent_checkpoint') else None
     with executor.database.connect() as db:
         last_input = db.execute("SELECT MAX(id) FROM agent_dialogue_messages WHERE dialogue_id=? AND speaker_role='user'",(job['id'],)).fetchone()[0]
@@ -113,7 +112,7 @@ def build_prompt(executor, turn, job, speaker_id):
         else:
             policy+='本轮你是接收方，应优先回应对方本轮最新发言；旧对话及摘要仅作必要背景，不能用旧话题覆盖本轮消息。'
     else:
-        policy+='你在独立任务内协作，必须选择一个原生函数调用：send_message 向对方发送本轮发言；end_task 在完成本轮交付后结束任务，可同时发送最后的答复；wait_for_user 等待本人意图。不要在正文写状态标记或代替函数调用。已完成、没有新事项或对方告别时调用 end_task，不要继续互相确认。本轮执行缺少本人才能提供的信息时使用 ask_user 私下提问。需要流程中的参与方确认时用 wait_for_user 指定 initiator（发起人）、target（接收人）或 both。content 只写本轮正文，原因填写 reason。'
+        policy+='你在独立任务内协作，必须选择一个原生函数调用：send_message 向对方发送本轮发言；end_task 在完成本轮交付后结束任务，可同时发送最后的答复；wait_for_user 等待本人意图。不要在正文写状态标记或代替函数调用。已完成、没有新事项或对方告别时调用 end_task，不要继续互相确认。缺少必要信息时用 wait_for_user，并可用 options 提供最多三个补充建议。用 who 指定 initiator（发起人）、target（接收人）或 both。content 只写本轮正文，原因填写 reason。'
         policy+='确认按钮仅授权继续处理，不代表用户接受或拒绝预约；真实意图以用户明确填写的补充内容为准。确认时留空表示委托你自行判断和推进，不可捏造本人拒绝或同意，不因留空重复索取同一确认。涉及真实预约或交易承诺且授权不足时，整理待定事项并结束任务；未连接外部执行工具，不能声称已预订。'
     if not turn.ordinary:
         policy+='当前已授权你自行判断或按补充意图继续的用户：'+('发起方；' if job['confirmation_acknowledged']&1 else '')+('接收方；' if job['confirmation_acknowledged']&2 else '')+'。此授权不等于预约承诺；没有补充文字时自行决断，不得捏造用户意见。'

@@ -13,10 +13,10 @@ IO_GROUPS = {'model_io','tool_io'}
 _INDEPENDENT = {'agent_trace','agent_receipt', *IO_GROUPS}
 
 
-_PUBLIC_ACTIONS = frozenset("""find_material send_material search_materials read_material
+_PUBLIC_ACTIONS = frozenset("""find_material send_material search_materials read_material list_session_files deliver_materials
     find_public_material send_public_material create_html edit_html append_html_draft
     list_avatars contact_avatar read_session_file read_step_receipt require_conversation_tool
-    run_python run_bash ask_user get_current_time wait_for_user end_task send_message enable_tools""".split())
+    application_status run_python run_bash ask_user get_current_time wait_for_user end_task send_message enable_tools""".split())
 
 
 def public_event(event):

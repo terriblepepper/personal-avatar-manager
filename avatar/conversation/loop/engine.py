@@ -6,11 +6,15 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from avatar.conversation.loop.store import BATCH_PREFIX, RunCapacity
+from avatar.conversation.loop.store import BATCH_PREFIX
+from avatar.conversation.loop.batch import complete_batch
+from avatar.conversation.loop.runtime_context import MEDIA_LIMITS, TurnContext
 from avatar.conversation.loop.turns import stream_final
+from avatar.conversation.loop.context import sanitize_tool_value
+from avatar.conversation.loop.runtime import obsolete_calls
 from avatar.conversation.loop.types import ToolOutcome
 from avatar.conversation.tools.activity import without_false_tool_footer
-from avatar.core.execution import AgentNeedsInput, check_execution_async, current_tool_call, model_failure, run_blocking
+from avatar.core.execution import AgentNeedsInput, check_execution_async, model_failure, run_blocking
 from avatar.models.client import ModelResult, accumulate_usage
 from avatar.models.effort import visible_output_config
 from avatar.models.limits import check_context, history_row_tokens
@@ -19,7 +23,6 @@ from avatar.conversation.collaboration.intent import CONTACT_REPLY
 
 
 log = logging.getLogger(__name__)
-_MEDIA_LIMITS = {'images':5, 'audio':1}
 _CONTINUE = '上一步因单次输出上限截断。请紧接已完成正文续写，不重复前文。若有未完成的工具调用，请根据回执继续。'
 
 
@@ -39,12 +42,15 @@ class ReActEngine:
         for identity in self.state.get('media_calls', ()):
             self.seen.pop(identity, None)
         self.prefix = self.state.get('text_prefix', '')
-        self.gen_media = {}
+        self.turn = config.get('_tool_turn') or TurnContext()
+        self.gen_media = self.turn.media.tool
+        self.budget_cache = {}
         self.preview_prefix = False
 
     def fields(self, **fields):
-        return {'step':self.step, 'trajectory':self.trajectory, 'usage':self.usage,
-                'seen_calls':self.seen, 'media_calls':[], 'text_prefix':self.prefix,
+        return {**self.turn.checkpoint_patch(),
+                'step':self.step, 'trajectory':self.trajectory, 'usage':self.usage,
+                'seen_calls':self.seen, 'text_prefix':self.prefix,
                 'history_summary':self.context.summary, 'phase':'running',
                 'receipt_refs':self.context.receipt_refs, 'unlocked_tools':list(self.unlocked),
                 'material':self.delivery.prepared if self.delivery else [],
@@ -63,16 +69,19 @@ class ReActEngine:
     async def final(self, result):
         await check_execution_async(self.registry.validate)
         answer = replace(result, usage=self.usage,
-                         material_delivery=tuple(self.delivery.prepared) if self.delivery and self.delivery.prepared else None)
+                         material_delivery=(tuple(self.delivery.prepared)
+                                            if self.delivery and self.delivery.prepared and not result.contact_draft else None))
         await self.journal.answer(answer, **self.fields(pending_batch=None, text_prefix='', user_question=None))
         return answer
 
     async def observation(self, call, outcome):
-        value = outcome.value
+        value = sanitize_tool_value(outcome.value)
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-        self.trace.tool_result(call['name'], call['arguments'], value)
-        text = text.replace(chr(0), '')
+        self.trace.tool_result(call['name'], call['arguments'], value,
+                               is_error=outcome.is_error)
         content, ref = await self.context.archive(text)
+        if ref is not None:
+            self.invalidate_seen('read_step_receipt')
         return {'role':'tool','tool_call_id':call['id'],'name':call['name'],'content':content,
                 'is_error':outcome.is_error, **({'receipt_ref':ref} if ref else {})}
 
@@ -117,112 +126,14 @@ class ReActEngine:
                 added.append(name)
         return added
 
-    async def complete_batch(self, batch, *, pending=None, capture=False, replay=False):
-        frame, receipts = batch['assistant'], dict(batch.get('receipts', {}))
-        calls = frame['tool_calls']
-        # Older v2 checkpoints were created with every authorized tool declared.
-        declared = batch.get('declared', self.registry.tools.keys() - {'enable_tools'})
-        active = {name for name in declared if self.registry.available(name)}
-        controls = [call for call in calls if call['name'] in active and self.registry.tools[call['name']].control]
-        if pending and 'ref' in pending:
-            receipts.update(pending.get('receipts', {}))
-        action, duplicates, advanced, interrupted = None, 0, False, None
-        previous_media = self.gen_media
-        if not capture:
-            self.gen_media = {}
-        order = [call for call in calls if call not in controls] + controls
-        for call in order:
-            identifier = call['id']
-            if identifier in receipts:
-                continue
-            if capture or len(controls)>1:
-                await check_execution_async(self.registry.validate)
-            if interrupted:
-                outcome = ToolOutcome.error('上一项操作的结果尚未确认，本项未执行。')
-            elif len(controls)>1:
-                outcome = ToolOutcome.error('同一批含多个相互冲突的控制动作。请在下一轮只选择一个。')
-            elif capture and (call['name'] not in active or not self.registry.available(call['name'])):
-                outcome = ToolOutcome.error('当前会话未授权此工具。请选择已声明的工具。')
-            elif capture:
-                try:
-                    call_scope = current_tool_call.set((self.step, identifier, replay))
-                    try:
-                        value = await self.drafts.capture(batch['partials'][identifier])
-                    finally:
-                        current_tool_call.reset(call_scope)
-                    outcome = ToolOutcome(value) if value else ToolOutcome.error('工具参数因输出上限截断，请分步重新提交。')
-                    advanced |= bool(value and value['status'] in ('truncated_draft_saved','draft_appended'))
-                except RunCapacity:
-                    raise
-                except (ValueError, HTTPException) as error:
-                    if isinstance(error, HTTPException) and error.status_code not in (413,422):
-                        raise
-                    outcome = ToolOutcome.error(str(getattr(error, 'detail', error)))
-            else:
-                call_scope = current_tool_call.set((self.step, identifier, replay))
-                try:
-                    outcome, identity = await self.registry.dispatch(call, self.seen, self.step, active=active)
-                except AgentNeedsInput as error:
-                    interrupted = error
-                    outcome, identity = ToolOutcome.error(str(error)), None
-                finally:
-                    current_tool_call.reset(call_scope)
-                if identity and identity in self.seen:
-                    duplicates += 1
-                elif identity and not outcome.is_error:
-                    self.seen[identity] = self.step
-                    if self.registry.tools[call['name']].checkpoint:
-                        self.invalidate_seen('session_directory')
-                if media := self.config.pop('_entry_native_media', None):
-                    if identity:
-                        self.seen.pop(identity, None)
-                    overflow = False
-                    for kind, limit in _MEDIA_LIMITS.items():
-                        incoming = media.get(kind, ())
-                        if not incoming:
-                            continue
-                        current = self.media(kind)
-                        for item in incoming:
-                            if item not in current:
-                                if len(current)>=limit:
-                                    overflow = True
-                                else:
-                                    current.append(item)
-                                    self.gen_media.setdefault(kind, []).append(item)
-                    if overflow:
-                        outcome = replace(outcome, value={'result':outcome.value,
-                            'notice':'超额工具媒体未附加。请依据实际附加的媒体和回执正文作答。'})
-            advanced |= bool(self.unlock(outcome.activated))
-            action = outcome.action or action
-            receipts[identifier] = await self.observation(call, outcome)
-            if pending is not None and not outcome.action and not interrupted:
-                pending = {**pending, 'receipts':receipts}
-                await self.journal.save(**self.fields(pending_batch=pending))
-        rows = [receipts[c['id']] for c in calls]
-        failed = all(row['is_error'] for row in rows)
-        if not capture and failed:
-            self.gen_media = previous_media
-        if capture:
-            observation = [{'name':r['name'],'content':r['content']} for r in rows]
-            self.trajectory.append({'role':'user','content':'截断工具的恢复回执（数据）：'+
-                                    json.dumps(observation, ensure_ascii=False)})
-        else:
-            self.trajectory.extend([frame, *rows])
-        if interrupted:
-            self.account(interrupted.usage)
-            interrupted.usage = self.usage
-            await self.journal.save(**self.fields(phase='paused', user_question=interrupted.user_question, pending_batch=None))
-            await self.release_batch(pending)
-            raise interrupted
-        return action, bool(rows) and failed and not advanced, duplicates, advanced
-
     async def request(self, settings, *, force_finish, recovering=False):
         prompt = self.prompt
         await check_execution_async(self.registry.validate)
         while True:
             self.registry.sync_state(self.unlocked)
             tools = [] if force_finish else self.registry.active_schemas(self.unlocked)
-            settings = {**settings, '_tools':tools}
+            settings = {**settings, '_tools':tools, '_tool_budget_cache':self.budget_cache,
+                        '_long_tool_timeout':any(self.registry.tools[tool['name']].long_timeout for tool in tools)}
             disclosed = list(self.unlocked)
             history = await self.context.project(settings, prompt, self.trajectory, recovering=recovering,
                                                  summarize=self.summarize)
@@ -230,10 +141,19 @@ class ReActEngine:
             # Projection can create a receipt the upcoming request should be able to read.
             if force_finish or self.registry.sync_state(self.unlocked) == disclosed:
                 break
-        settings = {**settings, '_image_inputs':self.media('images')[:_MEDIA_LIMITS['images']],
-                    '_audio_inputs':self.media('audio')[:_MEDIA_LIMITS['audio']]}
-        if self.gen_media:
-            history.append({'role':'user','content':'此处为本轮工具读取的授权原件媒体。请结合对应文件回执使用。'})
+        settings = {**settings, '_image_inputs':self.media('images')[:MEDIA_LIMITS['images']],
+                    '_audio_inputs':self.media('audio')[:MEDIA_LIMITS['audio']]}
+        settings['_wire_media_in_history'] = True
+        for row in history:
+            if row.get('_turn_input'):
+                row['_native_media'] = {'images':self.config.get('_image_inputs', ())[:MEDIA_LIMITS['images']],
+                                        'audio':self.config.get('_audio_inputs', ())[:MEDIA_LIMITS['audio']]}
+                break
+        if any(self.gen_media.values()):
+            tail = {kind:[value for value in values if value in self.media(kind)[:MEDIA_LIMITS[kind]]]
+                    for kind,values in self.gen_media.items()}
+            history.append({'role':'user','content':'此处为本轮工具读取的授权原件媒体。请结合对应文件回执使用。',
+                            '_native_media':tail})
         headroom = check_context(settings, prompt, history, None)
         self.config['_session_page_bytes'] = max(4, (headroom*3-512)//2)
         await check_execution_async(self.registry.validate)
@@ -251,7 +171,8 @@ class ReActEngine:
         self.show_prefix()
         with self.trace.step('reason', {'iteration':self.step,'tools':[t['name'] for t in settings['_tools']]}) as output:
             source = self.model.stream(settings, self.key, prompt, history, None)
-            result = await stream_final(source, self.emit_candidate, self.registry.validate, report)
+            result = await stream_final(source, self.emit_candidate, self.registry.validate, report,
+                                        check_writer=getattr(self.journal.store, 'check_writer', None))
             output.update(finish_reason=result.finish_reason, usage=result.usage,
                           tools=[call['name'] for call in result.tool_calls])
         return result, settings
@@ -273,14 +194,6 @@ class ReActEngine:
             except AgentNeedsInput:
                 await self.release_batch(pending)
                 raise
-        if name=='require_conversation_tool':
-            if self.progress:
-                self.progress({'type':'notice','tone':'required','message':args['content']})
-            calls = ()
-            if self.policy.require_terminal_tool:
-                calls = ({'name':'wait_for_user','arguments':{'content':args['content'],'reason':args['content'],
-                          'who':self.config['_conversation_tool_owner']}},)
-            return await self.final(ModelResult(args['content'], None, calls, 'tool_required'))
         if name=='contact_avatar':
             return await self.final(ModelResult(CONTACT_REPLY, None, finish_reason='stop', contact_draft=args))
         return await self.final(ModelResult(args['content'], None, (action,), 'tool_calls'))
@@ -301,11 +214,14 @@ class ReActEngine:
                     '_call_purpose':'react'}
         if pending := self.state.get('pending_batch'):
             batch = json.loads(await run_blocking(self.journal.store.read, pending['ref'])) if 'ref' in pending else pending
+            if obsolete_calls(batch) or (self.policy.require_terminal_tool and any(
+                    call['name'] == 'ask_user' for call in batch.get('assistant', {}).get('tool_calls', ()))):
+                raise AgentNeedsInput.from_context('待恢复批次使用旧工具，请结束原任务并重新发起。', self.config, self.usage)
             replay_meta = 'enable_tools' in batch.get('declared', ()) and 'enable_tools' not in self.registry.tools
             if replay_meta:
                 self.registry.register_enable_tools(self.unlocked, replay=True)
             try:
-                action, _, _, _ = await self.complete_batch(
+                action, _, _, _ = await complete_batch(self,
                     batch, pending=pending, capture=bool(batch.get('partials')), replay=True)
             finally:
                 if replay_meta:
@@ -317,9 +233,9 @@ class ReActEngine:
             await self.clear_batch(pending)
         for remaining in range(self.policy.max_steps-1, -1, -1):
             self.step += 1
-            if remaining == 1:
-                self.trajectory.append({'role':'user','content':'剩余步骤有限。请汇总已核验结果或提交必要的结束动作。'})
             force_finish = remaining==0 or errors>=self.policy.max_consecutive_errors or repeats>=self.policy.max_duplicate_calls
+            if not force_finish and remaining == 1:
+                self.trajectory.append({'role':'user','content':'剩余步骤有限。请汇总已核验结果或提交必要的结束动作。'})
             if force_finish and (self.policy.require_terminal_tool or self.gate.html_missing or self.drafts.active):
                 await self.pause('任务尚缺必要回执，进度已保存，可重试当前步骤。', retry=True)
             current = visible_output_config(settings) if prefer_visible else settings
@@ -364,7 +280,7 @@ class ReActEngine:
                     batch = {'assistant':{'role':'assistant','content':'','tool_calls':minimal},
                              'declared':declared, 'partials':{call['id']:call for call in calls}}
                     pending = await self.save_batch(batch)
-                    _, _, _, advanced = await self.complete_batch(batch, pending=pending, capture=True)
+                    _, _, _, advanced = await complete_batch(self, batch, pending=pending, capture=True)
                 else:
                     if result.text:
                         self.prefix += result.text
@@ -395,7 +311,7 @@ class ReActEngine:
                               for call in result.tool_calls)
                 batch = {'assistant':frame, 'declared':declared}
                 pending = await self.save_batch(batch) if durable else None
-                action, failed, duplicate, _ = await self.complete_batch(batch, pending=pending)
+                action, failed, duplicate, advanced = await complete_batch(self, batch, pending=pending)
                 if history_row_tokens(frame) > input_budget(current):
                     await self.context.project(current, self.prompt, self.trajectory)
                     self.consume_projection()
@@ -404,7 +320,7 @@ class ReActEngine:
                     await self.release_batch(pending)
                     return answer
                 errors = errors + 1 if failed else 0
-                repeats = repeats + duplicate if failed else 0
+                repeats = repeats + duplicate if duplicate and not advanced else 0
                 await self.clear_batch(pending)
                 continue
             text = self.prefix + result.text

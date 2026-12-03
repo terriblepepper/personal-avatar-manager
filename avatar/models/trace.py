@@ -77,12 +77,13 @@ def private_preview(value, secret=''):
     return preview(value, secret) if scope and scope[1] else None
 
 
-def emit_tool_result(name, arguments, result, *, secret):
+def emit_tool_result(name, arguments, result, *, secret, is_error=False):
     scope = _scope.get()
     if not scope or not isinstance(name,str) or not _TOOL_NAME.fullmatch(name):
         return
     emit, private = scope
-    event = {'type':'tool','group':'tool_io','id':uuid4().hex,'name':name if private else '工具执行','status':'completed'}
+    event = {'type':'tool','group':'tool_io','id':uuid4().hex,'name':name if private else '工具执行',
+             'status':'error' if is_error else 'completed'}
     if private:
         event['input'] = {'tool':name, 'arguments':preview(arguments,secret)}
         event['output'] = {'result':preview(result,secret)}

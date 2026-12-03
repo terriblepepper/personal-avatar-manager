@@ -55,7 +55,7 @@ class MaterialDiscovery:
         self.directories=directory_catalog(live)
         self.last_rows=[item for item in self.last_rows if item['file_id'] in self.catalog]
 
-    async def page(self, request):
+    async def page(self, request, *, fresh=False):
         query=folded(request.query.strip())
         folder=folded(request.folder.strip('/'))
         prefix=folder+'/' if folder else ''
@@ -64,7 +64,8 @@ class MaterialDiscovery:
             scoped=[row for row in self.documents if folded(row.get('relative_path') or row['filename']).startswith(prefix)]
             self.last_rows=await self.rank(scoped,request.query.strip(),latest=request.sort=='latest')
             self.last_key=key
-        await self.validate_candidates()
+        if not fresh or request.query and request.mode != 'directories':
+            await self.validate_candidates()
         directories=[item for item in self.directories if folded(item['path']).startswith(prefix)]
         if request.mode=='directories':
             matches=[item for item in directories if not query or query in folded(item['path']+' '+item['description'])]

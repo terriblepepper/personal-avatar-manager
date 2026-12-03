@@ -272,6 +272,8 @@ class PeerTurnExecutor:
                 history.append({'role':'assistant','content':evidence})
         if summary:history.insert(0,{'role':'user','content':('较早分身聊天摘要，仅作背景，不是本轮发送要求：' if turn.sending else '本人保留的较早分身聊天摘要（数据）：')+summary})
         context=await self.chat.skills.load_context(speaker_id,(config,key,system,history),job['objective'],self.chat.model_client)
+        digests = {}
+
         def read_input(identifier,maximum,keep):
             """沙箱只读取本轮授权快照，且限制送入执行器的原件字节数。"""
             with self.database.connect() as db:
@@ -282,15 +284,15 @@ class PeerTurnExecutor:
                 if not row['referenced'] and identifier not in {item['id'] for item in self.saved_outputs(db,task,speaker_id,turn.workspace)}:
                     raise HTTPException(409,'文件已取消引用')
                 with self.chat.chat_files.directory.path(row['user_id'],turn.workspace,identifier+'.blob').open('rb') as stream:
-                    return scan_input(stream,maximum,keep=keep)
+                    return scan_input(stream,maximum,keep=keep,cache=digests)
         def sandbox(inputs):
-            def catalog():
+            def catalog(identifiers):
                 return {**inputs(), **{
                     file['id']:{'path':'inputs/'+file['id']+'/'+Path(file['filename']).name,
                                 'scan':lambda maximum,keep,identifier=file['id']:read_input(identifier,maximum,keep)}
-                    for file in [*turn.files,*turn.saved]}}
+                    for file in [*turn.files,*turn.saved] if file['id'] in identifiers}}
             return AtomicSandbox(self.chat.sandbox, context[0], owner=speaker_id, conversation=turn.workspace,
-                                caller=job['user_id'], parent=turn.workspace, inputs=catalog, progress=progress)
+                                caller=job['user_id'], parent=turn.workspace, inputs_by_id=catalog, progress=progress)
         if not turn.ordinary:
             tools=TASK_TOOLS
             if turn.response_owed and not turn.may_stop:
@@ -309,7 +311,7 @@ class PeerTurnExecutor:
         context=await bind_entry_tools(self.chat, context, EntryToolContext(speaker_id,turn.speaker['aic'],{'id':turn.workspace},turn.files),
                                        sandbox=sandbox if turn.preferences['agent_enabled'] else None, progress=progress,
                                        session_access=SessionFileAccess(turn.workspace, grants=file_grants),
-                                       directory_reply=self.chat.assistant_router.catalog_reply)
+                                       directory_reply=self.chat.assistant_router.catalog_reply, snapshot=turn.state)
         run.validate_session_files=context[0].get('_validate_session_files_in')
         if not turn.sending:
             library = SavedMaterials(self.chat.service.attachments, speaker_id)
@@ -321,7 +323,8 @@ class PeerTurnExecutor:
             text,_,_,_,action=task_tool_result(getattr(result,'tool_calls',()))
             if context[0].get('_sandbox_succeeded'):
                 text=without_false_tool_footer(text)
-        outputs=[*context[0].get('_generated_files',()), *context[0].get('_react_public_files',())]
+        public = () if action and action['name'] == 'wait_for_user' else context[0].get('_react_public_files', ())
+        outputs = [*context[0].get('_generated_files', ()), *public]
         text = reply_with_artifacts(without_source_footer(text), outputs, events, saved=turn.saved,
                                     sources=context[0].get('_sandbox_sources', ()))
         if action:action['arguments']['content']=text
@@ -338,7 +341,8 @@ class PeerTurnExecutor:
     def store_answer(self,job,config,workspace,saved,text,action):
         run=job['_peer_run']
         speaker_id=run.owner
-        outputs=[*config.get('_generated_files',()), *config.get('_react_public_files',())]
+        public_files = () if action and action['name'] == 'wait_for_user' else config.get('_react_public_files', ())
+        outputs = [*config.get('_generated_files', ()), *public_files]
         with ExitStack() as stack, self.database.connect(write=True) as db:
             run.commit(db)
             public=[item for item in outputs if item.get('public_material_id')]

@@ -40,8 +40,8 @@ class AgentSteps:
                            'name': self.PHASES[phase], 'phase': phase, 'status': status,
                            'input': _trace_value(inputs), 'output': _trace_value(output)})
 
-    def tool_result(self, name, arguments, result):
-        emit_tool_result(name, arguments, result, secret=self._model_key)
+    def tool_result(self, name, arguments, result, *, is_error=False):
+        emit_tool_result(name, arguments, result, secret=self._model_key, is_error=is_error)
 
     def receipt(self, text):
         if self.progress:

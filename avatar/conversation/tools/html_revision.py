@@ -1,14 +1,11 @@
 """Apply anchored edits to a previously read original, then use the normal creation validator."""
-from typing import Literal
-
 from pydantic import BaseModel, ConfigDict, Field
 
+from avatar.conversation.tools.schemas import ToolArguments
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 
 
-class SourceEdit(BaseModel):
-    model_config = ConfigDict(extra='forbid', strict=True)
-    field: Literal['html'] = 'html'
+class SourceEdit(ToolArguments):
     old: str = Field(min_length=1, description='从原件复制的准确文本。未提供 offset 时须唯一匹配。')
     offset: int | None = Field(default=None, ge=0, description='可选的绝对 UTF-8 字节偏移，用于定位重复文本。')
     new: str
@@ -24,7 +21,7 @@ class EditHtml(BaseModel):
 
 EDIT_HTML = {
     'name':'edit_html',
-    'description':'局部修改已读取的 HTML 原件。填原文件 ID、SHA-256 和准确片段，另存为新作品。',
+    'description':'局部修改本轮刚生成或已读取的 HTML。填原文件 ID、SHA-256 和准确片段，另存为新作品。',
     'parameters':EditHtml.model_json_schema(),
 }
 

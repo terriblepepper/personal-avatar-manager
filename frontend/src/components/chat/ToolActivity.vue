@@ -19,6 +19,8 @@ const actions: Record<string, string> = {
   send_material: '准备所选原件',
   search_materials: '混合检索资料正文',
   read_material: '读取文件原文',
+  list_session_files: '查找会话文件',
+  deliver_materials: '准备所选资料原件',
   find_public_material: '检索公开原件',
   send_public_material: '准备公开原件',
   create_html: '生成 HTML',
@@ -28,6 +30,7 @@ const actions: Record<string, string> = {
   enable_tools: '加载所需工具',
   get_current_time: '获取北京时间',
   list_avatars: '查询公开分身目录',
+  application_status: '查询分身申请进度',
   contact_avatar: '准备分身联络草稿',
   require_conversation_tool: '检查所需工具是否开启',
   run_python: '运行 Python 沙箱',
@@ -122,7 +125,7 @@ const activities = computed(() => {
     const last = items.at(-1)
     // New receipts supersede the adjacent legacy acknowledgement of the same tool.
     if (item.group === 'tool_io' && last?.group === 'agent_trace' && phase(last) === 'act' &&
-        last.status === 'completed' && record(last.input).tool === item.name) items.pop()
+        last.status === item.status && record(last.input).tool === item.name) items.pop()
     items.push(item)
   }
   const last = items.at(-1)

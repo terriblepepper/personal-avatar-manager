@@ -23,16 +23,22 @@ class TemporarySessionFiles(SessionFiles):
         super().__init__(chat.chat_files, owner, None, {}, outputs=outputs, staged_reads=reads)
         self.path = path
         self.previous = previous
+        self.digests = {}
 
     def discover(self, query, offset):
         value = query.casefold()
-        documents = [(item['id'],item['filename'],len(item['data'])) for item in reversed(self.outputs)]
-        documents.extend((item['id'],item['name'],item['size']) for item in self.previous.values()
+        documents = [(item['id'],item['filename'],len(item['data']),validate_output(item['filename'], item['data']))
+                     for item in reversed(self.outputs)]
+        documents.extend((item['id'],item['name'],item['size'],item['mimeType']) for item in self.previous.values()
                          if item['path'].is_file())
-        matches = [{'id':identifier,'filename':name,'size':size,'origin':'generated','can_read':True}
-                   for identifier,name,size in documents if value in (name+' '+identifier).casefold()]
+        matches = [{'id':identifier,'filename':name,'size':size,'content_type':mime,'origin':'generated','can_read':True}
+                   for identifier,name,size,mime in documents if value in (name+' '+identifier).casefold()]
         return {'kind':'directory', 'has_content':False, 'items':matches[offset:offset+10],
                 'next_offset':offset+10 if len(matches)>offset+10 else None}
+
+    def has_read_html(self):
+        return any(item['mimeType'] == 'text/html' and self.staged_reads.get(identifier) == item['sha256']
+                   for identifier, item in self.previous.items())
 
     def staged_html(self, identifier):
         item = next((item for item in self.outputs if item['id']==identifier), None)
@@ -79,11 +85,18 @@ class TemporarySessionFiles(SessionFiles):
                 result.update(read_document_page(path, extension, page, offset, max(1,limit//4), explicit=explicit, vision=vision))
                 result['has_content'] = bool(result.get('image_input') or any(usable_text(part.get('text')) for part in result.get('pages',())))
             else:
-                result.update(coverage='visual',has_content=True,
-                              image_input={'mime_type':'image/jpeg','data':b64encode(jpeg_bytes(path)).decode('ascii')})
+                try:
+                    image = b64encode(jpeg_bytes(path)).decode('ascii')
+                except HTTPException as error:
+                    if error.status_code != 415:
+                        raise
+                else:
+                    result.update(coverage='visual', has_content=True,
+                                  image_input={'mime_type':'image/jpeg', 'data':image})
         if not result['has_content']:
             result['coverage'] = 'metadata_only'
-            result['sandbox'] = '可将文件 ID 交给 run_bash 或 run_python 在独占工作区处理原件。'
+            if sandbox:
+                result['sandbox'] = '可将文件 ID 交给 run_bash 或 run_python 在独占工作区处理原件。'
         return result
 
     def html(self, identifier, sha256):
@@ -100,7 +113,7 @@ class TemporarySessionFiles(SessionFiles):
     def sandbox_inputs(self):
         def read(item,maximum,keep):
             with item['path'].open('rb') as stream:
-                return scan_input(stream,maximum,keep=keep,expected=item['sha256'])
+                return scan_input(stream,maximum,keep=keep,expected=item['sha256'],cache=self.digests)
         inputs = {item['id']:{'path':f"inputs/{item['id']}/{item['name']}",'scan':lambda maximum,keep,item=item:read(item,maximum,keep)}
                   for item in self.previous.values() if item['path'].is_file()}
         inputs.update({item['id']:{'path':f"inputs/{item['id']}/{item['filename']}",
@@ -125,13 +138,13 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
                 raise HTTPException(409,'沙箱公开原件的授权已变化')
             source = materials.attachments.directory.new(owner,identifier+'.blob')
             with source.open('rb') as stream:
-                result = scan_input(stream,maximum,keep=keep,expected=row['sha256'])
+                result = scan_input(stream,maximum,keep=keep,expected=row['sha256'],cache=workspace.digests)
             if result[1]!=row['size']:
                 raise HTTPException(409,'沙箱公开原件大小已变化')
             return result
 
-    def sandbox_catalog():
-        wanted = allowed()
+    def sandbox_catalog(identifiers):
+        wanted = allowed().intersection(identifiers)
         inputs = workspace.sandbox_inputs()
         if wanted:
             with materials.database.connect() as db:
@@ -144,9 +157,9 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
 
     def sandbox(_):
         return AtomicSandbox(chat.sandbox, config, owner=owner, conversation=conversation['id'], caller=caller,
-                            parent=conversation['id'], inputs=sandbox_catalog, progress=progress)
+                            parent=conversation['id'], inputs_by_id=sandbox_catalog, progress=progress)
 
     config.update(_html_enabled=True,_sandbox_https_enabled=False)
-    allowed = bind_public_material_tools(chat, config, materials, owner, store, state, allow_sources=True)
+    allowed = bind_public_material_tools(chat, config, materials, owner, store, state)
     return await bind_entry_tools(chat, model, EntryToolContext(owner, actor['aic'], conversation, []),
-                                  progress=progress,sandbox=sandbox,temporary_files=workspace)
+                                  progress=progress,sandbox=sandbox,temporary_files=workspace,snapshot=state)

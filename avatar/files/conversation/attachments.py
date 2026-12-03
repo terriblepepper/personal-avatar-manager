@@ -6,7 +6,7 @@ import os
 import time
 import uuid
 from weakref import WeakValueDictionary
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fastapi import HTTPException
 from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.db import now
@@ -316,9 +316,9 @@ class ChatFiles(ConversationResources):
     # 职责：读取当前启用的引用；本人会话使用持久开关，访客只使用显式发送及同目标历史，关闭的原件不会被历史带回。
     # 输入：selected 兼容旧客户端本轮 ID；persistent 仅由已核验的本人访问决定。
     # 结果与约束：跨账户/不存在 ID 返回 404，已关闭引用的旧请求返回 409；最多五份。
-    def selected(self, user_id, session, selected, *, persistent=True):
+    def selected(self, user_id, session, selected, *, persistent=True, db=None):
         parent=session['parent_id'] or session['id']
-        with self.database.connect() as db:
+        with (self.database.connect() if db is None else nullcontext(db)) as db:
             self.session(db,user_id,parent)
             current=[self.owned(db,user_id,parent,identifier) for identifier in dict.fromkeys(selected)]
             if any(not row['referenced'] or row['origin']=='attachment' for row in current):raise HTTPException(409,'文件引用已关闭，请刷新会话后重新发送')

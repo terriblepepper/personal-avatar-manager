@@ -43,10 +43,20 @@ def original_hashes(path, size, destination=None):
     return sha.hexdigest(), md5.hexdigest()
 
 
-def scan_input(stream, maximum, *, keep=False, expected=None):
-    size = os.fstat(stream.fileno()).st_size
+def file_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def scan_input(stream, maximum, *, keep=False, expected=None, cache=None):
+    stamp = file_stamp(os.fstat(stream.fileno()))
+    size = stamp[2]
     if maximum is not None and size > maximum:
         raise HTTPException(413, '沙箱原件超出单容器存储上限')
+    if keep is False and cache is not None and stamp in cache:
+        digest = cache[stamp]
+        if expected and digest != expected:
+            raise HTTPException(409, '沙箱原件已改变')
+        return digest, size, None
     if keep is True:
         data = stream.read(size + 1)
         digest = hashlib.sha256(data).hexdigest()
@@ -64,8 +74,13 @@ def scan_input(stream, maximum, *, keep=False, expected=None):
                 keep.write(chunk)
             observed += len(chunk)
         digest = hasher.hexdigest()
-    if observed != size or stream.read(1) or (expected and digest != expected):
+    if (observed != size or stream.read(1) or (expected and digest != expected)
+            or file_stamp(os.fstat(stream.fileno())) != stamp):
         raise HTTPException(409, '沙箱原件已改变')
+    if cache is not None:
+        if len(cache) >= 512:
+            cache.clear()
+        cache[stamp] = digest
     return digest, size, data
 
 

@@ -2,15 +2,18 @@
 import uuid
 from typing import Annotated
 from fastapi import HTTPException
-from pydantic import BaseModel,ConfigDict,Field
+from pydantic import ConfigDict, Field, field_validator
+from avatar.conversation.tools.schemas import ToolArguments
 
 
-class PublicMaterialRequest(BaseModel):
-    model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
+class PublicMaterialRequest(ToolArguments):
+    model_config=ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
     file_ids:list[Annotated[str,Field(min_length=1,max_length=80)]]=Field(min_length=1,max_length=5)
 
-
-SEND_PUBLIC_MATERIAL={'name':'send_public_material','description':'对方明确索取资料原件时，将本人公开资料目录中指定文件作为本轮附件发送；不是摘要或链接。接收方会获得独立、默认已授权的会话副本。仅接受目录里的 file_id，一次最多五份，不发送私密、未保存或其他用户的文件。','parameters':PublicMaterialRequest.model_json_schema()}
+    @field_validator('file_ids')
+    @classmethod
+    def unique_files(cls, values):
+        return list(dict.fromkeys(values))
 
 
 class PublicMaterials:

@@ -93,6 +93,14 @@ class SandboxEffects:
         if self._snapshot() != self.state:
             raise HTTPException(409, '沙箱操作已失效，未执行或使用结果')
 
+    def abandon_unstarted(self, token):
+        pending = self.state['in_flight']
+        if pending['token'] != token:
+            raise RuntimeError('沙箱租约与待确认操作不一致')
+        cleared = {**self.state, 'in_flight': None, 'start_failures':self.state.get('start_failures', 0) + 1}
+        self.store.merge({'sandbox': cleared}, expected={'sandbox': self.state})
+        self.state = cleared
+
     def confirm(self, token, record, files, usage):
         pending = self.state['in_flight']
         if pending['token'] != token:
@@ -121,6 +129,8 @@ class SandboxEffects:
         record = deepcopy(receipt['record'])
         for key in receipt.get('escaped', ()):
             record[key] = json.loads(record[key])
+        for item in record.get('outputs', ()):
+            item.pop('download_url', None)
         return record
 
     def restore(self, inputs, authorize, saved, persisted):

@@ -67,7 +67,7 @@ def test_react_ask_user_resumes_by_id_and_continues_truncated_reply():
             await run_agent(rag,context,'安排课程。')
         question = first.value.user_question
         state = store.load()
-        assert state['schema_version']==2 and state['phase']=='paused' and state['pending_batch'] is None
+        assert state['schema_version']==3 and state['phase']=='paused' and state['pending_batch'] is None
         config['_auto_recover'] = True
         with pytest.raises(AgentNeedsInput) as recovered:
             await run_agent(rag,context,'安排课程。')
@@ -222,12 +222,12 @@ def test_media_and_refreshed_directory_survive_native_steps():
     image={'mime_type':'image/png','data':'attached'}
     extra={'mime_type':'image/png','data':'tool-read'}
     audio={'mime_type':'audio/wav','data':'tool-audio'}
-    config={'_entry_tools':list(map(_react_probe_definition,('read_session_file','read_material','run_python'))),
+    config={'_entry_tools':list(map(_react_probe_definition,('list_session_files','read_material','run_python'))),
             'context_tokens':32768,'_has_session_files':True,'_image_inputs':[image],'audio_enabled':True,'_run_store':store,
             '_material_sources':[{'file_id':'a'}]}
     executed=[]
-    calls=iter([('read_session_file',{'query':''}),('read_material',{'file_id':'a'}),('run_python',{'code':'print(1)'}),
-                ('read_session_file',{'query':''}),('read_material',{'file_id':'a'})])
+    calls=iter([('list_session_files',{'query':''}),('read_material',{'file_id':'a'}),('run_python',{'code':'print(1)'}),
+                ('list_session_files',{'query':''}),('read_material',{'file_id':'a'})])
     received=[]
 
     async def tool(name,args):
@@ -246,7 +246,7 @@ def test_media_and_refreshed_directory_survive_native_steps():
 
     config['_execute_entry_tool']=tool
     assert asyncio.run(_run_react_probe(stream,config)).text=='完成'
-    assert executed==['read_session_file','read_material','run_python','read_session_file','read_material']
+    assert executed==['list_session_files','read_material','run_python','list_session_files','read_material']
     assert received[2] == received[-1] == ([image,extra],[audio])
 
 
@@ -287,7 +287,7 @@ def test_tool_media_survives_truncation_and_finish_gate_correction():
     config['_execute_entry_tool']=tool
     assert asyncio.run(_run_react_probe(stream,config)).text=='已核对素材。'
     assert all(settings['_image_inputs']==[image] and settings['_audio_inputs']==[audio] for settings,_ in requests[1:-1])
-    assert requests[-1][0]['_image_inputs']==[replacement] and not requests[-1][0]['_audio_inputs']
+    assert requests[-1][0]['_image_inputs']==[image,replacement] and requests[-1][0]['_audio_inputs']==[audio]
     hint=[row['content'] for row in requests[2][1] if row['role']=='user']
     assert any('未声明' in text for text in hint)
     assert requests[2][0]['_recover_thinking'] is True
@@ -489,7 +489,7 @@ def test_react_checkpoint_rehydrates_legacy_artifacts_and_fences_receipt_writer(
 
     async def run():
         checkpoint = await load_checkpoint(first)
-        assert checkpoint['schema_version'] == 2 and checkpoint['trajectory'] == [] and checkpoint['step'] == 0
+        assert checkpoint['schema_version'] == 3 and checkpoint['trajectory'] == [] and checkpoint['step'] == 0
         assert checkpoint['sources'] == {'revision':'v1'} and '已经制作旧作品' in checkpoint['legacy_summary']
         assert not {'public_visible','draft','plan','observations','session_image_ids','material'} & checkpoint.keys()
         assert checkpoint['entry_material'] == {'revisions':proofs['revisions']}

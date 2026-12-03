@@ -30,6 +30,9 @@ class ToolSpec:
     disclosure: Disclosure = 'core'
     summary: str = ''
     when: Callable[[], bool] | None = None
+    parallel: bool = False
+    invalidates_seen: tuple[str, ...] = ()
+    long_timeout: bool = False
 
 
 @dataclass(frozen=True)
@@ -38,6 +41,8 @@ class ToolOutcome:
     is_error: bool = False
     action: dict | None = None
     activated: tuple[str, ...] = ()
+    media: dict | None = None
+    apply: Callable[[], None] | None = None
 
     @classmethod
     def error(cls, message, *, activated=()):

@@ -158,6 +158,9 @@ class SessionFiles:
                     raise HTTPException(409, '原任务目录已变化，请结束原任务后重新发送，以获取当前可用文件')
                 raise HTTPException(409, '此前读取的会话文件已过期、删除、改变或失去授权')
 
+    def has_read_html(self):
+        return any(row.get('read_content') and row.get('content_type') == 'text/html' for row in self.proofs.values())
+
     def staged_html(self, identifier):
         # The list belongs to the authorized current run and contains only server-created outputs.
         return next((item for item in self.outputs if item['id']==identifier and

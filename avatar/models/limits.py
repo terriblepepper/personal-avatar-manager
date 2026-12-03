@@ -36,10 +36,19 @@ def validate(config):
 def tool_budget(config):
     if not config.get('_tools'):
         return 0
+    state = config.get('_tool_budget_cache')
+    tools = config['_tools']
+    options = (config.get('api_format','openai'), not config.get('_optional_tools'),
+               bool(config.get('_batch_tools')), bool(config.get('_react_tool_calls')))
+    if state is not None and state.get('tools') is tools and state.get('options') == options:
+        return state['budget']
     body={}
-    configure_tools(config.get('api_format','openai'),body,config['_tools'],required=not config.get('_optional_tools'),
-                    batch=bool(config.get('_batch_tools')),native=bool(config.get('_react_tool_calls')))
-    return estimate(json.dumps(body,ensure_ascii=False,separators=(',',':')))
+    fmt, required, batch, native = options
+    configure_tools(fmt,body,tools,required=required,batch=batch,native=native)
+    budget = estimate(json.dumps(body,ensure_ascii=False,separators=(',',':')))
+    if state is not None:
+        state.update(tools=tools, options=options, budget=budget)
+    return budget
 
 
 def context_window(config):
@@ -65,8 +74,11 @@ def check_context(config,system,history,message):
 
 
 def _generates_html(config):
-    return config.get('_call_purpose') == 'html_generation' or any(
-        tool['name'] in ('create_html', 'append_html_draft', 'edit_html') for tool in config.get('_tools') or ())
+    if config.get('_call_purpose') == 'html_generation':
+        return True
+    if '_long_tool_timeout' in config:
+        return config['_long_tool_timeout']
+    return any(tool['name'] in ('create_html', 'append_html_draft', 'edit_html') for tool in config.get('_tools') or ())
 
 
 # 按 token 预算分别限制有效内容和 SSE 传输；每个 token 可能单独携带完整的 JSON 事件头。

@@ -325,11 +325,28 @@ class AvatarChat:
                 config['_personal_conversation']=session['id']
             context = (config, key, system, history)
             overview['_prior_files'] = config.get('_agent_saved_files', ())
-            files=await asyncio.to_thread(self.chat_files.selected,user['id'],session,request.attachment_ids,persistent=bool(overview.get('_private_context') and (request.personal or not session.get('parent_id'))))
-            scope=authorization()
-            if scope is not None:files=[file for file in files if file['id'] in scope.get('files',[])]
-            overview['_attachment_ids']=[file['id'] for file in files]
-            parent_id=session.get('parent_id') or session['id']
+            scope = authorization()
+            parent_id = session.get('parent_id') or session['id']
+            owner_view = overview['agent']['user_id'] == user['id']
+            persistent = bool(overview.get('_private_context') and (request.personal or not session.get('parent_id')))
+
+            def turn_metadata():
+                with self.service.database.connect() as db:
+                    files = self.chat_files.selected(user['id'],session,request.attachment_ids,
+                                                     persistent=persistent, db=db)
+                    preferences = self.tools.get(user['id'], parent_id, db=db)
+                    if not owner_view:
+                        return files, preferences, None, []
+                    recent = recent_deliveries(db, user['id'], session['id'], self.service.attachments.directory)
+                    parent = db.execute('SELECT skills_updated_at,tools_updated_at FROM chat_conversations WHERE id=?',
+                                        (parent_id,)).fetchone()
+                    return files, preferences, parent, recent
+
+            files, preferences, parent, recent = await run_blocking(turn_metadata)
+            if scope is not None:
+                files = [file for file in files if file['id'] in scope.get('files', ())]
+                recent = [item for item in recent if item['file_id'] in scope.get('materials', ())]
+            overview['_attachment_ids'] = [file['id'] for file in files]
             config,key,system,history=context
             prefix,raw=system.split('\n',1);background=json.loads(raw)
             references=[{'file_id':file['id'],'filename':file['filename'],'description':file['description']} for file in files]
@@ -339,16 +356,7 @@ class AvatarChat:
                                                             else fit_catalog(references,request.message,max(0,room)))
             config={**config,'_mermaid_enabled':True}
             overview['_mermaid_enabled']=True
-            if overview['agent']['user_id']==user['id']:
-
-                def owner_state():
-                    with self.service.database.connect() as db:
-                        recent = recent_deliveries(db, user['id'], session['id'], self.service.attachments.directory)
-                        if scope is not None:
-                            allowed = set(scope.get('materials', ()))
-                            recent = [item for item in recent if item['file_id'] in allowed]
-                        return db.execute('SELECT skills_updated_at,tools_updated_at FROM chat_conversations WHERE id=?',(parent_id,)).fetchone(), recent
-                parent,recent = await asyncio.to_thread(owner_state)
+            if owner_view:
                 if overview.get('_private_context'):
                     config['_material_owner'] = user['id']
                     if recent:
@@ -365,7 +373,6 @@ class AvatarChat:
                 memory['history_turns'] = len(context[3])
             context = await self.skills.load_context(overview['agent']['user_id'],context,request.message,self.model_client,user['id'])
             overview['_used_skills']=context[0].get('_used_skills',[]) if overview['agent']['user_id']==user['id'] else []
-            preferences=await asyncio.to_thread(self.tools.get,user['id'],parent_id)
             private=bool(overview.get('_private_context'))
             context=({**context[0],'_conversation_tools':preferences['items'],'_animation_request':request.message,
                       '_sandbox_https_enabled':private and context[0].get('_sandbox_https_enabled',True)},*context[1:])
@@ -389,12 +396,15 @@ class AvatarChat:
             def sandbox(session_inputs):
                 config = context[0]
 
-                def inputs():
+                digests = {}
+
+                def inputs(identifiers):
                     return {**sandbox_inputs(self,user['id'],parent_id,files,config.get('_agent_saved_files',()),
-                                             request.agent_pause_id,include_profile=private), **session_inputs()}
+                                             request.agent_pause_id,include_profile=private, identifiers=identifiers,
+                                             digests=digests), **session_inputs()}
 
                 return AtomicSandbox(self.sandbox, config, owner=entry.owner, conversation=session['id'],
-                                    caller=user['id'], parent=parent_id, inputs=inputs, progress=progress)
+                                    caller=user['id'], parent=parent_id, inputs_by_id=inputs, progress=progress)
             context = await bind_entry_tools(self, context, entry,
                 sandbox=sandbox if preferences['agent_enabled'] else None, session_access=workspace,
                 directory_reply=self.assistant_router.catalog_reply,

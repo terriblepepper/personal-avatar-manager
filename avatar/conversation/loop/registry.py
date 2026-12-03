@@ -24,12 +24,14 @@ class ToolRegistry:
         self.validate = validate
         self.trace = trace
         self.tools = {}
+        self._schemas = {}
 
     def add(self, schema, execute, parameters=None, *, control=False, checkpoint=False,
-            disclosure: Disclosure = 'core', summary='', when=None):
+            disclosure: Disclosure = 'core', summary='', when=None, parallel=False, invalidates_seen=(), long_timeout=False):
         schema = {**schema, 'parameters': compact_schema(schema['parameters'])}
         self.tools[schema['name']] = ToolSpec(schema, execute, parameters, control, checkpoint,
-                                             disclosure, summary, when)
+                                             disclosure, summary, when, parallel, invalidates_seen, long_timeout)
+        self._schemas.clear()
 
     def available(self, name: str) -> bool:
         tool = self.tools.get(name)
@@ -47,7 +49,10 @@ class ToolRegistry:
         return list(dict.fromkeys([*core, *(name for name in unlocked if self.available(name))]))
 
     def active_schemas(self, unlocked: list[str]) -> list[dict]:
-        return [self.tools[name].schema for name in self.active_names(unlocked)]
+        names = tuple(self.active_names(unlocked))
+        if names not in self._schemas:
+            self._schemas[names] = [self.tools[name].schema for name in names]
+        return self._schemas[names]
 
     def activatable(self, name: str) -> bool:
         tool = self.tools.get(name)
@@ -87,14 +92,13 @@ class ToolRegistry:
             names = args.get('names')
             if isinstance(names, list) and all(isinstance(item, str) for item in names):
                 args = {**args, 'names': sorted(set(names))}
-        encoded = json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-        if name=='read_session_file' and args.get('query') is not None:
-            name = 'session_directory'
+        encoded = json.dumps(args, ensure_ascii=True, sort_keys=True, separators=(',', ':'))
         return name + ':' + sha256(encoded.encode()).hexdigest()
 
-    async def dispatch(self, call, seen, step, *, active=None):
+    async def dispatch(self, call, seen, step, *, active=None, guarded=True):
         name, args = call['name'], call['arguments']
-        await check_execution_async(self.validate)
+        if guarded:
+            await check_execution_async(self.validate)
         if not self.available(name):
             return ToolOutcome.error('当前会话未授权此工具。请选择已声明的工具。'), None
         if active is not None and name not in active:
@@ -126,11 +130,15 @@ class ToolRegistry:
             if (error.status_code in (401, 409, 499) or error.status_code>=500 or
                     getattr(error, 'delivery_unknown', False)):
                 raise
-            await check_execution_async(self.validate)
+            if guarded:
+                await check_execution_async(self.validate)
             outcome = ToolOutcome.error(excerpt(str(error.detail), 2400))
         except ValueError as error:
             outcome = ToolOutcome.error(excerpt(str(error), 2400))
         else:
-            await check_execution_async(self.validate)
+            if guarded:
+                if outcome.apply:
+                    outcome.apply()
+                await check_execution_async(self.validate)
             return outcome, identity
         return outcome, None
