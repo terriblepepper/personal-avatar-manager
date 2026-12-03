@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 
+from avatar.core.kafka import check_amp_brokers
 from avatar.core.performance import record_duration
 from avatar.core.resource_limits import ServiceLimits
 from avatar.files.parsing import text_worker
@@ -46,6 +47,8 @@ async def lifespan(app):
         stack.push_async_callback(asyncio.to_thread, state.database.close)
         stack.push_async_callback(asyncio.to_thread, state.chat.rag.store.close)
         stack.push_async_callback(state.chat.sandbox.aclose)
+        if settings.amp_kafka_brokers:
+            await check_amp_brokers(settings.amp_kafka_brokers)
         if settings.sandbox_enabled:
             await state.chat.sandbox.start(pressure_provider=lambda: state.rag_resources.pressure)
         stack.push_async_callback(asyncio.to_thread, text_worker.close)

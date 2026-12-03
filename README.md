@@ -11,7 +11,7 @@
 ### 方式一：源码直接跑（开发 / 自托管）
 
 ```bash
-# 需要 Node.js >=22.12、npm、uv、Python 3.14 和本机 PostgreSQL 16+
+# 需要 Node.js >=22.12、npm、uv、Python 3.14、PostgreSQL 16+，以及 Docker 或已有 Kafka
 cd frontend
 npm ci
 npm run build
@@ -59,7 +59,7 @@ agent = WitAgent()
 agent.install(AvatarPlatformComponent(serve_http=False), required=True)
 ```
 
-宿主进程须提供 `DATABASE_URL`。启动 `agent` 后挂载 `PLATFORM_APP`；`serve_http=False` 时由组件管理应用 lifespan，宿主无需再次进入。
+宿主进程须提供 `DATABASE_URL` 和可用的 AMP Kafka；默认地址为 `127.0.0.1:19092`。启动 `agent` 后挂载 `PLATFORM_APP`；`serve_http=False` 时由组件管理应用 lifespan，宿主无需再次进入。
 
 ---
 

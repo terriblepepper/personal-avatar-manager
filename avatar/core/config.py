@@ -179,6 +179,11 @@ class Settings:
     # 结果与约束：返回 Settings；DNS 别名解析为 JSON，数值转为整数，错误配置直接抛出异常，不静默替换。
     @classmethod
     def from_env(cls):
+        bootstrap = os.getenv('AVATAR_KAFKA_BOOTSTRAP', '').strip()
+        amp = os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').strip() or bootstrap or '127.0.0.1:19092'
+        brokers = tuple(value.strip() for value in amp.split(',') if value.strip())
+        if not brokers:
+            raise ValueError('AMP Kafka broker 列表不能为空')
         return cls(Path(os.getenv("AVATAR_DATA_DIR", str(DEFAULT_DATA_DIR))).expanduser().resolve(),
                    os.getenv("AVATAR_SECURE_COOKIE", "0") == "1",
                    os.getenv("AVATAR_PROVIDER", "demo"),
@@ -209,8 +214,7 @@ class Settings:
                    require_database_url(os.getenv('DATABASE_URL')),
                    os.getenv('AVATAR_REDIS_SOCKET', '').strip(),
                    os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '').strip(),
-                   os.getenv('AVATAR_KAFKA_BOOTSTRAP', '').strip(),
+                   bootstrap,
                    **cls.sandbox_options(),
                    amp_sample_interval=float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '0')),
-                   amp_kafka_brokers=tuple(value.strip() for value in
-                                           os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').split(',') if value.strip()))
+                   amp_kafka_brokers=brokers)
