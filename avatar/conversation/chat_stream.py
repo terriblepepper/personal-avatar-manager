@@ -12,6 +12,7 @@ from avatar.conversation.tools.activity import ToolActivity
 from avatar.core.execution import AgentNeedsInput, run_blocking
 from avatar.core.execution import authorization, check_execution_async, current_generation
 from avatar.conversation.loop import personal
+from avatar.conversation.loop.store import RunConflict
 
 
 # 职责：以异步事件流生成回答、状态和最终保存结果。
@@ -171,6 +172,8 @@ async def stream_chat(chat, user, request):
                 return
         logging.getLogger(__name__).warning('Chat request failed: stage=%s code=%s detail=%s',failure_stage,exc.status_code,exc.detail)
         yield {'type':'error','code':exc.status_code,'message':exc.detail}
+    except RunConflict as exc:
+        yield {'type':'error','code':409,'message':str(exc)}
     except Exception as exc:
         logging.getLogger(__name__).warning('Streaming generation failed (%s)',type(exc).__name__)
         yield {'type':'error','code':500,'message':'回答处理失败，已显示内容可能不完整；系统未自动重试'}

@@ -24,6 +24,49 @@ def request(cid,rid,text='hello'):
     return ChatRequest(conversation_id=cid,request_id=rid,message=text,personal=True)
 
 
+def test_stream_reports_writer_conflict_as_409_and_releases_lease(monkeypatch, caplog):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from avatar.conversation import chat_stream
+    from avatar.conversation.loop.store import RunConflict
+
+    session = {'id':'chat','user_id':'owner','platform':'fixture','channel':'avatar','tools_config':'{}'}
+    context = ({}, 'key', '', [])
+    overview = {'agent':{'user_id':'owner'}}
+    released = []
+    monkeypatch.setattr(chat_stream.pauses, 'checked', lambda *_: None)
+
+    async def dispatch(*_):
+        return overview, context, session, None
+
+    async def prepare(*_):
+        return context
+
+    async def model_stream(*_, **__):
+        yield {'type':'delta','text':'尚未提交'}
+        raise RunConflict('任务已结束或已由其他执行者接管')
+
+    chat = SimpleNamespace(
+        session=lambda *_, **__: session, locks={}, dispatch=dispatch, prepare=prepare,
+        service=SimpleNamespace(database=SimpleNamespace(connect=nullcontext)),
+        memory=SimpleNamespace(acquire=lambda *_, **__: 42,
+                               release=lambda cid, lease, *, owner: released.append((cid, lease, owner))),
+        rag=SimpleNamespace(stream=model_stream),
+    )
+
+    async def run():
+        payload = ChatRequest(channel='avatar', conversation_id='chat', message='继续')
+        return [event async for event in chat_stream.stream_chat(chat, {'id':'owner'}, payload)]
+
+    events = asyncio.run(run())
+    assert {'type':'delta','text':'尚未提交'} in events
+    assert events[-1] == {'type':'error','code':409,'message':'任务已结束或已由其他执行者接管'}
+    assert not any(event['type']=='done' for event in events)
+    assert released == [('chat', 42, 'owner')]
+    assert not any(record.name==chat_stream.__name__ and record.levelname=='WARNING' for record in caplog.records)
+
+
 def test_request_identity_survives_later_turns(jobs):
     store,user,_,cid=jobs
     a=store.submit(user,request(cid,'A'))

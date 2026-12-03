@@ -14,6 +14,7 @@ _STREAM_CHECK_SECONDS = 1.5
 
 
 async def _checked_events(source, check_writer):
+    clock = asyncio.get_running_loop().time
     queue = asyncio.Queue(maxsize=1)
 
     async def receive():
@@ -27,15 +28,15 @@ async def _checked_events(source, check_writer):
             await queue.put((None, None))
 
     producer = asyncio.create_task(receive())
-    deadline = time.monotonic() + _STREAM_CHECK_SECONDS
+    deadline = clock() + _STREAM_CHECK_SECONDS
     try:
         while True:
             if producer.done() and queue.empty():
                 await producer
                 return
-            if time.monotonic() >= deadline:
+            if clock() >= deadline:
                 await check_stream_execution(check_writer)
-                deadline = time.monotonic() + _STREAM_CHECK_SECONDS
+                deadline = clock() + _STREAM_CHECK_SECONDS
             try:
                 async with asyncio.timeout_at(deadline):
                     event, error = await queue.get()
