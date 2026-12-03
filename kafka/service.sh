@@ -56,7 +56,7 @@ mkdir -p data logs
 if [[ ! -s data/cluster.id ]]; then
   python3 -c 'import base64, uuid; print(base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip("="))' >data/cluster.id
 fi
-docker run -d --pull=never --name "$name" --label "personal-avatar.kafka-dir=$PWD" \
+docker run -d --pull=missing --name "$name" --label "personal-avatar.kafka-dir=$PWD" \
   --label "personal-avatar.kafka-config=$config" \
   --network host --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
   --volume "$PWD:/runtime" --log-opt max-size=10m --log-opt max-file=3 \

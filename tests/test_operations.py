@@ -431,7 +431,7 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     assert 'sha256:' + hashlib.sha256(wheel.read_bytes()).hexdigest() == package['wheels'][0]['hash']
 
 
-def test_amp_configuration_keeps_kafka_explicit(monkeypatch):
+def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     from avatar.core.config import Settings
 
     monkeypatch.setenv('DATABASE_URL', 'postgresql:///avatar_test')
@@ -439,13 +439,35 @@ def test_amp_configuration_keeps_kafka_explicit(monkeypatch):
     monkeypatch.delenv('AVATAR_AMP_KAFKA_BROKERS', raising=False)
     monkeypatch.delenv('AVATAR_AMP_SAMPLE_INTERVAL', raising=False)
     defaults = Settings.from_env()
-    assert defaults.amp_sample_interval == 0 and defaults.amp_kafka_brokers == ()
+    assert defaults.amp_sample_interval == 0 and defaults.amp_kafka_brokers == ('dispatch.test:9092',)
+    monkeypatch.delenv('AVATAR_KAFKA_BOOTSTRAP')
+    monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', '')
+    assert Settings.from_env().amp_kafka_brokers == ('127.0.0.1:19092',)
 
     monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', ' logs.test:9092, , archive.test:9093 ')
     monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '30')
     configured = Settings.from_env()
     assert configured.amp_sample_interval == 30
     assert configured.amp_kafka_brokers == ('logs.test:9092', 'archive.test:9093')
+
+
+def test_amp_kafka_startup_retries_and_closes_producers(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    import aiokafka
+    from aiokafka.errors import KafkaConnectionError
+    from avatar.core.kafka import check_amp_brokers
+
+    unavailable = Mock(start=AsyncMock(side_effect=KafkaConnectionError()), stop=AsyncMock())
+    ready = Mock(start=AsyncMock(), stop=AsyncMock())
+    factory = Mock(side_effect=[unavailable, ready])
+    monkeypatch.setattr(aiokafka, 'AIOKafkaProducer', factory)
+    monkeypatch.setattr(asyncio, 'sleep', AsyncMock())
+    asyncio.run(check_amp_brokers(('broker.test:9092',)))
+    assert factory.call_count == 2
+    factory.assert_called_with(bootstrap_servers=['broker.test:9092'], enable_idempotence=True, request_timeout_ms=3000)
+    unavailable.stop.assert_awaited_once()
+    ready.stop.assert_awaited_once()
 
 
 # frontend serving
