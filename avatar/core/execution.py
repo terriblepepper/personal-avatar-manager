@@ -14,13 +14,18 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _validator=ContextVar('execution_validator',default=None)
+_stream_authority = ContextVar('stream_authority', default=None)
 
 
 @contextmanager
-def execution_guard(validator):
-    token=_validator.set(validator)
-    try:yield
-    finally:_validator.reset(token)
+def execution_guard(validator, *, stream_authority=None):
+    token = _validator.set(validator)
+    stream_token = _stream_authority.set(stream_authority)
+    try:
+        yield
+    finally:
+        _stream_authority.reset(stream_token)
+        _validator.reset(token)
 
 
 def check_execution():
@@ -35,6 +40,14 @@ async def check_execution_async(validate=None):
             if guard: guard()
             if validate: validate()
         await run_blocking(check)
+
+
+async def check_stream_execution(check_writer):
+    authority = _stream_authority.get()
+    if check_writer is not None and authority is not None:
+        await run_blocking(check_writer, authority)
+    else:
+        await check_execution_async(check_writer)
 
 
 async def run_blocking(function, *args, **kwargs):

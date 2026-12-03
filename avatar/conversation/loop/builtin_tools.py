@@ -8,6 +8,7 @@ from avatar.conversation.loop.context import READ_STEP_RECEIPT, ReceiptArguments
 from avatar.conversation.loop.drafts import APPEND_HTML_DRAFT, AppendHtmlDraft
 from avatar.conversation.loop.entry_tools import is_session_html
 from avatar.conversation.loop.registry import ToolRegistry
+from avatar.conversation.loop.runtime_context import turn_context
 from avatar.conversation.loop.types import ToolOutcome
 from avatar.conversation.tools.builtin import CURRENT_TIME, beijing_time
 from avatar.conversation.tools.html import CREATE_HTML, WebPage
@@ -24,6 +25,7 @@ class EmptyArguments(BaseModel):
 def bind_tools(chat, config, question, validate, trace, context, drafts, delivery, policy):
     registry = ToolRegistry(validate, trace)
     gate = FinishGate(config, policy, delivery, drafts)
+    turn = turn_context(config)
 
     async def clock(_):
         return beijing_time()
@@ -32,12 +34,10 @@ def bind_tools(chat, config, question, validate, trace, context, drafts, deliver
                  when=lambda: bool(context.receipt_refs))
 
     def has_public_targets():
-        ready = config.get('_public_material_ready')
-        return ready is not None and ready()
+        return turn.public_visible is not None and bool(turn.public_visible or turn.material.original_ids)
 
     def has_material_targets():
-        turn = config.get('_tool_turn')
-        return bool((turn and turn.material.keys) or config.get('_recent_material_ids')
+        return bool(turn.material.keys or config.get('_recent_material_ids')
                     or config.get('_material_sources') or delivery and delivery.visible_ids or has_public_targets())
 
     def has_session_files():
@@ -46,28 +46,31 @@ def bind_tools(chat, config, question, validate, trace, context, drafts, deliver
 
     def has_session_html():
         staged = any(is_session_html(item) and item.get('html_mode') for item in config.get('_generated_files', ()))
-        read = config.get('_read_html_available')
-        return staged or bool(read and read())
+        return staged or bool(turn.session_files and turn.session_files.has_read_html())
 
     state_tools = {'read_material': has_material_targets, 'read_session_file': has_session_files,
                    'list_session_files': has_session_files, 'deliver_materials': has_public_targets}
     summaries = {'run_python':'沙箱计算、分析和绘图', 'run_bash':'受限 Bash 文件处理与命令编排'}
 
-    for definition in config.get('_entry_tools', ()):
+    def register_entry(definition, parameters, handler):
         name = definition['name']
-        handler = config.get('_react_handlers', {}).get(name)
-        if handler is None:
-            async def handler(args, name=name):
-                return await config['_execute_entry_tool'](name, args)
         when = state_tools.get(name)
         summary = summaries.get(name, '')
-        promoted = name in ('run_bash', 'run_python') and config.get('_sandbox_tools_at_start')
+        promoted = name in ('run_bash', 'run_python') and turn.promote_sandbox
         disclosure = 'state' if when else 'deferred' if summary and not promoted else 'core'
-        registry.add(definition, handler, config.get('_entry_parameters', {}).get(name),
+        registry.add(definition, handler, parameters,
                      checkpoint=name in ('run_python', 'run_bash', 'deliver_materials'),
                      disclosure=disclosure, summary=summary, when=when,
                      parallel=name in ('list_avatars', 'application_status', 'search_materials', 'read_material'),
                      invalidates_seen=('list_session_files',) if name in ('run_python', 'run_bash') else ())
+
+    for tool in turn.tools.values():
+        register_entry(tool.definition, tool.parameters, tool.execute)
+    for definition in config.get('_entry_tools', ()):
+        async def handler(args, name=definition['name']):
+            return await config['_execute_entry_tool'](name, args)
+        if definition['name'] not in turn.tools:
+            register_entry(definition, None, handler)
 
     async def terminal(args, definition):
         name = definition['name']
@@ -97,8 +100,8 @@ def bind_tools(chat, config, question, validate, trace, context, drafts, deliver
     if config.get('_html_enabled'):
         def stage(result):
             artifact = result.get('artifact', result)
-            if artifact.get('sha256') and (remember := config.get('_stage_html_read')):
-                remember(artifact['id'], artifact['sha256'])
+            if artifact.get('sha256') and turn.session_files:
+                turn.session_files.staged_reads[artifact['id']] = artifact['sha256']
             return result
 
         async def create(args):
@@ -125,7 +128,7 @@ def bind_tools(chat, config, question, validate, trace, context, drafts, deliver
 
         registry.add(DELIVER_MATERIALS, delivery.execute, PublicMaterialRequest, checkpoint=True, disclosure='state',
                      when=has_send_targets)
-        config['_browse_materials'] = delivery.browse
+        turn.browse_materials = delivery.browse
         if conversation := config.get('_personal_conversation'):
             async def contact(args):
                 document = await run_blocking(chat.dialogues.intent.loop_draft, config['_material_owner'],

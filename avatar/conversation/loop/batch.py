@@ -5,7 +5,6 @@ from dataclasses import replace
 
 from fastapi import HTTPException
 
-from avatar.conversation.loop.runtime_context import MEDIA_LIMITS
 from avatar.conversation.loop.store import RunCapacity
 from avatar.conversation.loop.types import ToolOutcome
 from avatar.core.execution import AgentNeedsInput, check_execution_async, current_tool_call
@@ -105,30 +104,17 @@ async def complete_batch(engine, batch, *, pending=None, capture=False, replay=F
                 duplicates += 1
             elif identity and not outcome.is_error:
                 engine.seen[identity] = engine.step
+                advanced |= call['name'] not in ('get_current_time', 'read_step_receipt', 'enable_tools')
                 for name in engine.registry.tools[call['name']].invalidates_seen:
                     engine.invalidate_seen(name)
             if media := outcome.media or engine.config.pop('_entry_native_media', None):
                 if identity:
                     engine.seen.pop(identity, None)
-                overflow, attached = False, False
-                for kind, limit in MEDIA_LIMITS.items():
-                    incoming = media.get(kind, ())
-                    if not incoming:
-                        continue
-                    current = engine.media(kind)
-                    for item in incoming:
-                        if item not in current:
-                            if len(current)>=limit:
-                                overflow = True
-                            else:
-                                current.append(item)
-                                engine.gen_media.setdefault(kind, []).append(item)
-                                attached = True
-                if attached and outcome.media and call['name'] in ('read_material', 'read_session_file'):
-                    model = engine.registry.tools[call['name']].parameters
+                model = engine.registry.tools[call['name']].parameters
+                reference = None
+                if model is not None and outcome.media and call['name'] in ('read_material', 'read_session_file'):
                     reference = {'name':call['name'], 'arguments':model.model_validate(call['arguments']).model_dump()}
-                    if reference not in engine.turn.media.references:
-                        engine.turn.media.references.append(reference)
+                overflow = engine.turn.media.add(media, reference, step=engine.step, explicit=engine.explicit_media())
                 if isinstance(outcome.value, dict) and call['name'] == 'read_session_file' and media.get('images'):
                     image = media['images'][0]
                     current = engine.media('images')

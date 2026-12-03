@@ -200,7 +200,8 @@ class GenerationStore:
         """Only restart a confirmed checkpoint. A queued transition also fences the old writer."""
         scope=json.loads(row['authorization'])
         state=RunStore.inspect_in(db,*run_key(row)) if scope.get('run_id') else None
-        safe = state and state.get('binding') and resume_safe(state,automatic=True)
+        read = RunStore.archive_reader_in(db,*run_key(row)) if state else None
+        safe = state and state.get('binding') and resume_safe(state,automatic=True,read_batch=read)
         if safe:
             scope.pop('claim_token',None)
             scope['resume_run']=True

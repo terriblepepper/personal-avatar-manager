@@ -18,6 +18,7 @@ from avatar.conversation.collaboration.results import confirmed_message
 from avatar.conversation.collaboration.preparation import prepare_turn, build_prompt
 from avatar.conversation.loop.entry_tools import bind_entry_tools, EntryToolContext, SessionFileAccess
 from avatar.conversation.loop.public_materials import bind_public_material_tools
+from avatar.conversation.loop.runtime_context import public_exports
 from avatar.conversation.tools.reply_artifacts import reply_with_artifacts, without_source_footer
 from avatar.files.conversation.resources import original_hashes
 from avatar.files.library.delivery import SavedMaterials
@@ -102,7 +103,7 @@ class PeerTurnExecutor:
         activity = ToolActivity(events, enqueue)
         try:
             try:
-                with execution_guard(run.check), activity.track(private_io=True) as progress:
+                with execution_guard(run.check, stream_authority=run.stream_authority()), activity.track(private_io=True) as progress:
                     return await self._answer_peer(job, speaker_id, progress, events)
             finally:
                 await finish_on_cancel(drain_activity())
@@ -315,7 +316,7 @@ class PeerTurnExecutor:
         run.validate_session_files=context[0].get('_validate_session_files_in')
         if not turn.sending:
             library = SavedMaterials(self.chat.service.attachments, speaker_id)
-            bind_public_material_tools(self.chat, context[0], library, speaker_id, turn.store, turn.state,
+            bind_public_material_tools(self.chat, context[0], library, speaker_id, turn.state,
                                        workspace=turn.workspace, task_id=job['id'])
         result=await self.billed(job,turn.speaker,context[0],self.chat.rag.answer(context,message,progress=progress),'agent_dialogue')
         action=None;text=result.text
@@ -323,7 +324,7 @@ class PeerTurnExecutor:
             text,_,_,_,action=task_tool_result(getattr(result,'tool_calls',()))
             if context[0].get('_sandbox_succeeded'):
                 text=without_false_tool_footer(text)
-        public = () if action and action['name'] == 'wait_for_user' else context[0].get('_react_public_files', ())
+        public = () if action and action['name'] == 'wait_for_user' else public_exports(context[0])
         outputs = [*context[0].get('_generated_files', ()), *public]
         text = reply_with_artifacts(without_source_footer(text), outputs, events, saved=turn.saved,
                                     sources=context[0].get('_sandbox_sources', ()))
@@ -335,13 +336,13 @@ class PeerTurnExecutor:
     async def _commit_peer_reply(self,job,config,workspace,saved,result,text,action,progress):
         answer = await run_blocking(self.store_answer, job, config, workspace, saved, text, action)
         progress({'type': 'status', 'stage': 'result_ready',
-                  'message': '需要开启会话工具' if result.finish_reason=='tool_required' else '结果已生成'})
+                  'message': '结果已生成'})
         return answer
 
     def store_answer(self,job,config,workspace,saved,text,action):
         run=job['_peer_run']
         speaker_id=run.owner
-        public_files = () if action and action['name'] == 'wait_for_user' else config.get('_react_public_files', ())
+        public_files = () if action and action['name'] == 'wait_for_user' else public_exports(config)
         outputs = [*config.get('_generated_files', ()), *public_files]
         with ExitStack() as stack, self.database.connect(write=True) as db:
             run.commit(db)

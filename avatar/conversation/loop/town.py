@@ -1,5 +1,4 @@
 """Tool bindings for a temporary ACPs turn using the same agent loop as Web chat."""
-from base64 import b64encode
 import hashlib
 import uuid
 from pathlib import Path
@@ -11,11 +10,9 @@ from avatar.conversation.loop.runtime import restore_files
 from avatar.conversation.loop.public_materials import bind_public_material_tools
 from avatar.core.execution import run_blocking
 from avatar.files.conversation.resources import scan_input, validate_output
-from avatar.files.conversation.session_files import DOCUMENT_SUFFIXES, SessionFiles, read_document_page, usable_text
+from avatar.files.conversation.session_files import DOCUMENT_SUFFIXES, SessionFiles
 from avatar.files.library.delivery import SavedMaterials
-from avatar.files.parsing import PLAIN_TEXT_EXTENSIONS
 from avatar.sandbox.tool import AtomicSandbox
-from avatar.files.parsing.images import jpeg_bytes
 
 
 class TemporarySessionFiles(SessionFiles):
@@ -48,7 +45,7 @@ class TemporarySessionFiles(SessionFiles):
 
     def read(self, identifier, offset, page, *, sandbox, explicit=False, limit=None, vision=False):
         item = next((item for item in self.outputs if item['id']==identifier), None)
-        path = None
+        path = data = None
         if item:
             data = item['data']
             name = item['filename']
@@ -60,43 +57,18 @@ class TemporarySessionFiles(SessionFiles):
             name, size, digest, mime = (previous[key] for key in ('name','size','sha256','mimeType'))
         else:
             raise ValueError('当前临时工作区没有该文件，请重新查目录')
-        extension = Path(name).suffix.lower()
-        result = {'kind':'file', 'id':identifier, 'filename':name, 'size':size, 'sha256':digest,
-                  'content_type':mime, 'source':'chat', 'origin':'generated', 'has_content':False}
-        limit = limit or 8192
-        if mime.startswith('text/') or extension in PLAIN_TEXT_EXTENSIONS:
-            self._check_text_cursor(offset,page,size)
-            if path:
-                with path.open('rb') as stream:
-                    stream.seek(offset)
-                    chunk = stream.read(limit)
-            else:
-                chunk = data[offset:offset+limit]
-            result.update(self._text_page(chunk,offset,size))
-            if usable_text(result.get('text')):
-                self.staged_reads[identifier] = digest
-                result['has_content'] = True
-        elif extension in DOCUMENT_SUFFIXES or vision and mime.startswith('image/'):
-            if path is None:
-                path = self.path / str(uuid.UUID(identifier))
-                if not path.exists():
-                    path.write_bytes(data)
-            if extension in DOCUMENT_SUFFIXES:
-                result.update(read_document_page(path, extension, page, offset, max(1,limit//4), explicit=explicit, vision=vision))
-                result['has_content'] = bool(result.get('image_input') or any(usable_text(part.get('text')) for part in result.get('pages',())))
-            else:
-                try:
-                    image = b64encode(jpeg_bytes(path)).decode('ascii')
-                except HTTPException as error:
-                    if error.status_code != 415:
-                        raise
-                else:
-                    result.update(coverage='visual', has_content=True,
-                                  image_input={'mime_type':'image/jpeg', 'data':image})
-        if not result['has_content']:
-            result['coverage'] = 'metadata_only'
-            if sandbox:
-                result['sandbox'] = '可将文件 ID 交给 run_bash 或 run_python 在独占工作区处理原件。'
+        if path is None and (Path(name).suffix.lower() in DOCUMENT_SUFFIXES or vision and mime.startswith('image/')):
+            path = self.path / str(uuid.UUID(identifier))
+            if not path.exists():
+                path.write_bytes(data)
+        row = {'id':identifier, 'filename':name, 'size':size, 'sha256':digest,
+               'content_type':mime, 'source':'chat', 'origin':'generated'}
+        result = self.read_authorized_original(row, offset, page, path=path, data=data, limit=limit or 8192,
+                                               explicit=explicit, vision=vision)
+        if result.get('text'):
+            self.staged_reads[identifier] = digest
+        if not result['has_content'] and sandbox:
+            result['sandbox'] = '可将文件 ID 交给 run_bash 或 run_python 在独占工作区处理原件。'
         return result
 
     def html(self, identifier, sha256):
@@ -160,6 +132,6 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
                             parent=conversation['id'], inputs_by_id=sandbox_catalog, progress=progress)
 
     config.update(_html_enabled=True,_sandbox_https_enabled=False)
-    allowed = bind_public_material_tools(chat, config, materials, owner, store, state)
+    allowed = bind_public_material_tools(chat, config, materials, owner, state)
     return await bind_entry_tools(chat, model, EntryToolContext(owner, actor['aic'], conversation, []),
                                   progress=progress,sandbox=sandbox,temporary_files=workspace,snapshot=state)

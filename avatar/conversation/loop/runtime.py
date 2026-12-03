@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from avatar.core.execution import AskUser, run_blocking
+from avatar.conversation.loop.store import BATCH_PREFIX, RunConflict
 from avatar.core.text_budget import model_text_budget
 from avatar.models.client import ModelResult
 from avatar.models.context_budget import bounded_excerpt
@@ -54,12 +55,35 @@ def _valid_held_question(question):
     return True
 
 
-def resume_safe(state, *, automatic=False, initial=False, allow_question=True):
+def pending_batch_safe(pending, read_batch=None):
+    if not pending:
+        return True
+    if not isinstance(pending, dict):
+        return False
+    if 'ref' in pending:
+        if type(pending.get('resumable')) is bool:
+            return pending['resumable']
+        name = pending['ref']
+        if read_batch is None or not isinstance(name, str) or not name.startswith(BATCH_PREFIX):
+            return False
+        try:
+            pending = json.loads(read_batch(name))
+        except (TypeError, ValueError, RunConflict):
+            return False
+    if not isinstance(pending, dict) or not isinstance(pending.get('assistant'), dict):
+        return False
+    try:
+        return not obsolete_calls(pending)
+    except (AttributeError, TypeError):
+        return False
+
+
+def resume_safe(state, *, automatic=False, initial=False, allow_question=True, read_batch=None):
     if (state.get('sandbox') or {}).get('in_flight'):
         return False
     phase = state.get('phase')
     if state.get('schema_version') in SUPPORTED_CHECKPOINTS:
-        if obsolete_calls(state.get('pending_batch') or {}):
+        if not pending_batch_safe(state.get('pending_batch'), read_batch):
             return False
         if phase == 'paused' and state.get('user_question') is not None:
             return allow_question and _valid_held_question(state['user_question'])
@@ -80,7 +104,8 @@ def _legacy_summary(state):
 
 
 def prepare_checkpoint(store, state, *, fields=None, automatic=False, allow_question=True):
-    if not resume_safe(state, initial=True, automatic=automatic, allow_question=allow_question):
+    if not resume_safe(state, initial=True, automatic=automatic, allow_question=allow_question,
+                       read_batch=store.read if store is not None else None):
         return state
     if state.get('schema_version') in SUPPORTED_CHECKPOINTS:
         patch = dict(fields or {})

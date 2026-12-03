@@ -1,4 +1,5 @@
 """Read originals granted by this conversation and bind receipts to their current source."""
+from base64 import b64encode
 import codecs
 import hashlib
 import json
@@ -226,29 +227,7 @@ class SessionFiles:
         if previous and any(previous.get(k)!=v for k,v in row.items()
                             if k!='sha256' or previous.get('sha256') or not previous.get('listed_only')):
             raise HTTPException(409, '此前读取的会话文件已改变')
-        result = {k:row[k] for k in ('id','filename','sha256','size','content_type','source','origin')}
-        result['kind']='file'
-        extension = Path(row['filename']).suffix.lower()
-        if extension in PLAIN_TEXT_EXTENSIONS or extension in ('.htm','.html') or row['content_type'].startswith('text/'):
-            self._check_text_cursor(offset,page,row['size'])
-            with path.open('rb') as stream:
-                stream.seek(offset)
-                chunk = stream.read(limit if limit is not None else 8192)
-            result.update(self._text_page(chunk,offset,row['size']))
-        elif extension in DOCUMENT_SUFFIXES:
-            budget = max(1,limit//4) if limit is not None and not explicit else limit or 2000
-            result.update(read_document_page(path, extension, page, offset, budget, explicit=explicit, vision=vision))
-        else:
-            result.update(coverage='metadata_only')
-        if 'text' in result and not usable_text(result['text']):
-            result.pop('text')
-            result.update(coverage='metadata_only', parse_error='此段为空白或含非文本控制字符')
-        for part in result.get('pages', ()):
-            if not usable_text(part.get('text')):
-                part['text']=''
-        result['has_content'] = bool(result.get('image_input') or result.get('text') or any(part['text'] for part in result.get('pages', ())))
-        if not result['has_content']:
-            result['coverage']='metadata_only'
+        result = self.read_authorized_original(row, offset, page, path=path, limit=limit, explicit=explicit, vision=vision)
         if result.get('coverage')=='metadata_only' or (result.get('empty_pages') and not result.get('image_input')):
             scope = authorization()
             permitted = (identifier in self.sandbox_ids or (self.grants is None and (
@@ -259,21 +238,51 @@ class SessionFiles:
             else:
                 result['sandbox'] = ('可将本 ID 放入 run_python 或 run_bash 的 input_file_ids 处理原件。' if sandbox else
                                      '当前执行通道无法用 Python 处理此原件。')
-        if vision and row['content_type'].startswith('image/'):
-            from base64 import b64encode
-            try:
-                image = jpeg_bytes(path)
-            except HTTPException as exc:
-                if exc.status_code!=415:
-                    raise
-                result['parse_error'] = str(exc.detail)
-            else:
-                result.update(coverage='visual',has_content=True,
-                              image_input={'mime_type':'image/jpeg','data':b64encode(image).decode('ascii')})
         self.proofs[identifier] = {**row,
             'read_content':result['has_content'] or bool(previous and previous.get('read_content'))}
         if explicit or previous and previous.get('explicit_reference'):
             self.proofs[identifier]['explicit_reference'] = True
+        return result
+
+    def read_authorized_original(self, row, offset, page, *, path=None, data=None, limit=None, explicit=False, vision=False):
+        """Render a bounded receipt after the caller verifies the original's grant and provenance."""
+        result = {key:row[key] for key in ('id','filename','sha256','size','content_type','source','origin')}
+        result['kind'] = 'file'
+        extension = Path(row['filename']).suffix.lower()
+        mime = row['content_type']
+        if extension in PLAIN_TEXT_EXTENSIONS or extension in ('.htm','.html') or mime.startswith('text/'):
+            self._check_text_cursor(offset, page, row['size'])
+            length = limit if limit is not None else 8192
+            if data is not None:
+                chunk = data[offset:offset + length]
+            else:
+                with path.open('rb') as stream:
+                    stream.seek(offset)
+                    chunk = stream.read(length)
+            result.update(self._text_page(chunk, offset, row['size']))
+        elif extension in DOCUMENT_SUFFIXES:
+            budget = max(1, limit//4) if limit is not None and not explicit else limit or 2000
+            result.update(read_document_page(path, extension, page, offset, budget, explicit=explicit, vision=vision))
+        elif vision and mime.startswith('image/'):
+            try:
+                image = jpeg_bytes(path)
+            except HTTPException as error:
+                if error.status_code != 415:
+                    raise
+                result['parse_error'] = str(error.detail)
+            else:
+                result.update(coverage='visual',
+                              image_input={'mime_type':'image/jpeg', 'data':b64encode(image).decode('ascii')})
+        if 'text' in result and not usable_text(result['text']):
+            result.pop('text')
+            result.update(coverage='metadata_only', parse_error='此段为空白或含非文本控制字符')
+        for part in result.get('pages', ()):
+            if not usable_text(part.get('text')):
+                part['text'] = ''
+        result['has_content'] = bool(result.get('image_input') or result.get('text')
+                                     or any(part['text'] for part in result.get('pages', ())))
+        if not result['has_content']:
+            result['coverage'] = 'metadata_only'
         return result
 
     @staticmethod

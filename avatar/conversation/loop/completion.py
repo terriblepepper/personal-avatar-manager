@@ -1,5 +1,6 @@
 """Check response and terminal action against verified outputs and grants."""
 from avatar.conversation.tools.material_delivery import valid_reply
+from avatar.conversation.loop.runtime_context import public_exports
 
 
 class FinishGate:
@@ -25,9 +26,9 @@ class FinishGate:
             if not action or not action['arguments'].get('stop_requested'):
                 return '仍有未完成的 HTML 草稿。请按最后确认的字节游标续写并保存后再回复。'
         groups = ['_generated_files', '_agent_saved_files']
-        if not action or action['name'] != 'wait_for_user':
-            groups.append('_react_public_files')
         files = {item['id'] for group in groups for item in self.config.get(group, ())}
+        if not action or action['name'] != 'wait_for_user':
+            files.update(item['id'] for item in public_exports(self.config))
         if self.delivery:
             files.update(item['id'] for item in self.delivery.prepared)
         if not valid_reply(text, files):

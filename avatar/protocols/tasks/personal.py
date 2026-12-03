@@ -434,12 +434,21 @@ class PersonalTaskService:
             await self.limit.acquire()
             try:
                 state = await run_blocking(store.acquire)
-                if not resume_safe(state, initial=not run.get('claimed'), automatic=run['automatic'], allow_question=False):
+                safe = await run_blocking(resume_safe, state, initial=not run.get('claimed'),
+                                          automatic=run['automatic'], allow_question=False, read_batch=store.read)
+                if not safe:
                     raise HTTPException(409,'上次操作尚无确定回执，请核对已有结果后重新发起任务')
                 await run_blocking(prepare_checkpoint, store, state, automatic=run['automatic'], allow_question=False)
                 active = await run_blocking(self.target, owner, scope[0])
                 self.approved_skills(active,run['skills'])
-                with execution_guard(guard):
+                stream_authority = ("""EXISTS (SELECT 1 FROM avatar_aip_tasks t WHERE t.task_number=?
+                    AND t.document::jsonb #>> '{status,state}'='working' AND t.document::jsonb->>'id'=?
+                    AND t.document::jsonb #>> '{_agent_resume,run_id}'=? AND
+                    (t.document::jsonb #>> '{_agent_resume,lease,0}' IS NULL OR EXISTS (
+                        SELECT 1 FROM chat_conversations c WHERE c.id=t.document::jsonb #>> '{_agent_resume,lease,0}'
+                        AND c.lease_until=(t.document::jsonb #>> '{_agent_resume,lease,1}')::double precision)))""",
+                    (rowid, writer, run['run_id']))
+                with execution_guard(guard, stream_authority=stream_authority):
                     return await self.answer(active,context,result['sessionId'],principal=principal,
                                              resume=run,store=store,progress=progress.update,commit=commit,
                                              stream_state=progress.stream_state,claim=renew)
