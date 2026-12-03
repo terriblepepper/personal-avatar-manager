@@ -6,7 +6,7 @@ import pytest
 
 from avatar.core.resource_budget import ResourceController, ResourcePolicy, ResourceSample
 from avatar.rag.query import FileQuery
-from tests.support import upload
+from tests.support import MODEL, current_user_id, saved_file, upload
 
 
 # RAG lifecycle, resource isolation and retrieval contracts; no paid API calls
@@ -32,8 +32,8 @@ def test_public_material_requires_saved_permission_through_delivery(context):
     from avatar.files.library.delivery import SavedMaterials
 
     app, owner_client, visitor_client = context
-    owner = owner_client.get('/api/auth/me').json()['user']['id']
-    visitor = visitor_client.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(owner_client)
+    visitor = current_user_id(visitor_client)
     parent = visitor_client.post('/api/conversations', json={'channel':'assistant'}).json()['id']
     unsaved = upload(owner_client, 'draft.txt')['id']
     saved = upload(owner_client, 'published.txt')['id']
@@ -245,7 +245,6 @@ def test_query_budget_is_independent_of_busy_account_index_slots():
 
 def test_index_consumer_survives_unexpected_task_failure(context,monkeypatch):
     from unittest.mock import Mock
-    from tests.support import saved_file
     app,client,_=context;rag=app.state.chat.rag
     startup = Mock(side_effect=[ConnectionError('database starting'), None])
     recover = rag.recover_queue
@@ -300,7 +299,7 @@ def test_soul_consumer_starts_other_users_without_waiting_for_first(context,monk
     from avatar.core.execution import run_blocking
     app,client,admin=context;service=app.state.soul_builds
     service.chat.rag.resources.update(quiet())
-    ids=[client.get('/api/auth/me').json()['user']['id'],admin.get('/api/auth/me').json()['user']['id']]
+    ids=[current_user_id(client),current_user_id(admin)]
     for i,uid in enumerate(ids):insert_soul(app.state.database,'parallel-'+str(i),uid)
     async def check():
         gate=asyncio.Event();both_started=asyncio.Event();started=[]
@@ -326,7 +325,7 @@ def test_soul_consumer_starts_other_users_without_waiting_for_first(context,monk
 
 
 def test_soul_material_analysis_uses_bounded_workers(context,monkeypatch):
-    app,client,_=context;service=app.state.soul_builds;uid=client.get('/api/auth/me').json()['user']['id']
+    app,client,_=context;service=app.state.soul_builds;uid=current_user_id(client)
     insert_soul(app.state.database,'materials',uid,status='running')
     async def check():
         active=0;peak=0;gate=asyncio.Event()
@@ -357,8 +356,7 @@ class MemoryVectors:
 
 
 def prepared_index(context,monkeypatch):
-    from tests.support import saved_file
-    app,client,_=context;rag=app.state.chat.rag;uid=client.get('/api/auth/me').json()['user']['id']
+    app,client,_=context;rag=app.state.chat.rag;uid=current_user_id(client)
     fid=saved_file(client,'agent-notes.txt',b'agent evidence')
     store=MemoryVectors();monkeypatch.setattr(rag,'store',store)
     rag.resources.update(quiet())
@@ -373,11 +371,10 @@ def prepared_index(context,monkeypatch):
 def test_search_materials_returns_exact_query_evidence_and_notices(context, monkeypatch):
     from fastapi import HTTPException
     from unittest.mock import Mock
-    from tests.support import saved_file
 
     app, client, _ = context
     rag = app.state.chat.rag
-    owner = client.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(client)
     good = saved_file(client, 'retry.txt', b'Retry after a timeout.')
     failed = saved_file(client, 'unavailable.txt', b'Unavailable content.')
     excluded = saved_file(client, 'other.txt', b'Retry after a timeout.')
@@ -454,7 +451,6 @@ def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(contex
     from unittest.mock import Mock
     from avatar.rag.indexing.service import revision
     from avatar.rag.stores.postgres import PostgresFiles, install_vector_schema
-    from tests.support import saved_file
 
     rag, owner, kept, _ = prepared_index(context, monkeypatch)
     monkeypatch.setattr(rag, 'store', PostgresFiles(rag.database))
@@ -607,7 +603,6 @@ def test_worker_renews_foreground_index_lease(context,monkeypatch):
 
 def test_startup_only_fails_expired_index_leases(context, monkeypatch):
     import time
-    from tests.support import saved_file
 
     rag, _, first, _ = prepared_index(context, monkeypatch)
     second = saved_file(context[1], 'expired.txt', b'expired')
@@ -674,7 +669,6 @@ def test_unclaimed_index_error_leaves_claimed_job_alone(context, monkeypatch, st
 
 
 def test_index_status_can_read_profile_only_and_counts_partial(context, monkeypatch):
-    from tests.support import saved_file
     app, user, _ = context
     file_id = saved_file(user, 'partial.txt', b'partial')
     with app.state.database.connect(write=True) as db:
@@ -791,7 +785,7 @@ def test_visual_index_preserves_errors_and_uses_non_thinking_budget(context,tmp_
     from types import SimpleNamespace
     from fastapi import HTTPException
     from avatar.models.client import ModelClient
-    app,user,_=context;uid=user.get('/api/auth/me').json()['user']['id'];rag=app.state.chat.rag
+    app,user,_=context;uid=current_user_id(user);rag=app.state.chat.rag
     path=tmp_path/'visual.png';Image.new('RGB',(20,20),'white').save(path)
     config={'provider':'custom','api_format':'openai','base_url':'http://10.0.0.23:5000/v1','model':'qwen3.8','vision_enabled':True,'max_tokens':16384,'context_tokens':32768,'encrypted_key':app.state.service.vault.encrypt('local')}
     row={'user_id':uid,'sha256':'test-visual-source'};seen=[]
@@ -821,14 +815,13 @@ def test_visual_index_preserves_errors_and_uses_non_thinking_budget(context,tmp_
 
 def test_model_configuration_probe_failure_preserves_settings_and_index(context,monkeypatch):
     from fastapi import HTTPException
-    from tests.support import MODEL
     app,user,_=context
     first=user.put('/api/me/model-settings',json={'model_config_input':MODEL})
     assert first.status_code==200,first.text
     upload(user,'probe-preserve.txt')
     old_chat=user.get('/api/me/model-settings').json()
     old_embedding=user.get('/api/me/embedding-settings').json()
-    uid=user.get('/api/auth/me').json()['user']['id']
+    uid=current_user_id(user)
     def snapshot():
         with app.state.database.connect() as db:
             return [tuple(row) for row in db.execute('SELECT * FROM file_rag_documents WHERE user_id=?',(uid,))]
@@ -881,12 +874,11 @@ def test_embedding_retries_only_transient_failures(monkeypatch):
 
 def test_atomic_original_read_preserves_cursor_and_checks_private_access(provisioned_context, monkeypatch):
     from fastapi import HTTPException
-    from tests.support import saved_file
 
     app, user, _ = provisioned_context
     content = 'Native text. ' * 1500
     identifier = saved_file(user, 'private-notes.txt', content.encode())
-    uid = user.get('/api/auth/me').json()['user']['id']
+    uid = current_user_id(user)
     with app.state.database.connect(write=True) as db:
         aic = db.execute('SELECT aic FROM avatar_records WHERE user_id=?', (uid,)).fetchone()[0]
         db.execute("UPDATE attachments SET visibility='private' WHERE id=?", (identifier,))

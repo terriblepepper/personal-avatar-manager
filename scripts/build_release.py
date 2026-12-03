@@ -76,18 +76,18 @@ def main():
             shutil.copy2(ROOT / 'docs' / guide, staging / guide)
         files = sorted(path for path in staging.rglob('*') if path.is_file())
         checksums = '\n'.join(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + path.relative_to(staging).as_posix() for path in files)
-        (staging / 'SHA256SUMS').write_text(checksums + '\n')
+        manifest = staging / 'SHA256SUMS'
+        manifest.write_text(checksums + '\n')
         archive = output / f'personal-avatar-manager-{version}.zip'
         with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as bundle:
-            for path in sorted(staging.rglob('*')):
-                if path.is_file():
-                    info = zipfile.ZipInfo.from_file(path, path.relative_to(staging))
-                    info.create_system = 3
-                    executable = path.name in ('run.sh', 'service.sh')
-                    info.external_attr = (0o100755 if executable else 0o100644) << 16
-                    info.compress_type = zipfile.ZIP_DEFLATED
-                    with path.open('rb') as source, bundle.open(info, 'w') as member:
-                        shutil.copyfileobj(source, member)
+            for path in sorted([*files, manifest]):
+                info = zipfile.ZipInfo.from_file(path, path.relative_to(staging))
+                info.create_system = 3
+                executable = path.name in ('run.sh', 'service.sh')
+                info.external_attr = (0o100755 if executable else 0o100644) << 16
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with path.open('rb') as source, bundle.open(info, 'w') as member:
+                    shutil.copyfileobj(source, member)
         for path in staging.glob('personal_avatar_manager-*'):
             shutil.copy2(path, output / path.name)
         print(f'可分发包：{archive}')

@@ -141,7 +141,7 @@ def previously_installed_skill(context):
 
     app, user, _ = context
     database = app.state.database
-    uid = user.get('/api/auth/me').json()['user']['id']
+    uid = current_user_id(user)
     identifier = uuid.uuid4().hex
     body = b'Old instructions.\n'
     directory = user_root(database.data_dir, uid) / 'skills' / identifier
@@ -154,6 +154,10 @@ def previously_installed_skill(context):
                    (identifier, uid, 'archived-skill', 'Archived skill', body.decode(), manifest, 1, stamp, stamp))
         db.execute('INSERT INTO agent_skill_collections(user_id,updated_at) VALUES(?,?)', (uid, stamp))
     return identifier
+
+
+def current_user_id(client):
+    return client.get('/api/auth/me').json()['user']['id']
 
 
 def login(client, username, password):
@@ -252,7 +256,7 @@ def setup(app):
         approve(admin, submit(user, {**PROFILE, 'student_id': student_id, 'contact': email}))
     user.put('/api/me/embedding-settings', json={'provider': 'siliconflow', 'model': 'BAAI/bge-m3',
              'dimensions': 64, 'api_key': 'embedding-fixture-key'}).raise_for_status()
-    uid = user.get('/api/auth/me').json()['user']['id']
+    uid = current_user_id(user)
     stamp = user.get('/api/me').json()['profile']['last_modified_at']
     build = 'browser-style-soul'
     document = json.dumps(dict.fromkeys(FIELDS, '') | {'voice': '简洁回答'}, ensure_ascii=False)

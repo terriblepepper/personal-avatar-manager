@@ -10,7 +10,7 @@ from avatar.core.user_storage import UserBlobs, user_root
 from avatar.files.library.attachments import MAX_STORED_SIZE
 from avatar.files.uploads.buffer import upload_buffer, upload_work
 from avatar.knowledge.media import MAX_ASSET
-from tests.support import upload, upload_profile
+from tests.support import current_user_id, upload, upload_profile
 
 
 def batch(user, action, ids=(), folders=()):
@@ -53,7 +53,7 @@ def test_folder_publish_save_names_and_index_generation(context):
     assert batch(user, 'public', folders=['root']).json()['changed_count'] == 0
     second = upload(user, 'second.txt', 'root/notes/second.txt')
     assert second['saved_at']
-    owner=user.get('/api/auth/me').json()['user']['id']
+    owner=current_user_id(user)
     with app.state.database.connect(write=True) as db:
         db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
             VALUES(?,'folder-test','{}','{}','1','1','1')""",(owner,))
@@ -85,7 +85,7 @@ def test_folder_publish_save_names_and_index_generation(context):
 def test_library_page_counts_search_and_directory_boundaries(context):
     app, user, admin = context
     cid=user.post('/api/conversations',json={'channel':'assistant'}).json()['id']
-    owner=user.get('/api/auth/me').json()['user']['id']
+    owner=current_user_id(user)
     create=lambda path: upload(user,path.rsplit('/',1)[-1],path)
     target=create('a_%/inner/notes.txt')
     create('a_%other/unrelated.txt')
@@ -138,7 +138,7 @@ def test_soul_batch_delete_rejects_in_use_material_without_partial_changes(conte
     assert user.post(url, json={'action': 'public', 'ids': [first['id']]}).status_code == 422
     assert admin.post(url, json={'action': 'delete', 'ids': [first['id']]}).status_code == 404
     assert user.post(url, json={'action': 'delete', 'ids': [first['id'], 'missing']}).status_code == 404
-    owner = user.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(user)
     with app.state.database.connect(write=True) as db:
         db.execute("INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at) VALUES('batch-build',?,'',?,'{}','','running','','now','now')", (owner, '["' + second['id'] + '"]'))
     response = user.post(url, json={'action': 'delete', 'ids': [first['id'], second['id']]})
@@ -190,7 +190,7 @@ def test_interrupted_delete_recovers_committed_and_uncommitted_originals(context
 def test_profile_quota_counts_staged_and_saved_files_and_releases_on_delete(context):
     app, user, _ = context
     first = upload_profile(user, 'first.txt', b'a').json()
-    uid = user.get('/api/auth/me').json()['user']['id']
+    uid = current_user_id(user)
     with app.state.database.connect(write=True) as db:
         db.execute('UPDATE attachments SET size=? WHERE id=?', (MAX_STORED_SIZE - 1, first['id']))
     second = upload_profile(user, 'second.txt', b'b')
@@ -283,7 +283,7 @@ def test_soul_legacy_source_links_require_provenance_and_current_owner(context):
     app, user, admin = context
     source = upload_profile(user, 'source.txt', b'same content').json()
     material = user.post('/api/me/knowledge/assets', files={'file': ('copy.txt', b'same content')}).json()
-    owner = user.get('/api/auth/me').json()['user']['id']
+    owner = current_user_id(user)
     with app.state.database.connect(write=True) as db:
         db.execute('ALTER TABLE knowledge_assets DROP COLUMN source_attachment_id')
     app.state.database.initialize()
@@ -417,7 +417,7 @@ def test_agent_rag_stream_reconciles_preview_and_joins_generation(cancel_early):
 def test_new_originals_and_uploads_use_owner(context):
     app,client,admin=context
     database=app.state.database
-    uid=client.get('/api/auth/me').json()['user']['id']
+    uid=current_user_id(client)
     blobs=UserBlobs(database,'attachments','attachments')
     path=blobs.new(uid,'example.blob');path.write_bytes(b'original')
     assert path.parent==database.data_dir/'users'/uid/'attachments'
@@ -443,7 +443,7 @@ def test_snapshot_attachments_batch_respects_owner_and_preserves_reference_order
     import json
     from avatar.core.db import dump, now
     app, user, admin = context
-    uid = user.get('/api/auth/me').json()['user']['id']
+    uid = current_user_id(user)
     rows = [upload(user, name) for name in ('a.txt','b.txt','c.txt')]
     foreign = upload(admin, 'private.txt')
     refs = [{'id':row['id'],'caption':str(index)} for index,row in enumerate([*rows,foreign])]

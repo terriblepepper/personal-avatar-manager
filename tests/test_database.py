@@ -422,14 +422,14 @@ def test_entity_admin_reads_use_configured_store(tmp_path, postgres_url):
     from avatar.api.app import create_app
     from avatar.core.config import Settings
     from avatar.core.db import now
-    from tests.support import login
+    from tests.support import current_user_id, login
 
     settings = Settings(data_dir=tmp_path, database_url=postgres_url, entity_aip_enabled=True)
     app = create_app(settings, run_worker=False)
     password = (tmp_path / 'initial-admin.txt').read_text().split('password: ')[1].strip()
     with TestClient(app) as client:
         login(client, 'admin', password)
-        uid = client.get('/api/auth/me').json()['user']['id']
+        uid = current_user_id(client)
         with app.state.database.connect(write=True) as db:
             db.execute("INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                        (uid, 'fixture-aic', '{}', '{}', now(), now(), now()))

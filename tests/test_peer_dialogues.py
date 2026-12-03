@@ -13,8 +13,11 @@ from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.protocols.transport.peer import PeerAcpsTransport
 from avatar.core.execution import AgentNeedsInput
 from tests.support import (
+    MODEL,
     _react_probe_call,
     _react_probe_receipt,
+    current_user_id,
+    saved_file,
 )
 
 
@@ -258,7 +261,6 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
     from avatar.conversation.loop.public_materials import bind_public_material_tools
     from avatar.files.library.delivery import SavedMaterials
     from avatar.files.library.public import PublicMaterials
-    from tests.support import saved_file
 
     app, _, receiver = context
     service, users, task_id = supplemented_task
@@ -320,7 +322,6 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
     from avatar.conversation.loop.town import bind_town_tools
     from avatar.core.db import dump
     from avatar.protocols.tasks.personal import PersonalTaskService
-    from tests.support import saved_file
 
     app, _, receiver = context
     service, users, _ = supplemented_task
@@ -605,7 +606,6 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
 
 
 def test_contact_tool_requires_confirmation_and_rejects_foreign_files(peers, monkeypatch):
-    from tests.support import MODEL, saved_file
 
     app, actor, peer = peers
     assert actor.put('/api/me/model-settings', json={'model_config_input': MODEL}).status_code == 200
@@ -1202,8 +1202,8 @@ def test_control_queue_recovers_running_delivery_after_restart(peers, monkeypatc
 def test_exchange_replays_first_command_without_changing_operation(context):
     from avatar.core.db import now
     app, actor, peer = context
-    leader = actor.get('/api/auth/me').json()['user']['id']
-    partner = peer.get('/api/auth/me').json()['user']['id']
+    leader = current_user_id(actor)
+    partner = current_user_id(peer)
     database = app.state.database
     with database.connect(write=True) as db:
         for uid, aic in ((leader,'sender'), (partner,'receiver')):
