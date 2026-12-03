@@ -97,7 +97,8 @@ def install_server(venv, offline):
     if offline and not links:
         raise ValueError('离线安装控制端需要 AVATAR_SANDBOX_WHEELHOUSE')
     uv, = native_tools('uv')
-    subprocess.run([uv, 'venv', '--allow-existing', '--python', sys.executable, str(venv)], check=True)
+    flags = ['--offline', '--no-python-downloads'] if offline else []
+    subprocess.run([uv, 'venv', '--allow-existing', *flags, '--python', sys.executable, str(venv)], check=True)
     command = [uv, 'pip', 'install', '--python', python]
     if offline:
         command.extend(['--offline', '--no-index'])
@@ -197,8 +198,8 @@ def main():
     parser.add_argument('--mode', choices=('prepare','check','initialize','validate'), default='prepare')
     args = parser.parse_args()
     os.chdir(ROOT)
-    if os.environ.get('AVATAR_ENV_ROOT') != str(ROOT):
-        os.execvp('bash', ['bash', '-ec', 'source deploy/env.sh; exec "$@"',
+    if os.environ.pop('_AVATAR_SANDBOX_ENV_READY', None) != '1':
+        os.execvp('bash', ['bash', '-ec', 'source deploy/env.sh; export _AVATAR_SANDBOX_ENV_READY=1; exec "$@"',
                            'prepare_sandbox', sys.executable, __file__, *sys.argv[1:]])
     from avatar.core.config import Settings
     settings = Settings(data_dir=Path(os.getenv('AVATAR_DATA_DIR') or ROOT/'data').resolve(),

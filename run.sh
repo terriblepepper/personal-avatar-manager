@@ -19,16 +19,20 @@ pg_start() (
   export LD_LIBRARY_PATH="$home/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   exec 8>"$AVATAR_DATA_DIR/pgsql.start.lock"
   flock -x 8
-  "$bin/pg_ctl" -D "$data" status >/dev/null 2>&1 && return 0
   local -a start=("$bin/pg_ctl" -D "$data" -l "$log" -w start)
   if command -v systemd-run >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
-    local key
+    local key unit state
     key=$(printf '%s' "$(realpath -- "$data")" | sha256sum)
-    systemd-run --user --collect --unit="personal-avatar-postgres-${key:0:16}.service" \
+    unit="personal-avatar-postgres-${key:0:16}.service"
+    state=$(avatar_prepare_unit "$unit")
+    "$bin/pg_ctl" -D "$data" status >/dev/null 2>&1 && return 0
+    if [[ "$state" == active ]]; then echo 'PostgreSQL 单元正在运行，但数据目录未就绪。' >&2; return 1; fi
+    systemd-run --user --collect --unit="$unit" \
       --property=Type=forking --property=KillMode=mixed --property=KillSignal=SIGINT \
       --property=UMask=0077 --working-directory="$PWD" --setenv="LD_LIBRARY_PATH=$LD_LIBRARY_PATH" \
       "${start[@]}"
   else
+    "$bin/pg_ctl" -D "$data" status >/dev/null 2>&1 && return 0
     # The database daemon must not retain the provisioning lock.
     "${start[@]}" 8>&-
   fi
