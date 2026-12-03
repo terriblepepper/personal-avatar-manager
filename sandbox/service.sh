@@ -42,6 +42,7 @@ if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null && ! owned; then
   echo 'PID 与本项目控制端不匹配，请检查 server.pid' >&2; exit 1
 fi
 controller_health() {
+  avatar_native_tool "$python" >/dev/null || return 1
   "$python" - "${AVATAR_SANDBOX_URL:-http://127.0.0.1:8090}" <<'PY_HEALTH'
 import http.client
 import sys
@@ -79,6 +80,8 @@ case "$action" in
     fi
     ;;
   start)
+    python=$(avatar_native_tool "$python")
+    if [[ -x "$root/venv/bin/python" ]]; then avatar_native_tool "$root/venv/bin/python" >/dev/null; fi
     prepare=("$python" "$project/scripts/prepare_sandbox.py" --mode)
     if owned; then
       mapfile -d '' -t running </proc/"$pid"/cmdline
@@ -104,7 +107,8 @@ case "$action" in
     export TMPDIR="$root/tmp" XDG_CACHE_HOME="$root/cache"
     export AVATAR_SANDBOX_IMAGE=${AVATAR_SANDBOX_IMAGE-avatar-sandbox:2.0}
     export AVATAR_SANDBOX_STORAGE_MIB=${AVATAR_SANDBOX_STORAGE_MIB-5120}
-    command=("$root/venv/bin/python" "$project/sandbox/server.py" --config "$root/config.toml")
+    controller=$(avatar_native_tool "$root/venv/bin/python")
+    command=("$controller" "$project/sandbox/server.py" --config "$root/config.toml")
     # Pass only controller settings and host runtime connections, never the application database or identity keys.
     variables=()
     for name in HOME USER LOGNAME PATH LANG LC_ALL XDG_RUNTIME_DIR TMPDIR XDG_CACHE_HOME LD_LIBRARY_PATH \

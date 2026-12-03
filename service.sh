@@ -17,10 +17,14 @@ service="${AVATAR_SERVICE_UNIT:-personal-avatar.service}"
 service_file="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$service"
 python="${AVATAR_PYTHON:-$PWD/.venv/bin/python}"
 if [[ "$action" != stop && ! -x "$python" ]]; then
-  if [[ -z "${AVATAR_PYTHON:-}" && -f uv.lock ]] && command -v uv >/dev/null; then uv sync --locked; else
+  if [[ -z "${AVATAR_PYTHON:-}" && -f uv.lock ]]; then
+    uv=$(avatar_native_tool uv)
+    "$uv" sync --locked
+  else
     echo '缺少平台 Python，请先安装发布 wheel 或配置 AVATAR_PYTHON。' >&2; exit 1
   fi
 fi
+if [[ "$action" != stop ]]; then python=$(avatar_native_tool "$python"); fi
 if [[ "$action" == check-sandbox ]]; then exec ./run.sh --check-sandbox; fi
 
 owned_process() {
@@ -106,7 +110,9 @@ sys.exit(0 if ready else 1)
 PY
 }
 
-for attempt in {1..30}; do
+# The first import in a fresh uv environment can compile modules before opening the port.
+deadline=$((SECONDS + 120))
+while (( SECONDS < deadline )); do
   if [[ -f "$service_file" ]]; then pid=$(systemctl --user show "$service" --property=MainPID --value); fi
   if owned_process "$pid" && owns_listener "$pid" &&
      curl -fsS --max-time 2 "http://127.0.0.1:${AVATAR_PORT:-18080}/api/health" >/dev/null 2>&1; then

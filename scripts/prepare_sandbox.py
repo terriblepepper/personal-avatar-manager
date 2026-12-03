@@ -79,6 +79,12 @@ def validate_running_environment(settings):
               '新初始值在重启控制端后生效。任务继续使用平台当前配额。', file=sys.stderr)
 
 
+def native_tools(*names):
+    return subprocess.check_output(
+        ['bash', '-ec', 'source deploy/env.sh >&2; for tool do avatar_native_tool "$tool"; done',
+         'prepare_sandbox', *names], cwd=ROOT, text=True).splitlines()
+
+
 def install_server(venv, offline):
     python = str(venv / 'bin/python')
     package = 'opensandbox-server==' + SERVER_VERSION
@@ -90,18 +96,11 @@ def install_server(venv, offline):
         links = ['--find-links', str(directory)]
     if offline and not links:
         raise ValueError('离线安装控制端需要 AVATAR_SANDBOX_WHEELHOUSE')
-    uv = shutil.which('uv')
-    # A Snap launcher can be on PATH yet unable to run under the main unit's NoNewPrivileges.
-    if uv and subprocess.run([uv, '--version'], stdout=subprocess.DEVNULL).returncode == 0:
-        subprocess.run([uv, 'venv', '--allow-existing', '--python', sys.executable, str(venv)], check=True)
-        command = [uv, 'pip', 'install', '--python', python]
-        if offline:
-            command.append('--offline')
-    else:
-        subprocess.run([sys.executable, '-m', 'venv', str(venv)], check=True)
-        command = [python, '-m', 'pip', 'install', '--disable-pip-version-check']
+    uv, = native_tools('uv')
+    subprocess.run([uv, 'venv', '--allow-existing', '--python', sys.executable, str(venv)], check=True)
+    command = [uv, 'pip', 'install', '--python', python]
     if offline:
-        command.append('--no-index')
+        command.extend(['--offline', '--no-index'])
     subprocess.run([*command, *links, package], check=True)
 
 
@@ -144,9 +143,8 @@ def build_inputs(root):
 
 
 def prepare_images(settings, config, offline=False):
-    for program in ('findmnt', 'mkfs.ext4', 'debugfs', 'fusermount3'):
-        if not shutil.which(program):
-            raise RuntimeError(f'托管沙箱缺少 {program}')
+    fuse = shutil.which('fuse2fs') or settings.sandbox_data_dir / 'disk-tools/usr/bin/fuse2fs'
+    native_tools('docker', 'findmnt', 'mkfs.ext4', 'debugfs', 'fusermount3', str(fuse))
     execd = config['runtime']['execd_image']
     for image in (execd, config['egress']['image'], settings.sandbox_image):
         inspected = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True)
