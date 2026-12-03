@@ -64,7 +64,7 @@ agent = WitAgent()
 agent.install(AvatarPlatformComponent(serve_http=False), required=True)
 ```
 
-宿主进程须导出 `DATABASE_URL`。默认启动检查 AMP Kafka 连接和 Redis PING。请先启动 broker，并把 `AVATAR_REDIS_SOCKET` 设为宿主可访问的绝对套接字路径。AMP 默认复用 `AVATAR_KAFKA_BOOTSTRAP`，两个地址均未配置时使用 `127.0.0.1:19092`。仅需 PostgreSQL 的开发宿主可采用上方开发示例的四项环境变量。启动 `agent` 后挂载 `PLATFORM_APP`，`serve_http=False` 时由组件管理应用 lifespan。
+宿主进程须导出 `DATABASE_URL`。默认启动检查 Redis PING，AMP 在首次上报时连接 Kafka。请先启动 broker，并把 `AVATAR_REDIS_SOCKET` 设为宿主可访问的绝对套接字路径。AMP 默认复用 `AVATAR_KAFKA_BOOTSTRAP`，两个地址均未配置时使用 `127.0.0.1:19092`。仅需 PostgreSQL 的开发宿主可采用上方开发示例的四项环境变量。启动 `agent` 后挂载 `PLATFORM_APP`，`serve_http=False` 时由组件管理应用 lifespan。
 
 ---
 

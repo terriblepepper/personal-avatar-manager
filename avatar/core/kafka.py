@@ -8,27 +8,6 @@ from avatar.core.execution import finish_on_cancel
 logger = logging.getLogger(__name__)
 
 
-async def check_amp_brokers(brokers):
-    from aiokafka import AIOKafkaProducer
-    from aiokafka.errors import KafkaError
-
-    try:
-        async with asyncio.timeout(20):
-            while True:
-                producer = AIOKafkaProducer(bootstrap_servers=list(brokers), enable_idempotence=True,
-                                            request_timeout_ms=3000)
-                try:
-                    await producer.start()
-                    return
-                except KafkaError:
-                    pass
-                finally:
-                    await producer.stop()
-                await asyncio.sleep(1)
-    except TimeoutError as exc:
-        raise RuntimeError('AMP Kafka 未就绪，请检查 broker 地址及服务状态') from exc
-
-
 class KafkaWakeups:
     def __init__(self, bootstrap, topic, topics, wake, set_ready):
         from confluent_kafka import Consumer, Producer

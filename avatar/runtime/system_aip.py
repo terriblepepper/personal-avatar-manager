@@ -14,6 +14,7 @@ from avatar.protocols.identity.system import (
 )
 from avatar.protocols.tasks.management import SystemManagementService
 from avatar.runtime.system_partner import SystemPartnerHandler
+from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
 from avatar.protocols.transport.components import install_amp_components, stop_entity_agent
 from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
@@ -37,7 +38,9 @@ class SystemAipRuntime:
     # 职责：准备协议组件持有者，不打开端口、不创建注册任务。
     # 输入：settings 为配置，database 为已初始化的应用业务存储。
     # 结果与约束：默认关闭，组件按系统身份持久化协议任务。
-    def __init__(self, settings, database, model_client=None, vault=None):
+    def __init__(self, settings, database, model_client=None, vault=None, *, heartbeat=None):
+        self.heartbeat = heartbeat or AmpHeartbeatScheduler(settings)
+        self.owns_heartbeat = heartbeat is None
         self.settings = settings
         self.management = SystemManagementService(database, settings.oidc_public_url, model_client, vault)
         self.agent = None
@@ -82,8 +85,7 @@ class SystemAipRuntime:
             listener = PassiveTlsListener(directory, local_aic=selected_aic,
                                                       bind_address=settings.system_aip_bind_address, bind_port=settings.system_aip_port,
                                                       max_connections=64, max_streams=1, request_timeout=15.0, max_body_bytes=65536)
-            install_amp_components(agent, directory, selected_aic, paths.root, settings,
-                                   sample_interval=settings.amp_sample_interval)
+            install_amp_components(agent, directory, selected_aic, paths.root, self.heartbeat.kafka)
             agent.install(SystemPartnerHandler(directory, selected_aic, self.management,
                                                server_name=parsed.hostname, base_path='/aip', public_endpoint=endpoint['url'],
                                                listener=listener), required=True)
@@ -91,6 +93,7 @@ class SystemAipRuntime:
             self.agent, self.listener = agent, agent.context.get(DIRECT_MTLS_SERVER)
             self.directory, self.aic = directory, selected_aic
             self.reason = 'ready'
+            self.heartbeat.register('system', 'system', selected_aic, paths.root, self.listener)
         except (asyncio.CancelledError, Exception) as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
             self.reason = 'stopped' if cancelled else 'identity_or_configuration_not_ready'
@@ -109,11 +112,14 @@ class SystemAipRuntime:
     # 输入：无参数，可在启动失败或应用退出时调用。
     # 结果与约束：幂等关闭，不删除持久任务或正式证书，不影响 Web 会话数据。
     async def stop(self):
+        await self.heartbeat.unregister('system', 'system')
         if self.agent is not None:
             await stop_entity_agent(self.agent, self.directory, self.aic)
             self.agent = None
             self.listener = None
             self.directory = self.aic = None
+        if self.owns_heartbeat:
+            await self.heartbeat.close()
         self.reason = 'stopped' if self.settings.system_aip_enabled else 'disabled'
 
     # 职责：返回可公开的协议就绪状态。
@@ -122,6 +128,7 @@ class SystemAipRuntime:
     def status(self):
         serving = bool(self.listener is not None and self.listener.serving)
         return {'enabled': self.settings.system_aip_enabled, 'serving': serving,
+                'amp_heartbeat': self.heartbeat.status('system', 'system'),
                 'endpoint': self.settings.system_aip_public_url, 'transport': 'JSONRPC',
                 'security': 'mutualTLS', 'reason': 'ready' if serving else self.reason if self.reason != 'ready' else 'identity_unavailable',
                 'avatar_answers': serving and bool(self.management.model()), 'requester_identity_api_connected': False}

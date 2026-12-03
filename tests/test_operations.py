@@ -641,8 +641,9 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     monkeypatch.setenv('AVATAR_KAFKA_BOOTSTRAP', 'dispatch.test:9092')
     monkeypatch.delenv('AVATAR_AMP_KAFKA_BROKERS', raising=False)
     monkeypatch.delenv('AVATAR_AMP_SAMPLE_INTERVAL', raising=False)
+    monkeypatch.delenv('AVATAR_AMP_HEARTBEAT_INTERVAL', raising=False)
     defaults = Settings.from_env()
-    assert defaults.amp_sample_interval == 0 and defaults.amp_kafka_brokers == ('dispatch.test:9092',)
+    assert defaults.amp_heartbeat_interval == 30 and defaults.amp_kafka_brokers == ('dispatch.test:9092',)
     monkeypatch.delenv('AVATAR_KAFKA_BOOTSTRAP')
     monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', '')
     assert Settings.from_env().amp_kafka_brokers == ('127.0.0.1:19092',)
@@ -651,9 +652,14 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     assert Settings.from_env().amp_kafka_brokers == ()
 
     monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', ' logs.test:9092, , archive.test:9093 ')
-    monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '30')
+    monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '15')
     configured = Settings.from_env()
-    assert configured.amp_sample_interval == 30
+    assert configured.amp_heartbeat_interval == 15
+    monkeypatch.setenv('AVATAR_AMP_HEARTBEAT_INTERVAL', '0')
+    assert Settings.from_env().amp_heartbeat_interval == 0
+    monkeypatch.setenv('AVATAR_AMP_HEARTBEAT_INTERVAL', 'nan')
+    with pytest.raises(ValueError):
+        Settings.from_env()
     assert configured.amp_kafka_brokers == ('logs.test:9092', 'archive.test:9093')
 
 
@@ -672,23 +678,48 @@ def test_cli_port_sets_default_public_origin(monkeypatch):
     assert public_url() == 'http://127.0.0.1:19000'
 
 
-def test_amp_kafka_startup_retries_and_closes_producers(monkeypatch):
+def test_amp_kafka_shared_connection_and_strict_ack(monkeypatch):
     import asyncio
     from unittest.mock import AsyncMock, Mock
-    import aiokafka
     from aiokafka.errors import KafkaConnectionError
-    from avatar.core.kafka import check_amp_brokers
+    from avatar.protocols.transport import amp_kafka
 
-    unavailable = Mock(start=AsyncMock(side_effect=KafkaConnectionError()), stop=AsyncMock())
-    ready = Mock(start=AsyncMock(), stop=AsyncMock())
-    factory = Mock(side_effect=[unavailable, ready])
-    monkeypatch.setattr(aiokafka, 'AIOKafkaProducer', factory)
-    monkeypatch.setattr(asyncio, 'sleep', AsyncMock())
-    asyncio.run(check_amp_brokers(('broker.test:9092',)))
+    producer = Mock(start=AsyncMock(), stop=AsyncMock(), send_and_wait=AsyncMock())
+    offline = Mock(start=AsyncMock(side_effect=KafkaConnectionError()), stop=AsyncMock())
+    factory = Mock(side_effect=[offline, producer])
+    clock = Mock(return_value=1.)
+    monkeypatch.setattr(amp_kafka, 'monotonic', clock)
+    monkeypatch.setattr(amp_kafka, 'AIOKafkaProducer', factory)
+    kafka = amp_kafka.AmpKafka(('broker.test:9092',))
+    local = Mock(open=AsyncMock(), append=AsyncMock(), close=AsyncMock())
+    store = amp_kafka.PublishedAmpStore(local, kafka)
+    record = Mock(aic='system', to_document=lambda: {'signed': True})
+    record.log_type.value = 'audit'
+
+    async def check():
+        with pytest.raises(KafkaConnectionError):
+            await kafka.publish('amp.heartbeat', 'system', b'{}')
+        offline.stop.assert_awaited_once()
+        with pytest.raises(ConnectionError):
+            await kafka.publish('amp.heartbeat', 'system', b'{}')
+        clock.return_value += 2
+        await asyncio.gather(*(kafka.publish('amp.heartbeat', str(i), b'{}') for i in range(8)))
+        producer.send_and_wait.side_effect = KafkaConnectionError()
+        with pytest.raises(KafkaConnectionError):
+            await store.append(record)
+        local.append.assert_awaited_once_with(record)
+        producer.send_and_wait.assert_awaited_with('amp.audit', b'{"signed":true}', key=b'system')
+        assert not kafka.connected
+        producer.send_and_wait.side_effect = None
+        await store.append(record)
+        assert kafka.connected
+        await store.close()
+        producer.stop.assert_not_awaited()
+        await kafka.close()
+    asyncio.run(check())
     assert factory.call_count == 2
-    factory.assert_called_with(bootstrap_servers=['broker.test:9092'], enable_idempotence=True, request_timeout_ms=3000)
-    unavailable.stop.assert_awaited_once()
-    ready.stop.assert_awaited_once()
+    factory.assert_called_with(bootstrap_servers=['broker.test:9092'], enable_idempotence=True, request_timeout_ms=10000)
+    producer.stop.assert_awaited_once()
 
 
 # frontend serving

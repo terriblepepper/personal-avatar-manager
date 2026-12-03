@@ -14,6 +14,7 @@ from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.registration.entity import entity_identity_paths
 from avatar.protocols.transport.endpoints import entity_endpoint, registered_oidc_matches
 from avatar.protocols.errors import RegistrationFailure
+from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
 from avatar.protocols.transport.components import install_amp_components, stop_entity_agent
 from wit_acps_task_runtime import TASK_AUDIT
 from wit_acps_task_runtime.authorization import AipAuthorization
@@ -101,7 +102,9 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
 # 职责：为每个个人 Endpoint 装配原生独占端口监听器；拓扑变化先关入口再重建。
 # 证书仍由账户独立 ATR 目录维护；不能通过消息或路径覆盖 TLS 选定的目标所有者。
 class PersonalAipRuntime:
-    def __init__(self, settings, chat):
+    def __init__(self, settings, chat, *, heartbeat=None):
+        self.heartbeat = heartbeat or AmpHeartbeatScheduler(settings)
+        self.owns_heartbeat = heartbeat is None
         self.settings, self.database = settings, chat.service.database
         self.tasks = PersonalTaskService(chat, settings)
         self.instances, self.failures = {}, {}
@@ -111,6 +114,7 @@ class PersonalAipRuntime:
         self.sync_lock=asyncio.Lock()
         self.ingress = None
         self._topology = None
+        self.batch_size = 1
 
     # 职责：核验 ACS、OIDC、端点与证书，并启动独占端口的单实体 Partner。
     # 任意字段不一致拒绝该实体，不能降级为匿名或共用其他账户的证书。
@@ -139,7 +143,7 @@ class PersonalAipRuntime:
             raise ValueError('重复的个人端口，拒绝覆盖其他实体绑定')
         agent = WitAgent(metadata={'application': 'personal-avatar-manager', 'entry': 'personal-avatar'})
         identity_root = entity_identity_paths(self.settings.data_dir, row['user_id']).root
-        install_amp_components(agent, directory, row['aic'], identity_root, self.settings)
+        install_amp_components(agent, directory, row['aic'], identity_root, self.heartbeat.kafka)
         agent.install(DirectLeaderComponent(directory=directory), required=True)
         listener=PassiveTlsListener(directory,local_aic=row['aic'],
             bind_address=self.settings.system_aip_bind_address,bind_port=parsed.port,
@@ -154,15 +158,21 @@ class PersonalAipRuntime:
             await stop_entity_agent(agent, directory, row['aic'])
             raise
         self.directories[row['user_id']] = directory
-        self.instances[row['user_id']] = (row['aic'],agent,agent.context.get(DIRECT_MTLS_SERVER),endpoint['url'])
+        server = agent.context.get(DIRECT_MTLS_SERVER)
+        self.instances[row['user_id']] = (row['aic'], agent, server, endpoint['url'])
+        self.heartbeat.register('personal', row['user_id'], row['aic'], identity_root, server,
+                                batch_size=self.batch_size)
 
     # 职责：关闭各实体监听器；允许重复调用，部分启动失败也能清理。
     async def stop(self):
+        await asyncio.gather(*(self.heartbeat.unregister('personal', uid) for uid in tuple(self.instances)))
         if self.ingress:
             await self.ingress.stop()
             self.ingress = None
         await asyncio.gather(*(stop_entity_agent(agent, self.directories[uid], aic)
                                for uid, (aic, agent, _, _) in self.instances.items()), return_exceptions=True)
+        if self.owns_heartbeat:
+            await self.heartbeat.close()
         await self.tasks.stop()
         self.instances.clear()
         self.directories.clear()
@@ -199,6 +209,7 @@ class PersonalAipRuntime:
         for uid in list(self.instances):
             if current.get(uid)!=previous.get(uid):
                 aic, agent, _, _ = self.instances[uid]
+                await self.heartbeat.unregister('personal', uid)
                 try:
                     await finish_on_cancel(stop_entity_agent(agent, self.directories[uid], aic))
                 except Exception as error:
@@ -215,6 +226,7 @@ class PersonalAipRuntime:
                 self.failure_reasons.pop(uid,None)
         self.failures = {uid: value for uid, value in self.failures.items() if any(r['user_id'] == uid for r in rows)}
         self.failure_reasons = {uid: reason for uid, reason in self.failure_reasons.items() if uid in self.failures}
+        self.batch_size = sum(row['user_id'] not in self.instances for row in rows)
         try:
             for row in rows:
                 if row['user_id'] in self.instances or self.failures.get(row['user_id'], 0) > time.time():
@@ -294,7 +306,7 @@ class PersonalAipRuntime:
                 except RegistrationFailure as exc:
                     if user_id not in self.failures and not instance:reason=str(exc)
         return {'enabled': self.settings.entity_aip_enabled, 'serving':serving,'health':self.health_checks.get(user_id),
-                'state':state,'reason':reason,'endpoint':endpoint}
+                'state':state,'reason':reason,'endpoint':endpoint, 'heartbeat': self.heartbeat.status('personal', user_id)}
 
     async def health(self,user_id):
         from fastapi import HTTPException
