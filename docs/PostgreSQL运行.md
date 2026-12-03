@@ -18,7 +18,7 @@ export DATABASE_URL='postgresql:///avatar?user=avatar_app'
 
 服务脚本用同一条启动链路准备自管 PostgreSQL 16，数据位于 `AVATAR_DATA_DIR/pgsql`（默认 `data/pgsql`）。用户 systemd 可用时数据库由独立的 `personal-avatar-postgres-*.service` 管理。直接启动主 unit、开机自启和 `./service.sh start` 均可拉起数据库。停止或重启应用时保留 PostgreSQL、Redis 和 Kafka；外部 PostgreSQL 由其管理员管理。
 
-默认启动会检查 Redis PING 和 AMP Kafka 连接，检查失败时应用启动失败。使用默认相对套接字 `redis/redis.sock` 时，应用工作目录须为项目根目录；嵌入其他宿主时可指定绝对路径。仅需 PostgreSQL 的开发部署可显式设置 `AVATAR_REDIS_SOCKET=`、`AVATAR_KAFKA_MANAGED=0`、`AVATAR_KAFKA_BOOTSTRAP=` 与 `AVATAR_AMP_KAFKA_BROKERS=`。
+默认启动会检查 Redis PING。AMP Kafka 在首次上报时建立连接，审计等待 broker 确认。使用默认相对套接字 `redis/redis.sock` 时，应用工作目录须为项目根目录；嵌入其他宿主时可指定绝对路径。仅需 PostgreSQL 的开发部署可显式设置 `AVATAR_REDIS_SOCKET=`、`AVATAR_KAFKA_MANAGED=0`、`AVATAR_KAFKA_BOOTSTRAP=` 与 `AVATAR_AMP_KAFKA_BROKERS=`。
 
 会话资料库搜索在 PostgreSQL 支持 ICU 时使用 Unicode 根排序规则折叠大小写，能匹配连字和希腊词尾等变体。缺少 ICU 时沿用数据库默认排序规则的大小写转换。
 

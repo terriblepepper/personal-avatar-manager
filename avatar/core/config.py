@@ -113,7 +113,9 @@ class Settings:
     trusted_proxies: tuple = field(default_factory=lambda: tuple(
         ipaddress.ip_network(item.strip(), strict=False)
         for item in os.getenv("AVATAR_TRUSTED_PROXIES", "").split(",") if item.strip()))
-    amp_sample_interval: float = 0
+    amp_heartbeat_interval: float = 30
+    amp_heartbeat_log_max_bytes: int = 10 * 1024 * 1024
+    amp_heartbeat_log_backups: int = 3
     amp_kafka_brokers: tuple[str, ...] = ()
 
 
@@ -140,6 +142,10 @@ class Settings:
     sandbox_ready_timeout: float = 45
 
     def __post_init__(self):
+        if self.amp_heartbeat_interval != 0 and not 5 <= self.amp_heartbeat_interval <= 300:
+            raise ValueError('AMP 心跳周期须为 0 或 5 至 300 秒')
+        if self.amp_heartbeat_log_max_bytes < 1 or not 0 <= self.amp_heartbeat_log_backups <= 100:
+            raise ValueError('AMP 心跳日志大小须为正数，轮转备份数须在 0 至 100 之间')
         root = self.data_dir.resolve() / 'sandbox'
         if root.is_symlink() or (self.sandbox_data_dir is not None
                                 and Path(self.sandbox_data_dir).absolute() != root):
@@ -183,6 +189,10 @@ class Settings:
         amp = os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').strip() or bootstrap
         if not amp and not {'AVATAR_AMP_KAFKA_BROKERS', 'AVATAR_KAFKA_BOOTSTRAP'} <= os.environ.keys():
             amp = '127.0.0.1:19092'
+        interval = os.getenv('AVATAR_AMP_HEARTBEAT_INTERVAL')
+        if interval is None:
+            legacy = float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '0'))
+            interval = legacy if legacy > 0 else 30
         brokers = tuple(value.strip() for value in amp.split(',') if value.strip())
         if amp and not brokers:
             raise ValueError('AMP Kafka broker 列表不能为空')
@@ -218,5 +228,7 @@ class Settings:
                    os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '').strip(),
                    bootstrap,
                    **cls.sandbox_options(),
-                   amp_sample_interval=float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '0')),
+                   amp_heartbeat_interval=float(interval),
+                   amp_heartbeat_log_max_bytes=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
+                   amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
                    amp_kafka_brokers=brokers)

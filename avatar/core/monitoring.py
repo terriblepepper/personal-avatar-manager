@@ -37,7 +37,8 @@ def iso_stamp(epoch):
 
 
 class PlatformMonitor:
-    def __init__(self, database, changes, redis):
+    def __init__(self, database, changes, redis, heartbeat=None):
+        self.heartbeat = heartbeat
         self.database = database
         self.changes = changes
         self.redis = redis
@@ -183,7 +184,10 @@ class PlatformMonitor:
         history, bucket = cached[1]
         timers = timings_snapshot(TIMINGS)
         http = self.http.recent()
+        services = self.services
+        if self.heartbeat is not None:
+            services = {**(services or {}), 'amp_heartbeat': self.heartbeat.summary()}
         return {'now': iso_stamp(time()), 'started_at': iso_stamp(self.http.started_at),
                 'http': http, 'series': history, 'bucket_minutes': bucket,
-                'history_ready': self.loaded, 'services': self.services,
+                'history_ready': self.loaded, 'services': services,
                 'timings': timers}

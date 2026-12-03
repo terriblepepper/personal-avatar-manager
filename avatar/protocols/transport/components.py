@@ -2,7 +2,10 @@
 from wit.acps.identity import current_local_entity, use_local_entity
 from wit.components import WitComponent
 from wit_acps_amp import AmpEmitterComponent
+from wit_acps_amp.store import AmpLogFileStore
 from wit_acps_identity import ENTITY_DIRECTORY
+
+from avatar.protocols.transport.amp_kafka import PublishedAmpStore
 
 
 class LocalEntityDirectoryComponent(WitComponent):
@@ -28,18 +31,11 @@ class LocalAmpEmitter(AmpEmitterComponent):
             return await super().emit_audit(body, trace=trace)
 
 
-def install_amp_components(agent, directory, aic, root, settings, *, sample_interval=0):
-    amp_config = {
-        'store': 'file',
-        'log_dir': str((root / 'amp-logs').resolve()),
-        'multi_entity': True,
-        'sample_interval': sample_interval,
-    }
-    if sample_interval:
-        amp_config['local_aic'] = aic
-    if settings.amp_kafka_brokers:
-        amp_config['kafka_brokers'] = list(settings.amp_kafka_brokers)
-    amp = LocalAmpEmitter.from_config(amp_config)
+def install_amp_components(agent, directory, aic, root, kafka):
+    store = AmpLogFileStore(root / 'amp-logs')
+    if kafka.brokers:
+        store = PublishedAmpStore(store, kafka)
+    amp = LocalAmpEmitter(store=store, multi_entity=True, directory=directory, sample_interval=0)
     amp.local_aic = aic
     agent.install(LocalEntityDirectoryComponent(directory), required=True)
     agent.install(amp, required=True)

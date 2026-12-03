@@ -167,6 +167,10 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeyp
         await runtime.start()
         try:
             assert runtime.agent is not None, runtime.reason
+            async with asyncio.timeout(3):
+                while not runtime.status()['amp_heartbeat']['last_ok']:
+                    await asyncio.sleep(.02)
+            assert records(system, 'heartbeat')[0]['aic'] == system.aic
             unauthenticated = command(peer, system, 'no-client-cert', 'start', question=question)
             with pytest.raises((httpx.ReadError, httpx.RemoteProtocolError, httpx.WriteError)):
                 await rpc(None, system, unauthenticated)
@@ -264,6 +268,10 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
         try:
             await runtime.sync()
             assert 'owner' in runtime.instances, runtime.failures
+            async with asyncio.timeout(3):
+                while not runtime.status('owner')['heartbeat']['last_ok']:
+                    await asyncio.sleep(.02)
+            assert records(identity, 'heartbeat')[0]['aic'] == identity.aic
             agent = runtime.instances['owner'][1]
             context = AipContext(identity.aic, identity.aic)
             health = command(identity, identity, 'health-' + uuid4().hex, 'get')
@@ -362,6 +370,7 @@ def test_revoked_certificate_preserves_peer_audit_and_other_endpoints(tmp_path, 
                 patch.setattr(personal_aip, 'stop_entity_agent', stop_with_cleanup_error)
                 await runtime.sync()
             assert set(runtime.instances) == set(runtime.directories) == {'second'}
+            assert not runtime.heartbeat.status('personal', 'first')['active']
             assert runtime.instances['second'][2].serving
             assert [row['outcome'] for row in peer.audits.pending(first.aic, None)] == ['interrupted']
 
@@ -384,4 +393,67 @@ def test_revoked_certificate_preserves_peer_audit_and_other_endpoints(tmp_path, 
         finally:
             await runtime.stop()
 
+    asyncio.run(check())
+
+
+def test_heartbeat_serving_delivery_recovery_and_rotation(tmp_path):
+    from unittest.mock import AsyncMock
+    from uuid import UUID
+    from acps_sdk.amp.models import HeartbeatLogRecord, LogRecord
+    from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
+
+    async def check():
+        settings = Settings(data_dir=tmp_path, amp_heartbeat_log_max_bytes=1,
+                            amp_heartbeat_log_backups=2)
+        scheduler = AmpHeartbeatScheduler(settings)
+        scheduler.interval = .15
+        scheduler.kafka.publish = AsyncMock(side_effect=TimeoutError)
+        system = SimpleNamespace(serving=True)
+        personal = SimpleNamespace(serving=True)
+        scheduler.register('system', 'system', 'system-aic', tmp_path, system)
+        scheduler.register('personal', 'user', 'user-aic', tmp_path, personal)
+        scheduler.register('personal', 'demo', 'DEMO-ignore', tmp_path, personal)
+
+        async def until(condition):
+            async with asyncio.timeout(3):
+                while not condition():
+                    await asyncio.sleep(.005)
+
+        try:
+            await until(lambda: scheduler.status('personal', 'user')['consecutive_failures'] and
+                        scheduler.status('system', 'system')['consecutive_failures'])
+            assert not scheduler.status('personal', 'demo')['active']
+            await scheduler.unregister('system', 'system')
+            scheduler.kafka.publish.side_effect = None
+            path = tmp_path / 'amp-logs/user-aic/heartbeat.log'
+            await until(lambda: scheduler.summary()['sent_total'] >= 3)
+            personal.serving = False
+            await until(lambda: scheduler.status('personal', 'user')['skipped_total'] > 0)
+            count = scheduler.kafka.publish.await_count
+            assert {p.name for p in path.parent.iterdir()} == {'heartbeat.log', 'heartbeat.log.1', 'heartbeat.log.2.gz'}
+            assert path.stat().st_mode & 0o777 == 0o600
+            topic, aic, payload = scheduler.kafka.publish.await_args.args
+            assert (topic, aic) == ('amp.heartbeat', 'user-aic')
+            assert path.read_bytes() == payload + b'\n'
+            record = HeartbeatLogRecord.model_validate_json(payload)
+            assert LogRecord.model_validate_json(payload).schema_version == '2.3.0'
+            assert UUID(record.log_id).version == 7 and record.integrity is None
+            assert record.body.uptime_seconds > json.loads(path.with_suffix('.log.1').read_bytes())['body']['uptimeSeconds']
+            await asyncio.sleep(.2)
+            assert scheduler.kafka.publish.await_count == count
+            personal.serving = True
+            await until(lambda: scheduler.kafka.publish.await_count > count)
+            assert scheduler.status('personal', 'user')['last_ok'] is True
+            await scheduler.unregister('personal', 'user')
+            assert scheduler.summary()['personal_active_count'] == 0
+
+            protected = tmp_path / 'protected'
+            protected.write_bytes(b'private')
+            path.unlink()
+            path.symlink_to(protected)
+            scheduler.register('personal', 'user', 'user-aic', tmp_path, personal)
+            await until(lambda: scheduler.status('personal', 'user')['last_ok'] is False)
+            assert protected.read_bytes() == b'private'
+        finally:
+            await scheduler.close()
     asyncio.run(check())
