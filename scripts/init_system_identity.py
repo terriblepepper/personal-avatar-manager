@@ -14,7 +14,7 @@ from avatar.protocols.identity.ontology import initialize_avatar_ontology
 
 def main():
     parser = argparse.ArgumentParser(description='生成管理系统 ACS 与未来证书目录；已有身份文件不会被覆盖')
-    parser.add_argument('--data-dir', type=Path, default=Settings.from_env().data_dir)
+    parser.add_argument('--data-dir', type=Path)
     parser.add_argument('--base-url')
     parser.add_argument('--registry-url')
     parser.add_argument('--ca-url')
@@ -23,6 +23,8 @@ def main():
     parser.add_argument('--kind', choices=('management', 'personal', 'all'), default='management', help='选择管理系统或个人本体，默认只初始化管理系统')
     args = parser.parse_args()
     try:
+        if args.data_dir is None:
+            args.data_dir = Settings.from_env().data_dir
         if args.kind in ('management', 'all'):
             paths = initialize_system_identity(args.data_dir, args.base_url, args.registry_url, args.ca_url, args.aip_url, args.mtls_url)
             print('管理系统 ACS：', paths.acs.resolve())

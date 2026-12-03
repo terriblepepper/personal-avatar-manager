@@ -66,6 +66,45 @@ def managed_config(settings, *, running):
     return tomllib.loads(template)
 
 
+def validate_running_environment(settings):
+    root = settings.sandbox_data_dir
+    pid = int((root / 'server.pid').read_text())
+    entries = Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+    values = dict(entry.split(b'=', 1) for entry in entries if b'=' in entry)
+    if os.fsdecode(values.get(b'AVATAR_SANDBOX_IMAGE', b'avatar-sandbox:2.0')) != settings.sandbox_image:
+        raise RuntimeError('AVATAR_SANDBOX_IMAGE 已改变，请排空任务，停止并重新启动控制端')
+    initial = int(values.get(b'AVATAR_SANDBOX_STORAGE_MIB', b'5120'))
+    if initial != settings.sandbox_storage_mib:
+        print(f'控制端启动时的备用盘配额为 {initial} MiB，当前配置为 {settings.sandbox_storage_mib} MiB；'
+              '新初始值在重启控制端后生效。任务继续使用平台当前配额。', file=sys.stderr)
+
+
+def install_server(venv, offline):
+    python = str(venv / 'bin/python')
+    package = 'opensandbox-server==' + SERVER_VERSION
+    links = []
+    if location := os.getenv('AVATAR_SANDBOX_WHEELHOUSE'):
+        directory = Path(location).resolve(strict=True)
+        if not directory.is_dir():
+            raise ValueError('AVATAR_SANDBOX_WHEELHOUSE 必须指向 wheel 目录')
+        links = ['--find-links', str(directory)]
+    if offline and not links:
+        raise ValueError('离线安装控制端需要 AVATAR_SANDBOX_WHEELHOUSE')
+    uv = shutil.which('uv')
+    # A Snap launcher can be on PATH yet unable to run under the main unit's NoNewPrivileges.
+    if uv and subprocess.run([uv, '--version'], stdout=subprocess.DEVNULL).returncode == 0:
+        subprocess.run([uv, 'venv', '--allow-existing', '--python', sys.executable, str(venv)], check=True)
+        command = [uv, 'pip', 'install', '--python', python]
+        if offline:
+            command.append('--offline')
+    else:
+        subprocess.run([sys.executable, '-m', 'venv', str(venv)], check=True)
+        command = [python, '-m', 'pip', 'install', '--disable-pip-version-check']
+    if offline:
+        command.append('--no-index')
+    subprocess.run([*command, *links, package], check=True)
+
+
 BASE_IMAGE = 'python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3'
 CLI_PACKAGES = 'jq gawk file sqlite3 bc diffutils zip unzip xz-utils poppler-utils libseccomp2'
 
@@ -104,7 +143,7 @@ def build_inputs(root):
     return location
 
 
-def prepare_images(settings, config):
+def prepare_images(settings, config, offline=False):
     for program in ('findmnt', 'mkfs.ext4', 'debugfs', 'fusermount3'):
         if not shutil.which(program):
             raise RuntimeError(f'托管沙箱缺少 {program}')
@@ -112,6 +151,8 @@ def prepare_images(settings, config):
     for image in (execd, config['egress']['image'], settings.sandbox_image):
         inspected = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True)
         if inspected.returncode != 0:
+            if offline:
+                raise RuntimeError(f'离线模式缺少镜像 {image}，请先 docker load')
             if image != settings.sandbox_image:
                 subprocess.run(['docker', 'pull', image], check=True)
                 continue
@@ -157,10 +198,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', choices=('prepare','check','initialize','validate'), default='prepare')
     args = parser.parse_args()
-    from dotenv import load_dotenv
-    from avatar.core.config import Settings
     os.chdir(ROOT)
-    load_dotenv(ROOT / '.env', override=False)
+    if os.environ.get('AVATAR_ENV_ROOT') != str(ROOT):
+        os.execvp('bash', ['bash', '-ec', 'source deploy/env.sh; exec "$@"',
+                           'prepare_sandbox', sys.executable, __file__, *sys.argv[1:]])
+    from avatar.core.config import Settings
     settings = Settings(data_dir=Path(os.getenv('AVATAR_DATA_DIR') or ROOT/'data').resolve(),
                         **Settings.sandbox_options())
     root = settings.sandbox_data_dir
@@ -170,18 +212,19 @@ def main():
         if not settings.sandbox_managed:
             raise SystemExit('此操作需要本地托管模式')
         config = managed_config(settings, running=args.mode == 'validate')
-        if args.mode == 'initialize':
+        if args.mode == 'validate':
+            validate_running_environment(settings)
+        else:
+            offline = os.getenv('AVATAR_SANDBOX_OFFLINE') == '1'
             venv = root / 'venv'
             executable = venv / 'bin/opensandbox-server'
             if not executable.is_file():
-                subprocess.run(['uv', 'venv', '--allow-existing', '--python', sys.executable, str(venv)], check=True)
-                subprocess.run(['uv','pip','install','--python',str(venv/'bin/python'),
-                                'opensandbox-server=='+SERVER_VERSION], check=True)
+                install_server(venv, offline)
             version = subprocess.check_output([str(venv/'bin/python'), '-c',
                 "from importlib.metadata import version; print(version('opensandbox-server'))"], text=True).strip()
             if version != SERVER_VERSION:
                 raise RuntimeError('控制端虚拟环境版本与平台要求不匹配')
-            prepare_images(settings, config)
+            prepare_images(settings, config, offline)
         return
     if settings.sandbox_managed and args.mode == 'prepare':
         subprocess.run([str(ROOT/'sandbox/service.sh'), 'start'], check=True)

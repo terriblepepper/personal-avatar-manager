@@ -16,11 +16,13 @@ CREATE DATABASE avatar OWNER avatar_app;
 export DATABASE_URL='postgresql:///avatar?user=avatar_app'
 ```
 
-源码部署的 `./service.sh start` 先启动自管 PostgreSQL 16（`data/pgsql`），再启动应用。`./service.sh restart` 保留数据库和项目独立运行的消息依赖。`./service.sh stop` 仅停止应用。PostgreSQL、Redis 和 Kafka 可继续供其他进程使用。外部 PostgreSQL 由其管理员维护。可选读缓存使用服务器项目根目录的 `redis/`，套接字示例为 `AVATAR_REDIS_SOCKET=redis/redis.sock`。Redis 不可用时管理员待审计数回源 PostgreSQL。
+服务脚本用同一条启动链路准备自管 PostgreSQL 16，数据位于 `AVATAR_DATA_DIR/pgsql`（默认 `data/pgsql`）。用户 systemd 可用时数据库由独立的 `personal-avatar-postgres-*.service` 管理。直接启动主 unit、开机自启和 `./service.sh start` 均可拉起数据库。停止或重启应用时保留 PostgreSQL、Redis 和 Kafka；外部 PostgreSQL 由其管理员管理。
+
+默认启动会检查 Redis PING 和 AMP Kafka 连接，检查失败时应用启动失败。使用默认相对套接字 `redis/redis.sock` 时，应用工作目录须为项目根目录；嵌入其他宿主时可指定绝对路径。仅需 PostgreSQL 的开发部署可显式设置 `AVATAR_REDIS_SOCKET=`、`AVATAR_KAFKA_MANAGED=0`、`AVATAR_KAFKA_BOOTSTRAP=` 与 `AVATAR_AMP_KAFKA_BROKERS=`。
 
 会话资料库搜索在 PostgreSQL 支持 ICU 时使用 Unicode 根排序规则折叠大小写，能匹配连字和希腊词尾等变体。缺少 ICU 时沿用数据库默认排序规则的大小写转换。
 
-任务和通知继续在 PostgreSQL 提交后生效。数据库初始化时在当前 schema 安装事务内事件表和变更触发器。HTTP 应用运行转发器期间开启事务事件写入。独立 WIT 和 CLI 的写事务首次触发事件时，通过当前 schema 的建议锁检查转发器。监听在线时同样在提交后唤醒任务和订阅者，无监听时不积压事件。触发器同时发送当前 schema 专用的空载荷 NOTIFY。事务回滚会撤销事件与通知。单进程转发器先 LISTEN 再扫描，每批最多处理 128 行；空闲 8 秒复查一次，重连时继续读取已提交的积压。只配置 PostgreSQL 即可在本进程唤醒任务、通知订阅者并使待审缓存失效。Kafka 断线时任务仍走本地唤醒；Redis 缺失或发布失败时订阅者接收本地提示。认证的会话和 OIDC 查询复用一次连接池借用。已核对的单账户写入使用账户锁。同一账户仍串行，跨账户事务继续使用 Schema 写入屏障。
+任务和通知继续在 PostgreSQL 提交后生效。数据库初始化时在当前 schema 安装事务内事件表和变更触发器。HTTP 应用运行转发器期间开启事务事件写入。独立 WIT 和 CLI 的写事务首次触发事件时，通过当前 schema 的建议锁检查转发器。监听在线时同样在提交后唤醒任务和订阅者，无监听时不积压事件。触发器同时发送当前 schema 专用的空载荷 NOTIFY。事务回滚会撤销事件与通知。单进程转发器先 LISTEN 再扫描，每批最多处理 128 行；空闲 8 秒复查一次，重连时继续读取已提交的积压。应用已启动后，Kafka 断线时任务仍走本地唤醒。Redis 失联时待审计数回源 PostgreSQL，通知订阅者接收本地提示。认证的会话和 OIDC 查询复用一次连接池借用。已核对的单账户写入使用账户锁。同一账户仍串行，跨账户事务继续使用 Schema 写入屏障。
 
 连接池按进程配置。 `AVATAR_PG_POOL_MIN` 默认 1，`AVATAR_PG_POOL_MAX` 默认 10，`AVATAR_PG_POOL_TIMEOUT` 默认 30 秒。通过运行监控的连接申请等待和写锁等待指标判断瓶颈。
 

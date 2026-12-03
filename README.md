@@ -33,6 +33,8 @@ cp -n .env.example .env
 # 终端一，项目根目录；使用自己的开发库
 export DATABASE_URL='postgresql:///avatar?user=avatar_app'
 export AVATAR_PUBLIC_URL=http://127.0.0.1:5173
+# 此开发示例仅用 PostgreSQL，关闭 AMP Kafka 发送、后台 Kafka 唤醒及 Redis 缓存
+export AVATAR_KAFKA_MANAGED=0 AVATAR_KAFKA_BOOTSTRAP='' AVATAR_AMP_KAFKA_BROKERS='' AVATAR_REDIS_SOCKET=''
 .venv/bin/python -m uvicorn avatar.api.app:create_app --factory --host 127.0.0.1 --port 8000 --reload
 
 # 终端二
@@ -59,7 +61,7 @@ agent = WitAgent()
 agent.install(AvatarPlatformComponent(serve_http=False), required=True)
 ```
 
-宿主进程须提供 `DATABASE_URL` 和可用的 AMP Kafka；默认地址为 `127.0.0.1:19092`。启动 `agent` 后挂载 `PLATFORM_APP`；`serve_http=False` 时由组件管理应用 lifespan，宿主无需再次进入。
+宿主进程须导出 `DATABASE_URL`。默认启动检查 AMP Kafka 连接和 Redis PING。请先启动 broker，并把 `AVATAR_REDIS_SOCKET` 设为宿主可访问的绝对套接字路径。AMP 默认复用 `AVATAR_KAFKA_BOOTSTRAP`，两个地址均未配置时使用 `127.0.0.1:19092`。仅需 PostgreSQL 的开发宿主可采用上方开发示例的四项环境变量。启动 `agent` 后挂载 `PLATFORM_APP`，`serve_http=False` 时由组件管理应用 lifespan。
 
 ---
 

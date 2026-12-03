@@ -11,6 +11,7 @@ def main():
     parser.add_argument('--port', type=int, default=int(os.getenv('AVATAR_PORT', '18080')))
     parser.add_argument('--data-dir', help='持久化数据目录，不使用安装目录保存数据')
     options = parser.parse_args()
+    os.environ['AVATAR_PORT'] = str(options.port)
     if options.data_dir:
         os.environ['AVATAR_DATA_DIR'] = options.data_dir
     import uvicorn

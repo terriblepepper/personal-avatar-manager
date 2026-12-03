@@ -180,9 +180,11 @@ class Settings:
     @classmethod
     def from_env(cls):
         bootstrap = os.getenv('AVATAR_KAFKA_BOOTSTRAP', '').strip()
-        amp = os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').strip() or bootstrap or '127.0.0.1:19092'
+        amp = os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').strip() or bootstrap
+        if not amp and not {'AVATAR_AMP_KAFKA_BROKERS', 'AVATAR_KAFKA_BOOTSTRAP'} <= os.environ.keys():
+            amp = '127.0.0.1:19092'
         brokers = tuple(value.strip() for value in amp.split(',') if value.strip())
-        if not brokers:
+        if amp and not brokers:
             raise ValueError('AMP Kafka broker 列表不能为空')
         return cls(Path(os.getenv("AVATAR_DATA_DIR", str(DEFAULT_DATA_DIR))).expanduser().resolve(),
                    os.getenv("AVATAR_SECURE_COOKIE", "0") == "1",

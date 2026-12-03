@@ -1,11 +1,13 @@
 [Unit]
-Description=Personal Avatar Agent Management Demo
+Description=Personal Avatar Agent Management
 After=network.target
 
 [Service]
 Type=simple
 WorkingDirectory=@PROJECT_DIR@
-ExecStart="@PROJECT_DIR@/run.sh"
+ExecStartPre="@PROJECT_DIR@/run.sh" --prepare
+ExecStart="@PROJECT_DIR@/run.sh" --serve
+TimeoutStartSec=30min
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30

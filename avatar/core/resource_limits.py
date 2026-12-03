@@ -57,7 +57,8 @@ def sample_resources():
 
 
 class ServiceLimits:
-    unit='personal-avatar.service'
+    def __init__(self):
+        self.unit=os.getenv('AVATAR_SERVICE_UNIT') or 'personal-avatar.service'
 
     def apply(self,policy,sample):
         if policy.enforce_systemd and sample.process_bytes>policy.max_memory_gib*1024**3*.8:

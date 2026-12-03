@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -123,6 +124,53 @@ def test_preparation_help_exits_before_any_subprocess(name, monkeypatch, tmp_pat
     assert not list(tmp_path.iterdir()), '帮助命令不得写运行目录'
 
 
+def test_unusable_uv_falls_back_to_offline_pip_and_reports_install_failure(tmp_path, monkeypatch):
+    from scripts.prepare_sandbox import SERVER_VERSION, install_server
+
+    uv = tmp_path / 'uv'
+    uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$UV_PROBE"\nexit 1\n')
+    uv.chmod(0o755)
+    probe = tmp_path / 'probe'
+    wheelhouse = tmp_path / 'wheelhouse'
+    wheelhouse.mkdir()
+    monkeypatch.setenv('UV_PROBE', str(probe))
+    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    monkeypatch.setenv('PIP_NO_INDEX', '1')
+    monkeypatch.setenv('PIP_CONFIG_FILE', os.devnull)
+    monkeypatch.setenv('AVATAR_SANDBOX_WHEELHOUSE', str(wheelhouse))
+    venv = tmp_path / 'venv'
+    with pytest.raises(subprocess.CalledProcessError) as failure:
+        install_server(venv, offline=True)
+    assert probe.read_text().splitlines() == ['--version']
+    command = failure.value.cmd
+    assert command[:4] == [str(venv / 'bin/python'), '-m', 'pip', 'install']
+    assert '--no-index' in command and command[-1] == 'opensandbox-server==' + SERVER_VERSION
+    assert command[command.index('--find-links') + 1] == str(wheelhouse)
+
+
+def test_running_controller_detects_image_and_initial_storage_changes(tmp_path, capsys):
+    from avatar.core.config import Settings
+    from scripts.prepare_sandbox import validate_running_environment
+
+    initial = Settings(data_dir=tmp_path, sandbox_image='sandbox:test', sandbox_storage_mib=1024)
+    initial.sandbox_data_dir.mkdir()
+    process = subprocess.Popen(['sleep', '30'], env={**os.environ, 'AVATAR_SANDBOX_IMAGE': 'sandbox:test',
+                                                      'AVATAR_SANDBOX_STORAGE_MIB': '1024'})
+    try:
+        (initial.sandbox_data_dir / 'server.pid').write_text(str(process.pid))
+        validate_running_environment(initial)
+        assert not capsys.readouterr().err
+        larger = Settings(data_dir=tmp_path, sandbox_image='sandbox:test', sandbox_storage_mib=2048)
+        validate_running_environment(larger)
+        warning = capsys.readouterr().err
+        assert '1024' in warning and '2048' in warning
+        with pytest.raises(RuntimeError, match='AVATAR_SANDBOX_IMAGE'):
+            validate_running_environment(Settings(data_dir=tmp_path, sandbox_image='sandbox:other'))
+    finally:
+        process.terminate()
+        process.wait(timeout=3)
+
+
 def test_office_uses_existing_system_runtime_without_downloading(monkeypatch):
     from scripts import install_runtime
     calls = []
@@ -208,32 +256,71 @@ def service_workspace(tmp_path):
     for service in ('redis', 'kafka'):
         (root / service).mkdir()
         shutil.copy2(ROOT / service / 'service.sh', root / service / 'service.sh')
-    (root / 'deploy').mkdir()
-    shutil.copy2(ROOT / 'deploy/personal-avatar.service.in', root / 'deploy/personal-avatar.service.in')
+    shutil.copytree(ROOT / 'deploy', root / 'deploy')
     (root / '.venv/bin').mkdir(parents=True)
     (root / '.venv/bin/python').symlink_to(sys.executable)
     (root / 'data').mkdir()
-    (root / '.env').write_text('AVATAR_PORT=18443\n')
-    (root / 'uvicorn.py').write_text("import signal\nfrom pathlib import Path\nPath('data/uvicorn.ready').touch()\nsignal.pause()\n")
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+    (root / '.env').write_text(f'AVATAR_PORT={port}\n')
+    (root / 'uvicorn.py').write_text(f"""from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == '/api/health' else 404)
+        self.end_headers()
+
+server = HTTPServer(('127.0.0.1', {port}), Health)
+Path('data/uvicorn.ready').touch()
+server.serve_forever()
+""")
     commands = root / 'commands.jsonl'
     binaries = root / 'bin'
     binaries.mkdir()
-    for name in ['systemctl', 'curl', 'uv']:
-        executable = binaries / name
-        executable.write_text(f'#!{sys.executable}\n' +
-            'import json,os,sys\nfrom pathlib import Path\n' +
-            'with open(os.environ["AVATAR_TEST_COMMANDS"],"a") as out:\n' +
-            ' out.write(json.dumps([Path(sys.argv[0]).name,*sys.argv[1:]])+"\\n")\n')
-        executable.chmod(0o755)
-    env = {**os.environ, 'PATH': str(binaries) + os.pathsep + os.environ['PATH'],
-           'XDG_CONFIG_HOME': str(root / 'config'), 'AVATAR_TEST_COMMANDS': str(commands),
-           'AVATAR_SANDBOX_MANAGED': '0', 'AVATAR_KAFKA_MANAGED': '0', 'AVATAR_REDIS_SOCKET': ''}
+    systemctl = binaries / 'systemctl'
+    systemctl.write_text(f'#!{sys.executable}\n' + """import json, os, signal, subprocess, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ['AVATAR_TEST_COMMANDS'], 'a') as out:
+    print(json.dumps(args), file=out)
+pid_file = Path('data/manager.pid')
+if 'show-environment' in args:
+    sys.exit(0 if os.getenv('AVATAR_TEST_USER_MANAGER') else 1)
+if 'start' in args:
+    subprocess.run(['./run.sh', '--prepare'], check=True)
+    with open('data/manager.log', 'a') as log:
+        process = subprocess.Popen(['./run.sh', '--serve'], stdout=log, stderr=log,
+                                   stdin=subprocess.DEVNULL, start_new_session=True)
+    pid_file.write_text(str(process.pid))
+elif 'show' in args and pid_file.exists():
+    print(pid_file.read_text())
+elif 'stop' in args and pid_file.exists():
+    os.kill(int(pid_file.read_text()), signal.SIGTERM)
+    pid_file.unlink()
+""")
+    systemctl.chmod(0o755)
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith('AVATAR_') and k not in ('DATABASE_URL', 'PGDATA')}
+    env.update(PATH=str(binaries) + os.pathsep + env['PATH'],
+               XDG_CONFIG_HOME=str(root / 'config'), AVATAR_TEST_COMMANDS=str(commands),
+               AVATAR_SANDBOX_MANAGED='0', AVATAR_KAFKA_MANAGED='0', AVATAR_REDIS_SOCKET='',
+               AVATAR_PYTHON=sys.executable)
     def call(*args):
         return subprocess.run(['bash', str(root / 'service.sh'), *args], cwd=root,
                               env=env, capture_output=True, text=True, timeout=10)
     def calls():
         return [json.loads(line) for line in commands.read_text().splitlines()] if commands.exists() else []
-    return SimpleNamespace(root=root, env=env, call=call, calls=calls)
+    try:
+        yield SimpleNamespace(root=root, env=env, call=call, calls=calls)
+    finally:
+        for name in ('avatar.pid', 'manager.pid'):
+            pid_file = root / 'data' / name
+            if pid_file.exists() and (pid := pid_file.read_text().strip()).isdigit():
+                if Path(f'/proc/{pid}/cwd').resolve() == root:
+                    os.kill(int(pid), 15)
 
 
 def test_service_help_and_invalid_command_have_no_side_effects(service_workspace):
@@ -255,7 +342,16 @@ def test_current_application_process_is_reused_and_stopped(service_workspace):
                                 'avatar.api.app:create_app'], cwd=workspace.root)
     pid_file = workspace.root / 'data/avatar.pid'
     pid_file.write_text(str(process.pid) + '\n')
+    stale = workspace.root / 'data/sandbox/ready'
+    stale.parent.mkdir()
+    stale.touch()
+    workspace.env['AVATAR_DATA_DIR'] = str(workspace.root / 'data')
+    workspace.env.pop('AVATAR_SANDBOX_ENABLED', None)
+    workspace.env.pop('AVATAR_SANDBOX_URL', None)
     try:
+        prepared = subprocess.run(['./run.sh', '--prepare'], cwd=workspace.root,
+                                  env=workspace.env, capture_output=True, text=True, timeout=5)
+        assert prepared.returncode == 0, prepared.stderr
         result = workspace.call('start')
         assert result.returncode == 0, result.stderr
         assert int(pid_file.read_text()) == process.pid, 'Starting twice must reuse the owned process'
@@ -329,21 +425,31 @@ def test_stop_rejects_invalid_pid_files(service_workspace, pid):
 
 def test_service_install_preserves_path_and_starts_systemd_once(service_workspace):
     workspace = service_workspace
-    result = workspace.call('install')
+    workspace.env['AVATAR_TEST_USER_MANAGER'] = '1'
+    old = subprocess.Popen([str(workspace.root / '.venv/bin/python'), '-m', 'uvicorn',
+                            'avatar.api.app:create_app'], cwd=workspace.root)
+    pid_file = workspace.root / 'data/avatar.pid'
+    pid_file.write_text(str(old.pid))
+    try:
+        result = workspace.call('install')
+        assert old.poll() is not None, 'Systemd install must drain the existing owned process'
+        assert not pid_file.exists()
+    finally:
+        if old.poll() is None:
+            old.terminate()
+        old.wait(timeout=3)
     assert result.returncode == 0, result.stderr
     unit = workspace.root / 'config/systemd/user/personal-avatar.service'
     text = unit.read_text()
     assert 'ExecStopPost=' not in text
     assert f'WorkingDirectory={workspace.root}\n' in text, 'Template substitution must preserve & and |'
-    assert f'ExecStart="{workspace.root}/run.sh"\n' in text, 'The foreground entry point must remain stable'
-    assert workspace.calls() == [
-        ['systemctl', '--user', 'daemon-reload'],
-        ['systemctl', '--user', 'enable', 'personal-avatar.service'],
-        ['systemctl', '--user', 'start', 'personal-avatar.service'],
-        ['curl', '-fsS', '--max-time', '2', 'http://127.0.0.1:18443/api/health'],
-    ], 'Install must enable, start once, then check health using .env'
+    assert f'ExecStartPre="{workspace.root}/run.sh" --prepare\n' in text
+    assert f'ExecStart="{workspace.root}/run.sh" --serve\n' in text
+    assert 'NoNewPrivileges=true' in text
+    assert workspace.calls().count(['--user', 'start', 'personal-avatar.service']) == 1
+    assert (workspace.root / 'data/uvicorn.ready').exists()
     assert workspace.call('stop').returncode == 0
-    assert workspace.calls()[-1] == ['systemctl', '--user', 'stop', 'personal-avatar.service']
+    assert ['--user', 'stop', 'personal-avatar.service'] in workspace.calls()
 
 
 def test_application_stop_leaves_postgres_running(service_workspace):
@@ -369,25 +475,19 @@ def test_application_stop_leaves_postgres_running(service_workspace):
     workspace.env['AVATAR_PG_HOME'] = str(pg_home)
     workspace.env['AVATAR_TEST_PG_STATE'] = str(workspace.root / 'data/pg-state')
     data = workspace.root / 'data'
-    try:
-        assert workspace.call('start').returncode == 0
-        # The fake HTTP check succeeds before run.sh necessarily execs the server.
-        ready = data / 'uvicorn.ready'
-        deadline = time.monotonic() + 5
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ready.exists(), 'The fake application must finish exec before it can be stopped'
-        assert workspace.call('stop').returncode == 0
-        assert workspace.calls() == [
-            ['pg_ctl', '-D', str(data / 'pgsql'), 'status'],
-            ['pg_ctl', '-D', str(data / 'pgsql'), '-l', str(data / 'pgsql.startup.log'), '-w', 'start'],
-            ['curl', '-fsS', '--max-time', '2', 'http://127.0.0.1:18443/api/health'],
-        ], 'Only startup may access PostgreSQL'
-        assert (data / 'pg-state').exists(), 'PostgreSQL stays available to other clients'
-    finally:
-        pid_file = data / 'avatar.pid'
-        if pid_file.exists():
-            subprocess.run(['kill', '-TERM', pid_file.read_text().strip()], check=False)
+    # The same preparation command runs in the foreground script and at systemd boot.
+    direct = subprocess.run(['./run.sh', '--prepare'], cwd=workspace.root,
+                            env=workspace.env, capture_output=True, text=True, timeout=5)
+    assert direct.returncode == 0, direct.stderr
+    assert (data / 'pg-state').exists()
+    result = workspace.call('start')
+    assert result.returncode == 0, result.stderr
+    assert (data / 'uvicorn.ready').exists()
+    assert workspace.call('stop').returncode == 0
+    pg_calls = [call for call in workspace.calls() if call[0] == 'pg_ctl']
+    assert sum('start' in call for call in pg_calls) == 1
+    assert all('stop' not in call for call in pg_calls)
+    assert (data / 'pg-state').exists(), 'PostgreSQL stays available to other clients'
 
 
 # Exercise Redis provisioning independently of the application
@@ -395,11 +495,13 @@ def test_application_stop_leaves_postgres_running(service_workspace):
 def test_configured_cache_requires_a_server(tmp_path):
     cache = tmp_path / 'redis'
     shutil.copytree(ROOT / 'redis', cache, ignore=shutil.ignore_patterns('*.sock', '*.lock', '*.pid', '*.log', 'bin', 'lib'))
+    shutil.copytree(ROOT / 'deploy', tmp_path / 'deploy')
     commands = tmp_path / 'commands'
     commands.mkdir()
     for name in ('bash', 'dirname', 'readlink', 'flock'):
         (commands / name).symlink_to(shutil.which(name))
-    env = {'PATH': str(commands), 'AVATAR_REDIS_SOCKET': ''}
+    (tmp_path / '.env').write_text('AVATAR_REDIS_SOCKET=\n')
+    env = {'PATH': str(commands)}
     command = [str(cache / 'service.sh'), 'start']
     disabled = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert disabled.returncode == 0 and not disabled.stderr
@@ -407,6 +509,22 @@ def test_configured_cache_requires_a_server(tmp_path):
     missing = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert missing.returncode != 0 and 'Redis' in missing.stderr
     assert not (cache / 'redis.sock').exists()
+
+def test_standalone_kafka_reads_env_and_honors_override(service_workspace):
+    workspace = service_workspace
+    env = workspace.env.copy()
+    env.pop('AVATAR_KAFKA_MANAGED')
+    (workspace.root / '.env').write_text("AVATAR_KAFKA_MANAGED=1\nAVATAR_KAFKA_PORT=invalid\n")
+    docker = workspace.root / 'bin/docker'
+    docker.write_text('#!/bin/sh\nexit 1\n')
+    docker.chmod(0o755)
+    command = [str(workspace.root / 'kafka/service.sh'), 'start']
+    loaded = subprocess.run(command, env=env, capture_output=True, text=True)
+    assert loaded.returncode != 0 and 'Kafka' in loaded.stderr
+    overridden = subprocess.run(command, env={**env, 'AVATAR_KAFKA_MANAGED': '0'},
+                                capture_output=True, text=True)
+    assert overridden.returncode == 0, overridden.stderr
+
 
 @pytest.mark.quick
 def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
@@ -419,7 +537,10 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
     assert {f.name for f in (tmp_path / 'sandbox').iterdir()} == {
         'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'requirements.txt'}
-    assert (tmp_path / 'scripts/prepare_sandbox.py').is_file()
+    for name in ('run.sh', 'service.sh', 'deploy/personal-avatar.service.in', 'deploy/env.sh',
+                 'scripts/prepare_sandbox.py', 'scripts/install_runtime.py', 'scripts/manage_accounts.py',
+                 'scripts/manage_entities.py', 'scripts/init_system_identity.py', 'scripts/wit_identity.py'):
+        assert (tmp_path / name).is_file(), f'Release 缺少 {name}'
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
     for distribution in ("wit_acps_identity", "wit_acps_amp", "wit_acps_task_runtime"):
@@ -447,11 +568,29 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', '')
     assert Settings.from_env().amp_kafka_brokers == ('127.0.0.1:19092',)
 
+    monkeypatch.setenv('AVATAR_KAFKA_BOOTSTRAP', '')
+    assert Settings.from_env().amp_kafka_brokers == ()
+
     monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', ' logs.test:9092, , archive.test:9093 ')
     monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '30')
     configured = Settings.from_env()
     assert configured.amp_sample_interval == 30
     assert configured.amp_kafka_brokers == ('logs.test:9092', 'archive.test:9093')
+
+
+def test_cli_port_sets_default_public_origin(monkeypatch):
+    import uvicorn
+    from avatar import cli
+    from avatar.core.config import public_url
+
+    monkeypatch.setenv('AVATAR_PORT', '18080')
+    monkeypatch.delenv('AVATAR_PUBLIC_URL', raising=False)
+    monkeypatch.setattr(sys, 'argv', ['avatar-platform', '--port', '19000'])
+    listen = {}
+    monkeypatch.setattr(uvicorn, 'run', lambda app, **options: listen.update(options))
+    cli.main()
+    assert listen['port'] == 19000
+    assert public_url() == 'http://127.0.0.1:19000'
 
 
 def test_amp_kafka_startup_retries_and_closes_producers(monkeypatch):

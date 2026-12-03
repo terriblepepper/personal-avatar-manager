@@ -6,12 +6,14 @@ case "${1:-}" in
   start|stop|status) action="$1" ;;
   *) echo '用法：kafka/service.sh start|stop|status' >&2; exit 2 ;;
 esac
+cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
+source deploy/env.sh
 if [[ "$action" == start && "${AVATAR_KAFKA_MANAGED:-0}" != 1 ]]; then exit 0; fi
-cd -- "$(dirname -- "$(readlink -f -- "$0")")"
+cd kafka
 key="$(printf '%s' "$PWD" | sha256sum)"
 name="personal-avatar-kafka-${key:0:16}"
 exec 8>kafka.lock
-flock -w 5 8
+flock -w 90 8 || { echo "Kafka 等待服务锁超时" >&2; exit 1; }
 command -v docker >/dev/null || { echo 'Kafka 需要 Docker' >&2; exit 1; }
 
 owner="$(docker container inspect --format '{{ index .Config.Labels "personal-avatar.kafka-dir" }}' "$name" 2>/dev/null || true)"
@@ -43,6 +45,15 @@ fi
 
 image="${AVATAR_KAFKA_IMAGE:-apache/kafka:4.1.2@sha256:5cc2a2fd93fa2687b44015eee04fb2c3edd9e526bd64bf8bec5ff1e268772e0e}"
 config="$(printf '%s\n' "$image" "$port" "$controller" "$(sha256sum broker.env)" | sha256sum | cut -d ' ' -f 1)"
+wait_ready() {
+  for _ in {1..120}; do
+    [[ "$(docker inspect --format '{{.State.Running}}' "$name")" == true ]] || break
+    if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then return 0; fi
+    sleep .5
+  done
+  echo "Kafka 未就绪，请检查 docker logs $name 及 127.0.0.1:$port。" >&2
+  return 1
+}
 if [[ "$owner" == "$PWD" ]]; then
   existing="$(docker container inspect --format '{{ index .Config.Labels "personal-avatar.kafka-config" }}' "$name")"
   if [[ "$existing" != "$config" ]]; then
@@ -50,6 +61,7 @@ if [[ "$owner" == "$PWD" ]]; then
     exit 1
   fi
   docker start "$name" >/dev/null
+  wait_ready
   exit 0
 fi
 mkdir -p data logs
@@ -65,3 +77,4 @@ docker run -d --pull=missing --name "$name" --label "personal-avatar.kafka-dir=$
   -e "KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:$port" \
   -e "KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:$controller" \
   "$image" >/dev/null
+wait_ready
