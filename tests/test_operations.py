@@ -205,6 +205,9 @@ def service_workspace(tmp_path):
     for name in ['run.sh', 'service.sh']:
         if (ROOT / name).exists():
             shutil.copy2(ROOT / name, root / name)
+    for service in ('redis', 'kafka'):
+        (root / service).mkdir()
+        shutil.copy2(ROOT / service / 'service.sh', root / service / 'service.sh')
     (root / 'deploy').mkdir()
     shutil.copy2(ROOT / 'deploy/personal-avatar.service.in', root / 'deploy/personal-avatar.service.in')
     (root / '.venv/bin').mkdir(parents=True)
@@ -224,7 +227,7 @@ def service_workspace(tmp_path):
         executable.chmod(0o755)
     env = {**os.environ, 'PATH': str(binaries) + os.pathsep + os.environ['PATH'],
            'XDG_CONFIG_HOME': str(root / 'config'), 'AVATAR_TEST_COMMANDS': str(commands),
-           'AVATAR_SANDBOX_MANAGED': '0'}
+           'AVATAR_SANDBOX_MANAGED': '0', 'AVATAR_KAFKA_MANAGED': '0', 'AVATAR_REDIS_SOCKET': ''}
     def call(*args):
         return subprocess.run(['bash', str(root / 'service.sh'), *args], cwd=root,
                               env=env, capture_output=True, text=True, timeout=10)
@@ -387,11 +390,11 @@ def test_application_stop_leaves_postgres_running(service_workspace):
             subprocess.run(['kill', '-TERM', pid_file.read_text().strip()], check=False)
 
 
-# Exercise the optional project-owned Redis independently of the application
+# Exercise Redis provisioning independently of the application
 
-def test_optional_cache_with_no_installed_server(tmp_path):
+def test_configured_cache_requires_a_server(tmp_path):
     cache = tmp_path / 'redis'
-    shutil.copytree(ROOT / 'redis', cache, ignore=shutil.ignore_patterns('*.sock', '*.lock', '*.pid', '*.log'))
+    shutil.copytree(ROOT / 'redis', cache, ignore=shutil.ignore_patterns('*.sock', '*.lock', '*.pid', '*.log', 'bin', 'lib'))
     commands = tmp_path / 'commands'
     commands.mkdir()
     for name in ('bash', 'dirname', 'readlink', 'flock'):
@@ -401,8 +404,8 @@ def test_optional_cache_with_no_installed_server(tmp_path):
     disabled = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
     assert disabled.returncode == 0 and not disabled.stderr
     env['AVATAR_REDIS_SOCKET'] = 'redis/redis.sock'
-    degraded = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
-    assert degraded.returncode == 0 and 'Redis' in degraded.stderr
+    missing = subprocess.run(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert missing.returncode != 0 and 'Redis' in missing.stderr
     assert not (cache / 'redis.sock').exists()
 
 @pytest.mark.quick

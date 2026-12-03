@@ -47,6 +47,9 @@ async def lifespan(app):
         stack.push_async_callback(asyncio.to_thread, state.database.close)
         stack.push_async_callback(asyncio.to_thread, state.chat.rag.store.close)
         stack.push_async_callback(state.chat.sandbox.aclose)
+        if state.changes.redis is not None:
+            stack.push_async_callback(state.changes.redis.aclose)
+            await state.changes.check_redis()
         if settings.amp_kafka_brokers:
             await check_amp_brokers(settings.amp_kafka_brokers)
         if settings.sandbox_enabled:

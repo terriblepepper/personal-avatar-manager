@@ -212,7 +212,7 @@ class Settings:
                    os.getenv('AVATAR_TOWN_OIDC_ISSUER', '').rstrip('/'),
                    tuple(v.strip() for v in os.getenv('AVATAR_TOWN_OIDC_AUDIENCES', '').split(',') if v.strip()),
                    require_database_url(os.getenv('DATABASE_URL')),
-                   os.getenv('AVATAR_REDIS_SOCKET', '').strip(),
+                   os.getenv('AVATAR_REDIS_SOCKET', 'redis/redis.sock').strip(),
                    os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '').strip(),
                    bootstrap,
                    **cls.sandbox_options(),

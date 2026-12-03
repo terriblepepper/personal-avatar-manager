@@ -56,6 +56,19 @@ class Changes:
         for event in self.watchers.get(key, ()):
             event.mark(key[0])
 
+    async def check_redis(self):
+        try:
+            async with asyncio.timeout(5):
+                while True:
+                    try:
+                        if await self.redis.ping():
+                            return
+                    except (RedisError, OSError):
+                        pass
+                    await asyncio.sleep(.2)
+        except TimeoutError as exc:
+            raise RuntimeError('Redis 未就绪，请检查 AVATAR_REDIS_SOCKET 和服务状态') from exc
+
     def generation_committed(self, user_id, request_id):
         if loop := self.loop:
             loop.call_soon_threadsafe(self.mark, ('generation', user_id, request_id))
