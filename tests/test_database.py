@@ -777,3 +777,49 @@ def test_explicit_settings_require_postgres_before_migrating_identities(tmp_path
 # postgres migration
 
 # sqlite snapshot
+
+
+def test_postgres_upgrade_preserves_original_skill(pg_database):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    import pytest
+    from wit.acps.aip.direct import DirectRpcError
+
+    from avatar.protocols.tasks.management import SystemManagementService
+    from avatar.protocols.tasks.store import SystemTaskStore, initialize_system_tasks
+    from avatar.core.db import now
+    from wit.acps.aip import AipContext
+
+    wire = AipContext('system', 'peer')
+    skill = 'avatar.manager.settings'
+    start = dict(id='first', command='start', taskId='skills', sessionId='s', senderId='peer',
+                 sentAt=now(), commandParams={'skillId':skill})
+    document = dict(id='product', taskId='skills', sessionId='s', senderId='system', sentAt=now(),
+                    status={'state':'awaiting-completion'}, commandHistory=[start], products=[])
+    with pg_database.connect(write=True) as db:
+        db.execute("""INSERT INTO system_management_tasks(local_aic,peer_aic,group_id,session_key,
+            session_id,task_id,command_id,document) VALUES('system','peer','','s','s','skills','first',?)""",
+                   (json.dumps(document),))
+    with pg_database.pool.connection() as raw:
+        initialize_system_tasks(raw)
+
+    async def check():
+        audit, authorization = AsyncMock(), AsyncMock()
+        runtime = SystemTaskStore(SystemManagementService(pg_database, 'https://example.invalid'),
+                                  'system', audit, authorization)
+        await runtime.open()
+        try:
+            continuation = {**start, 'id':'next', 'command':'continue',
+                            'dataItems':[{'type':'text','text':'继续配置'}]}
+            altered = {**continuation, 'commandParams':{'skillId':'avatar.manager.profile'}}
+            with pytest.raises(DirectRpcError) as refused:
+                await runtime.execute(altered, wire)
+            assert refused.value.error['code'] == -32009
+            accepted = await runtime.execute(continuation, wire)
+            assert accepted['status']['state'] == 'working'
+            await asyncio.gather(*runtime.workers.values())
+        finally:
+            await runtime.close()
+
+    asyncio.run(check())
