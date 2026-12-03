@@ -189,9 +189,9 @@ class Settings:
         amp = os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').strip() or bootstrap
         if not amp and not {'AVATAR_AMP_KAFKA_BROKERS', 'AVATAR_KAFKA_BOOTSTRAP'} <= os.environ.keys():
             amp = '127.0.0.1:19092'
-        interval = os.getenv('AVATAR_AMP_HEARTBEAT_INTERVAL')
-        if interval is None:
-            legacy = float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '0'))
+        interval = os.getenv('AVATAR_AMP_HEARTBEAT_INTERVAL', '').strip()
+        if not interval:
+            legacy = float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '').strip() or 0)
             interval = legacy if legacy > 0 else 30
         brokers = tuple(value.strip() for value in amp.split(',') if value.strip())
         if amp and not brokers:

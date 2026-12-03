@@ -642,6 +642,8 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     monkeypatch.delenv('AVATAR_AMP_KAFKA_BROKERS', raising=False)
     monkeypatch.delenv('AVATAR_AMP_SAMPLE_INTERVAL', raising=False)
     monkeypatch.delenv('AVATAR_AMP_HEARTBEAT_INTERVAL', raising=False)
+    monkeypatch.setenv('AVATAR_AMP_HEARTBEAT_INTERVAL', '  ')
+    monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '')
     defaults = Settings.from_env()
     assert defaults.amp_heartbeat_interval == 30 and defaults.amp_kafka_brokers == ('dispatch.test:9092',)
     monkeypatch.delenv('AVATAR_KAFKA_BOOTSTRAP')
@@ -720,6 +722,52 @@ def test_amp_kafka_shared_connection_and_strict_ack(monkeypatch):
     assert factory.call_count == 2
     factory.assert_called_with(bootstrap_servers=['broker.test:9092'], enable_idempotence=True, request_timeout_ms=10000)
     producer.stop.assert_awaited_once()
+
+
+def test_amp_close_and_fatal_error_drain_inflight_audit(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from avatar.protocols.transport import amp_kafka
+
+    async def check(fatal):
+        starting, ready, sending, ack = (asyncio.Event() for _ in range(4))
+
+        async def start():
+            starting.set()
+            await ready.wait()
+
+        async def send(topic, payload, *, key):
+            if topic == 'amp.heartbeat':
+                raise RuntimeError('failed heartbeat')
+            sending.set()
+            await ack.wait()
+
+        producer = Mock(start=start, send_and_wait=send, stop=AsyncMock(side_effect=OSError('stop failed')))
+        factory = Mock(return_value=producer)
+        monkeypatch.setattr(amp_kafka, 'AIOKafkaProducer', factory)
+        kafka = amp_kafka.AmpKafka(('broker.test',))
+        audit = asyncio.create_task(kafka.publish('amp.audit', 'owner', b'audit'))
+        await starting.wait()
+        if fatal:
+            ready.set()
+            await sending.wait()
+            with pytest.raises(RuntimeError, match='failed heartbeat'):
+                await kafka.publish('amp.heartbeat', 'owner', b'alive')
+        close = asyncio.create_task(kafka.close())
+        await asyncio.sleep(0)
+        assert not close.done()
+        ready.set()
+        await sending.wait()
+        producer.stop.assert_not_awaited()
+        ack.set()
+        await asyncio.gather(audit, close)
+        await kafka.close()
+        producer.stop.assert_awaited_once()
+        with pytest.raises(RuntimeError, match='closed'):
+            await kafka.publish('amp.audit', 'owner', b'after close')
+        factory.assert_called_once()
+    for fatal in (False, True):
+        asyncio.run(check(fatal))
 
 
 # frontend serving

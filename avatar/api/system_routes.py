@@ -28,6 +28,8 @@ def system_acs(request: Request):
 @router.get('/api/system/aip/status')
 def system_aip_status(request: Request):
     result = request.app.state.system_aip.status()
+    heartbeat = result['amp_heartbeat']
+    result['amp_heartbeat'] = {key: heartbeat[key] for key in ('enabled', 'active')}
     registration = request.app.state.system_registration.status()
     result['registration'] = {key: registration[key] for key in ('enabled', 'running', 'phase', 'updated_at')}
     return result

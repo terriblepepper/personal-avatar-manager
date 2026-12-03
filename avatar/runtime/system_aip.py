@@ -56,6 +56,8 @@ class SystemAipRuntime:
             return
         agent = None
         try:
+            if self.owns_heartbeat:
+                self.heartbeat.start()
             settings = self.settings
             endpoint = system_aip_endpoint(settings.system_aip_public_url)
             parsed = urlsplit(endpoint['url'])
@@ -90,10 +92,11 @@ class SystemAipRuntime:
                                                server_name=parsed.hostname, base_path='/aip', public_endpoint=endpoint['url'],
                                                listener=listener), required=True)
             await agent.start()
-            self.agent, self.listener = agent, agent.context.get(DIRECT_MTLS_SERVER)
+            server = agent.context.get(DIRECT_MTLS_SERVER)
+            await self.heartbeat.register('system', 'system', selected_aic, paths.root, server)
+            self.agent, self.listener = agent, server
             self.directory, self.aic = directory, selected_aic
             self.reason = 'ready'
-            self.heartbeat.register('system', 'system', selected_aic, paths.root, self.listener)
         except (asyncio.CancelledError, Exception) as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
             self.reason = 'stopped' if cancelled else 'identity_or_configuration_not_ready'

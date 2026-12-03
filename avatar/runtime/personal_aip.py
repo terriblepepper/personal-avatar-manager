@@ -135,6 +135,8 @@ class PersonalAipRuntime:
         return endpoint, config
 
     async def activate(self, row):
+        if self.owns_heartbeat:
+            self.heartbeat.start()
         endpoint, config = await run_blocking(self._materials, row)
         directory = CachedEntityDirectory({row['aic']: config}, LocalEntityDirectory({row['aic']: config}), ttl=60)
         await directory.select(row['aic'])
@@ -154,14 +156,14 @@ class PersonalAipRuntime:
         agent.install(handler, required=True)
         try:
             await agent.start()
+            server = agent.context.get(DIRECT_MTLS_SERVER)
+            await self.heartbeat.register('personal', row['user_id'], row['aic'], identity_root,
+                                          server, batch_size=self.batch_size)
         except BaseException:
-            await stop_entity_agent(agent, directory, row['aic'])
+            await finish_on_cancel(stop_entity_agent(agent, directory, row['aic']))
             raise
         self.directories[row['user_id']] = directory
-        server = agent.context.get(DIRECT_MTLS_SERVER)
         self.instances[row['user_id']] = (row['aic'], agent, server, endpoint['url'])
-        self.heartbeat.register('personal', row['user_id'], row['aic'], identity_root, server,
-                                batch_size=self.batch_size)
 
     # 职责：关闭各实体监听器；允许重复调用，部分启动失败也能清理。
     async def stop(self):

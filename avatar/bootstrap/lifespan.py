@@ -49,6 +49,7 @@ async def lifespan(app):
         if state.changes.redis is not None:
             stack.push_async_callback(state.changes.redis.aclose)
             await state.changes.check_redis()
+        state.amp_heartbeat.start()
         stack.push_async_callback(state.amp_heartbeat.close)
         if settings.sandbox_enabled:
             await state.chat.sandbox.start(pressure_provider=lambda: state.rag_resources.pressure)
