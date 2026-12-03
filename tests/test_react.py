@@ -343,6 +343,9 @@ def test_stream_guard_interrupts_while_provider_is_silent(monkeypatch):
         await asyncio.Event().wait()
 
     async def run():
+        loop = asyncio.get_running_loop()
+        clock = loop.time
+        monkeypatch.setattr(loop, 'time', lambda: clock() - 1000)
         with execution_guard(guard), pytest.raises(HTTPException, match='任务已取消'):
             await asyncio.wait_for(turns.stream_final(source(), sent.append, None, check_writer=lambda: None), 1)
     asyncio.run(run())
