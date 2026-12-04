@@ -7,7 +7,7 @@ import unicodedata
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 from avatar.contracts.profile_fields import public_profile
 from avatar.core.db import now, dump
 

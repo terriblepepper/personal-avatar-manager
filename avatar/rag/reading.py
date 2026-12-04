@@ -10,7 +10,7 @@ from typing import Literal
 from avatar.files.parsing.text_worker import read_original
 from avatar.core.execution import run_blocking
 from avatar.core.text_budget import AgentText
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 from avatar.files.parsing.images import jpeg_bytes
 from avatar.files.word_pdfs import WORD_SUFFIXES
 from avatar.files.parsing.media_commands import command, probe

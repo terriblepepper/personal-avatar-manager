@@ -7,7 +7,7 @@ from hashlib import sha256
 from fastapi import HTTPException
 from pydantic import Field
 
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 
 from avatar.conversation.loop.store import RunConflict
 from avatar.conversation.tools.html import HtmlFile, checked_args, create_html

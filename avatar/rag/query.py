@@ -1,5 +1,5 @@
 """受限自查询：模型只构造语义查询和元数据条件，权限范围始终由业务库决定。"""
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 from avatar.core.text_budget import AgentText, fits_text_budget, budget_error
 from avatar.files.library.catalog import model_animation_metadata
 from enum import StrEnum

@@ -25,7 +25,7 @@ class TownPublicAuthorization:
             if not isinstance(session,str) or len(session)>128:
                 raise ManagementTaskError(-32602,'访客会话标识无效')
             scope=['anonymous',context.peer_aic,getattr(context,'group_id',None) or '',session]
-            return {'issuer':'','subject':'','anonymous':True,
+            return {'issuer':'','subject':'','anonymous':True, 'shared_gateway':not session,
                     'visitor_id':hashlib.sha256(dump(scope).encode()).hexdigest()}
         if not isinstance(value, str) or not value.startswith('Bearer ') or not 1 <= len(value[7:]) <= 16384:
             raise ManagementTaskError(-32008, '访客 access token 格式无效')
@@ -60,5 +60,5 @@ class TownPublicAuthorization:
                 '访客凭据失效' if exc.status_code == 401 else '访客认证服务暂不可用') from None
         except (jwt.PyJWTError, ValueError, TypeError, KeyError, AttributeError):
             raise ManagementTaskError(-32008, '访客令牌签名、issuer、受众或权限无效') from None
-        return {'issuer': self.oidc.issuer, 'subject': claims['sub'],
+        return {'issuer': self.oidc.issuer, 'subject': claims['sub'], 'shared_gateway':False,
                 'visitor_id': hashlib.sha256(dump([self.oidc.issuer, claims['sub']]).encode()).hexdigest()}

@@ -20,7 +20,7 @@ from avatar.protocols.tasks.store import ManagementTaskError
 
 
 TERMINAL = ('completed', 'canceled', 'failed', 'rejected')
-log = logging.getLogger(__name__)
+log = logging.getLogger('uvicorn.error.' + __name__)
 
 
 class PersonalDirect:
@@ -75,7 +75,13 @@ class PersonalDirect:
         incoming = asyncio.Event()
         self.admissions[incoming] = context.local_aic
         try:
-            return await self.admitted(command, context, owner, target, principal, authorize, audit)
+            result = await self.admitted(command, context, owner, target, principal, authorize, audit)
+            op = command['command']
+            if op in ('get', 'cancel', 'complete'):
+                trace = log.debug if op == 'get' else log.info
+                trace('Personal AIP op=%s taskId=%.128r sessionId=%.128r peer=%.128r state=%s resultId=%.128r',
+                      op, result['taskId'], result['sessionId'], context.peer_aic, result['status']['state'], result['id'])
+            return result
         finally:
             self.admissions.pop(incoming, None)
             incoming.set()

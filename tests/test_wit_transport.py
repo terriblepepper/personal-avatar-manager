@@ -254,7 +254,7 @@ def add_personal_identity(db, identity, owner):
     db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
 
 
-def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, monkeypatch):
+def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, monkeypatch, caplog):
     ca = issue('Ephemeral test CA')
     identity = Identity(entity_identity_paths(tmp_path, 'owner'), new_aic(3), ca, 'owner')
     settings = Settings(data_dir=tmp_path, entity_aip_enabled=True, entity_aip_port=identity.port,
@@ -325,6 +325,9 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
             invalid = command(identity, identity, 'personal-task', 'cancel')
             rejected = await rpc(identity, identity, invalid, visitor)
             assert rejected['error']['code'] == -32004
+            refusals = [record.getMessage() for record in caplog.records if 'Personal AIP rejected' in record.getMessage()]
+            assert any('code=-32004' in line and 'personal-task' in line and 'cancel' in line for line in refusals)
+            assert all(question not in line and token not in line for line in refusals)
         finally:
             await runtime.stop()
         audits = records(identity, 'audit', question, token)

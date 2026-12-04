@@ -1,6 +1,6 @@
 """Discover and stage public originals inside the current ReAct turn."""
 from avatar.conversation.tools.material_delivery import DELIVER_MATERIALS, FindMaterial, delivery_receipt
-from avatar.conversation.tools.material_search import MaterialDiscovery
+from avatar.rag.material_search import MaterialDiscovery
 from avatar.core.execution import run_blocking
 from avatar.conversation.loop.runtime import SUPPORTED_CHECKPOINTS
 from avatar.conversation.loop.runtime_context import turn_context

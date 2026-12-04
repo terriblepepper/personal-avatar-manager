@@ -10,11 +10,13 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.db import now, dump, event
+from avatar.core.tokens import estimate
 from avatar.core.revisions import next_modified_at
 from avatar.core.revisions import ModifiedAt
 
 from avatar.files.uploads.validation import TYPES, inspect_file
 from avatar.files.library.batch import select
+from avatar.files.library.catalog import fit_catalog
 from avatar.files.library.folders import ensure_folders, ensure_filename_available, inherited, validate_path
 from avatar.files.uploads.batches import audit_detail
 from avatar.files.word_pdfs import discard_original
@@ -177,6 +179,24 @@ class AttachmentService:
                     visibility_override=bool(item['visibility_override']), lifecycle='saved' if item['saved_at'] else 'staged',
                     download_url=('/api/admin/attachments/' if admin else '/api/me/attachments/') + item['id'])
         return item
+
+    @staticmethod
+    def prompt_catalog(db, user_id, question, *, include_private=False):
+        rows = db.execute("""SELECT id,filename,left(caption,300) AS caption,count(*) OVER () AS total
+            FROM attachments WHERE user_id=? AND (?=1 OR (visibility='public' AND saved_at IS NOT NULL))
+            ORDER BY (strpos(lower(?),lower(filename))>0 OR strpos(lower(filename),nullif(lower(?),''))>0
+                      OR strpos(lower(?),lower(id))>0) DESC NULLS LAST, created_at DESC,id LIMIT 12""",
+            (user_id, int(include_private), question, question, question)).fetchall()
+        candidates = [{'id':r['id'], 'filename':r['filename'],
+                       **({'description':r['caption']} if r['caption'] else {})} for r in rows]
+        total = rows[0]['total'] if rows else 0
+        summary = {'total':total, 'shown':len(rows), 'hint':'其余资料可用 search_materials 检索或按文件分页浏览。'}
+        overhead = estimate(dump({'attachments':[], 'attachments_summary':summary}))
+        shown = fit_catalog(candidates, question, 800 - overhead)
+        result = {'attachments':shown}
+        if total > len(shown):
+            result['attachments_summary'] = {**summary, 'shown':len(shown)}
+        return result
 
     def public_context(self,user_id,references=None,question='',db=None,*,target_aic=None,include_private=False):
         with (nullcontext(db) if db is not None else self.database.connect()) as connection:

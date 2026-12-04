@@ -8,7 +8,6 @@ from avatar.protocols.tasks import personal_turns as turns
 
 
 WORKING_TIMEOUT = 480
-PROGRESS_INTERVAL = 8
 log = logging.getLogger('uvicorn.error.' + __name__)
 PUBLIC_STAGES = {
     'memory': '读取会话上下文', 'compressing': '整理会话上下文',
@@ -16,6 +15,8 @@ PUBLIC_STAGES = {
     'tool_selection': '判断所需工具', 'rag_retrieving': '检索相关资料',
     'material_reading': '读取相关资料', 'tool_catalog': '查询候选资料',
     'tool_action': '执行已选择的操作',
+    'connecting': '连接模型平台', 'waiting': '等待模型响应', 'processing': '模型正在推理',
+    'generating': '正在生成答复', 'model_progress': '正在持续生成答复',
     'result_writing': '整理最终答复', 'model_stream': '模型响应流已连接',
 }
 
@@ -29,8 +30,6 @@ class WorkingProgress:
         self.started = time.monotonic()
         self.message = '任务已接收，等待可用执行资源'
         self.revision = 0
-        self.snapshot_key = None
-        self.envelope = {}
 
     def update(self, event):
         if event.get('group') == 'model_io':
@@ -48,7 +47,7 @@ class WorkingProgress:
             stage = PUBLIC_STAGES.get(event.get('stage'))
         else:
             return
-        if stage and stage != self.message:
+        if stage and (stage != self.message or event.get('stage') == 'model_progress'):
             self.message = stage
             self.revision += 1
 
@@ -74,10 +73,11 @@ class WorkingProgress:
     def view(self, result):
         # Progress is a new message, while the ledger retains the working ID used by finish().
         elapsed = max(0, int(time.monotonic()-self.started))
-        key = (self.revision, elapsed//PROGRESS_INTERVAL)
-        if self.snapshot_key != key:
-            self.snapshot_key = key
-            self.envelope = {'id':uuid.uuid4().hex, 'sentAt':now(),
-                             'status':{**result['status'], 'dataItems':[
-                                 {'type':'text','text':f'{self.message}（已等待 {elapsed} 秒）'}]}}
-        return {**result, **self.envelope}
+        log.debug('Personal AIP progress taskId=%.128r sessionId=%.128r stage=%s revision=%d elapsed=%d',
+                  self.ids[0], self.ids[1], self.message, self.revision, elapsed)
+        return working_snapshot(result, f'{self.message}（已等待 {elapsed} 秒）')
+
+
+def working_snapshot(result, message):
+    return {**result, 'id':uuid.uuid4().hex, 'sentAt':max(now(), result['sentAt']),
+            'status':{**result['status'], 'dataItems':[{'type':'text','text':message}]}}

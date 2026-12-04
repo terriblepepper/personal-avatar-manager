@@ -95,6 +95,9 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
                 raise
             return await self.service.present(command, result)
         except ManagementTaskError as exc:
+            log.warning('Personal AIP rejected op=%.16r taskId=%.128r sessionId=%.128r peer=%.128r code=%d reason=%s',
+                        command.get('command'), command.get('taskId'), command.get('sessionId'), context.peer_aic,
+                        exc.code, exc.message)
             await self.audit(command, context, 'rejected', 'rejected')
             raise DirectRpcError({'code': exc.code, 'message': exc.message}) from None
 

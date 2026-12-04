@@ -123,7 +123,9 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             progress = await issue('get')
             assert progress['status']['state']=='working' and progress['status']['dataItems']
             assert changed(accepted) < changed(progress)
-            assert changed(await issue('get')) == changed(progress)
+            second = await issue('get')
+            assert changed(second) == changed(progress)
+            assert second['id'] != progress['id'] and second['sentAt'] >= progress['sentAt']
             assert await send(service, owner, start) == accepted
             with pytest.raises(ManagementTaskError, match='该访客已有请求正在处理'):
                 await issue('start', taskId='duplicate', sessionId='other-session')
@@ -322,3 +324,73 @@ def test_personal_intent_follows_business_validation_and_failed_audit_rolls_back
         await asyncio.gather(*tuple(service.running))
 
     asyncio.run(check())
+
+
+def test_working_poll_refreshes_envelope_and_reports_safe_stages(monkeypatch):
+    from avatar.protocols.tasks import town_progress
+    from avatar.protocols.tasks.town_progress import WorkingProgress
+
+    clock = [100.0]
+    monkeypatch.setattr(town_progress, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    stamp = now()
+    result = {'id':'writer', 'taskId':'task', 'sessionId':'s', 'sentAt':stamp,
+              'status':{'state':'working', 'stateChangedAt':stamp}}
+    progress = WorkingProgress(result, {'run_id':'run'})
+    for second, stage, expected in [(1, 'model_stream', '模型响应流已连接'), (2, 'processing', '模型正在推理'),
+                                    (5, 'generating', '正在生成答复'), (6, 'model_progress', '正在持续生成答复')]:
+        clock[0] = 100 + second
+        progress.update({'type':'status', 'stage':stage, 'message':'private upstream details'})
+        first = progress.view(result)
+        again = progress.view(result)
+        assert first['id'] != again['id']
+        assert stamp <= first['sentAt'] <= again['sentAt']
+        assert again['status']['stateChangedAt'] == stamp
+        assert again['status']['dataItems'][0]['text'] == f'{expected}（已等待 {second} 秒）'
+    remote = SimpleNamespace(progress={})
+    a, b = (PersonalTaskService.working_view(remote, (), result) for _ in range(2))
+    assert a['id'] != b['id'] and stamp <= a['sentAt'] <= b['sentAt']
+    assert a['status']['stateChangedAt'] == b['status']['stateChangedAt'] == stamp
+
+
+def test_anonymous_gateway_limits_concurrent_sessions(endpoint, monkeypatch):
+    from dataclasses import replace
+    service, owner = endpoint
+    settings = replace(service.settings, town_public_enabled=True)
+    service.public_authorization.settings = settings
+    service.settings = settings
+    hold = asyncio.Event()
+    async def wait_for_cancel(*args, **kw):
+        await hold.wait()
+    monkeypatch.setattr(service, 'answer', wait_for_cancel)
+
+    async def submit(session, task, cookie=''):
+        wire = AipContext('local', 'gateway', headers={'x-avatar-visitor-session':cookie} if cookie else {})
+        principal = await service.public_authorization.authorize(wire)
+        start = command('start', sessionId=session, taskId=task, senderId='gateway')
+        return await service.direct.execute(start, wire, owner, service.target(owner,'local'), principal, allow, allow)
+
+    async def run():
+        try:
+            assert (await submit('s1', 'a'))['status']['state'] == 'accepted'
+            with pytest.raises(ManagementTaskError) as same:
+                await submit('s1', 'b')
+            assert same.value.code == -32010
+            assert (await submit('s2', 'c'))['status']['state'] == 'accepted'
+            service.settings = replace(settings, town_gateway_concurrency=2)
+            with pytest.raises(ManagementTaskError) as full:
+                await submit('s3', 'd')
+            assert full.value.code == -32010
+            assert (await submit('s4', 'e', 'one'))['status']['state'] == 'accepted'
+            with pytest.raises(ManagementTaskError) as individual:
+                await submit('s5', 'f', 'one')
+            assert individual.value.code == -32010
+            with service.database.connect(write=True) as db:
+                db.execute('INSERT INTO town_access_limits(owner_id,total_daily_limit) VALUES(?,3)', (owner,))
+            with pytest.raises(ManagementTaskError, match='额度') as quota:
+                await submit('s6', 'g', 'two')
+            assert quota.value.code == -32010
+            with service.database.connect() as db:
+                assert db.execute('SELECT count(*) FROM town_visitor_requests').fetchone()[0] == 3
+        finally:
+            await service.direct.stop('local')
+    asyncio.run(run())

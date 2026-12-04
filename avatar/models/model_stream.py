@@ -375,7 +375,8 @@ async def _stream_once(model, config, api_key, system, history, message, collect
                 receiving = True
                 if report_stream:
                     report_stream(True)
-                yield {'type': 'status', 'stage': 'generating', 'message': '生成回答'}
+                if not report_stream:
+                    yield {'type': 'status', 'stage': 'generating', 'message': '生成回答'}
                 content_limit = response_limit(config)
                 if 'text/event-stream' not in response.headers.get('content-type', ''):
                     # 部分兼容平台忽略 stream=true 并返回完整 JSON，此时只显示一次真实完整回答，
@@ -470,7 +471,7 @@ async def _stream_once(model, config, api_key, system, history, message, collect
                     if text or thought or fragments.size > size_before:
                         timestamp = loop.time()
                         watchdog.reschedule(timestamp + idle_limit)
-                        if collect and timestamp - last_update >= 10:
+                        if (collect or report_stream) and timestamp - last_update >= 10:
                             last_update = timestamp
                             yield {'type': 'status', 'stage': 'model_progress',
                                    'message': f'正在接收模型输出，已用时 {int(timestamp - started)} 秒'}
@@ -481,6 +482,8 @@ async def _stream_once(model, config, api_key, system, history, message, collect
                         if not isinstance(text, str):
                             raise ValueError('Invalid text delta')
                         fragments.account(text)
+                        if report_stream and not visible and text.strip():
+                            yield {'type': 'status', 'stage': 'generating', 'message': '生成回答'}
                         visible|=bool(text.strip())
                         if assemble: chunks.write(text)
                         if not collect: yield {'type': 'delta', 'text': text}
