@@ -100,7 +100,7 @@ class AmpHeartbeatScheduler:
     def __init__(self, settings):
         self.settings = settings
         self.interval = settings.amp_heartbeat_interval
-        self.kafka = AmpKafka(settings.amp_kafka_brokers)
+        self._open_publishers()
         self.registration_lock = asyncio.Lock()
         self.targets = {}
         self.queue = []
@@ -115,9 +115,14 @@ class AmpHeartbeatScheduler:
         heapq.heappush(self.queue, (due, next(self.sequence), target))
         self.changed.set()
 
+    def _open_publishers(self):
+        self.kafka = AmpKafka(self.settings.amp_kafka_brokers)
+        brokers = self.settings.amp_heartbeat_kafka_brokers
+        self.heartbeat_kafka = AmpKafka(brokers) if brokers and brokers != self.kafka.brokers else self.kafka
+
     def start(self):
         if self.kafka.closed:
-            self.kafka = AmpKafka(self.settings.amp_kafka_brokers)
+            self._open_publishers()
             self.changed = asyncio.Event()
             self.registration_lock = asyncio.Lock()
 
@@ -223,7 +228,7 @@ class AmpHeartbeatScheduler:
 
     async def _publish(self, target, payload):
         async with asyncio.timeout(3):
-            await self.kafka.publish('amp.heartbeat', target.aic, payload)
+            await self.heartbeat_kafka.publish('amp.heartbeat', target.aic, payload)
 
     def status(self, kind, owner):
         target = self.targets.get((kind, owner))
@@ -241,7 +246,8 @@ class AmpHeartbeatScheduler:
                 'system_active': system['active'],
                 'personal_active_count': sum(1 for t in tuple(self.targets.values())
                                              if t.kind == 'personal' and t.listener.serving),
-                'sent_total': self.sent, 'failed_total': self.failed, 'kafka_connected': self.kafka.connected}
+                'sent_total': self.sent, 'failed_total': self.failed, 'kafka_connected': self.kafka.connected,
+                'heartbeat_kafka_connected': self.heartbeat_kafka.connected}
 
     async def close(self):
         async with self.registration_lock:
@@ -254,4 +260,7 @@ class AmpHeartbeatScheduler:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self.worker = None
-            await self.kafka.close()
+            if self.heartbeat_kafka is self.kafka:
+                await self.kafka.close()
+            else:
+                await asyncio.gather(self.kafka.close(), self.heartbeat_kafka.close())

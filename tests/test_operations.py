@@ -640,12 +640,14 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     monkeypatch.setenv('DATABASE_URL', 'postgresql:///avatar_test')
     monkeypatch.setenv('AVATAR_KAFKA_BOOTSTRAP', 'dispatch.test:9092')
     monkeypatch.delenv('AVATAR_AMP_KAFKA_BROKERS', raising=False)
+    monkeypatch.delenv('AVATAR_AMP_HEARTBEAT_KAFKA_BROKERS', raising=False)
     monkeypatch.delenv('AVATAR_AMP_SAMPLE_INTERVAL', raising=False)
     monkeypatch.delenv('AVATAR_AMP_HEARTBEAT_INTERVAL', raising=False)
     monkeypatch.setenv('AVATAR_AMP_HEARTBEAT_INTERVAL', '  ')
     monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '')
     defaults = Settings.from_env()
     assert defaults.amp_heartbeat_interval == 30 and defaults.amp_kafka_brokers == ('dispatch.test:9092',)
+    assert defaults.amp_heartbeat_kafka_brokers == ()
     monkeypatch.delenv('AVATAR_KAFKA_BOOTSTRAP')
     monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', '')
     assert Settings.from_env().amp_kafka_brokers == ('127.0.0.1:19092',)
@@ -654,6 +656,7 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     assert Settings.from_env().amp_kafka_brokers == ()
 
     monkeypatch.setenv('AVATAR_AMP_KAFKA_BROKERS', ' logs.test:9092, , archive.test:9093 ')
+    monkeypatch.setenv('AVATAR_AMP_HEARTBEAT_KAFKA_BROKERS', ' monitor.test:9092, backup.test:9093 ')
     monkeypatch.setenv('AVATAR_AMP_SAMPLE_INTERVAL', '15')
     configured = Settings.from_env()
     assert configured.amp_heartbeat_interval == 15
@@ -663,6 +666,7 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     with pytest.raises(ValueError):
         Settings.from_env()
     assert configured.amp_kafka_brokers == ('logs.test:9092', 'archive.test:9093')
+    assert configured.amp_heartbeat_kafka_brokers == ('monitor.test:9092', 'backup.test:9093')
 
 
 def test_cli_port_sets_default_public_origin(monkeypatch):

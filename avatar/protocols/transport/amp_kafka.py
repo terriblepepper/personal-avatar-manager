@@ -1,4 +1,4 @@
-"""One lazy, acknowledged AMP Kafka connection per application."""
+"""Lazy AMP Kafka delivery with broker acknowledgement."""
 import asyncio
 import json
 import logging
