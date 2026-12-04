@@ -176,6 +176,10 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 
 `user-data-chat-references-v11` 将聊天文件使用和资料引用按原件所有者迁入用户分区。保留消息与原件归属校验、复合键、消息和原件删除时的清理、资料顺序。旧名以调用者权限访问。已获准查看共享聊天文件的成员可读对应使用记录，写入仍限原件所有者。
 
+### 会话技能授权
+
+`user-data-session-skills-v12` 将会话技能授权写入会话所有者分区。保留技能与会话归属校验、授权值、全局技能引用和级联。执行缓存读取实际行版本。旧关系仍暴露相同业务列与调用者权限。
+
 ## 开发与测试隔离
 
 先创建仅供测试的数据库并允许测试角色在其中创建 schema。`TEST_POSTGRES_URL` 须显式指定库名，`test` 必须是由开头、结尾、下划线或连字符分隔的完整词，如 `avatar_test`。

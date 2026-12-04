@@ -25,11 +25,6 @@ STATEMENTS = (
       user_id TEXT PRIMARY KEY REFERENCES users(id),
       table_name TEXT NOT NULL UNIQUE CHECK(table_name ~ '^chat_messages_u_[0-9a-f]{24}$'),
       created_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS chat_session_skills (
-      conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-      skill_id TEXT NOT NULL,
-      enabled BIGINT NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),last_used_at TEXT NOT NULL DEFAULT '', authorized BIGINT NOT NULL DEFAULT 0,
-      PRIMARY KEY(conversation_id,skill_id))""",
     """CREATE TABLE IF NOT EXISTS conversation_diagrams (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
       conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
@@ -168,19 +163,6 @@ RETURN NEW; END $avatar$""",
 END $avatar$""",
     """CREATE OR REPLACE TRIGGER chat_output_owner BEFORE INSERT OR UPDATE OF generated_message_id
 ON chat_files FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_output_owner()""",
-    """CREATE OR REPLACE FUNCTION avatar_trigger_session_skill_owner() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
-IF NOT EXISTS(SELECT 1 FROM chat_conversations c JOIN agent_skills s ON s.user_id=c.user_id
-                      WHERE c.id=NEW.conversation_id AND s.id=NEW.skill_id AND c.platform='web' AND c.parent_id IS NULL) THEN
-RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'session skill owner mismatch';
-END IF;
-RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER session_skill_owner BEFORE INSERT ON chat_session_skills FOR EACH ROW EXECUTE FUNCTION avatar_trigger_session_skill_owner()""",
-    """CREATE OR REPLACE FUNCTION avatar_trigger_session_skill_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
-IF NEW.conversation_id IS DISTINCT FROM OLD.conversation_id OR NEW.skill_id IS DISTINCT FROM OLD.skill_id THEN
-RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'session skill association is immutable';
-END IF;
-RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER session_skill_immutable BEFORE UPDATE OF conversation_id,skill_id ON chat_session_skills FOR EACH ROW EXECUTE FUNCTION avatar_trigger_session_skill_immutable()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_rag_chat_insert() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 INSERT INTO file_rag_documents(source,file_id,user_id,cache_epoch) VALUES('chat',NEW.id,NEW.user_id,coalesce((SELECT epoch FROM file_rag_epochs WHERE user_id=NEW.user_id),''));
 RETURN NEW; END $avatar$""",
@@ -235,4 +217,25 @@ BEGIN
 END $avatar$""",
     """CREATE OR REPLACE TRIGGER chat_file_usage_owner BEFORE INSERT OR UPDATE OF message_id,file_id
 ON chat_file_usages FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_file_usage_owner()""",
+)
+
+CHAT_SESSION_SKILLS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS chat_session_skills (
+      conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+      skill_id TEXT NOT NULL,
+      enabled BIGINT NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),last_used_at TEXT NOT NULL DEFAULT '', authorized BIGINT NOT NULL DEFAULT 0,
+      PRIMARY KEY(conversation_id,skill_id))""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_session_skill_owner() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
+IF NOT EXISTS(SELECT 1 FROM chat_conversations c JOIN agent_skills s ON s.user_id=c.user_id
+                      WHERE c.id=NEW.conversation_id AND s.id=NEW.skill_id AND c.platform='web' AND c.parent_id IS NULL) THEN
+RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'session skill owner mismatch';
+END IF;
+RETURN NEW; END $avatar$""",
+    """CREATE OR REPLACE TRIGGER session_skill_owner BEFORE INSERT ON chat_session_skills FOR EACH ROW EXECUTE FUNCTION avatar_trigger_session_skill_owner()""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_session_skill_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
+IF NEW.conversation_id IS DISTINCT FROM OLD.conversation_id OR NEW.skill_id IS DISTINCT FROM OLD.skill_id THEN
+RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'session skill association is immutable';
+END IF;
+RETURN NEW; END $avatar$""",
+    """CREATE OR REPLACE TRIGGER session_skill_immutable BEFORE UPDATE OF conversation_id,skill_id ON chat_session_skills FOR EACH ROW EXECUTE FUNCTION avatar_trigger_session_skill_immutable()""",
 )
