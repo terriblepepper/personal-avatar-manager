@@ -69,10 +69,6 @@ STATEMENTS = (
               id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), last_modified_at TEXT NOT NULL,
               snapshot TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
               reviewer TEXT REFERENCES users(id), submitted_at TEXT NOT NULL, reviewed_at TEXT, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}')""",
-    """CREATE TABLE IF NOT EXISTS record_dismissals (
-      user_id TEXT NOT NULL REFERENCES users(id), collection TEXT NOT NULL,
-      record_id TEXT NOT NULL, created_at TEXT NOT NULL,
-      PRIMARY KEY(user_id,collection,record_id))""",
     """CREATE TABLE IF NOT EXISTS sessions (
               token TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id),
               csrf TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL, auth_method TEXT NOT NULL DEFAULT 'local', access_scope TEXT NOT NULL DEFAULT 'full')""",

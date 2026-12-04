@@ -15,7 +15,9 @@ def install_business_keys(connection):
              'chat_generation_jobs':'queue_number'}
     obsolete = ('rag_lexical_records', 'model_artifact_cache', 'agent_wire_receipts')
     rows = connection.execute("""SELECT table_name FROM information_schema.columns
-        WHERE table_schema=current_schema() AND column_name='_rowid' AND table_name=ANY(%s)""",
+        WHERE table_schema=current_schema() AND column_name='_rowid' AND table_name=ANY(%s) AND EXISTS (
+            SELECT 1 FROM pg_class c WHERE c.relnamespace=current_schema()::regnamespace
+            AND c.relname=table_name AND c.relkind='r')""",
         (list(names) + list(obsolete),)).fetchall()
     for (table,) in rows:
         action = (sql.SQL('RENAME COLUMN _rowid TO {}').format(sql.Identifier(names[table]))
@@ -54,7 +56,6 @@ INDEXES = (
     "session_expiry ON sessions(expires)",
     "oidc_state_expiry ON oidc_login_states(expires)",
     "entry_token_expiry ON platform_entry_tokens(expires)",
-    "cache_owner_recent ON model_artifact_cache(user_id,updated_at DESC,kind,signature,digest) INCLUDE(byte_size)",
     "chat_file_expiry_time ON chat_files(avatar_utc_time(expires_at)) WHERE expires_at IS NOT NULL",
     "diagram_expiry_time ON conversation_diagrams(avatar_utc_time(expires_at)) WHERE expires_at IS NOT NULL",
     "ended_dialogue_expiry ON agent_dialogues(avatar_utc_time(expires_at)) WHERE status='ended'",
@@ -68,11 +69,11 @@ INDEXES = (
 
 # Scope catalog-driven additions to tables owned by this application's migration.
 FK_TABLES = """
-account_reviews active_souls agent_dialogue_controls agent_dialogue_messages agent_dialogues agent_intents
+account_reviews agent_dialogue_controls agent_dialogue_messages agent_dialogues agent_intents
 agent_loop_runs agent_peer_auto_accept agent_peer_sessions agent_pending_inputs agent_request_receipts
 agent_session_members agent_task_files agent_task_members agent_task_memories audit_events avatar_aip_task_commands
 avatar_identity_changes avatar_identity_jobs chat_conversations chat_files chat_generation_jobs chat_message_tables
-chat_pending chat_session_skills conversation_diagrams identity_migration_previews model_calls platform_bindings
+chat_session_skills conversation_diagrams identity_migration_previews model_calls platform_bindings
 platform_entry_tokens profile_submissions rag_publications sessions soul_builds style_learning_runs style_learning_settings
 """.split()
 
@@ -92,8 +93,6 @@ def install_indexes(connection):
     if not first_migration(connection, 'postgres-access-paths-v1'):
         return
     connection.execute(UTC_TIME)
-    connection.execute("""ALTER TABLE model_artifact_cache ADD COLUMN IF NOT EXISTS byte_size bigint
-        GENERATED ALWAYS AS (octet_length(value)::bigint) STORED""")
     for index in INDEXES:
         connection.execute('CREATE INDEX IF NOT EXISTS ' + index)
     # Each superseded non-unique index has an equivalent full FK index, timestamp projection or prefix.

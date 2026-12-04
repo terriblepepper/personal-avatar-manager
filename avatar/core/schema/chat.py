@@ -25,9 +25,6 @@ STATEMENTS = (
       user_id TEXT PRIMARY KEY REFERENCES users(id),
       table_name TEXT NOT NULL UNIQUE CHECK(table_name ~ '^chat_messages_u_[0-9a-f]{24}$'),
       created_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS chat_pending (
-              conversation_id TEXT PRIMARY KEY REFERENCES chat_conversations(id) ON DELETE CASCADE,
-              user_id TEXT NOT NULL REFERENCES users(id), snapshot TEXT NOT NULL, updated_at DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS chat_session_skills (
       conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
       skill_id TEXT NOT NULL REFERENCES agent_skills(id) ON DELETE CASCADE,
@@ -79,7 +76,7 @@ DECLARE
     matched integer;
 BEGIN
     IF message_table IS NULL THEN RETURN false; END IF;
-    EXECUTE format('SELECT 1 FROM %I.%I WHERE id=$1 FOR KEY SHARE', current_schema(), message_table)
+    EXECUTE format('SELECT 1 FROM %I.%I WHERE id=$1 AND id>0 FOR KEY SHARE', current_schema(), message_table)
         INTO matched USING p_message_id;
     RETURN matched IS NOT NULL;
 END $avatar$""",

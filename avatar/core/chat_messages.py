@@ -54,7 +54,8 @@ def all_user_tables(db):
 
 
 def message_query(db, table, query, params=()):
-    return db.execute(query.replace('{messages}', table_identifier(table).as_string()), params)
+    view = sql.Identifier('message_view_' + validate_table_name(table)).as_string()
+    return db.execute(query.replace('{messages}', view), params)
 
 
 def insert_message(db, user_id, **fields):
@@ -65,8 +66,24 @@ def insert_message(db, user_id, **fields):
                          (user_id, *fields.values())).fetchone()[0]
 
 
+def install_message_view(connection, schema, name):
+    connection.execute('SELECT avatar_create_message_view(%s,%s)', (schema, name))
+
+
 def install_chat_table_functions(connection):
     schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE FUNCTION avatar_create_message_view(namespace text, table_id text) RETURNS void
+        LANGUAGE plpgsql SET search_path TO {schema}, pg_temp AS $body$
+        BEGIN
+            EXECUTE format('CREATE OR REPLACE VIEW %I.%I WITH (security_invoker=true) AS
+                SELECT id,user_id,channel,role,content,created_at,profile_modified_at,conversation_id,
+                    responder_aic,responder_name,tool_events,used_skills,task_event
+                FROM %I.%I WHERE id>0 WITH LOCAL CHECK OPTION',
+                namespace,'message_view_'||table_id,namespace,table_id);
+        END $body$
+    """).format(schema=schema))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_create_message_view(text,text) FROM PUBLIC')
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_ensure_user_chat_table(owner_id text) RETURNS text
         LANGUAGE plpgsql SECURITY DEFINER SET search_path TO {schema}, pg_temp AS $body$
@@ -87,15 +104,9 @@ def install_chat_table_functions(connection):
                 IF registered <> table_id THEN RAISE EXCEPTION 'Chat message table registry does not match its owner'; END IF;
                 RETURN registered;
             END IF;
-            EXECUTE format($table$
-                CREATE TABLE %I.%I (
-                    id bigint PRIMARY KEY DEFAULT nextval(%L::regclass),
-                    user_id text NOT NULL CHECK (user_id=%L), channel text NOT NULL, role text NOT NULL,
-                    content text NOT NULL, created_at text NOT NULL, profile_modified_at text NOT NULL DEFAULT '',
-                    conversation_id text, responder_aic text, responder_name text, tool_events text NOT NULL DEFAULT '[]',
-                    used_skills text NOT NULL DEFAULT '[]', task_event text NOT NULL DEFAULT '{{}}'
-                )
-            $table$, current_schema(), table_id, format('%I.chat_messages_id_seq',current_schema()), owner_id);
+            EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.avatar_user_data FOR VALUES IN (%L)',
+                           current_schema(),table_id,current_schema(),owner_id);
+            PERFORM avatar_create_message_view(current_schema(),table_id);
             EXECUTE format('CREATE INDEX %I ON %I.%I (conversation_id,profile_modified_at,id)',
                            table_id||'_conversation_profile',current_schema(),table_id);
             EXECUTE format('CREATE INDEX %I ON %I.%I (conversation_id,id)',
@@ -103,10 +114,10 @@ def install_chat_table_functions(connection):
             EXECUTE format('CREATE INDEX %I ON %I.%I (responder_aic) WHERE responder_aic IS NOT NULL',
                            table_id||'_responder',current_schema(),table_id);
             EXECUTE format('CREATE TRIGGER user_chat_message_conversation BEFORE INSERT OR UPDATE OF conversation_id,id
-                           ON %I.%I FOR EACH ROW EXECUTE FUNCTION avatar_trigger_user_chat_message_conversation()',
+                           ON %I.%I FOR EACH ROW WHEN (NEW.id>0) EXECUTE FUNCTION avatar_trigger_user_chat_message_conversation()',
                            current_schema(),table_id);
             EXECUTE format('CREATE TRIGGER user_chat_message_delete AFTER DELETE ON %I.%I
-                            FOR EACH ROW EXECUTE FUNCTION avatar_trigger_user_chat_message_delete()',
+                            FOR EACH ROW WHEN (OLD.id>0) EXECUTE FUNCTION avatar_trigger_user_chat_message_delete()',
                            current_schema(),table_id);
             INSERT INTO chat_message_tables(user_id,table_name,created_at) VALUES
                 (owner_id,table_id,to_char(statement_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US')||'+00:00');
@@ -130,10 +141,12 @@ def install_chat_table_functions(connection):
             IF table_id <> 'chat_messages_u_' || left(encode(sha256(convert_to(owner_id,'UTF8')), 'hex'),24) THEN
                 RAISE EXCEPTION 'Chat message table registry does not match its owner';
             END IF;
+            EXECUTE format('LOCK TABLE ONLY %I.avatar_user_data IN ACCESS EXCLUSIVE MODE', current_schema());
             EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', current_schema(), table_id);
             EXECUTE format('SELECT 1 FROM %I.%I LIMIT 1', current_schema(), table_id) INTO found_row;
-            IF found_row IS NOT NULL THEN RAISE EXCEPTION 'Cannot drop a chat message table that contains messages'; END IF;
+            IF found_row IS NOT NULL THEN RAISE EXCEPTION 'Cannot drop a user table that contains data'; END IF;
             DELETE FROM chat_message_tables WHERE user_id=owner_id;
+            EXECUTE format('DROP VIEW %I.%I', current_schema(), 'message_view_'||table_id);
             EXECUTE format('DROP TABLE %I.%I', current_schema(), table_id);
         END $body$
     """).format(schema=schema))

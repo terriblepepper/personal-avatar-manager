@@ -229,6 +229,7 @@ def test_cross_project_tree_reads_while_model_is_pending(tmp_path, monkeypatch):
 
 def test_compile_verifies_effective_seed_and_model_for_both_caches(tmp_path, monkeypatch, pg_database):
     from fastapi import HTTPException
+    from avatar.core.chat_messages import ensure_user_table
     from avatar.core.db import now
     from avatar.knowledge.build_worker import SoulBuildWorker
     from avatar.knowledge.service import KnowledgeService
@@ -236,6 +237,7 @@ def test_compile_verifies_effective_seed_and_model_for_both_caches(tmp_path, mon
     database=pg_database
     with database.connect(write=True) as db:
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','unused','user',?)", (now(),))
+        ensure_user_table(db, 'owner')
         for build,status in [('legacy','approved'),('target','running')]:
             db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at)
                           VALUES(?,'owner','','[]','{}','1',?,'',?,?)""", (build,status,now(),now()))

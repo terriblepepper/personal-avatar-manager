@@ -2,12 +2,12 @@
 from psycopg import sql
 
 from avatar.core.chat_messages import all_user_tables, table_name_for
+from avatar.core.migrations.user_data import PARENT, PEER_METADATA, RECORDS
 
 IDENTITY = "nullif(current_setting('avatar.user_id', true), '')"
 OWNER = f'user_id = {IDENTITY}'
 PRIVATE = (
-    'chat_pending', 'chat_generation_jobs', 'conversation_diagrams',
-    'file_rag_epochs', 'file_rag_gc', 'rag_schedule_users',
+    'chat_generation_jobs', 'conversation_diagrams',
 )
 MATERIAL_READ = {
     'attachments': "visibility='public' AND saved_at IS NOT NULL",
@@ -16,12 +16,12 @@ MATERIAL_READ = {
 RAG = ('file_rag_documents', 'file_rag_nodes', 'rag_publications',
        'rag_lexical_records')
 MIGRATION_ONLY = ('avatar_schema_version', 'data_migrations', 'chat_message_tables', 'avatar_rls_configuration')
-CHAT = ('chat_conversations', 'chat_files', 'chat_agent_pauses', 'chat_session_skills',
+CHAT = ('chat_conversations', 'chat_files', 'chat_session_skills',
         'chat_file_usages', 'chat_message_materials')
 COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messages',
                  'agent_task_files', 'agent_shared_workspaces')
 POLICY_TABLES = {*PRIVATE, *MATERIAL_READ, *RAG, *CHAT, *COLLABORATION,
-                 'chat_message_tables', 'rag_vector_records'}
+                 'chat_message_tables', 'rag_vector_records', PARENT}
 # These domains still rely on application authorization. New tables require an explicit review.
 APPLICATION_AUTHORIZED = frozenset("""
     account_reviews active_souls agent_activity_cursors agent_dialogue_controls agent_dialogue_preferences
@@ -38,7 +38,7 @@ APPLICATION_AUTHORIZED = frozenset("""
     record_dismissals sessions settings soul_builds soul_question_categories soul_questions style_learning_memory
     style_learning_runs style_learning_settings system_management_continuations system_management_receipts
     system_management_tasks town_access_limits town_visitor_requests users
-""".split())
+""".split()) - RECORDS.keys()
 DML = sql.SQL('SELECT, INSERT, UPDATE, DELETE')
 
 
@@ -96,8 +96,9 @@ def install_dynamic_policy(connection, schema):
                            current_schema(),table_id,roles.runtime_role,scope,scope);
             EXECUTE format('CREATE POLICY avatar_service ON %I.%I TO %I USING (true) WITH CHECK (true)',
                            current_schema(),table_id,roles.service_role);
-            EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON %I.%I TO %I,%I',
-                           current_schema(),table_id,roles.runtime_role,roles.service_role);
+            EXECUTE format('GRANT SELECT,INSERT,UPDATE,DELETE ON %I.%I,%I.%I TO %I,%I',
+                           current_schema(),table_id,current_schema(),'message_view_'||table_id,
+                           roles.runtime_role,roles.service_role);
         END $body$
     """).format(search_path))
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_protect_chat_message_table(text) FROM PUBLIC')
@@ -136,14 +137,22 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
         privileges = sql.SQL('SELECT') if name in MIGRATION_ONLY else DML
         connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(privileges, table, roles))
     model_sources = sql.Identifier(schema, 'avatar_model_sources')
-    connection.execute(sql.SQL('ALTER VIEW {} SET (security_invoker=true)').format(model_sources))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(model_sources, roles))
+    for table in RECORDS:
+        connection.execute(sql.SQL('GRANT {} ON {} TO {}')
+                           .format(DML, sql.Identifier(schema, table), roles))
     connection.execute(sql.SQL('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(ns, roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text) TO {}').format(roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_drop_user_chat_table(text) TO {}').format(sql.Identifier(service)))
     install_dynamic_policy(connection, schema)
     for _, table in registered:
         connection.execute('SELECT avatar_protect_chat_message_table(%s)', (table,))
+    counters = ','.join(sql.Literal(name).as_string(connection) for name in PEER_METADATA)
+    peer_metadata = f"record_kind IN ({counters})"
+    selected_model = ("(record_kind='model_settings' OR (record_kind='model_artifact_cache' AND kind='capabilities')) AND "
+                      "user_id=nullif(current_setting('avatar.model_user_id',true),'')")
+    policy(connection, (schema, PARENT), runtime, service, OWNER,
+           read=f"{IDENTITY} IS NOT NULL AND ({peer_metadata} OR ({selected_model}))")
     for table in (*PRIVATE, 'chat_message_tables'):
         policy(connection, (schema, table), runtime, service, OWNER)
     for table, read in MATERIAL_READ.items():
@@ -184,9 +193,8 @@ def install_conversation_policies(connection, schema, runtime, service):
     task_file = f"""EXISTS (SELECT FROM agent_task_files l JOIN agent_task_members m ON m.task_id=l.task_id
         WHERE l.file_id=chat_files.id AND m.user_id={IDENTITY} AND m.hidden=0)"""
     apply('chat_files', chat_file_owner, task_file)
-    for table in ('chat_agent_pauses', 'chat_session_skills'):
-        apply(table, f"""EXISTS (SELECT FROM chat_conversations c
-            WHERE c.id={table}.conversation_id AND c.user_id={IDENTITY})""")
+    apply('chat_session_skills', f"""EXISTS (SELECT FROM chat_conversations c
+        WHERE c.id=chat_session_skills.conversation_id AND c.user_id={IDENTITY})""")
     apply('chat_file_usages', f"""EXISTS (SELECT FROM chat_files f
         WHERE f.id=chat_file_usages.file_id AND f.user_id={IDENTITY})""",
         'EXISTS (SELECT FROM chat_files f WHERE f.id=chat_file_usages.file_id)')
@@ -222,7 +230,12 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Unexpected privileges on an RLS login role')
     revision = connection.execute('SELECT revision FROM avatar_rls_configuration').fetchone()[0]
     phase = POLICY_TABLES if revision == 2 else POLICY_TABLES - set(COLLABORATION)
-    expected = phase | {table for _, table in all_user_tables(connection)}
+    partitions = {table for _, table in all_user_tables(connection)}
+    attached = {table for (table,) in connection.execute("""SELECT c.relname FROM pg_inherits i
+        JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='avatar_user_data'::regclass""")}
+    if partitions != attached:
+        raise ValueError('User data partitions do not match the account registry')
+    expected = phase | partitions
     rows = connection.execute("""SELECT c.relname,c.relrowsecurity,
                 count(*) FILTER (WHERE p.polname='avatar_account' AND ARRAY[r.oid]=p.polroles),
                 count(*) FILTER (WHERE p.polname='avatar_service' AND ARRAY[s.oid]=p.polroles),

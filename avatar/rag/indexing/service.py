@@ -426,7 +426,7 @@ class FileRag:
             def publish():
                 with self.publication_lock(user_id):
                     with self.database.connect(write=True, account_scope=user_id) as db:
-                        db.executemany('INSERT INTO file_rag_gc VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,collection,record_id) DO UPDATE SET delete_after=excluded.delete_after',[(user_id,source,identifier,collection,node,time.time()+3600) for node in staged])
+                        db.executemany('INSERT INTO file_rag_gc VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,record_kind,collection,record_id) DO UPDATE SET delete_after=excluded.delete_after',[(user_id,source,identifier,collection,node,time.time()+3600) for node in staged])
                     self.store.write(user_id,collection,records,vectors)
                     self.lexical.stage(user_id,collection,records)
                     if not self.store.contains(user_id,collection,staged):raise HTTPException(502,'向量存储缺少片段，未发布不完整索引')
@@ -446,7 +446,9 @@ class FileRag:
                         current_ids=set(staged)
                         for old in previous:
                             if old['collection']!=collection or old['record_id'] not in current_ids:
-                                db.execute('INSERT OR REPLACE INTO file_rag_gc VALUES(?,?,?,?,?,?)',(user_id,source,identifier,old['collection'],old['record_id'],time.time()+7*86400))
+                                db.execute('''INSERT INTO file_rag_gc(user_id,source,file_id,collection,record_id,delete_after) VALUES(?,?,?,?,?,?)
+                                ON CONFLICT(user_id,record_kind,collection,record_id) DO UPDATE SET source=excluded.source,
+                                file_id=excluded.file_id,delete_after=excluded.delete_after''',(user_id,source,identifier,old['collection'],old['record_id'],time.time()+7*86400))
                         db.execute('DELETE FROM file_rag_nodes WHERE source=? AND file_id=?',(source,identifier))
                         db.executemany('INSERT INTO file_rag_nodes VALUES(?,?,?,?,?,?)',[(source,identifier,user_id,index,collection,node) for index,node in enumerate(staged)])
                         db.executemany('DELETE FROM file_rag_gc WHERE user_id=? AND collection=? AND record_id=?',[(user_id,collection,node) for node in staged])
@@ -544,7 +546,7 @@ class FileRag:
 
     def schedule(self, owner):
         with self.database.connect(write=True, account_scope=owner) as db:
-            db.execute('INSERT INTO rag_schedule_users VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET last_served=excluded.last_served',(owner,time.time()))
+            db.execute('INSERT INTO rag_schedule_users VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET last_served=excluded.last_served',(owner,time.time()))
 
     async def dispatch(self,pending):
         from collections import Counter

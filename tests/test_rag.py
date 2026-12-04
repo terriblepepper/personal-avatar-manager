@@ -192,6 +192,7 @@ def test_os_enforcement_refuses_to_change_an_unrelated_service(monkeypatch):
 
 
 def test_index_dispatch_is_globally_bounded_and_fair(pg_database):
+    from avatar.core.chat_messages import ensure_user_table
     from avatar.rag.indexing.service import FileRag
 
     users = [f"owner-{index:03}" for index in range(100)]
@@ -200,6 +201,8 @@ def test_index_dispatch_is_globally_bounded_and_fair(pg_database):
             "INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'hash','user','2026-01-01')",
             [(uid, uid) for uid in users],
         )
+        for uid in users:
+            ensure_user_table(db, uid)
         db.executemany(
             "INSERT INTO file_rag_documents(source,file_id,user_id,status,updated_at) "
             "VALUES('profile',?,?,'queued','2026-01-01')",

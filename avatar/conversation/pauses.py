@@ -135,8 +135,10 @@ def pause(chat, user, request, work, parent, session, overview, error, previous,
                   'goal':previous.get('goal',previous['objective']) if previous else work.message,
                   'attachment_ids':work.attachment_ids,'snapshot':result,'outputs':outputs,
                   'activity': [*trusted.get('activity', ()), *overview.get('_tool_events', ())]}
-        db.execute('INSERT OR REPLACE INTO chat_agent_pauses(conversation_id,pause_id,document) VALUES(?,?,?)',
-                   (parent['id'],pause_id,dump(document)))
+        db.execute('''INSERT INTO chat_agent_pauses(conversation_id,user_id,pause_id,document) VALUES(?,?,?,?)
+                      ON CONFLICT(user_id,record_kind,conversation_id) DO UPDATE SET
+                          pause_id=excluded.pause_id,document=excluded.document''',
+                   (parent['id'],user['id'],pause_id,dump(document)))
         db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),parent['id']))
         if result['usage']:
             cfg=owner.get('model_config') or state.get('binding',{})

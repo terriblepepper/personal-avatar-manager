@@ -216,7 +216,7 @@ def test_changed_configuration_fails_without_calling_model(context,jobs):
     app,_,_=context;store,user,_,cid=jobs
     store.submit(user,request(cid,'config-changed'))
     with store.database.connect(write=True) as db:
-        db.execute("INSERT OR REPLACE INTO model_settings VALUES(?,?,'changed')",(user['id'],'{"model":"changed"}'))
+        db.execute("INSERT INTO model_settings(user_id,model_config,updated_at) VALUES(?,?,'changed') ON CONFLICT(user_id,id) DO UPDATE SET model_config=excluded.model_config,updated_at=excluded.updated_at",(user['id'],'{"model":"changed"}'))
     class Chat:
         async def stream(self,*args):
             raise AssertionError('Changed configuration must not invoke model')
@@ -661,7 +661,8 @@ def test_pause_settlement_locks_the_accounts_being_billed(jobs):
     store, user, peer, cid = jobs
     caller = user['id']
     with store.database.connect(write=True) as db:
-        db.execute("INSERT INTO chat_agent_pauses VALUES(?, 'pause', ?)", (cid, json.dumps({'run_id': 'held'})))
+        db.execute("INSERT INTO chat_agent_pauses(conversation_id,user_id,pause_id,document) VALUES(?,?,'pause',?)",
+                   (cid, caller, json.dumps({'run_id': 'held'})))
         for run, payer in [('own', caller), ('held', peer)]:
             db.execute("""INSERT INTO agent_loop_runs(owner,scope,scope_id,run_id,writer,state)
                 VALUES(?,'chat',?,?,'writer',?::jsonb)""",

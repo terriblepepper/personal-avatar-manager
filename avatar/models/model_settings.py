@@ -91,7 +91,7 @@ class ModelSettingsService:
         require_complete(config)
         previous = automatic(db, owner, explicit) if complete(explicit) else platform_defaults.current(db, 'llm')
         modified = next_modified_at(stamp or '')
-        db.execute('INSERT INTO model_settings(user_id,model_config,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET model_config=excluded.model_config,updated_at=excluded.updated_at', (owner,dump(config),modified))
+        db.execute('INSERT INTO model_settings(user_id,model_config,updated_at) VALUES(?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET model_config=excluded.model_config,updated_at=excluded.updated_at', (owner,dump(config),modified))
         self.on_change(db, owner, previous, config)
         event(db, owner, user['username'], '保存模型配置（立即生效）', actor_id=owner)
 

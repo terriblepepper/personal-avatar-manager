@@ -28,7 +28,7 @@ def get_limits(db, owner):
 
 def save_limits(db, owner, limits):
     db.execute('''INSERT INTO town_access_limits(owner_id,visitor_daily_limit,total_daily_limit) VALUES(?,?,?)
-                  ON CONFLICT(owner_id) DO UPDATE SET visitor_daily_limit=excluded.visitor_daily_limit,
+                  ON CONFLICT(owner_id,id) DO UPDATE SET visitor_daily_limit=excluded.visitor_daily_limit,
                       total_daily_limit=excluded.total_daily_limit''',
                (owner,limits.visitor_daily_limit,limits.total_daily_limit))
 

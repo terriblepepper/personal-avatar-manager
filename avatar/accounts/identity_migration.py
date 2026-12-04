@@ -6,7 +6,7 @@ from psycopg import IntegrityError
 import time
 import uuid
 from fastapi import HTTPException
-from avatar.core.chat_messages import drop_user_table, existing_user_table, message_query
+from avatar.core.chat_messages import drop_user_table, existing_user_table, message_query, table_identifier
 from avatar.core.db import dump, event, now
 from avatar.accounts.management import AccountManagement
 
@@ -120,6 +120,9 @@ class IdentityMigrationService:
             raise HTTPException(409, '占位账号有其他操作历史，不能清理')
         if db.execute('SELECT 1 FROM chat_conversations WHERE caller_id=? AND user_id<>caller_id', (user_id,)).fetchone():
             raise HTTPException(409, '占位账号存在其他业务引用，不能清理')
+        if table and db.execute(f"SELECT 1 FROM {table_identifier(table).as_string()} "
+                                "WHERE id<0 AND record_kind<>'attachment_collections' LIMIT 1").fetchone():
+            raise HTTPException(409, '占位账号已有个人状态，不能清理')
         # 首登可产生这些记录。提交时显式迁移或撤销，其余外键引用包括级联删除项一律阻止。
         transferable = {
             ('oidc_identities','user_id'), ('sessions','user_id'), ('login_devices','user_id'),
@@ -133,7 +136,7 @@ class IdentityMigrationService:
                 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
                 JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
                 WHERE t.relkind IN ('r','p') AND n.nspname=current_schema()
-                    AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
+                    AND t.relname <> 'avatar_user_data' AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
                     a.attname IN ('user_id','owner_id') OR EXISTS (
                         SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND c.contype='f'
                         AND c.confrelid='users'::regclass AND a.attnum=ANY(c.conkey)))"""):

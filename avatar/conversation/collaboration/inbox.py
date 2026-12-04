@@ -72,7 +72,7 @@ def sync_activity(db,user_id,*,check_only=False):
           (user_id,kind,title,content,created_at,dedupe_key,category,target_page,admin_only)
           VALUES(?,'activity',?,?,?,?,?,?,?)''',
           (user_id,title,content,row['created_at'],'event:'+str(row['id']),category,page,int(management)))
-    db.execute('INSERT INTO agent_activity_cursors VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET last_event=excluded.last_event,admin=excluded.admin',(user_id,upper,int(admin)))
+    db.execute('INSERT INTO agent_activity_cursors VALUES(?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET last_event=excluded.last_event,admin=excluded.admin',(user_id,upper,int(admin)))
     return admin
 
 

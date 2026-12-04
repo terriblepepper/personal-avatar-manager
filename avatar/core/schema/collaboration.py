@@ -7,11 +7,6 @@ MESSAGE_REFERENCE_INDEXES = (
 )
 
 STATEMENTS = (
-    """CREATE TABLE IF NOT EXISTS agent_activity_cursors (
-      user_id TEXT PRIMARY KEY REFERENCES users(id), last_event BIGINT NOT NULL DEFAULT 0,
-      admin BIGINT NOT NULL DEFAULT 0)""",
-    """CREATE TABLE IF NOT EXISTS agent_dialogue_preferences (
-      user_id TEXT PRIMARY KEY REFERENCES users(id), max_rounds BIGINT NOT NULL DEFAULT 10 CHECK(max_rounds BETWEEN 1 AND 1000))""",
     """CREATE TABLE IF NOT EXISTS agent_notifications (
       id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), kind TEXT NOT NULL,
       session_id TEXT, task_id TEXT, title TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
