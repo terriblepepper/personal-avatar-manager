@@ -167,9 +167,13 @@ def test_running_controller_detects_image_and_initial_storage_changes(tmp_path, 
 
     initial = Settings(data_dir=tmp_path, sandbox_image='sandbox:test', sandbox_storage_mib=1024)
     initial.sandbox_data_dir.mkdir()
-    process = subprocess.Popen(['sleep', '30'], env={**os.environ, 'AVATAR_SANDBOX_IMAGE': 'sandbox:test',
-                                                      'AVATAR_SANDBOX_STORAGE_MIB': '1024'})
+    process = subprocess.Popen(
+        [sys.executable, '-c', 'import time\nprint("ready", flush=True)\ntime.sleep(30)'],
+        env={**os.environ, 'AVATAR_SANDBOX_IMAGE': 'sandbox:test', 'AVATAR_SANDBOX_STORAGE_MIB': '1024'},
+        stdout=subprocess.PIPE, text=True,
+    )
     try:
+        assert process.stdout.readline() == 'ready\n'
         (initial.sandbox_data_dir / 'server.pid').write_text(str(process.pid))
         validate_running_environment(initial)
         assert not capsys.readouterr().err
@@ -182,6 +186,7 @@ def test_running_controller_detects_image_and_initial_storage_changes(tmp_path, 
     finally:
         process.terminate()
         process.wait(timeout=3)
+        process.stdout.close()
 
 
 def test_office_uses_existing_system_runtime_without_downloading(monkeypatch):

@@ -54,7 +54,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libreoffice-writer libseccomp2 poppler-utils ffmpeg tesseract-ocr tesseract-ocr-chi-sim
+            libreoffice-writer fonts-noto-cjk libseccomp2 poppler-utils ffmpeg tesseract-ocr tesseract-ocr-chi-sim
 
       - name: Install locked Python dependencies
         run: |
