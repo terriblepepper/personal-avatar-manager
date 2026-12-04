@@ -5,6 +5,7 @@ import logging
 from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.db import dump, now
 from avatar.core.execution import run_blocking
+from avatar.models.usage import insert_usage
 from avatar.models.effort import with_chat_effort
 from avatar.models.embedding import EmbeddingSettings
 from avatar.models.model_config import require_complete
@@ -22,8 +23,8 @@ async def generate_title(chat, user_id, conversation_id, message, reply):
 
     def record_usage(config, usage):
         with chat.service.database.connect(write=True, account_scope=user_id) as db:
-            db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,purpose,caller_id,conversation_id) VALUES(?,?,?,?,?,?,?,?)',
-                (user_id,config['provider'],config['model'],dump(usage),now(),'conversation_title',user_id,conversation_id))
+            insert_usage(db, user_id, config['provider'], config['model'], dump(usage), now(),
+                         purpose='conversation_title', caller_id=user_id, conversation_id=conversation_id)
 
     def save_title(title):
         with chat.service.database.connect(write=True, account_scope=user_id) as db:

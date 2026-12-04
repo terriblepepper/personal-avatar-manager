@@ -123,7 +123,7 @@ class GenerationRunner:
             body = ChatRequest.model_validate(json.loads(row['payload']))
             def load_actor():
                 with self.database.connect() as db:
-                    actor = db.execute('SELECT * FROM users WHERE id=?', (uid,)).fetchone()
+                    actor = db.execute('SELECT id,username,role,is_root,person_type,account_status,onboarding_stage FROM users WHERE id=?', (uid,)).fetchone()
                     validate_versions(db,uid,json.loads(row['authorization']))
                 return actor
             actor = await asyncio.to_thread(load_actor)

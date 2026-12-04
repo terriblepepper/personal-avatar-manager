@@ -17,20 +17,18 @@ from avatar.knowledge.soul_document import approved_style, FIELDS
 def auto_style_advance(db, owner, previous, checksum, current):
     """Allow only approved automatic descendants of the original, intact style."""
     return bool(db.execute("""WITH RECURSIVE lineage AS (
-        SELECT id,document,parent_build,origin FROM soul_builds
-        WHERE id=? AND user_id=? AND status='approved'
+        SELECT id,checksum,body_hash,parent_build,origin,auto_learned FROM avatar_approved_soul_styles
+        WHERE id=? AND user_id=?
         UNION
-        SELECT b.id,b.document,b.parent_build,b.origin FROM lineage head
-        JOIN soul_builds b ON b.id=head.parent_build AND b.user_id=? AND b.status='approved'
+        SELECT b.id,b.checksum,b.body_hash,b.parent_build,b.origin,b.auto_learned FROM lineage head
+        JOIN avatar_approved_soul_styles b ON b.id=head.parent_build AND b.user_id=?
         WHERE head.id IS DISTINCT FROM ?::text AND (
-            (head.origin='model_refresh' AND head.document=b.document)
-            OR (head.origin='learning' AND EXISTS (
-                SELECT 1 FROM style_learning_runs r WHERE r.build_id=head.id AND r.user_id=b.user_id AND r.mode='auto')))
+            (head.origin='model_refresh' AND head.body_hash=b.body_hash)
+            OR (head.origin='learning' AND head.auto_learned))
     )
-    SELECT 1 FROM lineage b WHERE (b.id=? AND md5(b.document)=?)
-       OR (?::text IS NULL AND b.parent_build='' AND b.origin='learning' AND EXISTS (
-           SELECT 1 FROM style_learning_runs r WHERE r.build_id=b.id AND r.user_id=? AND r.mode='auto'))
-    LIMIT 1""",(current,owner,owner,previous,previous,checksum,previous,owner)).fetchone())
+    SELECT 1 FROM lineage b WHERE (b.id=? AND b.checksum=?)
+       OR (?::text IS NULL AND b.parent_build='' AND b.origin='learning' AND b.auto_learned)
+    LIMIT 1""",(current,owner,owner,previous,previous,checksum,previous)).fetchone())
 
 
 NEEDS_ACTIVE_SOUL = '请先创建 Soul 并通过审核，待生效后再使用表达风格学习。'
@@ -69,7 +67,7 @@ class StyleLearning:
             self.conversation(db,user['id'],identifier)
             if enabled and not self.active_build(db,user['id']):
                 raise HTTPException(409,NEEDS_ACTIVE_SOUL)
-            db.execute('INSERT INTO style_learning_settings VALUES(?,?,?,0,?) ON CONFLICT(conversation_id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at',
+            db.execute('INSERT INTO style_learning_settings VALUES(?,?,?,0,?) ON CONFLICT(user_id,conversation_id) WHERE conversation_id IS NOT NULL DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at',
                 (identifier,user['id'],int(enabled),now()))
             if not enabled:
                 ids=[r[0] for r in db.execute("SELECT r.build_id FROM style_learning_runs r,json_each(r.sources) s WHERE r.user_id=? AND r.mode='auto' AND (s.value::jsonb->>'conversation_id')=?",(user['id'],identifier))]

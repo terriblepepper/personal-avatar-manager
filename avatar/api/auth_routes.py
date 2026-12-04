@@ -9,6 +9,7 @@ from fastapi import Response
 from fastapi import HTTPException
 from typing import Literal
 import avatar.accounts.auth as auth
+from avatar.core.database_access import service_database_access
 from avatar.accounts.schemas import LoginRequest
 from avatar.accounts.schemas import RecoveryRequest
 from avatar.accounts.schemas import PasswordChangeRequest
@@ -30,7 +31,7 @@ def register(body: RegistrationRequest, request: Request, response: Response):
         raise HTTPException(403, '请通过 Keycloak 注册并登录')
     user_id=auth.create_user(request.app.state.database, body)
     if body.platform_entry_token:
-        with request.app.state.database.connect(write=True, account_scope=user_id) as db:
+        with service_database_access(), request.app.state.database.connect(write=True, account_scope=user_id) as db:
             token,csrf,user=auth.issue_session(db,user_id,1800,'profile')
         response.set_cookie('avatar_session',token,httponly=True,samesite='strict',secure=request.app.state.settings.secure_cookie,max_age=1800)
         return {'message':'注册并绑定成功','user':user,'csrf':csrf}

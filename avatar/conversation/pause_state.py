@@ -4,6 +4,7 @@ import json
 
 from fastapi import HTTPException
 
+from avatar.models.usage import insert_usage
 from avatar.core.db import dump, now
 from avatar.conversation.loop.store import RunStore
 from avatar.files.conversation.resources import original_hashes
@@ -74,9 +75,8 @@ def settle_run_usage(db,user_id,parent_id,run_id):
     state=RunStore.inspect_in(db,*key) or {}
     binding=state.get('binding',{})
     if state.get('usage') and binding.get('provider') and binding.get('model'):
-        db.execute("""INSERT INTO model_calls(user_id,provider,model,usage,created_at,caller_id,conversation_id)
-            VALUES(?,?,?,?,?,?,?)""",(binding['owner'],binding['provider'],binding['model'],dump(state['usage']),
-                                     now(),user_id,binding['session_id']))
+        insert_usage(db, binding['owner'], binding['provider'], binding['model'], dump(state['usage']), now(),
+                     caller_id=user_id, conversation_id=binding['session_id'])
         RunStore.mark_usage_recorded_for_in(db,*key)
 
 

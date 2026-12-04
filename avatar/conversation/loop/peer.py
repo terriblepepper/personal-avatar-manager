@@ -5,6 +5,7 @@ import uuid
 
 from fastapi import HTTPException
 
+from avatar.models.usage import insert_usage
 from avatar.core.db import dump, now
 from avatar.conversation.loop.runtime import SUPPORTED_CHECKPOINTS, prepare_checkpoint, resume_safe
 from avatar.conversation.loop.store import RunStore
@@ -12,8 +13,8 @@ from avatar.knowledge.learning import auto_style_advance
 
 
 def active_peer_style(db, owner):
-    style=db.execute("""SELECT b.id,md5(b.document) AS checksum FROM active_souls s
-        JOIN soul_builds b ON b.id=s.build_id AND b.user_id=s.user_id AND b.status='approved'
+    style=db.execute("""SELECT b.id,b.checksum FROM active_souls s
+        JOIN avatar_approved_soul_styles b ON b.id=s.build_id AND b.user_id=s.user_id
         WHERE s.user_id=?""",(owner,)).fetchone()
     return dict(style) if style else {'id':None,'checksum':None}
 
@@ -168,8 +169,8 @@ class PeerTurn:
         if self.billing is None:
             return None
         provider, model, usage = self.billing
-        db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,purpose,caller_id) VALUES(?,?,?,?,?,?,?)',
-                   (self.owner,provider,model,dump(usage),now(),'agent_dialogue',self.task['user_id']))
+        insert_usage(db, self.owner, provider, model, dump(usage), now(),
+                     purpose='agent_dialogue', caller_id=self.task['user_id'])
         self.active.mark_usage_recorded_in(db)
         return usage
 

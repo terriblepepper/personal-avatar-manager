@@ -8,11 +8,6 @@ STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS soul_question_categories (
       id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,active BIGINT NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,updated_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS agent_skills (
-      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL,
-      description TEXT NOT NULL, instructions TEXT NOT NULL, manifest TEXT NOT NULL,
-      enabled BIGINT NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL, UNIQUE(user_id,name))""",
     """CREATE TABLE IF NOT EXISTS attachments (
               id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), filename TEXT NOT NULL,
               content_type TEXT NOT NULL, size BIGINT NOT NULL, sha256 TEXT NOT NULL,
@@ -25,10 +20,6 @@ STATEMENTS = (
       user_id TEXT NOT NULL REFERENCES users(id),status TEXT NOT NULL DEFAULT 'queued',
       revision TEXT NOT NULL DEFAULT '',signature TEXT NOT NULL DEFAULT '',coverage TEXT NOT NULL DEFAULT '',
       error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL DEFAULT '', lease_until DOUBLE PRECISION NOT NULL DEFAULT 0, next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 0, cache_epoch TEXT NOT NULL DEFAULT '', force_rebuild BIGINT NOT NULL DEFAULT 0, collection TEXT NOT NULL DEFAULT '', active_publication TEXT NOT NULL DEFAULT '', legacy_backfill BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(source,file_id))""",
-    """CREATE TABLE IF NOT EXISTS knowledge_assets (
-      id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),filename TEXT NOT NULL,
-      mime TEXT NOT NULL,size BIGINT NOT NULL,sha256 TEXT NOT NULL,kind TEXT NOT NULL,
-      caption TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL, source_attachment_id TEXT NOT NULL DEFAULT '', relative_path TEXT NOT NULL DEFAULT '',UNIQUE(user_id,sha256))""",
     """CREATE TABLE IF NOT EXISTS material_folders (
               user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,path TEXT NOT NULL, caption TEXT NOT NULL DEFAULT '', visibility TEXT,
               PRIMARY KEY(user_id,path))""",
@@ -47,12 +38,6 @@ STATEMENTS = (
       id TEXT PRIMARY KEY,category_id TEXT NOT NULL REFERENCES soul_question_categories(id),
       prompt TEXT NOT NULL,fingerprint TEXT NOT NULL UNIQUE,source TEXT NOT NULL,
       active BIGINT NOT NULL DEFAULT 1,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS style_learning_runs (
-      build_id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),mode TEXT NOT NULL,
-      day TEXT NOT NULL,sources TEXT NOT NULL,samples TEXT NOT NULL,created_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS style_learning_settings (
-      conversation_id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),
-      enabled BIGINT NOT NULL DEFAULT 0,last_message_id BIGINT NOT NULL DEFAULT 0,updated_at TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS file_rag_nodes(
       source TEXT NOT NULL,file_id TEXT NOT NULL,user_id TEXT NOT NULL REFERENCES users(id),
       ordinal BIGINT NOT NULL,collection TEXT NOT NULL,record_id TEXT NOT NULL,
@@ -71,13 +56,11 @@ STATEMENTS = (
     """CREATE INDEX IF NOT EXISTS soul_builds_queue ON soul_builds(status,created_at)""",
     """CREATE INDEX IF NOT EXISTS soul_builds_owner ON soul_builds(user_id,created_at)""",
     """CREATE INDEX IF NOT EXISTS soul_questions_category ON soul_questions(category_id,active)""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS style_learning_daily ON style_learning_runs(user_id,day) WHERE mode='auto'""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_skill_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
 END IF;
 RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER skill_owner_immutable BEFORE UPDATE OF user_id ON agent_skills FOR EACH ROW EXECUTE FUNCTION avatar_trigger_skill_owner_immutable()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_rag_profile_insert() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 INSERT INTO file_rag_documents(source,file_id,user_id,cache_epoch) VALUES('profile',NEW.id,NEW.user_id,coalesce((SELECT epoch FROM file_rag_epochs WHERE user_id=NEW.user_id),''));
 RETURN NEW; END $avatar$""",
@@ -116,7 +99,6 @@ IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
 END IF;
 RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER knowledge_assets_owner_immutable BEFORE UPDATE OF user_id ON knowledge_assets FOR EACH ROW EXECUTE FUNCTION avatar_trigger_knowledge_assets_owner_immutable()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_soul_builds_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
@@ -129,4 +111,25 @@ RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
 END IF;
 RETURN NEW; END $avatar$""",
     """CREATE OR REPLACE TRIGGER attachment_owner_immutable BEFORE UPDATE OF user_id ON attachments FOR EACH ROW EXECUTE FUNCTION avatar_trigger_attachment_owner_immutable()""",
+)
+
+PRIVATE_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS style_learning_runs (
+      build_id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),mode TEXT NOT NULL,
+      day TEXT NOT NULL,sources TEXT NOT NULL,samples TEXT NOT NULL,created_at TEXT NOT NULL)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS style_learning_daily ON style_learning_runs(user_id,day) WHERE mode='auto'""",
+    """CREATE TABLE IF NOT EXISTS style_learning_settings (
+      conversation_id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),
+      enabled BIGINT NOT NULL DEFAULT 0,last_message_id BIGINT NOT NULL DEFAULT 0,updated_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS knowledge_assets (
+      id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),filename TEXT NOT NULL,
+      mime TEXT NOT NULL,size BIGINT NOT NULL,sha256 TEXT NOT NULL,kind TEXT NOT NULL,
+      caption TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL, source_attachment_id TEXT NOT NULL DEFAULT '', relative_path TEXT NOT NULL DEFAULT '',UNIQUE(user_id,sha256))""",
+    """CREATE TABLE IF NOT EXISTS agent_skills (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL,
+      description TEXT NOT NULL, instructions TEXT NOT NULL, manifest TEXT NOT NULL,
+      enabled BIGINT NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL, UNIQUE(user_id,name))""",
+    """CREATE OR REPLACE TRIGGER skill_owner_immutable BEFORE UPDATE OF user_id ON agent_skills FOR EACH ROW EXECUTE FUNCTION avatar_trigger_skill_owner_immutable()""",
+    """CREATE OR REPLACE TRIGGER knowledge_assets_owner_immutable BEFORE UPDATE OF user_id ON knowledge_assets FOR EACH ROW EXECUTE FUNCTION avatar_trigger_knowledge_assets_owner_immutable()""",
 )

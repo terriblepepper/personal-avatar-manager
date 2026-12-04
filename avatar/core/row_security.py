@@ -2,17 +2,20 @@
 from psycopg import sql
 
 from avatar.core.chat_messages import all_user_tables, table_name_for
-from avatar.core.migrations.user_data import PARENT, PEER_METADATA, RECORDS
+from avatar.core.migrations.user_data import KEY_TABLE, PARENT, PEER_METADATA, RECORDS, private_records_migrated
+from avatar.core.private_access import IDENTITY, OWNER
 
-IDENTITY = "nullif(current_setting('avatar.user_id', true), '')"
-OWNER = f'user_id = {IDENTITY}'
 PRIVATE = (
     'chat_generation_jobs', 'conversation_diagrams',
+    'profile_records', 'profile_submissions', 'agent_notifications', 'agent_intents', 'agent_task_memories',
+    'soul_builds', 'style_learning_runs', 'style_learning_settings', 'login_devices',
+    'agent_skills', 'knowledge_assets', 'sessions', 'oidc_identities', 'oidc_identity_links',
 )
 MATERIAL_READ = {
     'attachments': "visibility='public' AND saved_at IS NOT NULL",
     'material_folders': "visibility='public'",
 }
+EVEROS = ('everos_queue','everos_vectors','everos_archive_rows','everos_archive_blobs','everos_vector_stage')
 RAG = ('file_rag_documents', 'file_rag_nodes', 'rag_publications',
        'rag_lexical_records')
 MIGRATION_ONLY = ('avatar_schema_version', 'data_migrations', 'chat_message_tables', 'avatar_rls_configuration')
@@ -20,8 +23,10 @@ CHAT = ('chat_conversations', 'chat_files', 'chat_session_skills',
         'chat_file_usages', 'chat_message_materials')
 COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messages',
                  'agent_task_files', 'agent_shared_workspaces')
-POLICY_TABLES = {*PRIVATE, *MATERIAL_READ, *RAG, *CHAT, *COLLABORATION,
-                 'chat_message_tables', 'rag_vector_records', PARENT}
+POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *EVEROS, *CHAT, *COLLABORATION,
+                 'chat_message_tables', 'rag_vector_records', 'model_calls', 'agent_loop_runs', 'agent_loop_chunks',
+                 'users', 'agent_peer_auto_accept', 'agent_session_members', 'agent_task_members',
+                 'agent_pending_inputs', PARENT} | ({'town_visitor_requests'} - RECORDS.keys())
 # These domains still rely on application authorization. New tables require an explicit review.
 APPLICATION_AUTHORIZED = frozenset("""
     account_reviews active_souls agent_activity_cursors agent_dialogue_controls agent_dialogue_preferences
@@ -38,7 +43,7 @@ APPLICATION_AUTHORIZED = frozenset("""
     record_dismissals sessions settings soul_builds soul_question_categories soul_questions style_learning_memory
     style_learning_runs style_learning_settings system_management_continuations system_management_receipts
     system_management_tasks town_access_limits town_visitor_requests users
-""".split()) - RECORDS.keys()
+""".split()) - RECORDS.keys() - POLICY_TABLES
 DML = sql.SQL('SELECT, INSERT, UPDATE, DELETE')
 
 
@@ -64,7 +69,7 @@ def policy(connection, table, runtime, service, write, *, read=None):
     account = sql.Identifier(runtime)
     system = sql.Identifier(service)
     connection.execute(sql.SQL('ALTER TABLE {} ENABLE ROW LEVEL SECURITY').format(rel))
-    for label in ('avatar_account', 'avatar_read', 'avatar_service'):
+    for label in ('avatar_account', 'avatar_read', 'avatar_service', 'avatar_insert'):
         connection.execute(sql.SQL('DROP POLICY IF EXISTS {} ON {}').format(sql.Identifier(label), rel))
     connection.execute(sql.SQL('CREATE POLICY avatar_account ON {} TO {} USING ({}) WITH CHECK ({})')
                        .format(rel, account, sql.SQL(write), sql.SQL(write)))
@@ -82,7 +87,10 @@ def install_dynamic_policy(connection, schema):
         LANGUAGE plpgsql SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
         DECLARE
             roles avatar_rls_configuration%ROWTYPE;
-            scope text := 'user_id = nullif(current_setting(''avatar.user_id'', true), '''')';
+            scope text := $scope$user_id = nullif(current_setting('avatar.user_id',true),'')
+                AND (record_kind<>'agent_notifications' OR admin_only=0 OR EXISTS (
+                    SELECT FROM users u WHERE u.id=nullif(current_setting('avatar.user_id',true),'')
+                        AND u.role IN ('admin','super_admin')))$scope$;
         BEGIN
             IF table_id !~ '^chat_messages_u_[0-9a-f]{{24}}$'
                 OR NOT EXISTS(SELECT FROM chat_message_tables WHERE table_name=table_id) THEN
@@ -125,7 +133,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     if any(name != table_name_for(uid) for uid, name in registered) or physical != {
             name for name, _ in tables if name.startswith('chat_messages_u_')}:
         raise ValueError('Chat message registration does not match physical tables')
-    unknown = {name for name, _ in tables} - POLICY_TABLES - APPLICATION_AUTHORIZED - set(MIGRATION_ONLY) - physical
+    unknown = {name for name, _ in tables} - POLICY_TABLES - APPLICATION_AUTHORIZED - set(MIGRATION_ONLY) - {KEY_TABLE} - physical
     if unknown:
         raise ValueError(f'Tables require an explicit RLS access review: {sorted(unknown)}')
     for name, table_owner in tables:
@@ -134,10 +142,14 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
         table = sql.Identifier(schema, name)
         connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(table, roles))
         connection.execute(sql.SQL('REVOKE TRUNCATE, REFERENCES, TRIGGER ON {} FROM PUBLIC').format(table))
+        if name == KEY_TABLE:
+            connection.execute(sql.SQL('REVOKE ALL ON {} FROM PUBLIC').format(table))
+            continue
         privileges = sql.SQL('SELECT') if name in MIGRATION_ONLY else DML
         connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(privileges, table, roles))
-    model_sources = sql.Identifier(schema, 'avatar_model_sources')
-    connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(model_sources, roles))
+    for view in ('avatar_model_sources', 'avatar_approved_soul_styles'):
+        connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(sql.Identifier(schema, view), roles))
+    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
     for table in RECORDS:
         connection.execute(sql.SQL('GRANT {} ON {} TO {}')
                            .format(DML, sql.Identifier(schema, table), roles))
@@ -148,13 +160,51 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     for _, table in registered:
         connection.execute('SELECT avatar_protect_chat_message_table(%s)', (table,))
     counters = ','.join(sql.Literal(name).as_string(connection) for name in PEER_METADATA)
-    peer_metadata = f"record_kind IN ({counters})"
+    peer_metadata = (f"record_kind IN ({counters}) AND "
+                     "avatar_peer_metadata_allowed(user_id,record_kind='agent_dialogue_preferences')")
     selected_model = ("(record_kind='model_settings' OR (record_kind='model_artifact_cache' AND kind='capabilities')) AND "
-                      "user_id=nullif(current_setting('avatar.model_user_id',true),'')")
-    policy(connection, (schema, PARENT), runtime, service, OWNER,
+                      "user_id=nullif(current_setting('avatar.model_user_id',true),'') "
+                      "AND avatar_peer_metadata_allowed(user_id)")
+    admin = f"EXISTS (SELECT FROM users u WHERE u.id={IDENTITY} AND u.role IN ('admin','super_admin'))"
+    parent_owner = f"{OWNER} AND (record_kind<>'agent_notifications' OR admin_only=0 OR {admin})"
+    policy(connection, (schema, PARENT), runtime, service, parent_owner,
            read=f"{IDENTITY} IS NOT NULL AND ({peer_metadata} OR ({selected_model}))")
-    for table in (*PRIVATE, 'chat_message_tables'):
-        policy(connection, (schema, table), runtime, service, OWNER)
+    participants = f'''EXISTS (SELECT FROM agent_dialogues d WHERE d.id=notice_task_id
+        AND d.session_id=notice_session_id AND {IDENTITY} IN (d.user_id,d.target_user_id)
+        AND avatar_user_data.user_id IN (d.user_id,d.target_user_id))'''
+    connection.execute(sql.SQL('CREATE POLICY avatar_insert ON {} FOR INSERT TO {} WITH CHECK ({})').format(
+        sql.Identifier(schema, PARENT), sql.Identifier(runtime),
+        sql.SQL(f"record_kind='agent_notifications' AND admin_only=0 AND {participants}")))
+    for table in ('chat_message_tables', *sorted(set(PRIVATE) - RECORDS.keys())):
+        rule = OWNER
+        if table == 'agent_notifications':
+            rule += f" AND (admin_only=0 OR EXISTS (SELECT FROM users u WHERE u.id={IDENTITY} AND u.role IN ('admin','super_admin')))"
+        policy(connection, (schema, table), runtime, service, rule)
+    if 'town_visitor_requests' not in RECORDS:
+        policy(connection, (schema, 'town_visitor_requests'), runtime, service, f'owner_id={IDENTITY}')
+    policy(connection, (schema, 'agent_loop_runs'), runtime, service, f'owner={IDENTITY}')
+    policy(connection, (schema, 'agent_loop_chunks'), runtime, service,
+           f'EXISTS (SELECT FROM agent_loop_runs r WHERE r.id=agent_loop_chunks.run AND r.owner={IDENTITY})')
+    policy(connection, (schema, 'model_calls'), runtime, service, OWNER)
+    connection.execute(sql.SQL('CREATE POLICY avatar_insert ON {} FOR INSERT TO {} WITH CHECK ({})').format(
+        sql.Identifier(schema, 'model_calls'), sql.Identifier(runtime), sql.SQL(f'caller_id={IDENTITY}')))
+    policy(connection, (schema, 'users'), runtime, service, f'id={IDENTITY}', read='true')
+    users = sql.Identifier(schema, 'users')
+    role = sql.Identifier(runtime)
+    connection.execute(sql.SQL('REVOKE SELECT, INSERT, UPDATE, DELETE ON {} FROM {}').format(users, role))
+    connection.execute(sql.SQL('GRANT SELECT(id,username,role,created_at,is_root,person_type,account_status,onboarding_stage)'
+                               ', UPDATE(onboarding_stage,student_id,person_type) ON {} TO {}').format(users, role))
+    hashed_owner = f"owner_hash=encode(sha256(convert_to({IDENTITY},'UTF8')),'hex')"
+    for table in EVEROS:
+        policy(connection, (schema, table), runtime, service, hashed_owner)
+    policy(connection, (schema, 'agent_peer_auto_accept'), runtime, service, OWNER, read=f'peer_user_id={IDENTITY}')
+    policy(connection, (schema, 'agent_session_members'), runtime, service,
+           f'''EXISTS (SELECT FROM agent_peer_sessions p WHERE p.id=agent_session_members.session_id
+                    AND {IDENTITY} IN (p.left_user_id,p.right_user_id))''')
+    for table in ('agent_task_members','agent_pending_inputs'):
+        policy(connection, (schema, table), runtime, service,
+               f'''EXISTS (SELECT FROM agent_dialogues d WHERE d.id={table}.task_id
+                        AND {IDENTITY} IN (d.user_id,d.target_user_id))''')
     for table, read in MATERIAL_READ.items():
         policy(connection, (schema, table), runtime, service, OWNER, read=read)
     for table in RAG:
@@ -235,6 +285,8 @@ def verify_row_security(connection, runtime, service):
         JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='avatar_user_data'::regclass""")}
     if partitions != attached:
         raise ValueError('User data partitions do not match the account registry')
+    if not private_records_migrated(connection):
+        raise ValueError('Private account record migration is required')
     expected = phase | partitions
     rows = connection.execute("""SELECT c.relname,c.relrowsecurity,
                 count(*) FILTER (WHERE p.polname='avatar_account' AND ARRAY[r.oid]=p.polroles),
@@ -265,7 +317,7 @@ def remove_row_security(connection, runtime, service, *, only_collaboration=Fals
         name for _, name in all_user_tables(connection)}
     for table in tables:
         relation = sql.Identifier(schema, table)
-        for label in ('avatar_account', 'avatar_read', 'avatar_service'):
+        for label in ('avatar_account', 'avatar_read', 'avatar_service', 'avatar_insert'):
             connection.execute(sql.SQL('DROP POLICY IF EXISTS {} ON {}').format(sql.Identifier(label), relation))
         if not connection.execute("""SELECT EXISTS(SELECT FROM pg_policy WHERE polrelid=%s::regclass)""",
                                   (relation.as_string(connection),)).fetchone()[0]:

@@ -14,6 +14,7 @@ from avatar.protocols.tasks.guest_maintenance import guest_cutoff
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.conversation.loop.town import bind_town_tools
 from avatar.conversation.loop.runtime_context import public_exports
+from avatar.models.usage import insert_usage
 from avatar.models.trace import model_io_scope
 
 
@@ -97,7 +98,7 @@ async def answer_town(chat, files, target, context, session, *, principal=None, 
                 store.check_in(db)
                 if exc.usage:
                     config = overview['agent']['model_config']
-                    db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,caller_id,conversation_id) VALUES(?,?,?,?,?,?,?)',
-                               (user['id'], config['provider'], config['model'], dump(exc.usage), now(), caller, conversation_id))
+                    insert_usage(db, user['id'], config['provider'], config['model'], dump(exc.usage), now(),
+                                 caller_id=caller, conversation_id=conversation_id)
                 commit(db,exc.question or str(exc),pause=exc)
         await run_blocking(save_pause)

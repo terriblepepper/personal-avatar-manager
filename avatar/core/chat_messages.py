@@ -147,6 +147,8 @@ def install_chat_table_functions(connection):
             IF found_row IS NOT NULL THEN RAISE EXCEPTION 'Cannot drop a user table that contains data'; END IF;
             DELETE FROM chat_message_tables WHERE user_id=owner_id;
             EXECUTE format('DROP VIEW %I.%I', current_schema(), 'message_view_'||table_id);
+            EXECUTE format('ALTER TABLE %I.avatar_user_data DETACH PARTITION %I.%I',
+                           current_schema(), current_schema(), table_id);
             EXECUTE format('DROP TABLE %I.%I', current_schema(), table_id);
         END $body$
     """).format(schema=schema))

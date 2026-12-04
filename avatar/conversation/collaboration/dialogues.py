@@ -6,6 +6,7 @@ from weakref import WeakValueDictionary
 from types import SimpleNamespace
 from contextlib import nullcontext, ExitStack
 from fastapi import HTTPException
+from avatar.core.database_access import service_database_access
 from avatar.core.chat_messages import existing_user_table, insert_message, message_query
 from avatar.core.db import now, dump
 from avatar.core.execution import run_blocking
@@ -391,7 +392,7 @@ class AgentDialogues:
     async def delete(self,user,identifier):
         """删除本方记录；未完成任务先终止且不回传记忆，完成总结不随记录删除。"""
         def hide():
-            with ExitStack() as resources, self.database.connect(write=True) as db:
+            with service_database_access(), ExitStack() as resources, self.database.connect(write=True) as db:
                 row=self.session_store.owned(db,user,identifier)
                 if row['status']!='ended':
                     self.close_record(db,identifier,'任务已提前删除','cancel',remember=False)
@@ -456,11 +457,13 @@ class AgentDialogues:
                     responder_aic=avatar['aic'], responder_name=json.loads(avatar['profile']).get('avatar_name','我的分身'),
                     task_event=dump(task_event))
                 db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),destination['id']))
-            db.execute('INSERT OR REPLACE INTO agent_task_memories(user_id,session_id,task_id,content,created_at,source_message_id) VALUES(?,?,?,?,?,?)',(member['user_id'],task['session_id'],identifier,content[:6000],now(),source_message_id))
+            db.execute('''INSERT INTO agent_task_memories(user_id,session_id,task_id,content,created_at,source_message_id)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,task_id) WHERE task_id IS NOT NULL DO UPDATE SET
+                session_id=excluded.session_id,content=excluded.content,created_at=excluded.created_at,source_message_id=excluded.source_message_id''',(member['user_id'],task['session_id'],identifier,content[:6000],now(),source_message_id))
 
     async def end(self,user,identifier,expected_revision=None):
         def close():
-            with self.database.connect(write=True) as db:
+            with service_database_access(), self.database.connect(write=True) as db:
                 row=self.session_store.owned(db,user,identifier)
                 if expected_revision is not None and (row['revision']!=expected_revision or row['status']!='awaiting_input'):
                     raise HTTPException(409,'任务状态已改变，请刷新后再结束')

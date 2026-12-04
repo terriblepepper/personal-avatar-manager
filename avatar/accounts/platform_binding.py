@@ -6,6 +6,7 @@ import secrets
 import time
 from urllib.parse import urlsplit
 from fastapi import HTTPException
+from avatar.core.database_access import service_database_access
 from avatar.core.db import event, now
 from avatar.accounts.sessions import issue_session
 
@@ -101,6 +102,7 @@ class PlatformBindingService:
     # 职责：消费已绑定平台账号的入口并签发受限登录会话。
     # 输入：token 必须有效、未使用，且绑定关系与签发快照相同。
     # 结果与约束：同一事务内消费令牌并生成 1800 秒 profile 会话；返回令牌、CSRF 和受限用户信息，不改变数据库真实角色。
+    @service_database_access()
     def redeem(self,token):
         with self.database.connect() as db:
             owner=self._token(db,token)['issued_for_user_id']
