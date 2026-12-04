@@ -9,6 +9,8 @@ from avatar.core.migrations import everos_record_types as everos
 from avatar.core.migrations.everos_records import everos_records_migrated
 from avatar.core.migrations import rag_record_types as rag
 from avatar.core.migrations.rag_records import rag_records_migrated
+from avatar.core.migrations import usage_record_types as usage
+from avatar.core.migrations.usage_records import usage_records_migrated
 from avatar.core.migrations import account_record_types as account, identity_record_types as identity, wire_record_types as wire
 from avatar.core.migrations.auth_records import auth_records_migrated
 from avatar.core.migrations.identity_records import identity_records_migrated
@@ -33,7 +35,7 @@ CHAT = ('chat_conversations', 'chat_files', 'chat_session_skills',
 COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messages',
                  'agent_task_files', 'agent_shared_workspaces')
 POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *CHAT, *COLLABORATION,
-                 'chat_message_tables', 'model_calls', 'agent_loop_runs', 'agent_loop_chunks',
+                 'chat_message_tables', 'agent_loop_runs', 'agent_loop_chunks',
                  *auth.PRELOGIN, 'agent_session_members', 'agent_task_members', PARENT, identity.SYSTEM_PARTITION} | ({'town_visitor_requests'} - RECORDS.keys())
 # These domains still rely on application authorization. New tables require an explicit review.
 APPLICATION_AUTHORIZED = frozenset("""
@@ -44,7 +46,7 @@ APPLICATION_AUTHORIZED = frozenset("""
     avatar_aip_tasks avatar_direct_receipts avatar_dispatch_events avatar_entity_ports avatar_identity_changes
     avatar_identity_jobs avatar_records embedding_settings everos_archive_blobs everos_archive_rows everos_queue
     everos_vector_stage everos_vectors identity_migration_previews knowledge_asset_updates knowledge_assets
-    knowledge_collections knowledge_folders login_devices login_limits model_artifact_cache model_calls model_settings
+    knowledge_collections knowledge_folders login_devices login_limits model_artifact_cache model_settings
     oidc_identities oidc_identity_links oidc_login_states ops_metric_minutes platform_bindings platform_entry_tokens
     platform_model_defaults profile_records profile_submissions protocol_message_versions provision_jobs recovery_limits
     record_dismissals sessions settings soul_builds soul_question_categories soul_questions style_learning_memory
@@ -181,7 +183,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys():
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -265,7 +267,8 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('CREATE POLICY avatar_insert ON {} FOR INSERT TO {} WITH CHECK ({})').format(
         sql.Identifier(schema, PARENT), sql.Identifier(runtime),
         sql.SQL(f"(record_kind='agent_notifications' AND admin_only=0 AND {participants}) "
-                f"OR ({pending_input} AND {OWNER}) OR ({audit_insert}) OR ({control_insert})")))
+                f"OR ({pending_input} AND {OWNER}) OR ({audit_insert}) OR ({control_insert}) "
+                f"OR (record_kind='{usage.TABLE}' AND usage_caller_id={IDENTITY})")))
     for table in ('chat_message_tables', *sorted(set(PRIVATE) - RECORDS.keys())):
         rule = OWNER
         if table == 'agent_notifications':
@@ -276,9 +279,6 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     policy(connection, (schema, 'agent_loop_runs'), runtime, service, f'owner={IDENTITY}')
     policy(connection, (schema, 'agent_loop_chunks'), runtime, service,
            f'EXISTS (SELECT FROM agent_loop_runs r WHERE r.id=agent_loop_chunks.run AND r.owner={IDENTITY})')
-    policy(connection, (schema, 'model_calls'), runtime, service, OWNER)
-    connection.execute(sql.SQL('CREATE POLICY avatar_insert ON {} FOR INSERT TO {} WITH CHECK ({})').format(
-        sql.Identifier(schema, 'model_calls'), sql.Identifier(runtime), sql.SQL(f'caller_id={IDENTITY}')))
     users = sql.Identifier(schema, 'users')
     role = sql.Identifier(runtime)
     connection.execute(sql.SQL('REVOKE SELECT, INSERT, UPDATE, DELETE ON {} FROM {}').format(users, role))
@@ -409,7 +409,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('EverOS record migration is required')
     if not rag_records_migrated(connection):
         raise ValueError('RAG search record migration is required')
-    expected_views = rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not usage_records_migrated(connection):
+        raise ValueError('Model usage record migration is required')
+    expected_views = usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}

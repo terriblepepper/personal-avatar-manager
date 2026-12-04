@@ -963,6 +963,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     ('historic-fixture','other-fixture','reverse','private-a','private document'),
                     ('other-fixture','historic-fixture','command','legacy fingerprint','other document')""")
                 assert admin.execute("SELECT relkind FROM pg_class WHERE oid='users'::regclass").fetchone() == ('v',)
+                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='model_calls'::regclass").fetchone() == ('v',)
                 assert admin.execute("""SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
                     WHERE attrelid='avatar_account_ids'::regclass AND attnum>0 AND NOT attisdropped""").fetchone() == (['id'],)
                 admin.execute("""INSERT INTO sessions(token,user_id,csrf,expires)
@@ -970,6 +971,8 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 admin.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
                     VALUES ('historic-fixture','peer','','s','a-task','a-start','{}'),
                            ('other-fixture','peer','','s','b-task','b-start','{}')""")
+                call_id, = admin.execute("""INSERT INTO model_calls(user_id,provider,model,usage,created_at)
+                    VALUES(NULL,'system','fixture','{}','x') RETURNING id""").fetchone()
                 install_row_security(admin, runtime, worker)
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
@@ -1145,6 +1148,10 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     conn.execute("""INSERT INTO agent_notifications(user_id,kind,session_id,task_id,title,
                         content,created_at,dedupe_key) VALUES ('rls-a','request','rls-pair','rls-task','x','x','x','sent')""")
                     assert conn.execute("SELECT 1 FROM agent_notifications WHERE dedupe_key='sent'").fetchone() is None
+                    assert conn.execute("SELECT count(*) FROM model_calls WHERE user_id IS NULL").fetchone()[0] == 0
+                    with pytest.raises(psycopg.errors.UniqueViolation), conn.raw.transaction():
+                        conn.execute("""INSERT INTO model_calls(id,user_id,provider,model,usage,created_at)
+                            VALUES(?,'rls-b','duplicate','fixture','{}','x')""", (call_id,))
                     from avatar.models.usage import insert_usage
                     insert_usage(conn, 'rls-a', 'fixture', 'model', '{}', 'x', caller_id='rls-b')
                     assert conn.execute("SELECT 1 FROM model_calls WHERE user_id='rls-a'").fetchone() is None
@@ -1181,6 +1188,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
                 with service_database_access(), database.connect() as conn:
                     assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
+                    assert conn.execute("SELECT user_id FROM model_calls WHERE id=?", (call_id,)).fetchone()[0] is None
                     assert conn.execute("SELECT user_id FROM audit_events WHERE action='private system event'").fetchone()[0] is None
             with admin.transaction():
                 remove_row_security(admin, runtime, worker)

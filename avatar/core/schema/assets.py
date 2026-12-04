@@ -16,10 +16,6 @@ STATEMENTS = (
       user_id TEXT NOT NULL REFERENCES users(id),status TEXT NOT NULL DEFAULT 'queued',
       revision TEXT NOT NULL DEFAULT '',signature TEXT NOT NULL DEFAULT '',coverage TEXT NOT NULL DEFAULT '',
       error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL DEFAULT '', lease_until DOUBLE PRECISION NOT NULL DEFAULT 0, next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 0, cache_epoch TEXT NOT NULL DEFAULT '', force_rebuild BIGINT NOT NULL DEFAULT 0, collection TEXT NOT NULL DEFAULT '', active_publication TEXT NOT NULL DEFAULT '', legacy_backfill BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(source,file_id))""",
-    """CREATE TABLE IF NOT EXISTS model_calls (
-              id BIGSERIAL PRIMARY KEY, user_id TEXT REFERENCES users(id),
-              provider TEXT NOT NULL, model TEXT NOT NULL, usage TEXT NOT NULL,
-              created_at TEXT NOT NULL, purpose TEXT NOT NULL DEFAULT 'answer', caller_id TEXT, conversation_id TEXT)""",
     """CREATE TABLE IF NOT EXISTS soul_builds (
       id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),prompt TEXT NOT NULL,
       asset_ids TEXT NOT NULL,profile_snapshot TEXT NOT NULL,profile_revision TEXT NOT NULL,

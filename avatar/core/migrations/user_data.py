@@ -1,7 +1,7 @@
 """Consolidate typed personal records in the existing account message partitions."""
 from psycopg import sql
 
-from avatar.core.migrations import everos_record_types as everos, rag_record_types as rag
+from avatar.core.migrations import everos_record_types as everos, rag_record_types as rag, usage_record_types as usage
 from avatar.core.migrations import aip_record_types as aip, auth_record_types as auth, wire_record_types as wire
 
 from avatar.core.chat_messages import all_user_tables, ensure_user_table, install_message_view
@@ -86,7 +86,7 @@ def _predicate(name, identifier):
 
 
 def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False, aip_records=False,
-                      everos_records=False, rag_records=False):
+                      everos_records=False, rag_records=False, usage_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
@@ -112,6 +112,10 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
     if rag_records:
         layouts = layouts | rag.FIELDS
         records = records | rag.RECORDS
+    if usage_records:
+        layouts = layouts | usage.FIELDS
+        records = records | usage.RECORDS
+        optional = optional | usage.NULLABLE
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -208,6 +212,8 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
         names = everos.COLUMN_NAMES
     if table in rag.RECORDS:
         names = rag.COLUMN_NAMES[table]
+    if table in usage.RECORDS:
+        names = usage.COLUMN_NAMES
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())
