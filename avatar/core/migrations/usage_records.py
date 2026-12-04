@@ -37,25 +37,45 @@ def _install_key(connection, schema):
 def _install_view(connection, schema, sequence):
     fields = usage.LAYOUT.split()
     output = [f'{name} AS {usage.COLUMN_NAMES[name]}' for name in fields]
-    output.insert(1, "nullif(user_id,'') AS user_id")
+    output.insert(1, 'user_id')
+    system = output.copy()
+    system[1] = 'NULL::text AS user_id'
+    # Keep account filters on the raw partition key and preserve NULL for system records.
     connection.execute(f"""CREATE VIEW {usage.TABLE} WITH (security_invoker=true) AS
-        SELECT {','.join(output)} FROM {PARENT} WHERE record_kind='{usage.TABLE}'""")
+        SELECT {','.join(output)} FROM {PARENT} WHERE record_kind='{usage.TABLE}' AND user_id<>''
+        UNION ALL
+        SELECT {','.join(system)} FROM {PARENT} WHERE record_kind='{usage.TABLE}' AND user_id=''""")
     connection.execute(sql.SQL("ALTER VIEW model_calls ALTER COLUMN id SET DEFAULT nextval({}::regclass)")
                        .format(sql.Literal(sequence)))
     connection.execute("ALTER VIEW model_calls ALTER COLUMN purpose SET DEFAULT 'answer'")
     inputs = ','.join(f'NEW.{usage.COLUMN_NAMES[name]}' for name in fields)
+    updates = ','.join(f'{name}=NEW.{usage.COLUMN_NAMES[name]}' for name in fields)
+    scope = f"record_kind='{usage.TABLE}' AND user_id=coalesce(OLD.user_id,'') AND usage_row_id=OLD.id"
     connection.execute(sql.SQL(f"""
-        CREATE FUNCTION avatar_insert_model_call() RETURNS trigger LANGUAGE plpgsql
+        CREATE FUNCTION avatar_write_model_call() RETURNS trigger LANGUAGE plpgsql
         SET search_path TO {{}}, pg_temp AS $body$
         BEGIN
+            IF TG_OP='DELETE' THEN
+                DELETE FROM {PARENT} WHERE {scope};
+                IF FOUND THEN RETURN OLD; END IF;
+                RETURN NULL;
+            END IF;
+            IF TG_OP='UPDATE' THEN
+                IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+                    RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='model usage owner is immutable';
+                END IF;
+                UPDATE {PARENT} SET {updates} WHERE {scope};
+                IF FOUND THEN RETURN NEW; END IF;
+                RETURN NULL;
+            END IF;
             INSERT INTO {PARENT}(id,record_kind,user_id,{','.join(fields)})
                 VALUES(nextval('avatar_user_record_id_seq'),'{usage.TABLE}',coalesce(NEW.user_id,''),{inputs});
             RETURN NEW;
         END $body$
     """).format(schema))
-    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_insert_model_call() FROM PUBLIC')
-    connection.execute("""CREATE TRIGGER avatar_insert_model_call INSTEAD OF INSERT ON model_calls
-        FOR EACH ROW EXECUTE FUNCTION avatar_insert_model_call()""")
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_write_model_call() FROM PUBLIC')
+    connection.execute("""CREATE TRIGGER avatar_write_model_call INSTEAD OF INSERT OR UPDATE OR DELETE ON model_calls
+        FOR EACH ROW EXECUTE FUNCTION avatar_write_model_call()""")
 
 
 def install_usage_records(connection):
