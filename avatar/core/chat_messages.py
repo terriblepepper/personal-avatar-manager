@@ -72,6 +72,16 @@ def install_message_view(connection, schema, name):
 
 def install_chat_table_functions(connection, *, account_relation="users"):
     schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
+    create_partition = sql.SQL("""EXECUTE format(
+        'CREATE TABLE %I.%I PARTITION OF %I.avatar_user_data FOR VALUES IN (%L)',
+        current_schema(),table_id,current_schema(),owner_id);""")
+    if account_relation != 'users':
+        # Attaching an empty table allows existing readers to keep their snapshots during registration.
+        create_partition = sql.SQL("""EXECUTE format(
+            'CREATE TABLE %I.%I (LIKE %I.avatar_user_data INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING CONSTRAINTS)',
+            current_schema(),table_id,current_schema());
+            EXECUTE format('ALTER TABLE %I.avatar_user_data ATTACH PARTITION %I.%I FOR VALUES IN (%L)',
+                current_schema(),current_schema(),table_id,owner_id);""")
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_create_message_view(namespace text, table_id text) RETURNS void
         LANGUAGE plpgsql SET search_path TO {schema}, pg_temp AS $body$
@@ -104,8 +114,7 @@ def install_chat_table_functions(connection, *, account_relation="users"):
                 IF registered <> table_id THEN RAISE EXCEPTION 'Chat message table registry does not match its owner'; END IF;
                 RETURN registered;
             END IF;
-            EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.avatar_user_data FOR VALUES IN (%L)',
-                           current_schema(),table_id,current_schema(),owner_id);
+            {create_partition}
             PERFORM avatar_create_message_view(current_schema(),table_id);
             EXECUTE format('CREATE INDEX %I ON %I.%I (conversation_id,profile_modified_at,id)',
                            table_id||'_conversation_profile',current_schema(),table_id);
@@ -126,7 +135,7 @@ def install_chat_table_functions(connection, *, account_relation="users"):
             END IF;
             RETURN table_id;
         END $body$
-    """).format(schema=schema, account_relation=sql.Identifier(account_relation)))
+    """).format(schema=schema, account_relation=sql.Identifier(account_relation), create_partition=create_partition))
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_drop_user_chat_table(owner_id text) RETURNS void
         LANGUAGE plpgsql SECURITY DEFINER SET search_path TO {schema}, pg_temp AS $body$

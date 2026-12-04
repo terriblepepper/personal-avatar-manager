@@ -1196,6 +1196,7 @@ def test_account_page_uses_one_snapshot_when_another_connection_registers(contex
                 result = execute(sql, params)
                 if not inserted and sql.startswith('SELECT COUNT(*)'):
                     with connect(write=True) as writer:
+                        writer.execute("SET LOCAL lock_timeout='5s'")
                         writer.execute('INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)',
                                        (str(uuid4()), username, 'unused', 'user', now()))
                     inserted = True
