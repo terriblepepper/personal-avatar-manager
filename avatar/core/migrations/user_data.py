@@ -1,7 +1,7 @@
 """Consolidate typed personal records in the existing account message partitions."""
 from psycopg import sql
 
-from avatar.core.migrations import auth_record_types as auth, wire_record_types as wire
+from avatar.core.migrations import aip_record_types as aip, auth_record_types as auth, wire_record_types as wire
 
 from avatar.core.chat_messages import all_user_tables, ensure_user_table, install_message_view
 from avatar.core.postgres_helpers import install_model_sources
@@ -84,7 +84,7 @@ def _predicate(name, identifier):
     return f"record_kind = '{name}' AND {bound}"
 
 
-def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False):
+def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False, aip_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
@@ -99,6 +99,10 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
         layouts = layouts | auth.FIELDS
         records = records | auth.RECORDS | {auth.LIMIT_KIND: auth.LIMIT_RECORD}
         optional = optional | auth.NULLABLE
+    if aip_records:
+        layouts = layouts | aip.FIELDS
+        records = records | aip.RECORDS
+        optional = optional | aip.NULLABLE
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -189,6 +193,8 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
     names = COLUMN_NAMES | identity.COLUMN_NAMES if table in identity.RECORDS else COLUMN_NAMES
     if table in wire.RECORDS:
         names = wire.COLUMN_NAMES
+    if table in aip.RECORDS:
+        names = aip.COLUMN_NAMES
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())

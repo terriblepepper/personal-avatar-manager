@@ -225,6 +225,8 @@ def test_expired_guest_hidden_before_bounded_cleanup(pg_database, monkeypatch):
     monkeypatch.setattr(memory, 'remove', remove_after_new_turn)
     with pg_database.connect(write=True) as db:
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2000')")
+        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES ('owner','owner','{}','{}','x','x','x')""")
         for session in ('stale', 'refreshed'):
             db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
                 VALUES(?,'owner','acps','owner','visitor','town-guest','guest','2000','2000')""", (session,))

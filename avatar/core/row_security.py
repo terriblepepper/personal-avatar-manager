@@ -2,6 +2,8 @@
 from psycopg import sql
 
 from avatar.core.chat_messages import all_user_tables, table_name_for
+from avatar.core.migrations import aip_record_types as aip
+from avatar.core.migrations.aip_records import aip_records_migrated
 from avatar.core.migrations import auth_record_types as auth
 from avatar.core.migrations import account_record_types as account, identity_record_types as identity, wire_record_types as wire
 from avatar.core.migrations.auth_records import auth_records_migrated
@@ -46,14 +48,14 @@ APPLICATION_AUTHORIZED = frozenset("""
     record_dismissals sessions settings soul_builds soul_question_categories soul_questions style_learning_memory
     style_learning_runs style_learning_settings system_management_continuations system_management_receipts
     system_management_tasks town_access_limits town_visitor_requests users
-""".split()) - RECORDS.keys() - account.RECORDS.keys() - identity.RECORDS.keys() - auth.RECORDS.keys() - POLICY_TABLES
+""".split()) - RECORDS.keys() - account.RECORDS.keys() - identity.RECORDS.keys() - auth.RECORDS.keys() - aip.RECORDS.keys() - POLICY_TABLES
 DML = sql.SQL('SELECT, INSERT, UPDATE, DELETE')
 POLICY_NAMES = ('avatar_account', 'avatar_read', 'avatar_service', 'avatar_insert',
                 'avatar_input_update', 'avatar_input_delete', 'avatar_session_delete')
 ACCOUNT_RECORD_VIEWS = set(account.RECORDS) | {account.WRITE_VIEW_PREFIX + name for name in account.RECORDS}
 IDENTITY_RECORD_VIEWS = set(identity.RECORDS) | {
     account.WRITE_VIEW_PREFIX + name for name in ('avatar_records','agent_protocol_controls')}
-RESTRICTED_CATALOG = {KEY_TABLE, auth.IDENTITY_INDEX, auth.KEY_SEED}
+RESTRICTED_CATALOG = {KEY_TABLE, auth.IDENTITY_INDEX, auth.KEY_SEED, aip.REGISTRY}
 AUTH_READ = auth.RECORDS.keys() - {'users', 'platform_entry_tokens'}
 AUTH_READ_RULE = f"{OWNER} AND record_kind IN ({','.join(repr(kind) for kind in sorted(AUTH_READ))})"
 SESSION_DELETE_RULE = f"{OWNER} AND record_kind='sessions'"
@@ -177,7 +179,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys():
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys():
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -197,6 +199,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
             connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(access, relation, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_find_login_account(text,text),'
                                'avatar_consume_bound_entry(text,text,text), avatar_delete_empty_account(text) TO {}').format(sql.Identifier(service)))
+    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_aip_delivery(bigint,text,boolean) TO {}').format(roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_account_is_admin() TO {}').format(roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {} TO {}').format(PORT_LOOKUP, roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_wire_insert_owner(text),'
@@ -377,7 +380,9 @@ def verify_row_security(connection, runtime, service):
     if connection.execute('''SELECT relkind FROM pg_class WHERE oid='users'::regclass
         AND 'security_barrier=true'=ANY(reloptions)''').fetchone() != ('v',):
         raise ValueError('Account metadata view is missing or unsafe')
-    expected_views = ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not aip_records_migrated(connection):
+        raise ValueError('Personal AIP record migration is required')
+    expected_views = aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}
@@ -434,4 +439,5 @@ def remove_row_security(connection, runtime, service, *, only_collaboration=Fals
     connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION {} FROM {}').format(PORT_LOOKUP, roles))
     connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_find_login_account(text,text),'
                                'avatar_consume_bound_entry(text,text,text), avatar_delete_empty_account(text), avatar_account_is_admin() FROM {}').format(roles))
+    connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_aip_delivery(bigint,text,boolean) FROM {}').format(roles))
     connection.execute(sql.SQL('REVOKE USAGE ON SCHEMA {} FROM {}').format(ns, roles))
