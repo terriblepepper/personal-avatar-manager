@@ -29,9 +29,6 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 12
-    env:
-      TEST_POSTGRES_URL: postgresql://avatar_test:avatar_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/avatar_test
-
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -77,6 +74,8 @@ jobs:
           (cd "$RUNNER_TEMP/avatar-release" && sha256sum --quiet -c SHA256SUMS)
 
       - name: Run Python tests with isolated PostgreSQL schemas
+        env:
+          TEST_POSTGRES_URL: postgresql://avatar_test:avatar_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/avatar_test
         run: .venv/bin/python scripts/run_tests.py --jobs 2 all -q
 
       - name: Upload the verified release files
