@@ -160,8 +160,11 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
             continue
         privileges = sql.SQL('SELECT') if name in MIGRATION_ONLY else DML
         connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(privileges, table, roles))
-    for view in ('avatar_model_sources','avatar_approved_soul_styles','avatar_directory','avatar_published_acs'):
+    for view in ('avatar_model_sources','avatar_approved_soul_styles','avatar_directory'):
         connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(sql.Identifier(schema, view), roles))
+    acs = sql.Identifier(schema, 'avatar_published_acs')
+    connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
+    connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
     for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS:
         relation = sql.Identifier(schema, table)

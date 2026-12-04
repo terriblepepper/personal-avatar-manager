@@ -982,6 +982,8 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     with pytest.raises(psycopg.errors.UndefinedColumn), conn.raw.transaction():
                         conn.execute("SELECT certificate FROM avatar_directory")
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("SELECT acs_document FROM avatar_published_acs")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         conn.execute("SELECT count(*) FROM avatar_system_records")
                     assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] == 22101
                     assert conn.execute("SELECT path FROM material_folders WHERE user_id='rls-a'").fetchone()[0] == 'public'

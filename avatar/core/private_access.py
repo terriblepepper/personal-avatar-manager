@@ -73,7 +73,7 @@ def install_avatar_directory(connection, profile_fields, fixed_public_fields):
     """).format(fields))
     connection.execute("""
         CREATE OR REPLACE VIEW avatar_published_acs WITH (security_barrier=true) AS
-        SELECT a.user_id,a.acs_document FROM avatar_user_data a JOIN users u ON u.id=a.user_id
+        SELECT a.user_id,a.acs_document,a.avatar_aic AS aic FROM avatar_user_data a JOIN users u ON u.id=a.user_id
         WHERE a.record_kind='avatar_records' AND a.avatar_identity_status='active'
           AND u.account_status='active' AND a.avatar_aic NOT LIKE 'DEMO-%'
     """)
