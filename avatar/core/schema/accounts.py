@@ -14,16 +14,6 @@ STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS users (
               id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
               password TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, is_root BIGINT NOT NULL DEFAULT 0, person_type TEXT NOT NULL DEFAULT 'student', student_id TEXT, teacher_id TEXT, account_status TEXT NOT NULL DEFAULT 'active', account_reason TEXT NOT NULL DEFAULT '', email TEXT, phone TEXT)""",
-    """CREATE TABLE IF NOT EXISTS account_reviews (
-              id BIGSERIAL PRIMARY KEY, user_id TEXT REFERENCES users(id), reviewer TEXT REFERENCES users(id),
-              approved BIGINT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS audit_events (
-              id BIGSERIAL PRIMARY KEY, user_id TEXT REFERENCES users(id),
-              actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL, actor_id TEXT REFERENCES users(id) ON DELETE SET NULL)""",
-    """CREATE TABLE IF NOT EXISTS avatar_records (
-              user_id TEXT PRIMARY KEY REFERENCES users(id), aic TEXT UNIQUE NOT NULL,
-              certificate TEXT NOT NULL, profile TEXT NOT NULL, last_modified_at TEXT NOT NULL,
-              created_at TEXT NOT NULL, updated_at TEXT NOT NULL, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}', identity_status TEXT NOT NULL DEFAULT 'active')""",
     """CREATE TABLE IF NOT EXISTS oidc_identities (
               issuer TEXT NOT NULL, subject TEXT NOT NULL,
               user_id TEXT NOT NULL UNIQUE REFERENCES users(id),
@@ -56,15 +46,8 @@ STATEMENTS = (
     """CREATE UNIQUE INDEX IF NOT EXISTS single_root_account ON users(is_root) WHERE is_root=1""",
     """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_email ON users(email) WHERE email IS NOT NULL""",
     """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_phone ON users(phone) WHERE phone IS NOT NULL""",
-    """CREATE INDEX IF NOT EXISTS audit_actor_time ON audit_events(actor_id,id)""",
     """CREATE TABLE IF NOT EXISTS avatar_schema_version(version BIGINT PRIMARY KEY)""",
     """INSERT INTO avatar_schema_version(version) VALUES (1) ON CONFLICT DO NOTHING""",
-    """CREATE OR REPLACE FUNCTION avatar_trigger_avatar_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
-IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
-RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
-END IF;
-RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER avatar_owner_immutable BEFORE UPDATE OF user_id ON avatar_records FOR EACH ROW EXECUTE FUNCTION avatar_trigger_avatar_owner_immutable()""",
 )
 
 PRIVATE_LEGACY = (
@@ -97,4 +80,24 @@ ACCOUNT_RECORDS_LEGACY = (
               fingerprint TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL)""",
     """CREATE UNIQUE INDEX IF NOT EXISTS avatar_identity_job_busy ON avatar_identity_jobs(user_id)
       WHERE status IN ('queued','running','waiting')""",
+)
+
+IDENTITY_RECORDS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS account_reviews (
+              id BIGSERIAL PRIMARY KEY, user_id TEXT REFERENCES users(id), reviewer TEXT REFERENCES users(id),
+              approved BIGINT NOT NULL, reason TEXT NOT NULL, created_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS audit_events (
+              id BIGSERIAL PRIMARY KEY, user_id TEXT REFERENCES users(id),
+              actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL, actor_id TEXT REFERENCES users(id) ON DELETE SET NULL)""",
+    """CREATE TABLE IF NOT EXISTS avatar_records (
+              user_id TEXT PRIMARY KEY REFERENCES users(id), aic TEXT UNIQUE NOT NULL,
+              certificate TEXT NOT NULL, profile TEXT NOT NULL, last_modified_at TEXT NOT NULL,
+              created_at TEXT NOT NULL, updated_at TEXT NOT NULL, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}', identity_status TEXT NOT NULL DEFAULT 'active')""",
+    """CREATE INDEX IF NOT EXISTS audit_actor_time ON audit_events(actor_id,id)""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_avatar_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
+IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
+END IF;
+RETURN NEW; END $avatar$""",
+    """CREATE OR REPLACE TRIGGER avatar_owner_immutable BEFORE UPDATE OF user_id ON avatar_records FOR EACH ROW EXECUTE FUNCTION avatar_trigger_avatar_owner_immutable()""",
 )

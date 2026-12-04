@@ -194,7 +194,7 @@ class TownFiles:
     def download(self, rowid, token, identifier):
         with self.database.connect() as db:
             delivery = self.live(db, rowid, token)
-            if delivery and not db.execute("""SELECT 1 FROM avatar_aip_tasks t JOIN avatar_records a
+            if delivery and not db.execute("""SELECT 1 FROM avatar_aip_tasks t JOIN avatar_directory a
                 ON a.aic=t.local_aic JOIN users u ON u.id=a.user_id
                 WHERE t.task_number=? AND u.id=? AND u.account_status='active' AND a.identity_status='active'""",
                 (rowid,delivery['owner'])).fetchone():

@@ -1483,6 +1483,7 @@ def test_system_management_binding_rejects_generated_credentials_and_links(model
 
 
 def test_system_management_model_turns_preserve_scope_and_public_data(pg_database, tmp_path, monkeypatch):
+    from avatar.core.chat_messages import ensure_user_table
     import asyncio
     from wit.acps.aip.direct.protocol import validate_result
     from avatar.core.db import now
@@ -1503,6 +1504,7 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
         ):
             db.execute('INSERT INTO users (id,username,password,role,created_at,account_status) VALUES (?,?,?,?,?,?)',
                        (owner, owner, 'unused', 'user', 'now', account))
+            ensure_user_table(db, owner)
             db.execute('''INSERT INTO avatar_records (user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
                           VALUES (?,?,?,?,?,?,?,?)''', (owner, aic, '{}', json.dumps(profile), 'now', 'now', 'now', identity))
 

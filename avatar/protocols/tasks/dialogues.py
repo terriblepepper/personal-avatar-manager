@@ -30,7 +30,7 @@ class PeerDialogueTasks:
     def scope(self,command,context,user_id,db):
         row=db.execute('SELECT * FROM agent_dialogues WHERE id=? AND session_id=?',(command.get('taskId'),command.get('sessionId'))).fetchone()
         pair=db.execute('SELECT * FROM agent_peer_sessions WHERE id=?',(command.get('sessionId'),)).fetchone()
-        peer=db.execute("SELECT a.user_id FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE a.aic=? AND a.identity_status='active' AND u.account_status='active'",(context.peer_aic,)).fetchone()
+        peer=db.execute("SELECT a.user_id FROM avatar_directory a JOIN users u ON u.id=a.user_id WHERE a.aic=? AND a.identity_status='active' AND u.account_status='active'",(context.peer_aic,)).fetchone()
         if not row or not pair or not peer or not (row['accepted'] or row['delivery_mode']=='message') or {user_id,peer['user_id']}!={pair['left_user_id'],pair['right_user_id']}:raise ManagementTaskError(-32009,'分身会话或委派任务未授权')
         expected=entity_oidc_identity(self.settings,peer['user_id'],db=db)
         identity=(command.get('commandParams') or {}).get('requester')

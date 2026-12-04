@@ -121,13 +121,13 @@ class IdentityMigrationService:
         if db.execute('SELECT 1 FROM chat_conversations WHERE caller_id=? AND user_id<>caller_id', (user_id,)).fetchone():
             raise HTTPException(409, '占位账号存在其他业务引用，不能清理')
         if table and db.execute(f"SELECT 1 FROM {table_identifier(table).as_string()} "
-                                "WHERE id<0 AND record_kind NOT IN ('attachment_collections','profile_records','login_devices','identity_migration_previews') LIMIT 1").fetchone():
+                                "WHERE id<0 AND record_kind NOT IN ('attachment_collections','profile_records','login_devices','identity_migration_previews','audit_events') LIMIT 1").fetchone():
             raise HTTPException(409, '占位账号已有个人状态，不能清理')
         # 首登可产生这些记录。提交时显式迁移或撤销，其余外键引用包括级联删除项一律阻止。
         transferable = {
             ('oidc_identities','user_id'), ('sessions','user_id'), ('login_devices','user_id'),
             ('profile_records','user_id'), ('chat_conversations','user_id'), ('attachment_collections','user_id'),
-            ('audit_events','user_id'), ('audit_events','actor_id'), ('identity_migration_previews','user_id'),
+            ('avatar_system_records','audit_actor_id'), ('identity_migration_previews','user_id'),
             ('chat_message_tables','user_id'),
         }
         checks = []

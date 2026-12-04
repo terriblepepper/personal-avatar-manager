@@ -191,13 +191,15 @@ class AvatarChat:
                 raise HTTPException(409, '审核并创建成功后才能与分身对话')
             selected = target_row if target_row is not None else agent
             # 同时核对 AIC 与所有人，禁止用别人的 user_id 为当前分身替换知识来源。
-            row=db.execute("SELECT a.* FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE a.aic=? AND a.user_id=? AND u.account_status='active'",
+            own_agent = selected['user_id'] == user['id']
+            relation = 'avatar_records' if own_agent else 'avatar_directory'
+            row=db.execute(f"SELECT a.* FROM {relation} a JOIN users u ON u.id=a.user_id WHERE a.aic=? AND a.user_id=? AND u.account_status='active'",
                            (selected['aic'], selected['user_id'])).fetchone()
             if not row:
                 raise HTTPException(409,'目标分身当前不可用')
             if run_parent:
                 overview['_run_sources']=source_snapshot(db,user['id'],run_parent,row['user_id'],row['aic'])
-            agent=self.service.decode_agent(row)
+            agent=self.service.decode_agent(row) if own_agent else {**dict(row), 'profile':json.loads(row['profile'])}
             overview['agent']=agent
             if row['user_id'] != user['id']:
                 db.execute("SELECT set_config('avatar.model_user_id',?,true)", (row['user_id'],))

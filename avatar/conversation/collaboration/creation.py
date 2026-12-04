@@ -163,7 +163,7 @@ def retry_draft(dialogues,user,identifier,request_id):
         else:
             if db.execute('SELECT 1 FROM agent_intents WHERE id=?',(intent_id,)).fetchone():raise HTTPException(409,'该重发草稿已取消或过期，请重新打开')
             workspace=dialogues.resources.workspace(db,user['id'],task['session_id'],identifier)
-            avatar=db.execute('SELECT aic,profile FROM avatar_records WHERE user_id=?',(task['target_user_id'],)).fetchone()
+            avatar=db.execute('SELECT aic,profile FROM avatar_directory WHERE user_id=?',(task['target_user_id'],)).fetchone()
             if not avatar:raise HTTPException(409,'目标分身不可用')
             files=[r[0] for r in db.execute("SELECT f.id FROM chat_files f JOIN agent_task_files a ON a.file_id=f.id WHERE a.task_id=? AND a.source_user_id=? AND f.conversation_id=? AND f.referenced=1 AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP) ORDER BY f.created_at,f.id LIMIT 5",(identifier,user['id'],workspace))]
             document={'target_query':json.loads(avatar['profile']).get('avatar_name',''),'target_aic':avatar['aic'],
@@ -181,7 +181,7 @@ def task_draft(dialogues,user,identifier,body):
     with dialogues.database.connect(write=True, account_scope=user['id']) as db:
         pair=dialogues.session_store.member(db,user,identifier)
         peer=pair['right_user_id'] if pair['left_user_id']==user['id'] else pair['left_user_id']
-        avatar=db.execute('SELECT aic,profile FROM avatar_records WHERE user_id=?',(peer,)).fetchone()
+        avatar=db.execute('SELECT aic,profile FROM avatar_directory WHERE user_id=?',(peer,)).fetchone()
         if not avatar:raise HTTPException(409,'目标分身不可用')
         embedding_status={'configured':EmbeddingSettings.configured(db,user['id']),'peerConfigured':EmbeddingSettings.configured(db,peer)}
         previous=db.execute('SELECT * FROM agent_intents WHERE id=? AND user_id=?',(intent_id,user['id'])).fetchone()

@@ -163,7 +163,7 @@ class PeerTurnExecutor:
     def output_revision(self,db,job,speaker_id,files=None,*,style=None):
         # 补充前撤销的资料权限也约束旧草稿的交付。
         sources=db.execute('SELECT a.aic,a.identity_status,a.last_modified_at,u.account_status,c.updated_at,k.updated_at AS skill_revision,s.build_id '
-                           'FROM avatar_records a JOIN users u ON u.id=a.user_id LEFT JOIN attachment_collections c ON c.user_id=a.user_id '
+                           'FROM avatar_directory a JOIN users u ON u.id=a.user_id LEFT JOIN attachment_collections c ON c.user_id=a.user_id '
                            'LEFT JOIN agent_skill_collections k ON k.user_id=a.user_id LEFT JOIN active_souls s ON s.user_id=a.user_id WHERE a.user_id=?',
                            (speaker_id,)).fetchone()
         files=self.resources.model_files(db,job['id'],speaker_id) if files is None else files

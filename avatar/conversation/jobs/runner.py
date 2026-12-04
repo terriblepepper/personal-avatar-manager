@@ -65,7 +65,7 @@ class GenerationRunner:
                     except HTTPException:
                         self.store.finish_in(db,uid,request_id,'cancelled',result)
                         return self.store.view(db.execute('SELECT * FROM chat_generation_jobs WHERE task_id=?',(row['task_id'],)).fetchone(),db)
-                target=db.execute('SELECT user_id,aic,last_modified_at FROM avatar_records WHERE user_id=?',(uid,)).fetchone()
+                target=db.execute('SELECT user_id,aic,last_modified_at FROM avatar_directory WHERE user_id=?',(uid,)).fetchone()
                 if (state and state[2].get('agent')) or target:
                     if state and state[2].get('agent'):
                         session,work,overview,context=state
@@ -80,7 +80,7 @@ class GenerationRunner:
                         if source:
                             session=db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?',
                                                (source['session_id'],uid)).fetchone()
-                            target=db.execute('SELECT user_id,aic,last_modified_at FROM avatar_records WHERE user_id=? AND aic=?',
+                            target=db.execute('SELECT user_id,aic,last_modified_at FROM avatar_directory WHERE user_id=? AND aic=?',
                                               (source['owner'],source['aic'])).fetchone()
                             if not session or not target:raise HTTPException(409,'原分身或会话已变更')
                         overview={'agent':dict(target),'_tool_events':json.loads(row['snapshot']).get('tool_events',[])}

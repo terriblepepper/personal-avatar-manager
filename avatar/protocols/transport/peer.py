@@ -70,8 +70,8 @@ class PeerAcpsTransport:
             with self.runtime.database.connect() as db:
                 command_id=wire_id(db,job,partner_id)
                 first = db.execute('SELECT command_id FROM agent_wire_results WHERE task_id=? AND session_id=? '
-                                   'AND local_aic=(SELECT aic FROM avatar_records WHERE user_id=?) '
-                                   'AND peer_aic=(SELECT aic FROM avatar_records WHERE user_id=?) ORDER BY result_number LIMIT 1',
+                                   'AND local_aic=(SELECT aic FROM avatar_directory WHERE user_id=?) '
+                                   'AND peer_aic=(SELECT aic FROM avatar_directory WHERE user_id=?) ORDER BY result_number LIMIT 1',
                                    (job['id'], job['session_id'], partner_id, leader_id)).fetchone()
             operation = 'start' if not first or first[0] == command_id else 'continue'
             return command_id, operation

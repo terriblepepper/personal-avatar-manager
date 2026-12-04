@@ -86,7 +86,7 @@ class PersonalTaskService:
     # 输入：user_id/AIC 由已接纳监听器固定，不能从提问或 metadata 覆盖。
     # 结果与约束：同时核对数据库所有者、AIC、本地身份状态及账户状态；注销排队后立即拒绝新请求。
     def target(self, user_id, aic):
-        with self.database.connect() as db:
+        with account_database_access(user_id), self.database.connect() as db:
             row = db.execute("SELECT a.*,u.username,u.account_status FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE a.user_id=? AND a.aic=? AND a.identity_status='active' AND u.account_status='active'", (user_id, aic)).fetchone()
             if not row or aic.startswith('DEMO-'):
                 raise ManagementTaskError(-32003, '个人分身身份当前不可用')

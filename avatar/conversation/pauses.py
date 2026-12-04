@@ -26,7 +26,7 @@ def merged_work(request, task):
 
 def continue_task(chat, user, request, parent, task):
     with chat.service.database.connect() as db:
-        target = db.execute("""SELECT a.* FROM avatar_records a JOIN users u ON u.id=a.user_id
+        target = db.execute("""SELECT a.* FROM avatar_directory a JOIN users u ON u.id=a.user_id
             WHERE a.aic=? AND a.user_id=? AND u.account_status='active'""",(task['aic'],task['owner'])).fetchone()
         session = db.execute("""SELECT * FROM chat_conversations WHERE id=? AND user_id=?
             AND (id=? OR parent_id=?)""",(task['session_id'],user['id'],parent['id'],parent['id'])).fetchone()

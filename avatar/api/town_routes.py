@@ -37,7 +37,8 @@ def service(request):
 
 def target_row(request, target):
     with request.app.state.database.connect() as db:
-        row = db.execute('''SELECT a.*,u.account_status FROM avatar_records a JOIN users u ON u.id=a.user_id
+        row = db.execute('''SELECT a.user_id,a.aic,a.identity_status,a.account_status,c.acs_document
+                            FROM avatar_directory a LEFT JOIN avatar_published_acs c ON c.user_id=a.user_id
                             WHERE a.aic=? OR a.user_id=?''', (target, target)).fetchone()
     if not row:
         raise HTTPException(404, '公开分身不存在')
@@ -71,7 +72,7 @@ def bound_avatar(database,principal):
           (principal['issuer'], principal['subject'], principal['issuer'], principal['subject'])).fetchall()
         if len(owners) != 1:
             raise HTTPException(404, '当前统一身份尚未绑定分身；未自动创建账户')
-        row = db.execute('SELECT aic,identity_status FROM avatar_records WHERE user_id=?', (owners[0]['user_id'],)).fetchone()
+        row = db.execute('SELECT aic,identity_status FROM avatar_directory WHERE user_id=?', (owners[0]['user_id'],)).fetchone()
     if not row:
         raise HTTPException(404, '当前账户尚未创建分身')
     return {'avatar_user_id': owners[0]['user_id'], 'avatar_aic': row['aic'], 'identity_status': row['identity_status']}

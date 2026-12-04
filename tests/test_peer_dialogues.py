@@ -1366,6 +1366,7 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_p
     with pg_database.connect(write=True) as db:
         for user, identity in [('alice',alice), ('bob',bob)]:
             db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user','now')", (user,user))
+            ensure_user_table(db, user)
             db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                           VALUES(?,?,'{}','{}','now','now','now')""", (user,identity.aic))
             db.execute('INSERT INTO oidc_identities(issuer,subject,user_id,username) VALUES(?,?,?,?)', (issuer,user,user,user))

@@ -1,5 +1,6 @@
 """Install the PostgreSQL domains and upgrade existing data in one locked transaction."""
 from avatar.core.chat_messages import install_chat_table_functions
+from avatar.core.migrations.identity_records import identity_records_migrated, migrate_identity_records
 from avatar.core.migrations.user_data import (account_records_migrated, install_port_lookup,
                                              install_user_data_parent, migrate_account_records,
                                              migrate_private_records, migrate_user_data, private_records_migrated)
@@ -16,6 +17,7 @@ def install_core_schema(connection):
     install_business_keys(connection)
     migrated = private_records_migrated(connection)
     accounts_migrated = account_records_migrated(connection)
+    identities_migrated = identity_records_migrated(connection)
     for domain in (accounts, assets, chat, protocol, collaboration):
         for statement in domain.STATEMENTS:
             connection.execute(statement)
@@ -24,6 +26,9 @@ def install_core_schema(connection):
                 connection.execute(statement)
         if not accounts_migrated:
             for statement in getattr(domain, 'ACCOUNT_RECORDS_LEGACY', ()):
+                connection.execute(statement)
+        if not identities_migrated:
+            for statement in getattr(domain, 'IDENTITY_RECORDS_LEGACY', ()):
                 connection.execute(statement)
     for statement in (*HELPERS, *RUNS):
         connection.execute(statement)
@@ -35,6 +40,8 @@ def install_core_schema(connection):
     install_indexes(connection)
     migrate_private_records(connection)
     migrate_account_records(connection)
-    install_dispatch(connection, account_records=account_records_migrated(connection))
+    migrate_identity_records(connection)
+    install_dispatch(connection, account_records=account_records_migrated(connection),
+                     identity_records=identity_records_migrated(connection))
     install_port_lookup(connection)
     install_shared_sources(connection)

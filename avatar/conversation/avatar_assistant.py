@@ -51,7 +51,7 @@ class AvatarAssistantRouter:
     # 结果与约束：返回含 AIC、显示名、规范化别名及内部行的目标列表；无公开名称的目标不参与名称调度。
     def catalog(self, db=None):
         with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            rows=db.execute("SELECT a.* FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE u.account_status='active' ORDER BY a.aic").fetchall()
+            rows=db.execute("SELECT a.* FROM avatar_directory a JOIN users u ON u.id=a.user_id WHERE u.account_status='active' ORDER BY a.aic").fetchall()
         result=[]
         for row in rows:
             public=public_profile(json.loads(row['profile']))
