@@ -1,10 +1,6 @@
 """Assets tables, indexes and triggers."""
 
 STATEMENTS = (
-    """CREATE TABLE IF NOT EXISTS rag_lexical_records(
-      user_id TEXT NOT NULL,collection TEXT NOT NULL,record_id TEXT NOT NULL,
-      file_id TEXT NOT NULL,source TEXT NOT NULL,text TEXT NOT NULL,metadata TEXT NOT NULL,tokens TEXT NOT NULL,
-      UNIQUE(user_id,collection,record_id))""",
     """CREATE TABLE IF NOT EXISTS soul_question_categories (
       id TEXT PRIMARY KEY,name TEXT NOT NULL UNIQUE,active BIGINT NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,updated_at TEXT NOT NULL)""",

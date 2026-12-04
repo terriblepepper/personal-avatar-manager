@@ -1,7 +1,7 @@
 """Consolidate typed personal records in the existing account message partitions."""
 from psycopg import sql
 
-from avatar.core.migrations import everos_record_types as everos
+from avatar.core.migrations import everos_record_types as everos, rag_record_types as rag
 from avatar.core.migrations import aip_record_types as aip, auth_record_types as auth, wire_record_types as wire
 
 from avatar.core.chat_messages import all_user_tables, ensure_user_table, install_message_view
@@ -86,7 +86,7 @@ def _predicate(name, identifier):
 
 
 def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False, aip_records=False,
-                      everos_records=False):
+                      everos_records=False, rag_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
@@ -109,6 +109,9 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
         layouts = layouts | everos.FIELDS
         records = records | everos.RECORDS
         optional = optional | everos.NULLABLE
+    if rag_records:
+        layouts = layouts | rag.FIELDS
+        records = records | rag.RECORDS
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -203,6 +206,8 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
         names = aip.COLUMN_NAMES
     if table in everos.RECORDS:
         names = everos.COLUMN_NAMES
+    if table in rag.RECORDS:
+        names = rag.COLUMN_NAMES[table]
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())
@@ -241,6 +246,8 @@ def _install_views(connection, records):
             names = names | identity.COLUMN_NAMES
         if table == 'agent_dialogue_controls':
             names = names | account.DIALOGUE_ID
+        if table in rag.RECORDS:
+            names = rag.COLUMN_NAMES[table]
         projections = [f'{column} AS {names[column]}'
                        if column in names else column for column in fields.split()]
         if table in account.RECORDS:
@@ -251,10 +258,12 @@ def _install_views(connection, records):
             projections.append('octet_length(value)::bigint AS byte_size')
         # Keep storage defaults available to the updatable view without changing SELECT *.
         business = ', '.join(column.rsplit(' AS ', 1)[-1] for column in projections)
-        write_view = account.WRITE_VIEW_PREFIX + table if table in account.RECORDS or table in identity.RECORDS else table
+        write_view = account.WRITE_VIEW_PREFIX + table if table in account.RECORDS or table in identity.RECORDS or table in rag.RECORDS else table
         storage_id = 'storage_id' if 'id' in projections or any(
             projection.endswith(' AS id') for projection in projections) else 'id'
         projections.extend(('id' if storage_id=='id' else 'id AS storage_id', 'record_kind'))
+        if table in rag.RECORDS:
+            projections.append('xmin')
         if table in ('active_souls','agent_skills','material_folders'):
             projections.append('xmin::text AS row_version')
         connection.execute(f"""CREATE OR REPLACE VIEW {write_view} WITH (security_invoker=true) AS

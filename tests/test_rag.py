@@ -453,7 +453,8 @@ def test_sync_only_requeues_incomplete_publications(context,monkeypatch):
 def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(context,monkeypatch):
     from unittest.mock import Mock
     from avatar.rag.indexing.service import revision
-    from avatar.rag.stores.postgres import PostgresFiles, install_vector_schema
+    from avatar.core.migrations.rag_records import migrate_filename_revisions
+    from avatar.rag.stores.postgres import PostgresFiles
 
     rag, owner, kept, _ = prepared_index(context, monkeypatch)
     monkeypatch.setattr(rag, 'store', PostgresFiles(rag.database))
@@ -473,10 +474,12 @@ def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(contex
             WHERE d.file_id=ANY(?::text[])""", ([kept,renamed],))}
 
     with rag.database.connect() as db:
+        for table in ('rag_lexical_records', 'rag_vector_records'):
+            assert db.execute("SELECT relkind FROM pg_class WHERE oid=CAST(? AS regclass)", (table,)).fetchone()[0] == 'v'
         before = states(db)
     with pytest.raises(RuntimeError, match='rollback migration'):
         with rag.database.connect(write=True) as db:
-            install_vector_schema(db.raw)
+            migrate_filename_revisions(db.raw)
             assert db.execute('SELECT 1 FROM data_migrations WHERE name=?',(marker,)).fetchone()
             assert states(db)[kept][1] != before[kept][1]
             raise RuntimeError('rollback migration')
@@ -491,7 +494,7 @@ def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(contex
         assert after[kept][:3] == ('ready', expected, expected)
         assert after[renamed][0] == 'queued'
         repeated = Mock(wraps=db.raw)
-        install_vector_schema(repeated)
+        migrate_filename_revisions(repeated)
         assert not any(call.args[0].lstrip().upper().startswith('UPDATE') for call in repeated.execute.call_args_list)
     rag.database.initialize()
     with rag.database.connect() as db:
