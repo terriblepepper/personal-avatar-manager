@@ -246,7 +246,10 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeyp
 
 
 def add_personal_identity(db, identity, owner):
+    from avatar.core.chat_messages import ensure_user_table
+
     db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user','now')", (owner, owner))
+    ensure_user_table(db, owner)
     db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                   VALUES(?,?,'{}','{}','now','now','now')""", (owner, identity.aic))
     db.execute("""INSERT INTO oidc_identities(issuer,subject,user_id,username)

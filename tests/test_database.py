@@ -230,7 +230,11 @@ def test_legacy_chat_message_migration_rejects_inconsistent_data(postgres_url):
 def test_personal_records_share_the_message_partition(postgres_url):
     with psycopg.connect(postgres_url) as conn:
         seed_legacy_chat_messages(conn)
+        conn.execute('ALTER TABLE knowledge_assets DROP COLUMN source_attachment_id')
+        conn.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at)
+            VALUES ('legacy-material','a','x','text/plain',1,'hash','document','x')""")
         install_schema(conn)
+        assert conn.execute("SELECT source_attachment_id FROM knowledge_assets WHERE id='legacy-material'").fetchone() == ('',)
         conn.execute("DELETE FROM data_migrations WHERE name='user-data-partitions-v1'")
         conn.execute("DROP VIEW model_settings, knowledge_asset_updates")
         conn.execute("""CREATE TABLE model_settings(user_id text PRIMARY KEY REFERENCES users(id),
