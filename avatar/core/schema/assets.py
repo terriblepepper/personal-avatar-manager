@@ -20,9 +20,6 @@ STATEMENTS = (
       user_id TEXT NOT NULL REFERENCES users(id),status TEXT NOT NULL DEFAULT 'queued',
       revision TEXT NOT NULL DEFAULT '',signature TEXT NOT NULL DEFAULT '',coverage TEXT NOT NULL DEFAULT '',
       error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL DEFAULT '', lease_until DOUBLE PRECISION NOT NULL DEFAULT 0, next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 0, cache_epoch TEXT NOT NULL DEFAULT '', force_rebuild BIGINT NOT NULL DEFAULT 0, collection TEXT NOT NULL DEFAULT '', active_publication TEXT NOT NULL DEFAULT '', legacy_backfill BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(source,file_id))""",
-    """CREATE TABLE IF NOT EXISTS material_folders (
-              user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,path TEXT NOT NULL, caption TEXT NOT NULL DEFAULT '', visibility TEXT,
-              PRIMARY KEY(user_id,path))""",
     """CREATE TABLE IF NOT EXISTS model_calls (
               id BIGSERIAL PRIMARY KEY, user_id TEXT REFERENCES users(id),
               provider TEXT NOT NULL, model TEXT NOT NULL, usage TEXT NOT NULL,
@@ -50,7 +47,6 @@ STATEMENTS = (
       legacy BIGINT NOT NULL DEFAULT 0,created_at TEXT NOT NULL,
       FOREIGN KEY(source,file_id) REFERENCES file_rag_documents(source,file_id) ON DELETE CASCADE)""",
     """CREATE INDEX IF NOT EXISTS rag_owner_state ON file_rag_documents(user_id,status)""",
-    """CREATE INDEX IF NOT EXISTS material_folders_with_caption ON material_folders(user_id,path) WHERE caption<>''""",
     """CREATE INDEX IF NOT EXISTS rag_nodes_record ON file_rag_nodes(user_id,collection,record_id)""",
     """CREATE INDEX IF NOT EXISTS rag_publication_owner ON rag_publications(user_id,collection)""",
     """CREATE INDEX IF NOT EXISTS soul_builds_queue ON soul_builds(status,created_at)""",
@@ -132,4 +128,11 @@ PRIVATE_LEGACY = (
       updated_at TEXT NOT NULL, UNIQUE(user_id,name))""",
     """CREATE OR REPLACE TRIGGER skill_owner_immutable BEFORE UPDATE OF user_id ON agent_skills FOR EACH ROW EXECUTE FUNCTION avatar_trigger_skill_owner_immutable()""",
     """CREATE OR REPLACE TRIGGER knowledge_assets_owner_immutable BEFORE UPDATE OF user_id ON knowledge_assets FOR EACH ROW EXECUTE FUNCTION avatar_trigger_knowledge_assets_owner_immutable()""",
+)
+
+ACCOUNT_RECORDS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS material_folders (
+              user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,path TEXT NOT NULL, caption TEXT NOT NULL DEFAULT '', visibility TEXT,
+              PRIMARY KEY(user_id,path))""",
+    """CREATE INDEX IF NOT EXISTS material_folders_with_caption ON material_folders(user_id,path) WHERE caption<>''""",
 )

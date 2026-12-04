@@ -20,26 +20,10 @@ STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS audit_events (
               id BIGSERIAL PRIMARY KEY, user_id TEXT REFERENCES users(id),
               actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL, actor_id TEXT REFERENCES users(id) ON DELETE SET NULL)""",
-    """CREATE TABLE IF NOT EXISTS avatar_entity_ports (
-      user_id TEXT PRIMARY KEY REFERENCES users(id), port BIGINT NOT NULL UNIQUE,
-      CHECK(port BETWEEN 1024 AND 65535))""",
-    """CREATE TABLE IF NOT EXISTS avatar_identity_changes (
-      old_aic TEXT PRIMARY KEY, new_aic TEXT NOT NULL UNIQUE,
-      user_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS avatar_identity_jobs (
-      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
-      actor TEXT NOT NULL, action TEXT NOT NULL, expected_aic TEXT NOT NULL,
-      status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', attempts BIGINT NOT NULL DEFAULT 0,
-      next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, remote_aic TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS avatar_records (
               user_id TEXT PRIMARY KEY REFERENCES users(id), aic TEXT UNIQUE NOT NULL,
               certificate TEXT NOT NULL, profile TEXT NOT NULL, last_modified_at TEXT NOT NULL,
               created_at TEXT NOT NULL, updated_at TEXT NOT NULL, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}', identity_status TEXT NOT NULL DEFAULT 'active')""",
-    """CREATE TABLE IF NOT EXISTS identity_migration_previews (
-              token_hash TEXT PRIMARY KEY, actor_id TEXT NOT NULL REFERENCES users(id),
-              user_id TEXT NOT NULL REFERENCES users(id),subject TEXT NOT NULL,
-              allow_empty_transfer BIGINT NOT NULL,issuer TEXT NOT NULL,
-              fingerprint TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS oidc_identities (
               issuer TEXT NOT NULL, subject TEXT NOT NULL,
               user_id TEXT NOT NULL UNIQUE REFERENCES users(id),
@@ -72,8 +56,6 @@ STATEMENTS = (
     """CREATE UNIQUE INDEX IF NOT EXISTS single_root_account ON users(is_root) WHERE is_root=1""",
     """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_email ON users(email) WHERE email IS NOT NULL""",
     """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_phone ON users(phone) WHERE phone IS NOT NULL""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS avatar_identity_job_busy ON avatar_identity_jobs(user_id)
-      WHERE status IN ('queued','running','waiting')""",
     """CREATE INDEX IF NOT EXISTS audit_actor_time ON audit_events(actor_id,id)""",
     """CREATE TABLE IF NOT EXISTS avatar_schema_version(version BIGINT PRIMARY KEY)""",
     """INSERT INTO avatar_schema_version(version) VALUES (1) ON CONFLICT DO NOTHING""",
@@ -94,4 +76,25 @@ PRIVATE_LEGACY = (
               user_id TEXT NOT NULL REFERENCES users(id),device_hash TEXT NOT NULL,
               os TEXT NOT NULL,browser TEXT NOT NULL,webview TEXT NOT NULL,ip TEXT NOT NULL,
               first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,PRIMARY KEY(user_id,device_hash))""",
+)
+
+ACCOUNT_RECORDS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS avatar_entity_ports (
+      user_id TEXT PRIMARY KEY REFERENCES users(id), port BIGINT NOT NULL UNIQUE,
+      CHECK(port BETWEEN 1024 AND 65535))""",
+    """CREATE TABLE IF NOT EXISTS avatar_identity_changes (
+      old_aic TEXT PRIMARY KEY, new_aic TEXT NOT NULL UNIQUE,
+      user_id TEXT NOT NULL REFERENCES users(id), created_at TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS avatar_identity_jobs (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+      actor TEXT NOT NULL, action TEXT NOT NULL, expected_aic TEXT NOT NULL,
+      status TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', attempts BIGINT NOT NULL DEFAULT 0,
+      next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, remote_aic TEXT NOT NULL DEFAULT '')""",
+    """CREATE TABLE IF NOT EXISTS identity_migration_previews (
+              token_hash TEXT PRIMARY KEY, actor_id TEXT NOT NULL REFERENCES users(id),
+              user_id TEXT NOT NULL REFERENCES users(id),subject TEXT NOT NULL,
+              allow_empty_transfer BIGINT NOT NULL,issuer TEXT NOT NULL,
+              fingerprint TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL)""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS avatar_identity_job_busy ON avatar_identity_jobs(user_id)
+      WHERE status IN ('queued','running','waiting')""",
 )

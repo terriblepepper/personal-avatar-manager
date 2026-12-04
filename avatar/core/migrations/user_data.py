@@ -3,7 +3,7 @@ from psycopg import sql
 
 from avatar.core.chat_messages import all_user_tables, ensure_user_table, install_message_view
 from avatar.core.postgres_helpers import install_model_sources
-from avatar.core.migrations import private_record_types as private
+from avatar.core.migrations import account_record_types as account, private_record_types as private
 from avatar.core.schema.performance import first_migration
 
 MIGRATION = 'user-data-partitions-v1'
@@ -73,7 +73,7 @@ MODEL_CONFIGS = {'model_settings', 'embedding_settings'}
 PEER_METADATA = ('agent_dialogue_preferences', 'attachment_collections', 'agent_skill_collections', 'active_souls')
 TOWN_FIELDS = ('visitor_daily_limit', 'total_daily_limit')
 COLUMN_NAMES = {'pending_conversation': 'conversation_id', 'pending_updated_at': 'updated_at',
-                'soul_build_id': 'build_id', **private.COLUMN_NAMES}
+                'soul_build_id': 'build_id', **private.COLUMN_NAMES, **account.COLUMN_NAMES}
 CONVERSATION_RECORDS = frozenset(('chat_pending', 'chat_agent_pauses'))
 
 
@@ -82,19 +82,24 @@ def _predicate(name, identifier):
     return f"record_kind = '{name}' AND {bound}"
 
 
-def _shape_constraint():
+def _shape_constraint(*, account_records=False):
+    layouts = FIELDS | account.FIELDS if account_records else FIELDS
+    records = RECORDS | account.RECORDS if account_records else RECORDS
+    optional = private.NULLABLE.union(TOWN_FIELDS, ('visibility',))
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
-                + ' AND '.join(f'{field} IS NULL' for field in FIELDS) + ')']
-    for name, (identifier, fields, _, condition) in RECORDS.items():
+                + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
+    for name, (identifier, fields, _, condition) in records.items():
         columns = fields.split()
-        required = [f'{field} IS NOT NULL' for field in columns if field not in TOWN_FIELDS and field not in private.NULLABLE]
-        omitted = set(FIELDS) - set(columns)
+        required = [f'{field} IS NOT NULL' for field in columns if field not in optional]
+        omitted = set(layouts) - set(columns)
         if name in MODEL_CONFIGS:
             omitted.remove('source_xmin')
         if 'created_at' not in columns:
             omitted.add('created_at')
-        nulls = ['num_nonnulls(' + ','.join(sorted(omitted)) + ')=0']
+        omitted_columns = sorted(omitted)
+        nulls = ['num_nonnulls(' + ','.join(omitted_columns[start:start + 100]) + ')=0'
+                 for start in range(0, len(omitted_columns), 100)]
         branches.append('(' + ' AND '.join([_predicate(name, identifier), *required, *nulls]
                         + ([f'({condition})'] if condition else [])
                         + ['channel IS NULL', 'role IS NULL', 'content IS NULL',
@@ -171,8 +176,9 @@ def _copy_records(connection, table, owner, fields, identifier):
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())
+    names = COLUMN_NAMES | account.DIALOGUE_ID if table == 'agent_dialogue_controls' else COLUMN_NAMES
     source_fields = [sql.SQL('old.xmin::text') if field == 'source_xmin'
-                     else sql.Identifier('old', COLUMN_NAMES.get(field, field))
+                     else sql.Identifier('old', names.get(field, field))
                      for field in fields]
     columns = sql.SQL(',').join(map(sql.Identifier, ('user_id', *fields)))
     if table == 'chat_agent_pauses':
@@ -197,23 +203,32 @@ def _copy_records(connection, table, owner, fields, identifier):
 def _install_views(connection, records):
     for table, (identifier, fields, defaults, _) in records.items():
         owner = 'user_id AS owner_id' if table in ('town_access_limits','town_visitor_requests') else 'user_id'
-        projections = [f'{column} AS {COLUMN_NAMES[column]}'
-                       if column in COLUMN_NAMES else column for column in fields.split()]
-        projections = [owner, *projections] if table not in CONVERSATION_RECORDS | private.OWNER_SECOND else [
-            projections[0], owner, *projections[1:]]
+        names = COLUMN_NAMES | account.DIALOGUE_ID if table == 'agent_dialogue_controls' else COLUMN_NAMES
+        projections = [f'{column} AS {names[column]}'
+                       if column in names else column for column in fields.split()]
+        if table in account.RECORDS:
+            projections.insert(account.OWNER_OFFSET.get(table, 0), owner)
+        else:
+            projections.insert(int(table in CONVERSATION_RECORDS | private.OWNER_SECOND), owner)
         if table == 'model_artifact_cache':
             projections.append('octet_length(value)::bigint AS byte_size')
-        # Internal write columns follow the business fields.
-        storage_id = 'storage_id' if table in ('knowledge_assets','agent_skills','agent_intents','agent_notifications') else 'id'
+        # Keep storage defaults available to the updatable view without changing SELECT *.
+        business = ', '.join(column.rsplit(' AS ', 1)[-1] for column in projections)
+        write_view = account.WRITE_VIEW_PREFIX + table if table in account.RECORDS else table
+        storage_id = 'storage_id' if 'id' in projections or any(
+            projection.endswith(' AS id') for projection in projections) else 'id'
         projections.extend(('id' if storage_id=='id' else 'id AS storage_id', 'record_kind'))
-        if table in ('active_souls','agent_skills'):
+        if table in ('active_souls','agent_skills','material_folders'):
             projections.append('xmin::text AS row_version')
-        connection.execute(f"""CREATE OR REPLACE VIEW {table} WITH (security_invoker=true) AS
+        connection.execute(f"""CREATE OR REPLACE VIEW {write_view} WITH (security_invoker=true) AS
             SELECT {', '.join(projections)}
             FROM {PARENT} WHERE {_predicate(table, identifier)} WITH LOCAL CHECK OPTION""")
         record_id = "nextval('avatar_user_record_id_seq')" if identifier is None else str(identifier)
         for column, value in {'record_kind': f"'{table}'", storage_id: record_id, **defaults}.items():
-            connection.execute(f'ALTER VIEW {table} ALTER COLUMN {column} SET DEFAULT {value}')
+            connection.execute(f'ALTER VIEW {write_view} ALTER COLUMN {column} SET DEFAULT {value}')
+        if write_view != table:
+            connection.execute(f'''CREATE OR REPLACE VIEW {table} WITH (security_invoker=true) AS
+                SELECT {business} FROM {write_view}''')
 
 
 def migrate_user_data(connection):
@@ -337,3 +352,136 @@ def migrate_private_records(connection):
     connection.execute(f"""CREATE TRIGGER avatar_private_memory_message BEFORE INSERT OR UPDATE OF source_message_id
         ON {PARENT} FOR EACH ROW WHEN (NEW.record_kind='agent_task_memories')
         EXECUTE FUNCTION avatar_trigger_task_memory_message_owner()""")
+
+
+def account_records_migrated(connection):
+    return (connection.execute("SELECT to_regclass('data_migrations')").fetchone()[0] is not None
+            and connection.execute('SELECT 1 FROM data_migrations WHERE name=%s', (account.MIGRATION,)).fetchone()
+            is not None)
+
+
+def _install_account_record_keys(connection):
+    schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
+    connection.execute(f"""ALTER TABLE {KEY_TABLE}
+        DROP CONSTRAINT avatar_user_record_keys_user_id_storage_id_key,
+        ADD UNIQUE(user_id,storage_id,record_kind)""")
+    values = sql.SQL(',').join(
+        sql.SQL('({},{},NEW.{}::text)').format(sql.Literal(kind), sql.Literal(key), sql.Identifier(field))
+        for kind, keys in account.GLOBAL_KEYS.items() for key, field in keys.items()
+    )
+    connection.execute(sql.SQL("""
+        CREATE FUNCTION avatar_register_account_record_keys() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
+        DECLARE k record;
+        BEGIN
+            FOR k IN SELECT key_kind,key_value FROM (VALUES {}) AS keys(kind,key_kind,key_value)
+                WHERE keys.kind=NEW.record_kind
+            LOOP
+                IF TG_OP='INSERT' THEN
+                    INSERT INTO avatar_user_record_keys VALUES(k.key_kind,k.key_value,NEW.user_id,NEW.id);
+                ELSIF NOT EXISTS (SELECT FROM avatar_user_record_keys
+                    WHERE (record_kind,business_key,user_id,storage_id)=(k.key_kind,k.key_value,NEW.user_id,NEW.id)) THEN
+                    RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='user record business key is immutable';
+                END IF;
+            END LOOP;
+            RETURN NULL;
+        END $body$
+    """).format(schema, values))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_register_account_record_keys() FROM PUBLIC')
+    columns = ','.join(field for keys in account.GLOBAL_KEYS.values() for field in keys.values())
+    kinds = ','.join(sql.Literal(kind).as_string(connection) for kind in account.GLOBAL_KEYS)
+    connection.execute(f"""CREATE TRIGGER avatar_register_account_record_keys AFTER INSERT OR UPDATE OF {columns}
+        ON {PARENT} FOR EACH ROW WHEN (NEW.record_kind IN ({kinds}))
+        EXECUTE FUNCTION avatar_register_account_record_keys()""")
+
+
+def migrate_account_records(connection):
+    if not first_migration(connection, account.MIGRATION):
+        return
+    connection.execute(sql.SQL('LOCK TABLE avatar_user_data,{} IN ACCESS EXCLUSIVE MODE')
+                       .format(sql.SQL(',').join(map(sql.Identifier, account.RECORDS))))
+    for (owner,) in connection.execute('SELECT id FROM users ORDER BY id').fetchall():
+        ensure_user_table(connection, owner)
+    columns = ','.join(f'ADD COLUMN {column} {kind}' for column, kind in account.FIELDS.items())
+    required = ','.join(sql.Literal(kind).as_string(connection) for kind in account.RECORDS
+                        if kind not in account.CASCADE_OWNER)
+    cascading = ','.join(sql.Literal(kind).as_string(connection) for kind in account.CASCADE_OWNER)
+    connection.execute(f"""ALTER TABLE {PARENT} {columns},
+        ADD COLUMN account_record_owner text GENERATED ALWAYS AS
+            (CASE WHEN record_kind IN ({required}) THEN user_id END) STORED REFERENCES users(id),
+        ADD COLUMN cascading_record_owner text GENERATED ALWAYS AS
+            (CASE WHEN record_kind IN ({cascading}) THEN user_id END) STORED REFERENCES users(id) ON DELETE CASCADE,
+        ADD FOREIGN KEY(peer_user_id) REFERENCES users(id) ON DELETE CASCADE,
+        ADD FOREIGN KEY(preview_actor_id) REFERENCES users(id),
+        ADD FOREIGN KEY(receipt_task_id) REFERENCES agent_dialogues(id) ON DELETE CASCADE,
+        ADD FOREIGN KEY(input_task_id) REFERENCES agent_dialogues(id) ON DELETE CASCADE,
+        DROP CONSTRAINT avatar_user_record_shape,
+        ADD CONSTRAINT avatar_user_record_shape CHECK ({_shape_constraint(account_records=True)})""")
+    _install_account_record_keys(connection)
+    indexes = (
+        ('account_identity_change_old', 'user_id,old_aic', 'old_aic IS NOT NULL', False),
+        ('account_identity_change_new', 'user_id,new_aic', 'new_aic IS NOT NULL', False),
+        ('account_identity_job', 'user_id,identity_job_id', 'identity_job_id IS NOT NULL', True),
+        ('account_identity_job_busy', 'user_id', "identity_job_status IN ('queued','running','waiting')", True),
+        ('account_identity_preview', 'preview_token_hash', 'preview_token_hash IS NOT NULL', False),
+        ('account_identity_preview_actor', 'preview_actor_id', 'preview_actor_id IS NOT NULL', False),
+        ('account_request_key', 'user_id,receipt_scope,receipt_request_id', 'receipt_scope IS NOT NULL', True),
+        ('account_control_key', 'user_id,receipt_task_id,receipt_request_id', "record_kind='agent_dialogue_controls'", True),
+        ('account_request_task', 'receipt_task_id,receipt_scope', 'receipt_task_id IS NOT NULL', False),
+        ('account_peer_consent', 'user_id,peer_user_id', 'peer_user_id IS NOT NULL', True),
+        ('account_peer_consent_peer', 'peer_user_id', 'peer_user_id IS NOT NULL', False),
+        ('account_material_folder', 'user_id,material_path', 'material_path IS NOT NULL', True),
+        ('account_pending_input_key', 'user_id,input_task_id,input_request_id', 'input_task_id IS NOT NULL', True),
+        ('account_pending_input_task', 'input_task_id,pending_input_id', 'input_task_id IS NOT NULL', False),
+        ('account_pending_input_id', 'pending_input_id', 'pending_input_id IS NOT NULL', False),
+    )
+    for name, fields, condition, unique in indexes:
+        connection.execute(f"CREATE {'UNIQUE ' if unique else ''}INDEX {name} ON {PARENT}({fields}) WHERE {condition}")
+    connection.execute('ALTER SEQUENCE agent_pending_inputs_id_seq OWNED BY NONE')
+    for table, (identifier, fields, _, _) in account.RECORDS.items():
+        _copy_records(connection, table, 'user_id', tuple(fields.split()), identifier)
+    for table in account.RECORDS:
+        connection.execute(sql.SQL('DROP TABLE {}').format(sql.Identifier(table)))
+    _install_views(connection, account.RECORDS)
+    connection.execute('''CREATE FUNCTION avatar_preserve_pending_input() RETURNS trigger
+        LANGUAGE plpgsql AS $body$ BEGIN
+            RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='pending input content and task are immutable';
+        END $body$''')
+    connection.execute(f'''CREATE TRIGGER avatar_preserve_pending_input
+        BEFORE UPDATE OF input_task_id,input_request_id,input_message,skill_commands,removed_skills ON {PARENT}
+        FOR EACH ROW WHEN (OLD.record_kind='agent_pending_inputs' AND
+            (OLD.input_task_id,OLD.input_request_id,OLD.input_message,OLD.skill_commands,OLD.removed_skills)
+            IS DISTINCT FROM
+            (NEW.input_task_id,NEW.input_request_id,NEW.input_message,NEW.skill_commands,NEW.removed_skills))
+        EXECUTE FUNCTION avatar_preserve_pending_input()''')
+
+
+def install_port_lookup(connection):
+    schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE FUNCTION avatar_available_entity_port(first_port bigint,last_port bigint) RETURNS bigint
+        LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
+        BEGIN
+            IF to_regclass('avatar_rls_configuration') IS NOT NULL
+                AND nullif(current_setting('avatar.user_id', true), '') IS NULL THEN
+                IF EXISTS (SELECT FROM avatar_rls_configuration WHERE runtime_role=session_user) THEN
+                    RETURN NULL;
+                END IF;
+            END IF;
+            RETURN (
+                WITH allocated AS MATERIALIZED (
+                    SELECT business_key::bigint AS port FROM avatar_user_record_keys
+                    WHERE record_kind='avatar_entity_ports'
+                ), candidates AS (
+                    SELECT greatest(first_port,1024) AS port
+                    UNION ALL
+                    SELECT port+1 FROM allocated WHERE port>=greatest(first_port,1024)
+                )
+                SELECT min(c.port) FROM candidates c
+                WHERE c.port<=least(last_port,65535)
+                  AND NOT EXISTS (SELECT FROM allocated a WHERE a.port=c.port)
+            );
+        END
+        $body$
+    """).format(schema))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_available_entity_port(bigint,bigint) FROM PUBLIC')

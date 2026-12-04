@@ -1,11 +1,12 @@
 """Independent task workspaces share the task's completion-based deadline."""
 
-def install_task_workspaces(connection):
+def install_task_workspaces(connection, *, account_records):
     connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS rejected INTEGER NOT NULL DEFAULT 0 CHECK(rejected IN (0,1))")
-    connection.execute("""CREATE TABLE IF NOT EXISTS agent_peer_auto_accept (
-        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        peer_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-        PRIMARY KEY(user_id,peer_user_id), CHECK(user_id<>peer_user_id))""")
+    if not account_records:
+        connection.execute("""CREATE TABLE IF NOT EXISTS agent_peer_auto_accept (
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            peer_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            PRIMARY KEY(user_id,peer_user_id), CHECK(user_id<>peer_user_id))""")
     connection.execute("""CREATE TABLE IF NOT EXISTS agent_shared_workspaces (
         scope TEXT NOT NULL CHECK(scope IN ('task','session')), scope_id TEXT NOT NULL,
         conversation_id TEXT NOT NULL UNIQUE REFERENCES chat_conversations(id) ON DELETE CASCADE,

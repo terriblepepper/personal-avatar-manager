@@ -78,7 +78,7 @@ def source_guard(user_id,parent_id,binding,sources):
         row=db.execute("""SELECT a.xmin::text,u.account_status,t.account_status,p.tools_config,p.skills_updated_at,
             models.llm_row_version,models.embedding_row_version,s.row_version,b.row_version,pinned.row_version,ac.updated_at,sc.updated_at,
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM attachments WHERE user_id=a.user_id),
-            (SELECT bit_xor(hashtextextended(path||':'||xmin::text,0)) FROM material_folders WHERE user_id=a.user_id),
+            (SELECT bit_xor(hashtextextended(path||':'||row_version,0)) FROM account_record_material_folders WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(id||':'||row_version,0)) FROM agent_skills WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(skill_id||':'||xmin::text,0)) FROM chat_session_skills WHERE conversation_id=p.id),
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM chat_files WHERE user_id=p.user_id AND

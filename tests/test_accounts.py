@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from avatar.runtime.schema import install_schema
 from avatar.accounts.auth import issue_session
 from avatar.accounts.management import AccountManagement
-from avatar.core.chat_messages import message_query
+from avatar.core.chat_messages import ensure_user_table, message_query
 from avatar.core.db import now
 from avatar.accounts.schemas import Credentials
 from avatar.profiles.entity_lifecycle import EntityLifecycleService, remap_identity
@@ -501,6 +501,7 @@ def seed_agents(db):
         owner = f'owner-{i:02}'
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,'user','1')",
                    (owner, owner, 'unused'))
+        ensure_user_table(db, owner)
         db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                       VALUES(?,?,'{}',?,'1','1','1')""",
                    (owner, 'DEMO-'+owner, json.dumps({'avatar_name': owner, 'bio': 'fixture-only-'+'x'*4096})))
@@ -763,6 +764,7 @@ def owner(tmp_path, pg_database):
     timestamp = now()
     with pg_database.connect(write=True) as db:
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','unused','user',?)", (timestamp,))
+        ensure_user_table(db, 'owner')
         db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                       VALUES('owner','old-aic','{}','{}',?,?,?)""", (timestamp, timestamp, timestamp))
     identity = entity_identity_paths(tmp_path, 'owner').root

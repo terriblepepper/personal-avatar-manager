@@ -100,6 +100,23 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 
 在隔离库检查新旧布局、启动、账户登录、协作投递、技能引用级联和后台运行，再按本文停写、备份、迁移与重启流程上线。回退存储布局使用迁移前同批备份与代码。
 
+## 分身身份、目录与协作记录升级
+
+`user-data-account-records-v3` 在停写迁移中锁定用户分区及九张源表，双向比较全部业务字段与记录数，再替换为保留原列名、顺序、类型和默认值的视图。实体仍按 `user_id` 分区。旧库升级与新部署使用同一条迁移路径。已迁移的库重跑升级不会重建旧表。
+
+| 原关系 | 键与完整性 | 运行角色访问 |
+| --- | --- | --- |
+| `avatar_entity_ports` | 每用户一个端口。全局唯一，范围 1024–65535 | 本人读写。分配通过仅返回下一空闲端口的函数。后台查询全部端口及状态 |
+| `avatar_identity_changes` | 旧 AIC 与新 AIC 各自全局唯一 | 本人可读，后台写入 |
+| `avatar_identity_jobs` | 作业 ID 全局唯一。每个用户最多一个活动作业 | 本人可读，后台认领、重试及通知 |
+| `identity_migration_previews` | 令牌摘要全局唯一。保留操作人与目标账户引用 | 根管理员接口经后台连接读取与写入 |
+| `agent_dialogue_controls`、`agent_request_receipts` | 原复合键不变。对应任务删除时级联 | 参与者只读写本人的记录 |
+| `agent_pending_inputs` | 保留全局 ID、序列和请求去重。对应任务删除时级联 | 参与者可读并消费待处理输入。本人提交输入 |
+| `agent_peer_auto_accept` | 本人与对端唯一。保持两端账户的级联关系 | 本人设置，对端可读 |
+| `material_folders` | 每用户路径唯一。和知识文件夹保持独立 | 本人读写，登录后可读取明确标记公开的目录 |
+
+升级前用所有者角色制作完整停写恢复点。先在隔离库恢复、执行升级并重跑一次。验证真实运行角色的本人和对端操作、后台事件、端口冲突与任务级联。上线期间保持入口停写，迁移失败时事务会回滚。旧版上线须配套恢复旧布局。已对外开放写入时，先保存当前数据并在隔离库核对新记录的补录，避免恢复早期快照时覆盖写入。
+
 ## 开发与测试隔离
 
 先创建仅供测试的数据库并允许测试角色在其中创建 schema。`TEST_POSTGRES_URL` 须显式指定库名，`test` 必须是由开头、结尾、下划线或连字符分隔的完整词，如 `avatar_test`。
@@ -109,5 +126,7 @@ export TEST_POSTGRES_URL='postgresql:///avatar_test'
 .venv/bin/python scripts/run_tests.py --jobs 4 all -q
 (cd frontend && npm run test:browser)
 ```
+
+并行创建和回收多套用户分区时，测试库的锁表需求会增加。CI 在初始化专用实例时设置 `max_locks_per_transaction=256`。生产升级在停写窗口执行，并按账户分区数量和并发事务评估锁表容量。
 
 测试后端实例使用独立的 `avatar_test_<uuid>` schema，原件使用 `data/test/run-*` 私有工作区。正常结束时各自清理。异常中断后，下次运行检查所属角色、测试标记、数据库锁及活动连接，再回收已停用的 schema；文件工作区按运行标记清理。Vitest 和前端静态构建可独立运行。

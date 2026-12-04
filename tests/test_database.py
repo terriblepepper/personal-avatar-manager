@@ -103,6 +103,7 @@ def test_existing_account_stays_out_of_first_run_on_upgrade(postgres_url):
 
 def seed_legacy_chat_messages(conn):
     with (patch('avatar.core.postgres_schema.migrate_private_records'),
+          patch('avatar.core.postgres_schema.migrate_account_records'),
           patch('avatar.core.postgres_schema.install_shared_sources')):
         install_schema(conn)
     conn.execute("DELETE FROM data_migrations WHERE name='user-chat-message-tables-v1'")
@@ -233,7 +234,22 @@ def test_personal_records_share_the_message_partition(postgres_url):
         conn.execute('ALTER TABLE knowledge_assets DROP COLUMN source_attachment_id')
         conn.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at)
             VALUES ('legacy-material','a','x','text/plain',1,'hash','document','x')""")
+        conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('a',22100)")
+        conn.execute("INSERT INTO avatar_identity_changes VALUES ('old','new','a','x')")
+        conn.execute("INSERT INTO material_folders(user_id,path,visibility) VALUES ('a','docs','public')")
         install_schema(conn)
+        assert conn.execute("""SELECT record_kind FROM avatar_user_data WHERE user_id='a'
+            AND record_kind IN ('avatar_entity_ports','avatar_identity_changes','material_folders')
+            ORDER BY record_kind""").fetchall() == [
+                ('avatar_entity_ports',), ('avatar_identity_changes',), ('material_folders',)]
+        assert conn.execute("SELECT * FROM avatar_entity_ports WHERE user_id='a'").fetchone() == ('a', 22100)
+        assert conn.execute("SELECT * FROM avatar_identity_changes").fetchone() == ('old', 'new', 'a', 'x')
+        assert conn.execute("SELECT * FROM material_folders").fetchone() == ('a', 'docs', '', 'public')
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('b',22100)")
+        with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
+            conn.execute("INSERT INTO avatar_identity_changes VALUES ('other','new','b','x')")
+        conn.execute("INSERT INTO knowledge_folders(user_id,path) VALUES ('a','docs')")
         assert conn.execute("SELECT source_attachment_id FROM knowledge_assets WHERE id='legacy-material'").fetchone() == ('',)
         conn.execute("DELETE FROM data_migrations WHERE name='user-data-partitions-v1'")
         conn.execute("DROP VIEW model_settings, knowledge_asset_updates")
@@ -522,6 +538,7 @@ def test_rag_catalog_reads_are_bounded_and_recheck_permissions(pg_database, monk
     with pg_database.connect(write=True) as db:
         db.executemany("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'hash','user','2026')",
                        [('owner','owner'), ('peer','peer')])
+        ensure_user_table(db, 'owner')
         db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                       VALUES('owner','aic','','{}','','','')""")
         db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
@@ -900,7 +917,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                                   .format(sql.Identifier(role), sql.Literal(password)))
                 install_schema(admin)
                 admin.execute("""INSERT INTO users(id,username,password,role,created_at)
-                                  VALUES ('rls-a','a','fixture','user','x'),('rls-b','b','fixture','user','x')""")
+                                  VALUES ('rls-a','a','fixture','user','x'),('rls-b','b','fixture','user','x'),('rls-c','c','fixture','user','x')""")
                 a = ensure_user_table(admin, 'rls-a')
                 install_row_security(admin, runtime, worker)
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
@@ -915,6 +932,11 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
                 with account_database_access('rls-a'), database.connect(write=True, account_scope='rls-b') as conn:
                     pid = conn.raw.info.backend_pid
+                    conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('rls-a',22100)")
+                    conn.execute("INSERT INTO material_folders(user_id,path,visibility) VALUES ('rls-a','public','public'),('rls-a','private',NULL)")
+                    for _ in range(2):
+                        conn.execute("INSERT INTO agent_peer_auto_accept(user_id,peer_user_id) VALUES ('rls-a','rls-b') ON CONFLICT DO NOTHING")
+                    assert conn.execute('SELECT count(*) FROM agent_peer_auto_accept').fetchone()[0] == 1
                     insert(conn, a, 'rls-a')
                     assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
                     conn.execute("INSERT INTO model_settings(user_id,model_config,updated_at) VALUES ('rls-a','{}','x')")
@@ -937,6 +959,12 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 with pytest.raises(RuntimeError), account_database_access('rls-b'), database.connect(write=True) as conn:
                     assert conn.raw.info.backend_pid == pid
                     assert conn.raw.execute(paths(a)).fetchall() == []
+                    assert conn.execute("SELECT port FROM avatar_entity_ports WHERE user_id='rls-a'").fetchone() is None
+                    assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] == 22101
+                    assert conn.execute("SELECT path FROM material_folders WHERE user_id='rls-a'").fetchone()[0] == 'public'
+                    assert conn.execute("UPDATE material_folders SET caption='forbidden' WHERE user_id='rls-a'").rowcount == 0
+                    assert conn.execute("SELECT 1 FROM agent_peer_auto_accept WHERE user_id='rls-a'").fetchone()
+                    assert conn.execute("DELETE FROM agent_peer_auto_accept WHERE user_id='rls-a'").rowcount == 0
                     assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone() is None
                     assert conn.execute("SELECT updated_at FROM attachment_collections WHERE user_id='rls-a'").fetchone() is None
                     for relation in ('profile_records','style_learning_settings','agent_notifications'):
@@ -955,6 +983,19 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     conn.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
                         objective,request_id,created_at,updated_at,session_id)
                         VALUES('rls-task','rls-b','b','rls-a','a','x','x','x','x','rls-pair')""")
+                    b = ensure_user_table(conn, 'rls-b')
+                    conn.execute("INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES ('rls-task','rls-b','input','text')")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES ('rls-task','rls-a','forged','text')")
+                    conn.execute("SELECT set_config('avatar.user_id','rls-c',true)")
+                    assert conn.execute("SELECT count(*) FROM agent_pending_inputs").fetchone()[0] == 0
+                    assert conn.execute("SELECT count(*) FROM agent_peer_auto_accept").fetchone()[0] == 0
+                    conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
+                    assert conn.execute("SELECT message FROM agent_pending_inputs WHERE task_id='rls-task'").fetchone()[0] == 'text'
+                    assert conn.execute("UPDATE agent_pending_inputs SET applied=1 WHERE task_id='rls-task'").rowcount == 1
+                    with pytest.raises(psycopg.errors.CheckViolation), conn.raw.transaction():
+                        conn.execute("UPDATE agent_pending_inputs SET message='rewrite' WHERE task_id='rls-task'")
+                    conn.execute("SELECT set_config('avatar.user_id','rls-b',true)")
                     conn.execute("""INSERT INTO agent_notifications(user_id,kind,session_id,task_id,title,
                         content,created_at,dedupe_key) VALUES ('rls-a','request','rls-pair','rls-task','x','x','x','sent')""")
                     assert conn.execute("SELECT 1 FROM agent_notifications WHERE dedupe_key='sent'").fetchone() is None
@@ -965,7 +1006,6 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         insert_usage(conn, 'rls-a', 'fixture', 'model', '{}', 'x', caller_id='rls-a')
                     assert conn.execute("UPDATE model_settings SET updated_at='denied' WHERE user_id='rls-a'").rowcount == 0
                     conn.raw.execute(sql.SQL('DELETE FROM {}').format(table_identifier(a)))
-                    b = ensure_user_table(conn, 'rls-b')
                     insert(conn, b, 'rls-b')
                     raise RuntimeError('rollback the new table and user identity')
                 with database.connect() as conn:
@@ -973,6 +1013,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.execute(paths(a)).fetchall() == []
                     assert conn.execute('SELECT count(*) FROM chat_message_tables').fetchone()[0] == 0
                     assert conn.execute('SELECT count(*) FROM avatar_user_data').fetchone()[0] == 0
+                    assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] is None
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         insert(conn, a, 'rls-a')
                 with account_database_access('rls-b'), database.connect(write=True) as conn:

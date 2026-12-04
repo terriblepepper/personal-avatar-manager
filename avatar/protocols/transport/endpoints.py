@@ -39,8 +39,7 @@ def entity_port_pool(settings, *, db):
     return {'mode':'ports','host':host,'start':start,'end':end,'allocated':allocated,'registered':count}
 
 def available_port(db, start, end):
-    used = {row['port'] for row in db.execute('SELECT port FROM avatar_entity_ports WHERE port BETWEEN ? AND ?', (start, end))}
-    return next((port for port in range(start, end+1) if port not in used), None)
+    return db.execute('SELECT avatar_available_entity_port(?,?)', (start, end)).fetchone()[0]
 
 
 def entity_url(host, port):
