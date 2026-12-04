@@ -125,6 +125,8 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             assert changed(accepted) < changed(progress)
             assert changed(await issue('get')) == changed(progress)
             assert await send(service, owner, start) == accepted
+            with pytest.raises(ManagementTaskError, match='该访客已有请求正在处理'):
+                await issue('start', taskId='duplicate', sessionId='other-session')
             with service.database.connect() as db:
                 session = db.execute("SELECT id,lease_until FROM chat_conversations WHERE user_id=? AND platform='town-public'", (owner,)).fetchone()
                 assert session['lease_until'] > 0
