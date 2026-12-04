@@ -9,7 +9,8 @@ from avatar.core.migrations.identity_records import identity_records_migrated, m
 from avatar.core.migrations.user_data import (account_records_migrated, install_port_lookup,
                                              install_user_data_parent, migrate_account_records,
                                              migrate_private_records, migrate_user_data, private_records_migrated)
-from avatar.core.migrations.rag_records import install_rag_records
+from avatar.core.migrations.rag_records import install_rag_records, rag_records_migrated
+from avatar.core.migrations.usage_records import install_usage_records
 from avatar.core.migrations.wire_records import migrate_wire_records, wire_records_migrated
 from avatar.core.dispatch_schema import install_dispatch
 from avatar.core.postgres_helpers import STATEMENTS as HELPERS, install_file_search_key
@@ -77,6 +78,8 @@ def install_core_schema(connection, *, install_directory=None):
         install_everos_records(connection)
     if everos_records_migrated(connection):
         install_rag_records(connection)
+    if rag_records_migrated(connection):
+        install_usage_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection))
     install_port_lookup(connection)
