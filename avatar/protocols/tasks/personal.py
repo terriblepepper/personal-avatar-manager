@@ -199,7 +199,8 @@ class PersonalTaskService:
     async def _handle(self, command, context, user_id, aic):
         with account_database_access(None):
             target, principal, peer = await self.access(command, context, user_id, aic)
-        with account_database_access(target['user_id']):
+        # Access already verified the internal user ID against the target AIC.
+        with account_database_access(user_id):
             return await self._authorized(command, context, user_id, aic, target, principal, peer)
 
     async def _authorized(self, command, context, user_id, aic, target, principal, peer):
