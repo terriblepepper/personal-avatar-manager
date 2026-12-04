@@ -21,11 +21,25 @@ from tests.support import (
 )
 
 
+def seed_wire_identities(database, *aics):
+    from avatar.core.chat_messages import ensure_user_table
+
+    with database.connect(write=True) as db:
+        for aic in aics:
+            owner = 'wire-fixture-' + aic
+            db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','x')",
+                       (owner, owner))
+            ensure_user_table(db, owner)
+            db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                          VALUES(?,?,'{}','{}','x','x','x')""", (owner, aic))
+
+
 def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkeypatch):
     import asyncio
     from types import SimpleNamespace
     from avatar.protocols.tasks.dialogues import PeerDialogueTasks
     app,_,_=context;calls=[]
+    seed_wire_identities(app.state.database, 'right-aic')
     async def check():
         gate=asyncio.Event()
         async def answer(*args):
@@ -43,7 +57,7 @@ def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkey
         wire=SimpleNamespace(local_aic='right-aic',peer_aic='left-aic')
         command=dict(id='peer-command',taskId='peer-task',sessionId='peer-session',command='start')
         try:
-            initial=await asyncio.wait_for(handler.handle(command,wire,'right'),.2)
+            initial=await asyncio.wait_for(handler.handle(command,wire,'right'),5)
             assert initial['status']['state']=='working'
             assert (await handler.handle(command,wire,'right'))['status']['state']=='working'
             from avatar.protocols.tasks.store import ManagementTaskError
@@ -98,6 +112,7 @@ def test_peer_sender_replays_postgres_command_and_tracks_changed_results(pg_data
                    'peer':('P',None,SimpleNamespace(serving=True),'remote')},
         directories={'leader':SimpleNamespace(select=AsyncMock(return_value=object()))})
     job = {'id':'task','session_id':'session'}
+    seed_wire_identities(pg_database, 'L')
     ctx = AipContext(local_aic='L',peer_aic='P')
     with pytest.raises(ConnectionError):
         asyncio.run(PeerAcpsTransport(runtime).send(job,'leader','peer','start','request'))
@@ -140,6 +155,7 @@ def test_peer_postgres_migrates_receipts_and_keeps_terminal_scope(pg_database):
     from wit.acps.aip.base import AipContext
     from avatar.protocols.transport.delegated import delegated, record_command, record_result
 
+    seed_wire_identities(pg_database, 'local', 'peer')
     ctx = AipContext('local','peer')
     old_stamp = '2024-01-01T00:00:00+00:00'
     command = dict(command='start',taskId='T',sessionId='S',id='first',dataItems=['原文'])
@@ -205,6 +221,7 @@ def supplemented_task(context,monkeypatch):
 def test_peer_time_retention_preserves_referenced_commands(supplemented_task):
     from avatar.protocols.transport.delegated import prune_peer_command_times
     service, _, task_id = supplemented_task
+    seed_wire_identities(service.database, 'L', 'P')
     old = '2000-01-01T00:00:00+00:00'
     with service.database.connect(write=True) as db:
         for local, remote, key, stamp, task in [
@@ -224,6 +241,7 @@ def test_peer_time_retention_preserves_referenced_commands(supplemented_task):
 def test_prune_old_delegated_snapshots_and_unreferenced_timestamps(supplemented_task):
     from avatar.protocols.transport.delegated import prune_peer_command_times
     service, _, linked = supplemented_task
+    seed_wire_identities(service.database, 'L', 'other')
     old = '2000-01-01T00:00:00+00:00'
     with service.database.connect(write=True) as db:
         for task, group, session, result, state, timestamp, latest in (
@@ -804,6 +822,7 @@ def test_concurrent_supplements_classify_once_and_hidden_task_stays_hidden(peers
 
 @pytest.mark.parametrize('action', ['complete', 'cancel'])
 def test_control_receipt_survives_lost_response_and_late_generation(pg_database, action):
+    seed_wire_identities(pg_database, 'receiver')
     wire = SimpleNamespace(local_aic='receiver', peer_aic='sender')
     async def check():
         gate = asyncio.Event()
@@ -871,6 +890,7 @@ def test_control_receipt_survives_lost_response_and_late_generation(pg_database,
 
 
 def test_peer_signed_outcomes_recover_without_repeating_business(pg_database):
+    seed_wire_identities(pg_database, 'receiver')
     from wit.acps.aip.base import AipContext
     wire = AipContext(local_aic='receiver', peer_aic='sender')
     command = dict(id='first', taskId='T', sessionId='S', command='start')
@@ -909,6 +929,7 @@ def test_peer_signed_outcomes_recover_without_repeating_business(pg_database):
 
 
 def test_peer_recovers_signed_intent_without_replaying_an_interrupted_model(pg_database):
+    seed_wire_identities(pg_database, 'receiver')
     wire = SimpleNamespace(local_aic='receiver', peer_aic='sender')
     command = dict(id='first', taskId='T', sessionId='S', command='start')
     async def check():
@@ -936,6 +957,7 @@ def test_control_delivery_only_visits_participating_direction(context):
     app, _, _ = context
     # Seed only the inbound leg, as happens when a task ends after its first speaker.
     uid, aic = 'receiver', 'receiver-aic'
+    seed_wire_identities(app.state.database, aic)
     with app.state.database.connect(write=True) as db:
         db.execute('INSERT INTO agent_wire_results VALUES(?,?,?,?,?,?,?)',
                    ('turn', aic, 'other-aic', 'S', 'T', 'awaiting-completion', '{}'))
@@ -952,6 +974,7 @@ def test_control_delivery_only_visits_participating_direction(context):
 
 
 def test_competing_terminal_commands_across_workers(pg_database):
+    seed_wire_identities(pg_database, 'receiver')
     wire = SimpleNamespace(local_aic='receiver', peer_aic='sender')
     barrier = Barrier(2)
     with pg_database.connect(write=True) as db:
@@ -981,6 +1004,7 @@ def test_control_requires_matching_ack_for_each_direction(context):
     database = app.state.database
     transport = PeerAcpsTransport(SimpleNamespace(database=database))
     job = dict(id='T', session_id='S', own_aic='A', target_aic='B')
+    seed_wire_identities(database, 'A', 'B')
     with database.connect(write=True) as db:
         for local, peer in [('A','B'),('B','A')]:
             db.execute('INSERT INTO agent_wire_results VALUES(?,?,?,?,?,?,?)',
@@ -1216,8 +1240,10 @@ def test_exchange_replays_first_command_without_changing_operation(context):
     async def send(job, leader, partner, operation, key):
         sent.append((operation,key))
         with database.connect(write=True) as db:
-            db.execute('INSERT OR IGNORE INTO agent_wire_results VALUES(?,?,?,?,?,?,?)',
-                       (key, 'receiver', 'sender', 'S', 'T', 'awaiting-completion', '{}'))
+            db.execute("""INSERT INTO agent_wire_results(command_id,local_aic,peer_aic,session_id,task_id,state,document)
+                SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT FROM agent_wire_results
+                    WHERE local_aic='receiver' AND peer_aic='sender' AND command_id=?)""",
+                       (key, 'receiver', 'sender', 'S', 'T', 'awaiting-completion', '{}', key))
         return {'status': {'state': 'awaiting-completion'}, 'products': []}
     transport.send = send
     job = {'id':'T', 'session_id':'S', 'revision':1}

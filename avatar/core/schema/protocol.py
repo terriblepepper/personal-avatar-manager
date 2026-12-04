@@ -1,6 +1,6 @@
 """Protocol tables, indexes and triggers."""
 
-STATEMENTS = (
+WIRE_RECORDS_LEGACY = (
     """CREATE TABLE IF NOT EXISTS agent_wire_receipts (
       local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, command_id TEXT NOT NULL,
       fingerprint TEXT NOT NULL, document TEXT, PRIMARY KEY(local_aic,peer_aic,command_id))""",
@@ -32,6 +32,9 @@ STATEMENTS = (
     """CREATE OR REPLACE TRIGGER queue_wire_outcome AFTER UPDATE OF state ON agent_wire_results
       FOR EACH ROW WHEN (OLD.state='working' AND NEW.state<>'working')
       EXECUTE FUNCTION avatar_queue_wire_outcome()""",
+)
+
+STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS avatar_aip_tasks (
       local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
       session_id TEXT NOT NULL, task_id TEXT NOT NULL, command_id TEXT NOT NULL,

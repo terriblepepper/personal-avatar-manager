@@ -4,6 +4,7 @@ from avatar.core.migrations.identity_records import identity_records_migrated, m
 from avatar.core.migrations.user_data import (account_records_migrated, install_port_lookup,
                                              install_user_data_parent, migrate_account_records,
                                              migrate_private_records, migrate_user_data, private_records_migrated)
+from avatar.core.migrations.wire_records import migrate_wire_records, wire_records_migrated
 from avatar.core.dispatch_schema import install_dispatch
 from avatar.core.postgres_helpers import STATEMENTS as HELPERS, install_file_search_key
 from avatar.core.private_access import install_shared_sources
@@ -18,6 +19,9 @@ def install_core_schema(connection):
     migrated = private_records_migrated(connection)
     accounts_migrated = account_records_migrated(connection)
     identities_migrated = identity_records_migrated(connection)
+    if not wire_records_migrated(connection):
+        for statement in protocol.WIRE_RECORDS_LEGACY:
+            connection.execute(statement)
     for domain in (accounts, assets, chat, protocol, collaboration):
         for statement in domain.STATEMENTS:
             connection.execute(statement)
@@ -41,6 +45,7 @@ def install_core_schema(connection):
     migrate_private_records(connection)
     migrate_account_records(connection)
     migrate_identity_records(connection)
+    migrate_wire_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection))
     install_port_lookup(connection)

@@ -21,10 +21,9 @@ def record_command(db, command, context):
             VALUES(?,?,?,?,?,?)""", (*key,command['sentAt'],command['taskId'],fingerprint))
     elif prior['fingerprint'] is None:
         # Older senders stored only a timestamp; verify any existing Partner receipt before binding the full command.
-        receipt = db.execute("""SELECT fingerprint FROM agent_wire_receipts
-            WHERE local_aic=? AND peer_aic=? AND command_id=?""", (key[1],key[0],key[2])).fetchone()
+        receipt = db.execute("SELECT avatar_wire_reverse_fingerprint(?,?,?)", key).fetchone()[0]
         semantic = {k:command.get(k) for k in ('command','taskId','sessionId','groupId','commandParams','dataItems','mentions')}
-        if prior['task_id'] not in (None,command['taskId']) or receipt and receipt[0] != _fingerprint(semantic):
+        if prior['task_id'] not in (None,command['taskId']) or receipt is not None and receipt != _fingerprint(semantic):
             raise ValueError('Delegated command ID reused with different content')
         db.execute("""UPDATE agent_wire_command_times SET task_id=?,fingerprint=?
             WHERE local_aic=? AND peer_aic=? AND command_id=?""", (command['taskId'],fingerprint,*key))
@@ -96,12 +95,12 @@ def prune_peer_command_times(database):
     cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
     with database.connect(write=True, account_scope='peer-command-retention') as db:
         # Keep the current snapshot as a fence for any live or retained collaboration.
-        old = db.execute("""DELETE FROM agent_wire_delegated_results WHERE ctid IN (
-            SELECT r.ctid FROM agent_wire_delegated_results r
+        old = db.execute("""DELETE FROM agent_wire_delegated_results WHERE (local_aic,peer_aic,group_id,result_id) IN (
+            SELECT r.local_aic,r.peer_aic,r.group_id,r.result_id FROM agent_wire_delegated_results r
             WHERE NOT r.is_latest AND r.document::jsonb->>'sentAt'<?
             ORDER BY r.document::jsonb->>'sentAt' LIMIT 200 FOR UPDATE OF r SKIP LOCKED)""", (cutoff,)).rowcount
-        db.execute("""DELETE FROM agent_wire_delegated_results WHERE ctid IN (
-            SELECT r.ctid FROM agent_wire_delegated_results r
+        db.execute("""DELETE FROM agent_wire_delegated_results WHERE (local_aic,peer_aic,group_id,result_id) IN (
+            SELECT r.local_aic,r.peer_aic,r.group_id,r.result_id FROM agent_wire_delegated_results r
             WHERE r.is_latest AND r.document::jsonb->>'sentAt'<?
             AND r.document::jsonb#>>'{status,state}' IN ('completed','canceled','failed','rejected')
             AND NOT EXISTS (SELECT 1 FROM agent_dialogues d WHERE d.id=r.task_id)
