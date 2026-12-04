@@ -106,15 +106,25 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
         await unblock.wait()
         return SimpleNamespace(text='报告', usage={'total_tokens':7})
     monkeypatch.setattr(service.chat.model_client, 'generate', generate)
+    stamp = now()
+    monkeypatch.setattr('avatar.protocols.tasks.personal_turns.now', lambda: stamp)
+
+    def changed(result):
+        return datetime.fromisoformat(result['status']['stateChangedAt'])
 
     async def run():
         async def issue(op, **kw):
             return await send(service, owner, command(op, **kw))
         try:
-            assert (await issue('start'))['status']['state']=='accepted'
+            start = command('start')
+            accepted = await send(service, owner, start)
+            assert accepted['status']['state'] == 'accepted'
             await asyncio.wait_for(issued.wait(), 4)
             progress = await issue('get')
             assert progress['status']['state']=='working' and progress['status']['dataItems']
+            assert changed(accepted) < changed(progress)
+            assert changed(await issue('get')) == changed(progress)
+            assert await send(service, owner, start) == accepted
             with service.database.connect() as db:
                 session = db.execute("SELECT id,lease_until FROM chat_conversations WHERE user_id=? AND platform='town-public'", (owner,)).fetchone()
                 assert session['lease_until'] > 0
@@ -122,6 +132,7 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             await asyncio.gather(*tuple(service.running))
             result = await service.present({'command':'get'}, await issue('get'))
             assert result['status']['state']=='awaiting-completion', result['status']
+            assert changed(progress) < changed(result)
             text, file = result['products'][0]['dataItems']
             assert 'report</html>' in text['text']
             row, token, identifier = file['uri'].split('/')[-3:]
@@ -133,14 +144,18 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
                 assert (bill['user_id'],bill['caller_id'])==(owner,'visitor:first')
             issued.clear()
             unblock.clear()
-            assert (await issue('continue'))['status']['state']=='working'
+            continued = await issue('continue')
+            assert continued['status']['state'] == 'working'
+            assert changed(result) < changed(continued)
             await asyncio.wait_for(issued.wait(), 4)
+            assert changed(await issue('get')) == changed(continued)
             def temporary_failure(*args):
                 raise OSError('模拟目录暂时不可用')
             monkeypatch.setattr(service.files,'discard_previous',temporary_failure)
             cancel = command('cancel')
             closed = await send(service,owner,cancel)
             assert closed['status']['state']=='canceled' and await send(service,owner,cancel)==closed
+            assert changed(continued) < changed(closed)
             with service.database.connect() as db:
                 assert db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(session['id'],)).fetchone()[0] == 0
                 assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE owner_id=?', (owner,)).fetchone()[0] == 2

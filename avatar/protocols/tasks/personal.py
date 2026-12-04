@@ -290,7 +290,8 @@ class PersonalTaskService:
             return self.admit_in(db, cleanup, command, context, user_id, aic, target, principal,
                                  public, scope, operation, session)
 
-    def admit_in(self, db, cleanup, command, context, user_id, aic, target, principal, public, scope, operation, session):
+    def admit_in(self, db, cleanup, command, context, user_id, aic, target, principal, public, scope, operation, session,
+                 *, receipt_accepted_at=None):
         scope_peer = scope[1]
         row = self.task_row(db, scope, replace_expired=(operation == 'start'))
         run = {}
@@ -362,9 +363,11 @@ class PersonalTaskService:
             run['work_until'] = accepted_at + WORKING_TIMEOUT
         run['automatic'] = bool(restarting)
         run.pop('restart', None)
-        result = {'type': 'task-result', 'id': uuid.uuid4().hex, 'sentAt': now(), 'senderRole': 'partner',
+        previous = document['status'].get('stateChangedAt') if row else receipt_accepted_at
+        stamp = turns.next_state_time(previous)
+        result = {'type': 'task-result', 'id': uuid.uuid4().hex, 'sentAt': stamp, 'senderRole': 'partner',
                   'senderId': aic, 'mentions': [context.peer_aic], 'taskId': scope[-1],
-                  'sessionId': session or uuid.uuid4().hex, 'status': {'state': 'working', 'stateChangedAt': now()}, 'products': []}
+                  'sessionId': session or uuid.uuid4().hex, 'status': {'state': 'working', 'stateChangedAt': stamp}, 'products': []}
         if context.group_id:
             result['groupId'] = context.group_id
         if deliveries:
