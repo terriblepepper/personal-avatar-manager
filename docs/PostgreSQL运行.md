@@ -142,7 +142,7 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 | 账号与认证（v6，6 张及 `users`） | `users`、`platform_bindings`、`oidc_identities`、`oidc_identity_links`、`sessions` 按账户归属。 `platform_entry_tokens` 在签发或消费确认账户时归入用户，未确认时在系统分区。 `provision_jobs` 跟随审核提交归属。 |
 | 聊天（7 张） | `chat_conversations`、`chat_generation_jobs`、`chat_files`、`conversation_diagrams`、`chat_file_usages`、`chat_message_materials`、`chat_session_skills` 保留会话和文件所有者、队列号及引用完整性。 |
 | 协作与执行（9 张） | `agent_peer_sessions` 归创建者，`agent_dialogues` 归发起者，`agent_session_members`、`agent_task_members` 归对应成员。 `agent_dialogue_messages`、`agent_task_files`、`agent_shared_workspaces` 归会话或任务。 `agent_loop_runs` 按 owner，`agent_loop_chunks` 归父运行记录。 |
-| AIP（3 张） | `avatar_aip_tasks`、`avatar_aip_task_commands`、`avatar_direct_receipts` 使用已核验的本地 AIC，系统身份需明确标记。核对任务全局键、检查点外键、状态戳与重放。 |
+| AIP（v7，3 张） | `avatar_aip_tasks`、`avatar_aip_task_commands`、`avatar_direct_receipts` 使用已核验的本地 AIC，系统身份需明确标记。核对任务全局键、检查点外键、状态戳与重放。 |
 | 资料、RAG、档案与用量（9 张） | `attachments`、`file_rag_documents`、`file_rag_nodes`、`rag_publications`、`rag_lexical_records`、`rag_vector_records`、`profile_submissions`、`soul_builds`、`model_calls` 按用户归属，保留公开与共享授权、索引、审核与 NULL 归属。 |
 | EverOS（5 张） | `everos_queue`、`everos_vectors`、`everos_archive_rows`、`everos_archive_blobs`、`everos_vector_stage` 按明确匹配的 owner_hash，保留租约、代次、重试与归档摘要。 |
 
@@ -151,6 +151,12 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 `user-data-auth-records-v6` 将账号资料及六张认证、绑定和配置任务关系迁入用户分区。原账号关系的主键留在 `avatar_account_ids`，原有引用通过关系重命名保留级联和外键。新账户在同一事务建立全局 ID、分区及账号记录。用户名、邮箱、手机号和认证唯一键使用只供授权函数访问的带密钥摘要，原始字段仍在分区内。
 
 普通角色沿用受限账号元数据列，账号私有字段由认证服务读取。会话记录可由本人撤销，签发和跨账户处理由认证入口完成。用户分区和兼容视图均限制这些记录。已识别账户的新限流记录随账户保存。登录前限流、无法辨别归属的旧计数及 OIDC 临时状态使用受限系统关系，只有后台认证路径访问。旧计数继续生效至自然过期或写入确认归属的计数。切回 v5 须先恢复旧布局，并在隔离库用切换后的新增记录复演查找、撤销和重复消费。
+
+### 个人 AIP 任务、命令与回执
+
+`user-data-aip-records-v7` 按当前与历史本地 AIC 的唯一对应关系迁入个人任务正文。命令和回执使用父任务归属。确定归属失败或父任务范围不匹配会回滚。系统管理任务沿用自己的账本。
+
+`avatar_aip_task_keys` 保留任务序列、唯一键与属主。任务删除时，命令、回执和执行检查点按任务号与属主级联删除。原关系名以调用者权限访问，普通角色受事务身份与分区 RLS 约束。公共文件下载凭现有任务令牌获取限定文件清单，核对期限和当前分身身份，不读取完整任务正文。
 
 ## 开发与测试隔离
 

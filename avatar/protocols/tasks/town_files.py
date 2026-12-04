@@ -14,7 +14,6 @@ from threading import Lock
 
 from fastapi import HTTPException
 
-from avatar.protocols.tasks.guest_maintenance import expired_guest
 from avatar.core.execution import run_blocking
 from avatar.files.conversation.resources import validate_output
 from avatar.files.library.public import PublicMaterials
@@ -167,22 +166,9 @@ class TownFiles:
         return result
 
     @staticmethod
-    def live(db, rowid, token):
-        row = db.execute('SELECT peer_aic,document,deadline FROM avatar_aip_tasks WHERE task_number=?',(rowid,)).fetchone()
-        if not row or expired_guest(row):
-            return None
-        document = json.loads(row['document'])
-        if '_wit' in document:
-            deadline = row['deadline']
-        elif (state := document['status']['state'])=='awaiting-completion':
-            deadline = row['deadline']
-        elif state in ('working','awaiting-input'):
-            deadline = document.get('_agent_resume',{}).get('work_until')
-        else:
-            return None
-        if deadline is None or deadline<=time.time():
-            return None
-        return next((delivery for delivery in document.get('_file_deliveries',()) if delivery['token']==token),None)
+    def live(db, rowid, token, *, require_active=False):
+        delivery = db.execute('SELECT avatar_aip_delivery(?,?,?<>0)',(rowid,token,require_active)).fetchone()[0]
+        return json.loads(delivery) if delivery else None
 
     def files_from_previous(self, rowid, deliveries):
         return {item['id']:{**item,'path':folder/item['id']}
@@ -193,12 +179,7 @@ class TownFiles:
 
     def download(self, rowid, token, identifier):
         with self.database.connect() as db:
-            delivery = self.live(db, rowid, token)
-            if delivery and not db.execute("""SELECT 1 FROM avatar_aip_tasks t JOIN avatar_directory a
-                ON a.aic=t.local_aic JOIN users u ON u.id=a.user_id
-                WHERE t.task_number=? AND u.id=? AND u.account_status='active' AND a.identity_status='active'""",
-                (rowid,delivery['owner'])).fetchone():
-                delivery = None
+            delivery = self.live(db, rowid, token, require_active=True)
             item = next((file for file in delivery['files'] if file['id']==identifier), None) if delivery else None
             if not item:
                 raise HTTPException(404, '任务文件不可用或已过期')

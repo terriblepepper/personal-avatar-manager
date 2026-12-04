@@ -34,7 +34,7 @@ WIRE_RECORDS_LEGACY = (
       EXECUTE FUNCTION avatar_queue_wire_outcome()""",
 )
 
-STATEMENTS = (
+AIP_LEGACY = (
     """CREATE TABLE IF NOT EXISTS avatar_aip_tasks (
       local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
       session_id TEXT NOT NULL, task_id TEXT NOT NULL, command_id TEXT NOT NULL,
@@ -58,13 +58,16 @@ STATEMENTS = (
     """CREATE INDEX IF NOT EXISTS avatar_direct_task_receipts ON avatar_direct_receipts(task_number)""",
     """CREATE INDEX IF NOT EXISTS avatar_direct_pending_audit ON avatar_direct_receipts(local_aic,task_number)
        WHERE outcome IS NOT NULL""",
-    """CREATE TABLE IF NOT EXISTS protocol_message_versions(kind TEXT PRIMARY KEY,version BIGINT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS avatar_aip_task_commands (
       local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
       session_id TEXT NOT NULL, task_id TEXT NOT NULL, command_id TEXT NOT NULL,
       PRIMARY KEY(local_aic,peer_aic,group_id,session_id,command_id),
       FOREIGN KEY(local_aic,peer_aic,group_id,session_id,task_id)
         REFERENCES avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id) ON DELETE CASCADE)""",
+)
+
+STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS protocol_message_versions(kind TEXT PRIMARY KEY,version BIGINT NOT NULL)""",
 )
 
 PRIVATE_LEGACY = (

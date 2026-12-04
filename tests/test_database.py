@@ -79,7 +79,7 @@ def test_schema_initializes_and_rejects_cross_account_owner(postgres_url):
         with conn.transaction():
             install_schema(conn)
             indexes = {row[0] for row in conn.execute("""SELECT indexname FROM pg_indexes
-                WHERE schemaname=current_schema() AND tablename='avatar_aip_tasks'""")}
+                WHERE schemaname=current_schema() AND tablename='avatar_user_data'""")}
             assert {'aip_active_deadline', 'aip_guest_sent'} <= indexes
             assert indexes.isdisjoint({'avatar_aip_working_deadline', 'avatar_aip_guest_sent_at'})
             conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('schema-u','schema-u','x','user','x')")
@@ -385,25 +385,37 @@ def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
         assert prune_batch.call_count == 2
 
 
-def test_upgrade_preserves_protocol_file_and_checkpoint_keys(pg_database):
-    db = pg_database
-    with db.pool.connection() as raw:
+def test_upgrade_preserves_protocol_file_and_checkpoint_keys(postgres_url):
+    with psycopg.connect(postgres_url) as raw:
+        with patch('avatar.core.postgres_schema.migrate_aip_records'):
+            install_schema(raw)
         raw.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2025')")
+        raw.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES ('owner','a','{}','{}','x','x','x')""")
         key = raw.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
             VALUES('a','b','g','s','t','cmd','{"id":"existing","file_token":"keep"}') RETURNING task_number""").fetchone()[0]
         raw.execute("""INSERT INTO agent_loop_runs(owner,scope,scope_id,run_id,writer)
             VALUES('owner','protocol',%s,'run','writer')""",(str(key),))
+        raw.execute("INSERT INTO avatar_aip_task_commands VALUES ('a','b','g','s','t','cmd')")
+        raw.execute("""INSERT INTO avatar_direct_receipts(task_number,local_aic,peer_aic,group_id,command_id,fingerprint,document,operation)
+            VALUES (%s,'a','b','g','cmd','hash','{}','start')""", (key,))
         raw.execute("ALTER TABLE avatar_aip_tasks RENAME COLUMN task_number TO _rowid")
         raw.execute("DELETE FROM data_migrations WHERE name='personal-task-message-ids-v1'")
-    db.initialize()
-    db.initialize()
-    with db.pool.connection() as raw:
+    with psycopg.connect(postgres_url) as raw:
+        install_schema(raw)
+        install_schema(raw)
         assert raw.execute("""SELECT t.task_number, t.document::jsonb->>'id',t.document::jsonb->>'file_token',
             t.document::jsonb->>'sentAt' IS NOT NULL FROM avatar_aip_tasks t
             JOIN agent_loop_runs r ON r.protocol_id=t.task_number""").fetchone() == (key,'existing','keep',True)
         next_key = raw.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
             VALUES('a','b','g','s','next','other','{}') RETURNING task_number""").fetchone()[0]
         assert next_key > key
+
+        assert raw.execute("SELECT task_id FROM avatar_aip_task_commands").fetchone() == ('t',)
+        assert raw.execute("SELECT task_number FROM avatar_direct_receipts").fetchone() == (key,)
+        raw.execute("DELETE FROM avatar_aip_tasks WHERE task_number=%s", (key,))
+        for table in ('avatar_aip_task_commands','avatar_direct_receipts','agent_loop_runs'):
+            assert raw.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier(table))).fetchone() == (0,)
 
 
 def test_scoped_writers_share_only_the_schema_barrier(postgres_url):
@@ -955,6 +967,9 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     WHERE attrelid='avatar_account_ids'::regclass AND attnum>0 AND NOT attisdropped""").fetchone() == (['id'],)
                 admin.execute("""INSERT INTO sessions(token,user_id,csrf,expires)
                     VALUES ('a-session','rls-a','a-csrf',99999999),('b-session','rls-b','b-csrf',99999999)""")
+                admin.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
+                    VALUES ('historic-fixture','peer','','s','a-task','a-start','{}'),
+                           ('other-fixture','peer','','s','b-task','b-start','{}')""")
                 install_row_security(admin, runtime, worker)
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
@@ -968,6 +983,12 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
                 with account_database_access('rls-a'), database.connect(write=True, account_scope='rls-b') as conn:
                     pid = conn.raw.info.backend_pid
+                    assert [row[0] for row in conn.execute("SELECT task_id FROM avatar_aip_tasks")] == ['a-task']
+                    assert conn.execute("DELETE FROM avatar_aip_tasks WHERE task_id='b-task'").rowcount == 0
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
+                            VALUES ('other-fixture','peer','','s','forged','forged','{}')""")
+
                     assert [row[0] for row in conn.execute("SELECT token FROM sessions")] == ['a-session']
                     assert conn.execute("DELETE FROM sessions WHERE token='b-session'").rowcount == 0
                     assert conn.execute("DELETE FROM sessions WHERE token='a-session'").rowcount == 1

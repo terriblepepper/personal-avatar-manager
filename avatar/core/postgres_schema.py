@@ -1,4 +1,6 @@
 """Install the PostgreSQL domains and upgrade existing data in one locked transaction."""
+from avatar.core.migrations.aip_record_types import REGISTRY as AIP_REGISTRY
+from avatar.core.migrations.aip_records import aip_records_migrated, migrate_aip_records
 from avatar.core.migrations.auth_record_types import IDENTITY_INDEX
 from avatar.core.migrations.auth_records import auth_records_migrated, finish_account_index, migrate_auth_records
 from avatar.core.chat_messages import install_chat_table_functions
@@ -23,11 +25,15 @@ def install_core_schema(connection, *, install_directory=None):
     accounts_migrated = account_records_migrated(connection)
     identities_migrated = identity_records_migrated(connection)
     auth_migrated = auth_records_migrated(connection)
+    aip_migrated = aip_records_migrated(connection)
     if not auth_migrated:
         for statement in accounts.AUTH_LEGACY:
             connection.execute(statement)
     if not wire_records_migrated(connection):
         for statement in protocol.WIRE_RECORDS_LEGACY:
+            connection.execute(statement)
+    if not aip_migrated:
+        for statement in protocol.AIP_LEGACY:
             connection.execute(statement)
     for domain in (accounts, assets, chat, protocol, collaboration):
         for statement in domain.STATEMENTS:
@@ -46,8 +52,12 @@ def install_core_schema(connection, *, install_directory=None):
             for statement in getattr(domain, 'IDENTITY_RECORDS_LEGACY', ()):
                 connection.execute(statement)
     for statement in (*HELPERS, *RUNS):
-        connection.execute(statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
-                           if auth_migrated else statement)
+        if auth_migrated:
+            statement = statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
+        if aip_migrated:
+            statement = statement.replace('REFERENCES avatar_aip_tasks(task_number)',
+                                          f'REFERENCES {AIP_REGISTRY}(task_number)')
+        connection.execute(statement)
     install_user_data_parent(connection)
     install_chat_table_functions(connection, account_relation=IDENTITY_INDEX if auth_migrated else "users")
     install_file_search_key(connection)
@@ -59,6 +69,8 @@ def install_core_schema(connection, *, install_directory=None):
     migrate_identity_records(connection)
     migrate_wire_records(connection)
     migrate_auth_records(connection)
+    if auth_records_migrated(connection):
+        migrate_aip_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection))
     install_port_lookup(connection)
