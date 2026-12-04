@@ -4,6 +4,7 @@ from avatar.core.migrations.aip_records import aip_records_migrated, migrate_aip
 from avatar.core.migrations.auth_record_types import IDENTITY_INDEX
 from avatar.core.migrations.auth_records import auth_records_migrated, finish_account_index, migrate_auth_records
 from avatar.core.chat_messages import install_chat_table_functions
+from avatar.core.migrations.everos_records import install_everos_records
 from avatar.core.migrations.identity_records import identity_records_migrated, migrate_identity_records
 from avatar.core.migrations.user_data import (account_records_migrated, install_port_lookup,
                                              install_user_data_parent, migrate_account_records,
@@ -71,6 +72,8 @@ def install_core_schema(connection, *, install_directory=None):
     migrate_auth_records(connection)
     if auth_records_migrated(connection):
         migrate_aip_records(connection)
+    if aip_records_migrated(connection):
+        install_everos_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection))
     install_port_lookup(connection)

@@ -144,7 +144,7 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 | 协作与执行（9 张） | `agent_peer_sessions` 归创建者，`agent_dialogues` 归发起者，`agent_session_members`、`agent_task_members` 归对应成员。 `agent_dialogue_messages`、`agent_task_files`、`agent_shared_workspaces` 归会话或任务。 `agent_loop_runs` 按 owner，`agent_loop_chunks` 归父运行记录。 |
 | AIP（v7，3 张） | `avatar_aip_tasks`、`avatar_aip_task_commands`、`avatar_direct_receipts` 使用已核验的本地 AIC，系统身份需明确标记。核对任务全局键、检查点外键、状态戳与重放。 |
 | 资料、RAG、档案与用量（9 张） | `attachments`、`file_rag_documents`、`file_rag_nodes`、`rag_publications`、`rag_lexical_records`、`rag_vector_records`、`profile_submissions`、`soul_builds`、`model_calls` 按用户归属，保留公开与共享授权、索引、审核与 NULL 归属。 |
-| EverOS（5 张） | `everos_queue`、`everos_vectors`、`everos_archive_rows`、`everos_archive_blobs`、`everos_vector_stage` 按明确匹配的 owner_hash，保留租约、代次、重试与归档摘要。 |
+| EverOS（v8，5 张） | `everos_queue`、`everos_vectors`、`everos_archive_rows`、`everos_archive_blobs`、`everos_vector_stage` 按明确匹配的 owner_hash，保留租约、代次、重试与归档摘要。 |
 
 ### 账号和认证存储
 
@@ -157,6 +157,12 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 `user-data-aip-records-v7` 按当前与历史本地 AIC 的唯一对应关系迁入个人任务正文。命令和回执使用父任务归属。确定归属失败或父任务范围不匹配会回滚。系统管理任务沿用自己的账本。
 
 `avatar_aip_task_keys` 保留任务序列、唯一键与属主。任务删除时，命令、回执和执行检查点按任务号与属主级联删除。原关系名以调用者权限访问，普通角色受事务身份与分区 RLS 约束。公共文件下载凭现有任务令牌获取限定文件清单，核对期限和当前分身身份，不读取完整任务正文。
+
+### EverOS 队列、向量与归档
+
+`user-data-everos-records-v8` 将五张 EverOS 关系迁入用户分区。以内部账户 ID 的 UTF-8 SHA-256 核对归属。无法唯一匹配的记录会阻止升级，原事务回滚。核对完整字段和行数后替换原物理表。保留原作用域键、租约、向量代次、REAL[]、归档内容和摘要。队列和向量索引随分区安装。
+
+旧名视图沿用调用者的 RLS。应用写入视图支持原子冲突更新，并核对账户与哈希一致。后台清理使用原服务角色。Markdown 和其他原件仍在用户目录。回退使用停写恢复点，单独留存并补录升级后写入。
 
 ## 开发与测试隔离
 

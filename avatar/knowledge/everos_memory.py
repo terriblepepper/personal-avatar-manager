@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import sys
-import threading
 from pathlib import Path
 from fastapi import HTTPException
 from avatar.core.db import dump,now
@@ -28,8 +27,6 @@ from avatar.knowledge.style_traits import StyleTraits, style_document, ProfileIn
 class EverOSMemory:
     def __init__(self,knowledge):
         self.knowledge=knowledge
-        self._schema_ready=False
-        self._schema_lock=threading.Lock()
 
     def scope(self,user_id):
         owner=hashlib.sha256(user_id.encode()).hexdigest()
@@ -165,11 +162,6 @@ class EverOSMemory:
         if not re.fullmatch(r'(?:learning|build-[a-f0-9]{32})',project):
             raise HTTPException(409,'记忆项目标识无效')
         scope=(hashlib.sha256(user_id.encode()).hexdigest(),payload.get('index_signature',''))
-        with self._schema_lock:
-            if not self._schema_ready:
-                with database.connect(write=True) as db:
-                    everos_storage.ensure_schema(db)
-                self._schema_ready=True
         if operation=='ensure':return {'ready':True}
         write=operation not in ('existing_vectors','has_episode_vectors','search','profile')
         with database.connect(write=write,account_scope=user_id if write else None) as db:

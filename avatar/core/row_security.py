@@ -5,6 +5,8 @@ from avatar.core.chat_messages import all_user_tables, table_name_for
 from avatar.core.migrations import aip_record_types as aip
 from avatar.core.migrations.aip_records import aip_records_migrated
 from avatar.core.migrations import auth_record_types as auth
+from avatar.core.migrations import everos_record_types as everos
+from avatar.core.migrations.everos_records import everos_records_migrated
 from avatar.core.migrations import account_record_types as account, identity_record_types as identity, wire_record_types as wire
 from avatar.core.migrations.auth_records import auth_records_migrated
 from avatar.core.migrations.identity_records import identity_records_migrated
@@ -22,7 +24,6 @@ PRIVATE = (
 MATERIAL_READ = {
     'attachments': "visibility='public' AND saved_at IS NOT NULL",
 }
-EVEROS = ('everos_queue','everos_vectors','everos_archive_rows','everos_archive_blobs','everos_vector_stage')
 RAG = ('file_rag_documents', 'file_rag_nodes', 'rag_publications',
        'rag_lexical_records')
 MIGRATION_ONLY = ('avatar_schema_version', 'data_migrations', 'chat_message_tables', 'avatar_rls_configuration')
@@ -30,7 +31,7 @@ CHAT = ('chat_conversations', 'chat_files', 'chat_session_skills',
         'chat_file_usages', 'chat_message_materials')
 COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messages',
                  'agent_task_files', 'agent_shared_workspaces')
-POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *EVEROS, *CHAT, *COLLABORATION,
+POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *CHAT, *COLLABORATION,
                  'chat_message_tables', 'rag_vector_records', 'model_calls', 'agent_loop_runs', 'agent_loop_chunks',
                  *auth.PRELOGIN, 'agent_session_members', 'agent_task_members', PARENT, identity.SYSTEM_PARTITION} | ({'town_visitor_requests'} - RECORDS.keys())
 # These domains still rely on application authorization. New tables require an explicit review.
@@ -48,7 +49,7 @@ APPLICATION_AUTHORIZED = frozenset("""
     record_dismissals sessions settings soul_builds soul_question_categories soul_questions style_learning_memory
     style_learning_runs style_learning_settings system_management_continuations system_management_receipts
     system_management_tasks town_access_limits town_visitor_requests users
-""".split()) - RECORDS.keys() - account.RECORDS.keys() - identity.RECORDS.keys() - auth.RECORDS.keys() - aip.RECORDS.keys() - POLICY_TABLES
+""".split()) - RECORDS.keys() - account.RECORDS.keys() - identity.RECORDS.keys() - auth.RECORDS.keys() - aip.RECORDS.keys() - everos.RECORDS.keys() - POLICY_TABLES
 DML = sql.SQL('SELECT, INSERT, UPDATE, DELETE')
 POLICY_NAMES = ('avatar_account', 'avatar_read', 'avatar_service', 'avatar_insert',
                 'avatar_input_update', 'avatar_input_delete', 'avatar_session_delete')
@@ -179,7 +180,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys():
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -203,7 +204,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_account_is_admin() TO {}').format(roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {} TO {}').format(PORT_LOOKUP, roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_wire_insert_owner(text),'
-                               'avatar_wire_reverse_fingerprint(text,text,text) TO {}').format(roles))
+                               'avatar_wire_reverse_fingerprint(text,text,text), avatar_everos_owner(text) TO {}').format(roles))
     connection.execute(sql.SQL('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(ns, roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text) TO {}').format(roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_drop_user_chat_table(text) TO {}').format(sql.Identifier(service)))
@@ -278,9 +279,6 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE SELECT, INSERT, UPDATE, DELETE ON {} FROM {}').format(users, role))
     connection.execute(sql.SQL('GRANT SELECT(id,username,role,created_at,is_root,person_type,account_status,onboarding_stage)'
                                ', UPDATE(onboarding_stage,student_id,person_type) ON {} TO {}').format(users, role))
-    hashed_owner = f"owner_hash=encode(sha256(convert_to({IDENTITY},'UTF8')),'hex')"
-    for table in EVEROS:
-        policy(connection, (schema, table), runtime, service, hashed_owner)
     policy(connection, (schema, 'agent_session_members'), runtime, service,
            f'''EXISTS (SELECT FROM agent_peer_sessions p WHERE p.id=agent_session_members.session_id
                     AND {IDENTITY} IN (p.left_user_id,p.right_user_id))''')
@@ -382,7 +380,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Account metadata view is missing or unsafe')
     if not aip_records_migrated(connection):
         raise ValueError('Personal AIP record migration is required')
-    expected_views = aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not everos_records_migrated(connection):
+        raise ValueError('EverOS record migration is required')
+    expected_views = everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}
