@@ -83,21 +83,45 @@ def create_user(database, credentials):
 
 def _login_user(db, username, identifier, *, lock=False):
     suffix = ' FOR UPDATE' if lock else ''
-    return (db.execute("SELECT * FROM users WHERE username=?" + suffix, (username,)).fetchone()
-            or db.execute("SELECT * FROM users WHERE email=? OR phone=?" + suffix, (identifier, identifier)).fetchone())
+    return db.execute("SELECT * FROM users WHERE id=avatar_find_login_account(?,?)" + suffix,
+                      (username, identifier)).fetchone()
 
 
-def _login_limit(db, key, current):
-    row = db.execute("SELECT attempts,reset_at FROM login_limits WHERE key=? AND reset_at>?", (key, current)).fetchone()
+def _rate_limit(db, table, key, current, owner=None):
+    if owner:
+        row = db.execute("""SELECT auth_attempts AS attempts,auth_expires AS reset_at FROM avatar_user_data
+            WHERE user_id=? AND record_kind='account_auth_limits' AND auth_limit_kind=? AND auth_limit_key=? AND auth_expires>?""",
+                         (owner, table, key, current)).fetchone()
+        if row:
+            return row
+    return db.execute(f"SELECT attempts,reset_at FROM {table} WHERE key=? AND reset_at>?", (key, current)).fetchone()
+
+
+def _save_rate_limit(db, table, key, attempts, reset, owner=None):
+    if not owner:
+        db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?)", (key, attempts, reset))
+        return
+    db.execute(f"DELETE FROM {table} WHERE key=?", (key,))
+    db.execute("""INSERT INTO avatar_user_data(id,user_id,record_kind,auth_limit_kind,auth_limit_key,auth_attempts,auth_expires)
+        VALUES(nextval('avatar_user_record_id_seq'),?,'account_auth_limits',?,?,?,?)
+        ON CONFLICT(user_id,auth_limit_kind,auth_limit_key) WHERE record_kind='account_auth_limits'
+        DO UPDATE SET auth_attempts=EXCLUDED.auth_attempts,auth_expires=EXCLUDED.auth_expires""",
+        (owner, table, key, attempts, reset))
+
+
+def _login_limit(db, key, current, owner=None):
+    row = _rate_limit(db, 'login_limits', key, current, owner)
     if row and row["attempts"] >= 10:
         raise HTTPException(429, "登录尝试过多，请 15 分钟后重试")
     return row
 
 
+@service_database_access()
 def prune_auth_limits(database):
     current = time.time()
     with database.connect(write=True) as db:
         db.execute("DELETE FROM login_limits WHERE reset_at<=?", (current,))
+        db.execute("DELETE FROM avatar_user_data WHERE record_kind='account_auth_limits' AND auth_expires<=?", (current,))
         db.execute("DELETE FROM recovery_limits WHERE reset_at<=?", (current,))
         db.execute("DELETE FROM sessions WHERE expires<=?", (current,))
         db.execute("DELETE FROM oidc_login_states WHERE expires<=?", (current,))
@@ -117,10 +141,11 @@ def login(database, credentials, ip, root_only=False, *, ops_only=False):
     alias_key = ip + ":" + identifier
     with database.connect() as db:
         snapshot = _login_user(db, username, identifier)
-        key = ip + ":" + (snapshot['id'] if snapshot else identifier)
+        owner = snapshot['id'] if snapshot else None
+        key = ip + ":" + (owner or identifier)
         _login_limit(db, alias_key, time.time())
         if key != alias_key:
-            _login_limit(db, key, time.time())
+            _login_limit(db, key, time.time(), owner)
     # 未知账号同样执行一次 PBKDF2；虚拟盐和摘要不对应任何可登录账户。
     stored = snapshot['password'] if snapshot else '00' * 16 + '$' + '00' * 32
     valid = verify_password(credentials.password, stored)
@@ -128,16 +153,21 @@ def login(database, credentials, ip, root_only=False, *, ops_only=False):
         current = time.time()
         if key != alias_key:
             _login_limit(db, alias_key, current)
-        limit = _login_limit(db, key, current)
+        limit = _login_limit(db, key, current, owner)
         user = _login_user(db, username, identifier, lock=True)
         if (valid and snapshot and user and user['id'] == snapshot['id'] and user['password'] == stored
                 and user['account_status'] == 'active' and (not root_only or user['is_root'])
                 and (not ops_only or can_view_ops(user))):
             db.execute("DELETE FROM login_limits WHERE key=?", (key,))
+            db.execute("""DELETE FROM avatar_user_data WHERE user_id=? AND record_kind='account_auth_limits'
+                AND auth_limit_kind='login_limits' AND auth_limit_key=?""", (owner, key))
             return issue_session(db, user['id'])
+        if owner and (not user or user['id'] != owner):
+            owner, key = None, alias_key
+            limit = _login_limit(db, key, current)
         attempts = limit["attempts"] + 1 if limit else 1
         reset = limit["reset_at"] if limit else current + 900
-        db.execute("INSERT OR REPLACE INTO login_limits VALUES(?,?,?)", (key, attempts, reset))
+        _save_rate_limit(db, 'login_limits', key, attempts, reset, owner)
     raise HTTPException(401, "登录账号或密码不正确")
 
 
@@ -232,6 +262,8 @@ def _replace_password(db, user_id, password_hash):
     db.execute('UPDATE platform_entry_tokens SET used_at=? WHERE issued_for_user_id=? AND used_at IS NULL',(now(),user_id))
     # 找回后清理按账户累计的登录限制，使持有人可使用新密码重新登录。
     db.execute("DELETE FROM login_limits WHERE key LIKE ?", ("%:"+user_id,))
+    db.execute("""DELETE FROM avatar_user_data WHERE user_id=? AND record_kind='account_auth_limits'
+        AND auth_limit_kind='login_limits'""", (user_id,))
 
 
 # 职责：按 Demo 简化需求匹配注册联系方式并重置密码。
@@ -253,12 +285,12 @@ def recover_password(database, body, ip):
         current = time.time()
         snapshot = db.execute(lookup, (body.contact,)).fetchone()
         target = snapshot['id'] if snapshot else hashlib.sha256(body.contact.encode()).hexdigest()
-        for bucket, maximum in ((key, 50), (key + ':' + target, 5)):
-            limit = db.execute("SELECT * FROM recovery_limits WHERE key=? AND reset_at>?", (bucket, current)).fetchone()
+        for bucket, maximum, owner in ((key, 50, None), (key + ':' + target, 5, snapshot['id'] if snapshot else None)):
+            limit = _rate_limit(db, 'recovery_limits', bucket, current, owner)
             if limit and limit['attempts'] >= maximum:
                 raise HTTPException(429, "找回尝试过多，请 15 分钟后重试")
-            db.execute("INSERT OR REPLACE INTO recovery_limits VALUES(?,?,?)",
-                       (bucket, limit['attempts'] + 1 if limit else 1, limit['reset_at'] if limit else current + 900))
+            _save_rate_limit(db, 'recovery_limits', bucket, limit['attempts'] + 1 if limit else 1,
+                             limit['reset_at'] if limit else current + 900, owner)
     if snapshot:
         password_hash = hash_password(body.new_password)
         with database.connect(write=True, account_scope=snapshot['id']) as db:

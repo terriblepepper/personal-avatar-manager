@@ -6,7 +6,7 @@ from psycopg import IntegrityError
 import time
 import uuid
 from fastapi import HTTPException
-from avatar.core.chat_messages import drop_user_table, existing_user_table, message_query, table_identifier
+from avatar.core.chat_messages import existing_user_table, message_query, table_identifier
 from avatar.core.db import dump, event, now
 from avatar.accounts.management import AccountManagement
 
@@ -121,7 +121,7 @@ class IdentityMigrationService:
         if db.execute('SELECT 1 FROM chat_conversations WHERE caller_id=? AND user_id<>caller_id', (user_id,)).fetchone():
             raise HTTPException(409, '占位账号存在其他业务引用，不能清理')
         if table and db.execute(f"SELECT 1 FROM {table_identifier(table).as_string()} "
-                                "WHERE id<0 AND record_kind NOT IN ('attachment_collections','profile_records','login_devices','identity_migration_previews','audit_events') LIMIT 1").fetchone():
+                                "WHERE id<0 AND record_kind NOT IN ('users','oidc_identities','sessions','account_auth_limits','attachment_collections','profile_records','login_devices','identity_migration_previews','audit_events') LIMIT 1").fetchone():
             raise HTTPException(409, '占位账号已有个人状态，不能清理')
         # 首登可产生这些记录。提交时显式迁移或撤销，其余外键引用包括级联删除项一律阻止。
         transferable = {
@@ -228,6 +228,7 @@ class IdentityMigrationService:
                     else:
                         db.execute('UPDATE oidc_identities SET user_id=?,phone=NULL,verified_at=NULL WHERE user_id=?', (target_id, source_id))
                     db.execute('DELETE FROM sessions WHERE user_id=?', (source_id,))
+                    db.execute("DELETE FROM avatar_user_data WHERE user_id=? AND record_kind='account_auth_limits'", (source_id,))
                     db.execute('''INSERT INTO login_devices(user_id,device_hash,os,browser,webview,ip,first_seen,last_seen)
                         SELECT ?,device_hash,os,browser,webview,ip,first_seen,last_seen FROM login_devices WHERE user_id=?
                         ON CONFLICT DO NOTHING''', (target_id, source_id))
@@ -238,8 +239,7 @@ class IdentityMigrationService:
                     db.execute('UPDATE audit_events SET user_id=? WHERE user_id=?', (target_id, source_id))
                     db.execute('UPDATE audit_events SET actor_id=? WHERE actor_id=?', (target_id, source_id))
                     db.execute('DELETE FROM identity_migration_previews WHERE user_id=?', (source_id,))
-                    drop_user_table(db, source_id)
-                    db.execute('DELETE FROM users WHERE id=?', (source_id,))
+                    db.execute('SELECT avatar_delete_empty_account(?)', (source_id,))
                 elif plan['action'] == 'link_issuer':
                     db.execute('INSERT INTO oidc_identity_links(issuer,subject,user_id,evidence) VALUES(?,?,?,?)',(self.issuer,preview['subject'],target_id,body.reason))
                 elif plan['action'] == 'associate':

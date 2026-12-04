@@ -18,9 +18,11 @@ from avatar.rag.stores.tokenization import tokens
 
 
 def install_vector_schema(connection):
-    connection.execute("""
+    account_ids = ('avatar_account_ids' if connection.execute("SELECT to_regclass('avatar_account_ids')").fetchone()[0]
+                   else 'users')
+    connection.execute(f"""
         CREATE TABLE IF NOT EXISTS rag_vector_records(
-            user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            user_id text NOT NULL REFERENCES {account_ids}(id) ON DELETE CASCADE,
             collection text NOT NULL,
             record_id text NOT NULL,
             document text NOT NULL,

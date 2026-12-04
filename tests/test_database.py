@@ -94,9 +94,10 @@ def test_schema_initializes_and_rejects_cross_account_owner(postgres_url):
 
 def test_existing_account_stays_out_of_first_run_on_upgrade(postgres_url):
     with psycopg.connect(postgres_url) as conn:
-        install_schema(conn)
-        conn.execute("ALTER TABLE users DROP COLUMN onboarding_stage")
-        conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('legacy','legacy','x','user','x')")
+        with patch('avatar.core.postgres_schema.migrate_auth_records'):
+            install_schema(conn)
+            conn.execute("ALTER TABLE users DROP COLUMN onboarding_stage")
+            conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('legacy','legacy','x','user','x')")
         install_schema(conn)
         assert conn.execute("SELECT onboarding_stage FROM users WHERE id='legacy'").fetchone() == ('done',)
 
@@ -106,6 +107,7 @@ def seed_legacy_chat_messages(conn):
           patch('avatar.core.postgres_schema.migrate_account_records'),
           patch('avatar.core.postgres_schema.migrate_identity_records'),
           patch('avatar.core.postgres_schema.migrate_wire_records'),
+          patch('avatar.core.postgres_schema.migrate_auth_records'),
           patch('avatar.core.postgres_schema.install_shared_sources')):
         install_schema(conn)
     conn.execute("DELETE FROM data_migrations WHERE name='user-chat-message-tables-v1'")
@@ -270,9 +272,9 @@ def test_personal_records_share_the_message_partition(postgres_url):
         assert conn.execute("SELECT source_attachment_id FROM knowledge_assets WHERE id='legacy-material'").fetchone() == ('',)
         conn.execute("DELETE FROM data_migrations WHERE name='user-data-partitions-v1'")
         conn.execute("DROP VIEW model_settings, knowledge_asset_updates")
-        conn.execute("""CREATE TABLE model_settings(user_id text PRIMARY KEY REFERENCES users(id),
+        conn.execute("""CREATE TABLE model_settings(user_id text PRIMARY KEY REFERENCES avatar_account_ids(id),
             model_config text NOT NULL, updated_at text NOT NULL)""")
-        conn.execute("""CREATE TABLE knowledge_asset_updates(user_id text PRIMARY KEY REFERENCES users(id),
+        conn.execute("""CREATE TABLE knowledge_asset_updates(user_id text PRIMARY KEY REFERENCES avatar_account_ids(id),
             revision text NOT NULL, error text NOT NULL DEFAULT '', updated_at text NOT NULL)""")
         old_version = conn.execute("INSERT INTO model_settings VALUES ('a','{}','model') RETURNING xmin::text").fetchone()[0]
         conn.execute("INSERT INTO knowledge_asset_updates(user_id,revision,updated_at) VALUES ('a','r','update')")
@@ -948,6 +950,11 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 admin.execute("""INSERT INTO agent_wire_receipts VALUES
                     ('historic-fixture','other-fixture','reverse','private-a','private document'),
                     ('other-fixture','historic-fixture','command','legacy fingerprint','other document')""")
+                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='users'::regclass").fetchone() == ('v',)
+                assert admin.execute("""SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
+                    WHERE attrelid='avatar_account_ids'::regclass AND attnum>0 AND NOT attisdropped""").fetchone() == (['id'],)
+                admin.execute("""INSERT INTO sessions(token,user_id,csrf,expires)
+                    VALUES ('a-session','rls-a','a-csrf',99999999),('b-session','rls-b','b-csrf',99999999)""")
                 install_row_security(admin, runtime, worker)
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
@@ -961,6 +968,12 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
                 with account_database_access('rls-a'), database.connect(write=True, account_scope='rls-b') as conn:
                     pid = conn.raw.info.backend_pid
+                    assert [row[0] for row in conn.execute("SELECT token FROM sessions")] == ['a-session']
+                    assert conn.execute("DELETE FROM sessions WHERE token='b-session'").rowcount == 0
+                    assert conn.execute("DELETE FROM sessions WHERE token='a-session'").rowcount == 1
+                    assert conn.execute("SELECT count(*) FROM avatar_user_data WHERE record_kind='users'").fetchone()[0] == 0
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("INSERT INTO sessions(token,user_id,csrf,expires) VALUES ('forged','rls-a','x',99)")
                     assert conn.execute("SELECT certificate FROM avatar_records").fetchone()[0]=='private certificate'
                     conn.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES ('rls-a','a','private owned event','','x')")
                     assert conn.execute("SELECT action FROM audit_events").fetchone()[0]=='private owned event'
@@ -999,6 +1012,10 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     for statement in (sql.SQL('TRUNCATE {}').format(table_identifier(a)),
                                       sql.SQL('SET ROLE {}').format(sql.Identifier(worker)),
                                       'SELECT password FROM users',
+                                      'SELECT id FROM avatar_account_ids',
+                                      'SELECT secret FROM avatar_account_key_seed',
+                                      "SELECT avatar_find_login_account('a','a')",
+                                      'SELECT state_hash FROM oidc_login_states',
                                       "UPDATE users SET role='admin' WHERE id='rls-a'",
                                       'SELECT business_key FROM avatar_user_record_keys'):
                         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():

@@ -1,4 +1,6 @@
 """Commit signals for existing PostgreSQL ledgers."""
+import re
+
 from psycopg import sql
 
 
@@ -90,7 +92,7 @@ TRIGGERS = (
 )
 
 
-def install_dispatch(connection, *, account_records, identity_records):
+def install_dispatch(connection, *, account_records, identity_records, auth_records=False):
     connection.execute('''CREATE TABLE IF NOT EXISTS avatar_dispatch_events (
         id BIGSERIAL PRIMARY KEY, payload TEXT NOT NULL)''')
     connection.execute("""
@@ -140,6 +142,13 @@ def install_dispatch(connection, *, account_records, identity_records):
                 for column in ('identity_status','aic','profile'):
                     operation = operation.replace(column, f'avatar_{column}')
                     body = body.replace(f'OLD.{column}', f'OLD.avatar_{column}').replace(f'NEW.{column}',f'NEW.avatar_{column}')
+            body = ("IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END) "
+                    f"<> '{kind}' THEN RETURN NULL; END IF;") + body
+        if auth_records and key in ('provision','topology_account','topology_oidc','topology_link'):
+            kind, table = table, 'avatar_user_data'
+            for field in ('account_status','next_attempt_at','registration_phase','status','submission_id'):
+                operation = re.sub(rf'\b{field}\b', f'auth_{field}', operation)
+                body = body.replace(f'OLD.{field}', f'OLD.auth_{field}').replace(f'NEW.{field}', f'NEW.auth_{field}')
             body = ("IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END) "
                     f"<> '{kind}' THEN RETURN NULL; END IF;") + body
         name = sql.Identifier(f'avatar_dispatch_{key}')
