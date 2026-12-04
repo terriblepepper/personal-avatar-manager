@@ -142,6 +142,7 @@ class Settings:
     sandbox_ready_timeout: float = 45
 
     town_gateway_concurrency: int = 4
+    amp_heartbeat_kafka_brokers: tuple[str, ...] = ()
 
     def __post_init__(self):
         if not 1 <= self.town_gateway_concurrency <= 8:
@@ -200,6 +201,10 @@ class Settings:
         brokers = tuple(value.strip() for value in amp.split(',') if value.strip())
         if amp and not brokers:
             raise ValueError('AMP Kafka broker 列表不能为空')
+        monitor = os.getenv('AVATAR_AMP_HEARTBEAT_KAFKA_BROKERS', '').strip()
+        heartbeat_brokers = tuple(value.strip() for value in monitor.split(',') if value.strip())
+        if monitor and not heartbeat_brokers:
+            raise ValueError('AMP 心跳 Kafka broker 列表不能为空')
         return cls(Path(os.getenv("AVATAR_DATA_DIR", str(DEFAULT_DATA_DIR))).expanduser().resolve(),
                    os.getenv("AVATAR_SECURE_COOKIE", "0") == "1",
                    os.getenv("AVATAR_PROVIDER", "demo"),
@@ -236,4 +241,5 @@ class Settings:
                    amp_heartbeat_log_max_bytes=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
                    amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
                    amp_kafka_brokers=brokers,
+                   amp_heartbeat_kafka_brokers=heartbeat_brokers,
                    town_gateway_concurrency=int(os.getenv('AVATAR_TOWN_GATEWAY_CONCURRENCY') or 4))

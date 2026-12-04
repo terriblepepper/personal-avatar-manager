@@ -415,10 +415,14 @@ def test_heartbeat_serving_delivery_recovery_and_rotation(tmp_path):
 
     async def check():
         settings = Settings(data_dir=tmp_path, amp_heartbeat_log_max_bytes=1,
-                            amp_heartbeat_log_backups=2)
+                            amp_heartbeat_log_backups=2, amp_kafka_brokers=('local.test:9092',),
+                            amp_heartbeat_kafka_brokers=('monitor.test:9092',))
         scheduler = AmpHeartbeatScheduler(settings)
         scheduler.interval = .15
-        scheduler.kafka.publish = AsyncMock(side_effect=TimeoutError)
+        scheduler.kafka.publish = AsyncMock()
+        monitor = scheduler.heartbeat_kafka
+        assert monitor.brokers == ('monitor.test:9092',)
+        monitor.publish = AsyncMock(side_effect=TimeoutError)
         system = SimpleNamespace(serving=True)
         personal = SimpleNamespace(serving=True)
         await scheduler.register('system', 'system', 'system-aic', tmp_path, system)
@@ -435,15 +439,15 @@ def test_heartbeat_serving_delivery_recovery_and_rotation(tmp_path):
                         scheduler.status('system', 'system')['consecutive_failures'])
             assert not scheduler.status('personal', 'demo')['active']
             await scheduler.unregister('system', 'system')
-            scheduler.kafka.publish.side_effect = None
+            monitor.publish.side_effect = None
             path = tmp_path / 'amp-logs/user-aic/heartbeat.log'
             await until(lambda: scheduler.summary()['sent_total'] >= 3)
             personal.serving = False
             await until(lambda: scheduler.status('personal', 'user')['skipped_total'] > 0)
-            count = scheduler.kafka.publish.await_count
+            count = monitor.publish.await_count
             assert {p.name for p in path.parent.iterdir()} == {'heartbeat.log', 'heartbeat.log.1', 'heartbeat.log.2.gz'}
             assert path.stat().st_mode & 0o777 == 0o600
-            topic, aic, payload = scheduler.kafka.publish.await_args.args
+            topic, aic, payload = monitor.publish.await_args.args
             assert (topic, aic) == ('amp.heartbeat', 'user-aic')
             assert path.read_bytes() == payload + b'\n'
             record = HeartbeatLogRecord.model_validate_json(payload)
@@ -451,9 +455,9 @@ def test_heartbeat_serving_delivery_recovery_and_rotation(tmp_path):
             assert UUID(record.log_id).version == 7 and record.integrity is None
             assert record.body.uptime_seconds > json.loads(path.with_suffix('.log.1').read_bytes())['body']['uptimeSeconds']
             await asyncio.sleep(.2)
-            assert scheduler.kafka.publish.await_count == count
+            assert monitor.publish.await_count == count
             personal.serving = True
-            await until(lambda: scheduler.kafka.publish.await_count > count)
+            await until(lambda: monitor.publish.await_count > count)
             assert scheduler.status('personal', 'user')['last_ok'] is True
             await scheduler.unregister('personal', 'user')
             assert scheduler.summary()['personal_active_count'] == 0
@@ -465,8 +469,14 @@ def test_heartbeat_serving_delivery_recovery_and_rotation(tmp_path):
             await scheduler.register('personal', 'user', 'user-aic', tmp_path, personal)
             await until(lambda: scheduler.status('personal', 'user')['last_ok'] is False)
             assert protected.read_bytes() == b'private'
+            scheduler.kafka.publish.assert_not_awaited()
         finally:
             await scheduler.close()
+        assert monitor.closed and scheduler.kafka.closed
+        scheduler.start()
+        assert scheduler.heartbeat_kafka.brokers == monitor.brokers
+        assert not scheduler.heartbeat_kafka.closed
+        await scheduler.close()
     asyncio.run(check())
 
 
