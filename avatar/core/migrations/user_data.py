@@ -201,8 +201,11 @@ def _install_views(connection):
         if table == 'model_artifact_cache':
             projections.append('octet_length(value)::bigint AS byte_size')
         # Internal write columns follow the business fields.
+        projections.extend(('id', 'record_kind'))
+        if table == 'active_souls':
+            projections.append('xmin::text AS row_version')
         connection.execute(f"""CREATE OR REPLACE VIEW {table} WITH (security_invoker=true) AS
-            SELECT {', '.join(projections)}, id, record_kind
+            SELECT {', '.join(projections)}
             FROM {PARENT} WHERE {_predicate(table, identifier)} WITH LOCAL CHECK OPTION""")
         record_id = "nextval('avatar_user_record_id_seq')" if identifier is None else str(identifier)
         for column, value in {'record_kind': f"'{table}'", 'id': record_id, **defaults}.items():

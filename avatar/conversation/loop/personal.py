@@ -72,7 +72,7 @@ def source_guard(user_id,parent_id,binding,sources):
         nonlocal stamp
         # Tuple revisions cover direct updates. The common path skips hashing full source content.
         row=db.execute("""SELECT a.xmin::text,u.account_status,t.account_status,p.tools_config,p.skills_updated_at,
-            models.llm_row_version,models.embedding_row_version,s.xmin::text,b.xmin::text,pinned.xmin::text,ac.updated_at,sc.updated_at,
+            models.llm_row_version,models.embedding_row_version,s.row_version,b.xmin::text,pinned.xmin::text,ac.updated_at,sc.updated_at,
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM attachments WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(path||':'||xmin::text,0)) FROM material_folders WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM agent_skills WHERE user_id=a.user_id),
