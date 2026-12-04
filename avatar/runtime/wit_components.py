@@ -11,6 +11,7 @@ from avatar.sandbox.factory import create_sandbox_backend
 from avatar.conversation.chat import AvatarChat
 from avatar.core.config import Settings
 from avatar.core.db import Database
+from avatar.core.database_access import service_database_access
 from avatar.runtime.schema import install_schema
 from avatar.runtime.model_changes import model_changed
 from avatar.conversation.memory import MemoryPolicy
@@ -50,8 +51,10 @@ class ApplicationServices:
     # 输入：settings 为启动配置，provider、model_client 可注入已实现接口的隔离测试对象。
     # 结果与约束：返回共享服务对象；兼容初始化数据库与根账户，不启动任务、不发起正式注册或模型请求。
     @classmethod
+    @service_database_access()
     def create(cls, settings: Settings, provider=None, model_client=None, sandbox=None):
-        database = Database(settings.data_dir, settings.database_url, schema=install_schema)
+        database = Database(settings.data_dir, settings.database_url, schema=install_schema,
+                            service_url=settings.database_service_url)
         database.initialize()
         try:
             bootstrap(database, settings.data_dir)
@@ -156,7 +159,8 @@ class ProvisioningComponent(WitComponent[None]):
     # 输入：worker 为当前依赖激活提供的 ProvisionWorker。
     # 结果与约束：返回的回调由 wit Effect 接管；取消后等待任务退出，不仅调用 cancel 后遗留后台协程。
     def _start_worker(self, worker):
-        self.task = asyncio.create_task(worker.run(), name='avatar-provision-worker')
+        with service_database_access():
+            self.task = asyncio.create_task(worker.run(), name='avatar-provision-worker')
         task = self.task
 
         # 职责：释放本次激活拥有的队列轮询任务。

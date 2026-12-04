@@ -143,6 +143,7 @@ class Settings:
 
     town_gateway_concurrency: int = 4
     amp_heartbeat_kafka_brokers: tuple[str, ...] = ()
+    database_service_url: str = field(default="", repr=False)
 
     def __post_init__(self):
         if not 1 <= self.town_gateway_concurrency <= 8:
@@ -242,4 +243,5 @@ class Settings:
                    amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
                    amp_kafka_brokers=brokers,
                    amp_heartbeat_kafka_brokers=heartbeat_brokers,
+                   database_service_url=os.getenv("AVATAR_PG_SERVICE_URL", ""),
                    town_gateway_concurrency=int(os.getenv('AVATAR_TOWN_GATEWAY_CONCURRENCY') or 4))

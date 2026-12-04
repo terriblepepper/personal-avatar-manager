@@ -209,6 +209,7 @@ class OidcService:
                     # 随机盐和随机摘要只占用不可用的本地凭据字段，不生成可用密码。
                     db.execute("INSERT INTO users(id,username,password,role,created_at,person_type,onboarding_stage) VALUES(?,?,?,?,?,?,'welcome')",
                                (user_id, username, secrets.token_hex(16) + '$' + secrets.token_hex(32), 'user', now(), person_type))
+                    db.bind_new_account(user_id)
                     ensure_user_table(db, user_id)
                     modified = now()
                     name = claims.get('name', '')

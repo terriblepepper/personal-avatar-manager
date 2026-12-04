@@ -9,7 +9,9 @@ from fastapi import HTTPException, Request
 from avatar.accounts.sessions import issue_session
 from avatar.accounts.roles import ADMIN_ROLES, can_view_ops
 from avatar.core.chat_messages import ensure_user_table
+from avatar.core.database_access import account_database_access
 from avatar.core.db import event, now, dump
+from avatar.core.execution import run_blocking
 from avatar.accounts.schemas import normalize_email, normalize_phone
 from avatar.accounts.platform_binding import PlatformBindingService
 
@@ -63,7 +65,7 @@ def create_user(database, credentials):
         _check_contact_conflicts(db, credentials.email, credentials.phone, user_id, credentials.username)
     password_hash = hash_password(credentials.password)
     try:
-        with database.connect(write=True) as db:
+        with account_database_access(user_id), database.connect(write=True) as db:
             _check_contact_conflicts(db, credentials.email, credentials.phone, user_id, credentials.username)
             db.execute("INSERT INTO users(id,username,password,role,created_at,person_type,student_id,teacher_id,email,phone,onboarding_stage) VALUES(?,?,?,?,?,?,?,?,?,?,'welcome')",
                        (user_id, credentials.username, password_hash, "user", now(), credentials.person_type, credentials.student_id or None, None, credentials.email, credentials.phone or None))
@@ -140,7 +142,13 @@ def login(database, credentials, ip, root_only=False, *, ops_only=False):
 # 职责：解析请求 Cookie 并检查登录、CSRF 和临时会话范围。
 # 输入：request 提供 Cookie、请求方法、路径和 x-csrf-token；账户角色每次从数据库读取。
 # 结果与约束：返回当前用户字典；未登录 401、校验失败 403；profile 会话只能访问白名单资料接口且不携带管理权限。
-def current_user(request: Request):
+async def current_user(request: Request):
+    user = await run_blocking(_authenticated_user, request)
+    with account_database_access(user['id']):
+        yield user
+
+
+def _authenticated_user(request: Request):
     token = request.cookies.get("avatar_session", "")
     with request.app.state.database.connect() as db:
         row = db.execute("SELECT u.id,u.username,u.role,u.is_root,u.person_type,u.student_id,u.teacher_id,u.account_status,u.account_reason,u.email,u.phone,u.onboarding_stage,s.csrf,s.access_scope,s.auth_method FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?",

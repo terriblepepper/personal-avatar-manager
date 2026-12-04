@@ -8,13 +8,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from avatar.core.config import Settings
+from avatar.core.database_access import service_database_access
 from avatar.core.db import Database
 from avatar.profiles.entity_lifecycle import EntityLifecycleService
 
 
 async def execute(args):
     settings = Settings.from_env()
-    with Database.open_existing(settings.data_dir, settings.database_url) as database:
+    with service_database_access(), Database.open_existing(settings.data_dir, settings.database_url, service_url=settings.database_service_url) as database:
         await manage(args, settings, database)
 
 

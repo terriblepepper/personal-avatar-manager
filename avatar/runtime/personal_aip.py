@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 from urllib.parse import urlsplit
+from avatar.core.database_access import account_database_access
 from avatar.core.dispatch import begin_work, wait_work
 from avatar.core.execution import finish_on_cancel, run_blocking
 from wit import WitAgent
@@ -81,19 +82,21 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
             # 本人证书发起的只读探测：返回标准任务不存在，不进入访客会话或模型流程。
             raise DirectRpcError({'code':-32001,'message':'Health 探测任务不存在；分身 ACPS 端点正常响应'})
         try:
-            target, principal, peer = await self.service.access(command, context, self.user_id, self.aic)
-            if peer is not None:
+            with account_database_access(None):
+                target, principal, peer = await self.service.access(command, context, self.user_id, self.aic)
+            with account_database_access(self.user_id):
+                if peer is not None:
+                    try:
+                        return await peer.handle(command, context, self.user_id, audit=self.audit)
+                    except ManagementTaskError as exc:
+                        raise DirectRpcError({'code':exc.code, 'message':exc.message}) from None
                 try:
-                    return await peer.handle(command, context, self.user_id, audit=self.audit)
-                except ManagementTaskError as exc:
-                    raise DirectRpcError({'code':exc.code, 'message':exc.message}) from None
-            try:
-                result = await self.service.direct.execute(command, context, self.user_id, target, principal,
-                                                           self.authorize, self.audit)
-            except DirectRpcError:
-                await self.audit(command, context, 'rejected', 'rejected')
-                raise
-            return await self.service.present(command, result)
+                    result = await self.service.direct.execute(command, context, self.user_id, target, principal,
+                                                               self.authorize, self.audit)
+                except DirectRpcError:
+                    await self.audit(command, context, 'rejected', 'rejected')
+                    raise
+                return await self.service.present(command, result)
         except ManagementTaskError as exc:
             log.warning('Personal AIP rejected op=%.16r taskId=%.128r sessionId=%.128r peer=%.128r code=%d reason=%s',
                         command.get('command'), command.get('taskId'), command.get('sessionId'), context.peer_aic,
