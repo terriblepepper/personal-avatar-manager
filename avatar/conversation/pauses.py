@@ -113,7 +113,8 @@ def pause(chat, user, request, work, parent, session, overview, error, previous,
                 db, user['id'], channel=session['channel'], role='user', content=request.message, created_at=now(),
                 profile_modified_at=owner.get('last_modified_at', ''), conversation_id=session['id'])
             for file_id in overview.get('_attachment_ids',[]):
-                db.execute('INSERT OR IGNORE INTO chat_file_usages(message_id,file_id) VALUES(?,?)',(message_id,file_id))
+                db.execute('INSERT OR IGNORE INTO account_record_chat_file_usages(user_id,message_id,file_id) '
+                           'VALUES(?,?,?)',(user['id'],message_id,file_id))
         run_id=run_id_for(job,previous,request)
         store=overview.get('_run_store')
         if store:

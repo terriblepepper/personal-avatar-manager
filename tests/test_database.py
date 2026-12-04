@@ -190,6 +190,8 @@ def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_seque
             ('new-command','current-a','external-peer','session','task','working','{}')
             RETURNING result_number""").fetchone() == (43,)
         assert conn.execute(rows.format(a)).fetchall() == expected
+        for table in ('chat_file_usages', 'chat_message_materials'):
+            assert conn.execute("SELECT relkind FROM pg_class WHERE oid=%s::regclass", (table,)).fetchone() == ('v',)
         assert conn.execute("SELECT message_id,position FROM chat_message_materials").fetchone() == (200, 2)
         assert conn.execute("""SELECT (SELECT message_id FROM chat_file_usages),
             (SELECT generated_message_id FROM chat_files),

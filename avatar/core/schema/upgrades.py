@@ -6,7 +6,7 @@ from avatar.core.migrations.task_workspaces import install_task_workspaces
 from avatar.core.migrations.user_chat_messages import migrate_user_chat_messages
 
 
-def upgrade(connection, *, private_records, account_records, auth_migrated=False):
+def upgrade(connection, *, private_records, account_records, auth_migrated=False, refs_migrated=False):
     if not auth_migrated:
         connection.execute("""ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_stage
         TEXT NOT NULL DEFAULT 'done' CHECK (onboarding_stage IN ('welcome','tour','done'))""")
@@ -63,24 +63,25 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
         WHERE animation_digest<>''""")
     connection.execute("""ALTER TABLE chat_files ADD COLUMN IF NOT EXISTS source_animation_id
         TEXT REFERENCES attachments(id) ON DELETE CASCADE""")
-    connection.execute("""CREATE TABLE IF NOT EXISTS chat_message_materials (
-        message_id BIGINT NOT NULL,
-        attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
-        PRIMARY KEY(message_id,attachment_id))""")
-    connection.execute("ALTER TABLE chat_message_materials ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0")
-    connection.execute("CREATE INDEX IF NOT EXISTS chat_message_material_attachment ON chat_message_materials(attachment_id)")
-    connection.execute("""CREATE OR REPLACE FUNCTION avatar_trigger_chat_message_material_owner() RETURNS trigger
-        LANGUAGE plpgsql AS $avatar$
-        DECLARE attachment_owner text;
-        BEGIN
-            SELECT user_id INTO attachment_owner FROM attachments WHERE id=NEW.attachment_id FOR KEY SHARE;
-            IF NOT avatar_user_chat_message_exists(attachment_owner,NEW.message_id) THEN
-                RAISE EXCEPTION USING ERRCODE='23503', MESSAGE='chat message material owner mismatch';
-            END IF;
-            RETURN NEW;
-        END $avatar$""")
-    connection.execute("""CREATE OR REPLACE TRIGGER chat_message_material_owner BEFORE INSERT OR UPDATE OF message_id,attachment_id
-        ON chat_message_materials FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_message_material_owner()""")
+    if not refs_migrated:
+        connection.execute("""CREATE TABLE IF NOT EXISTS chat_message_materials (
+            message_id BIGINT NOT NULL,
+            attachment_id TEXT NOT NULL REFERENCES attachments(id) ON DELETE CASCADE,
+            PRIMARY KEY(message_id,attachment_id))""")
+        connection.execute("ALTER TABLE chat_message_materials ADD COLUMN IF NOT EXISTS position INTEGER NOT NULL DEFAULT 0")
+        connection.execute("CREATE INDEX IF NOT EXISTS chat_message_material_attachment ON chat_message_materials(attachment_id)")
+        connection.execute("""CREATE OR REPLACE FUNCTION avatar_trigger_chat_message_material_owner() RETURNS trigger
+            LANGUAGE plpgsql AS $avatar$
+            DECLARE attachment_owner text;
+            BEGIN
+                SELECT user_id INTO attachment_owner FROM attachments WHERE id=NEW.attachment_id FOR KEY SHARE;
+                IF NOT avatar_user_chat_message_exists(attachment_owner,NEW.message_id) THEN
+                    RAISE EXCEPTION USING ERRCODE='23503', MESSAGE='chat message material owner mismatch';
+                END IF;
+                RETURN NEW;
+            END $avatar$""")
+        connection.execute("""CREATE OR REPLACE TRIGGER chat_message_material_owner BEFORE INSERT OR UPDATE OF message_id,attachment_id
+            ON chat_message_materials FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_message_material_owner()""")
     connection.execute("CREATE INDEX IF NOT EXISTS attachments_owner_hash ON attachments(user_id,sha256)")
 
     asset_source = connection.execute("""SELECT 1 FROM information_schema.columns
