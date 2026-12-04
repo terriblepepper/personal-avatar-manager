@@ -28,9 +28,6 @@ STATEMENTS = (
       id BIGSERIAL PRIMARY KEY, dialogue_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
       turn BIGINT NOT NULL, speaker_aic TEXT NOT NULL, speaker_name TEXT NOT NULL, content TEXT NOT NULL,
       usage TEXT NOT NULL, created_at TEXT NOT NULL, speaker_role TEXT NOT NULL DEFAULT 'agent', transport_mode TEXT NOT NULL DEFAULT '', task_action TEXT NOT NULL DEFAULT '', speaker_user_id TEXT REFERENCES users(id), state TEXT NOT NULL DEFAULT '', state_detail TEXT NOT NULL DEFAULT '', tool_activity TEXT NOT NULL DEFAULT '[]', UNIQUE(dialogue_id,turn))""",
-    """CREATE TABLE IF NOT EXISTS agent_protocol_controls (
-      task_id TEXT PRIMARY KEY REFERENCES agent_dialogues(id) ON DELETE CASCADE, action TEXT NOT NULL,
-      status TEXT NOT NULL DEFAULT 'queued', next_attempt DOUBLE PRECISION NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')""",
     """CREATE TABLE IF NOT EXISTS agent_task_members (
       task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
       user_id TEXT NOT NULL REFERENCES users(id), hidden BIGINT NOT NULL DEFAULT 0,
@@ -128,4 +125,10 @@ ACCOUNT_RECORDS_LEGACY = (
       id BIGSERIAL PRIMARY KEY, task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
       user_id TEXT NOT NULL REFERENCES users(id), request_id TEXT NOT NULL, message TEXT NOT NULL,
       applied BIGINT NOT NULL DEFAULT 0, skill_commands TEXT NOT NULL DEFAULT '', removed_skills TEXT NOT NULL DEFAULT '[]', UNIQUE(task_id,user_id,request_id))""",
+)
+
+IDENTITY_RECORDS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS agent_protocol_controls (
+      task_id TEXT PRIMARY KEY REFERENCES agent_dialogues(id) ON DELETE CASCADE, action TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'queued', next_attempt DOUBLE PRECISION NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')""",
 )

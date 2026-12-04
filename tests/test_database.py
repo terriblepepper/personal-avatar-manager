@@ -104,6 +104,7 @@ def test_existing_account_stays_out_of_first_run_on_upgrade(postgres_url):
 def seed_legacy_chat_messages(conn):
     with (patch('avatar.core.postgres_schema.migrate_private_records'),
           patch('avatar.core.postgres_schema.migrate_account_records'),
+          patch('avatar.core.postgres_schema.migrate_identity_records'),
           patch('avatar.core.postgres_schema.install_shared_sources')):
         install_schema(conn)
     conn.execute("DELETE FROM data_migrations WHERE name='user-chat-message-tables-v1'")
@@ -243,6 +244,9 @@ def test_personal_records_share_the_message_partition(postgres_url):
             ORDER BY record_kind""").fetchall() == [
                 ('avatar_entity_ports',), ('avatar_identity_changes',), ('material_folders',)]
         assert conn.execute("SELECT * FROM avatar_entity_ports WHERE user_id='a'").fetchone() == ('a', 22100)
+        conn.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(NULL,'system','test','','x')")
+        assert conn.execute("SELECT tableoid::regclass::text FROM avatar_user_data WHERE record_kind='audit_events'").fetchone() == ('avatar_system_records',)
+        assert conn.execute("SELECT user_id FROM audit_events WHERE action='test'").fetchone() == (None,)
         assert conn.execute("SELECT * FROM avatar_identity_changes").fetchone() == ('old', 'new', 'a', 'x')
         assert conn.execute("SELECT * FROM material_folders").fetchone() == ('a', 'docs', '', 'public')
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
@@ -919,6 +923,11 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 admin.execute("""INSERT INTO users(id,username,password,role,created_at)
                                   VALUES ('rls-a','a','fixture','user','x'),('rls-b','b','fixture','user','x'),('rls-c','c','fixture','user','x')""")
                 a = ensure_user_table(admin, 'rls-a')
+                admin.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
+                    VALUES ('rls-a','formal-fixture','private certificate',
+                    '{"name":"Public Name","email":"private email","bio":"unset bio","visibility":{"name":"private","email":"private","bio":null}}','x','x','x','retired')""")
+                admin.execute("INSERT INTO account_reviews(user_id,approved,reason,created_at) VALUES ('rls-a',1,'private review','x')")
+                admin.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES (NULL,'system','private system event','','x')")
                 install_row_security(admin, runtime, worker)
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
@@ -932,6 +941,12 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
                 with account_database_access('rls-a'), database.connect(write=True, account_scope='rls-b') as conn:
                     pid = conn.raw.info.backend_pid
+                    assert conn.execute("SELECT certificate FROM avatar_records").fetchone()[0]=='private certificate'
+                    conn.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES ('rls-a','a','private owned event','','x')")
+                    assert conn.execute("SELECT action FROM audit_events").fetchone()[0]=='private owned event'
+                    assert conn.execute("SELECT reason FROM account_reviews").fetchone()[0]=='private review'
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("INSERT INTO audit_events(actor,action,detail,created_at) VALUES ('system','forged','','x')")
                     conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('rls-a',22100)")
                     conn.execute("INSERT INTO material_folders(user_id,path,visibility) VALUES ('rls-a','public','public'),('rls-a','private',NULL)")
                     for _ in range(2):
@@ -960,6 +975,16 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.info.backend_pid == pid
                     assert conn.raw.execute(paths(a)).fetchall() == []
                     assert conn.execute("SELECT port FROM avatar_entity_ports WHERE user_id='rls-a'").fetchone() is None
+                    assert conn.execute("SELECT count(*) FROM avatar_records").fetchone()[0]==0
+                    assert conn.execute("SELECT count(*) FROM account_reviews").fetchone()[0]==0
+                    assert conn.execute("SELECT count(*) FROM audit_events").fetchone()[0]==0
+                    assert conn.execute("SELECT profile::jsonb->>'name',profile::jsonb->>'email',profile::jsonb->>'bio' FROM avatar_directory").fetchone()[:]==('Public Name',None,None)
+                    with pytest.raises(psycopg.errors.UndefinedColumn), conn.raw.transaction():
+                        conn.execute("SELECT certificate FROM avatar_directory")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("SELECT acs_document FROM avatar_published_acs")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("SELECT count(*) FROM avatar_system_records")
                     assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] == 22101
                     assert conn.execute("SELECT path FROM material_folders WHERE user_id='rls-a'").fetchone()[0] == 'public'
                     assert conn.execute("UPDATE material_folders SET caption='forbidden' WHERE user_id='rls-a'").rowcount == 0
@@ -984,11 +1009,19 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         objective,request_id,created_at,updated_at,session_id)
                         VALUES('rls-task','rls-b','b','rls-a','a','x','x','x','x','rls-pair')""")
                     b = ensure_user_table(conn, 'rls-b')
+                    conn.execute("UPDATE agent_dialogues SET status='ended' WHERE id='rls-task'")
+                    conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
+                    conn.execute("INSERT INTO agent_protocol_controls(task_id,action) VALUES ('rls-task','complete')")
+                    assert conn.execute("SELECT action FROM agent_protocol_controls WHERE task_id='rls-task'").fetchone()[0]=='complete'
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("UPDATE agent_protocol_controls SET status='running' WHERE task_id='rls-task'")
+                    conn.execute("SELECT set_config('avatar.user_id','rls-b',true)")
                     conn.execute("INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES ('rls-task','rls-b','input','text')")
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         conn.execute("INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES ('rls-task','rls-a','forged','text')")
                     conn.execute("SELECT set_config('avatar.user_id','rls-c',true)")
                     assert conn.execute("SELECT count(*) FROM agent_pending_inputs").fetchone()[0] == 0
+                    assert conn.execute('SELECT count(*) FROM agent_protocol_controls').fetchone()[0]==0
                     assert conn.execute("SELECT count(*) FROM agent_peer_auto_accept").fetchone()[0] == 0
                     conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
                     assert conn.execute("SELECT message FROM agent_pending_inputs WHERE task_id='rls-task'").fetchone()[0] == 'text'
@@ -1026,6 +1059,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
                 with service_database_access(), database.connect() as conn:
                     assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
+                    assert conn.execute("SELECT user_id FROM audit_events WHERE action='private system event'").fetchone()[0] is None
             with admin.transaction():
                 remove_row_security(admin, runtime, worker)
                 assert (admin.execute(paths(a)).fetchall(), admin.execute(paths(b)).fetchall()) == (

@@ -13,6 +13,7 @@ from avatar.protocols.tasks.visitor_quota import TownAccessLimits, get_limits, s
 from avatar.protocols.tasks.town_files import NONCE
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.core.db import now
+from avatar.core.database_access import service_database_access
 
 router = APIRouter(prefix='/api/town', tags=['小镇公开接入'])
 account_router = APIRouter(prefix='/api/me', tags=['小镇访问额度'])
@@ -37,8 +38,8 @@ def service(request):
 
 def target_row(request, target):
     with request.app.state.database.connect() as db:
-        row = db.execute('''SELECT a.*,u.account_status FROM avatar_records a JOIN users u ON u.id=a.user_id
-                            WHERE a.aic=? OR a.user_id=?''', (target, target)).fetchone()
+        row = db.execute('''SELECT user_id,aic,identity_status,account_status
+                            FROM avatar_directory WHERE aic=? OR user_id=?''', (target, target)).fetchone()
     if not row:
         raise HTTPException(404, '公开分身不存在')
     return dict(row)
@@ -71,7 +72,7 @@ def bound_avatar(database,principal):
           (principal['issuer'], principal['subject'], principal['issuer'], principal['subject'])).fetchall()
         if len(owners) != 1:
             raise HTTPException(404, '当前统一身份尚未绑定分身；未自动创建账户')
-        row = db.execute('SELECT aic,identity_status FROM avatar_records WHERE user_id=?', (owners[0]['user_id'],)).fetchone()
+        row = db.execute('SELECT aic,identity_status FROM avatar_directory WHERE user_id=?', (owners[0]['user_id'],)).fetchone()
     if not row:
         raise HTTPException(404, '当前账户尚未创建分身')
     return {'avatar_user_id': owners[0]['user_id'], 'avatar_aic': row['aic'], 'identity_status': row['identity_status']}
@@ -95,11 +96,16 @@ def completed_acs(target: str, request: Request):
     row = target_row(request, target)
     if row['identity_status'] != 'active' or row['account_status'] != 'active' or row['aic'].startswith('DEMO-'):
         raise HTTPException(409, '正式分身当前不可用')
-    document = json.loads(row['acs_document'])
+    with service_database_access(), request.app.state.database.connect() as db:
+        published = db.execute('SELECT acs_document FROM avatar_published_acs WHERE user_id=? AND aic=?',
+                               (row['user_id'], row['aic'])).fetchone()
+    if not published:
+        raise HTTPException(409, '正式分身当前不可用')
     from wit.acps.identity.acs import validate_registry_acs, AcsContractError
     try:
+        document = json.loads(published['acs_document'])
         validate_registry_acs(document)
-    except AcsContractError:
+    except (AcsContractError, json.JSONDecodeError):
         raise HTTPException(503, '本地完整 ACS 尚未就绪') from None
     direct=document.get('entityMeta',{}).get('registrationMode')=='direct'
     return {'source':'registry-verified' if direct else 'local-validated-copy','registry_updated':direct,'acs':document}

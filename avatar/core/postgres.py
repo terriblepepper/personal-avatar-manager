@@ -260,7 +260,7 @@ class PostgresDatabase:
             cols.append(column)
             if primary:
                 pk.append(column)
-            if identity and primary:
+            if identity and (primary or (table in ('audit_events','account_reviews') and column=='id')):
                 metadata[table] = (cols, pk, column)
         self.metadata = metadata
         self.compile_static = lru_cache(maxsize=512)(partial(_compile_sql, metadata))

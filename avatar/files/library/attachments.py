@@ -200,7 +200,7 @@ class AttachmentService:
 
     def public_context(self,user_id,references=None,question='',db=None,*,target_aic=None,include_private=False):
         with (nullcontext(db) if db is not None else self.database.connect()) as connection:
-            if target_aic is not None and not connection.execute('SELECT 1 FROM avatar_records WHERE aic=? AND user_id=?',(target_aic,user_id)).fetchone():raise HTTPException(404,'目标分身不存在')
+            if target_aic is not None and not connection.execute('SELECT 1 FROM avatar_directory WHERE aic=? AND user_id=?',(target_aic,user_id)).fetchone():raise HTTPException(404,'目标分身不存在')
             return [{'id':row['id'],'filename':row['filename'],'caption':row['caption'][:300],'text_excerpt':'','excerpt_only':True} for row in connection.execute("SELECT id,filename,caption FROM attachments WHERE user_id=? AND (?=1 OR (visibility='public' AND saved_at IS NOT NULL)) ORDER BY created_at DESC",(user_id,int(include_private)))]
 
     # 职责：列出本人独立管理的所有文件。
@@ -247,7 +247,7 @@ class AttachmentService:
     # 结果与约束：暂存文件不开放下载；独立保存为私密或删除后旧公开链接立即失效；不依赖仅凭随机 ID 的公开访问。
     def public_file(self, aic, identifier):
         with self.database.connect() as db:
-            row = db.execute("""SELECT f.* FROM attachments f JOIN avatar_records a ON a.user_id=f.user_id
+            row = db.execute("""SELECT f.* FROM attachments f JOIN avatar_directory a ON a.user_id=f.user_id
                 WHERE a.aic=? AND f.id=? AND f.visibility='public' AND f.saved_at IS NOT NULL""",
                 (aic, identifier)).fetchone()
         if not row:

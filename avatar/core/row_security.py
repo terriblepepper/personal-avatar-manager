@@ -2,7 +2,8 @@
 from psycopg import sql
 
 from avatar.core.chat_messages import all_user_tables, table_name_for
-from avatar.core.migrations import account_record_types as account
+from avatar.core.migrations import account_record_types as account, identity_record_types as identity
+from avatar.core.migrations.identity_records import identity_records_migrated
 from avatar.core.migrations.user_data import (KEY_TABLE, PARENT, PEER_METADATA, RECORDS,
                                              account_records_migrated, private_records_migrated)
 from avatar.core.private_access import IDENTITY, OWNER
@@ -26,7 +27,7 @@ COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messa
                  'agent_task_files', 'agent_shared_workspaces')
 POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *EVEROS, *CHAT, *COLLABORATION,
                  'chat_message_tables', 'rag_vector_records', 'model_calls', 'agent_loop_runs', 'agent_loop_chunks',
-                 'users', 'agent_session_members', 'agent_task_members', PARENT} | ({'town_visitor_requests'} - RECORDS.keys())
+                 'users', 'agent_session_members', 'agent_task_members', PARENT, identity.SYSTEM_PARTITION} | ({'town_visitor_requests'} - RECORDS.keys())
 # These domains still rely on application authorization. New tables require an explicit review.
 APPLICATION_AUTHORIZED = frozenset("""
     account_reviews active_souls agent_activity_cursors agent_dialogue_controls agent_dialogue_preferences
@@ -43,11 +44,13 @@ APPLICATION_AUTHORIZED = frozenset("""
     record_dismissals sessions settings soul_builds soul_question_categories soul_questions style_learning_memory
     style_learning_runs style_learning_settings system_management_continuations system_management_receipts
     system_management_tasks town_access_limits town_visitor_requests users
-""".split()) - RECORDS.keys() - account.RECORDS.keys() - POLICY_TABLES
+""".split()) - RECORDS.keys() - account.RECORDS.keys() - identity.RECORDS.keys() - POLICY_TABLES
 DML = sql.SQL('SELECT, INSERT, UPDATE, DELETE')
 POLICY_NAMES = ('avatar_account', 'avatar_read', 'avatar_service', 'avatar_insert',
                 'avatar_input_update', 'avatar_input_delete')
 ACCOUNT_RECORD_VIEWS = set(account.RECORDS) | {account.WRITE_VIEW_PREFIX + name for name in account.RECORDS}
+IDENTITY_RECORD_VIEWS = set(identity.RECORDS) | {
+    account.WRITE_VIEW_PREFIX + name for name in ('avatar_records','agent_protocol_controls')}
 PORT_LOOKUP = sql.SQL('avatar_available_entity_port(bigint,bigint)')
 
 
@@ -113,7 +116,7 @@ def install_dynamic_policy(connection, schema):
                            current_schema(),table_id,current_schema(),'message_view_'||table_id,
                            roles.runtime_role,roles.service_role);
         END $body$
-    """).format(search_path, sql.SQL(",").join(map(sql.Literal, account.RECORDS))))
+    """).format(search_path, sql.SQL(",").join(map(sql.Literal, account.RECORDS.keys() | identity.RECORDS.keys()))))
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_protect_chat_message_table(text) FROM PUBLIC')
 
 
@@ -150,12 +153,20 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
         if name == KEY_TABLE:
             connection.execute(sql.SQL('REVOKE ALL ON {} FROM PUBLIC').format(table))
             continue
+        if name == identity.SYSTEM_PARTITION:
+            connection.execute(sql.SQL('REVOKE ALL ON {} FROM PUBLIC').format(table))
+            policy(connection, (schema, name), runtime, service, 'false')
+            connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(DML, table, sql.Identifier(service)))
+            continue
         privileges = sql.SQL('SELECT') if name in MIGRATION_ONLY else DML
         connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(privileges, table, roles))
-    for view in ('avatar_model_sources', 'avatar_approved_soul_styles'):
+    for view in ('avatar_model_sources','avatar_approved_soul_styles','avatar_directory'):
         connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(sql.Identifier(schema, view), roles))
+    acs = sql.Identifier(schema, 'avatar_published_acs')
+    connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
+    connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -163,6 +174,9 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
                                .format(relation, sql.Identifier(runtime)))
             account_roles = sql.Identifier(service)
         connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(DML, relation, account_roles))
+        if table in IDENTITY_RECORD_VIEWS and table != 'avatar_records' and table != account.WRITE_VIEW_PREFIX + 'avatar_records':
+            restricted = sql.SQL('UPDATE, DELETE') if table in ('audit_events','agent_protocol_controls') else sql.SQL('INSERT, UPDATE, DELETE')
+            connection.execute(sql.SQL('REVOKE {} ON {} FROM {}').format(restricted,relation,sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {} TO {}').format(PORT_LOOKUP, roles))
     connection.execute(sql.SQL('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(ns, roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text) TO {}').format(roles))
@@ -183,14 +197,22 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
                 f"AND {IDENTITY} IN (d.user_id,d.target_user_id) "
                 "AND avatar_user_data.user_id IN (d.user_id,d.target_user_id))")
 
+    control_read = f"record_kind='agent_protocol_controls' AND {task_participant('control_task_id')}"
+    control_insert = control_read + """ AND action IN ('cancel','complete')
+        AND control_status='queued' AND control_next_attempt=0 AND error=''
+        AND EXISTS (SELECT FROM agent_dialogues d WHERE d.id=control_task_id AND d.status='ended')"""
+    audit_insert = f"record_kind='audit_events' AND {OWNER} AND (audit_actor_id IS NULL OR audit_actor_id={IDENTITY})"
     pending_input = f"record_kind='agent_pending_inputs' AND {task_participant('input_task_id')}"
     own_identity_records = f"({OWNER} AND record_kind IN ('avatar_identity_changes','avatar_identity_jobs'))"
     other_read = f"""({peer_metadata}) OR ({selected_model}) OR {own_identity_records}
         OR (record_kind='material_folders' AND visibility='public')
         OR (record_kind='agent_peer_auto_accept' AND peer_user_id={IDENTITY})
-        OR ({pending_input})"""
+        OR ({pending_input}) OR ({control_read})
+        OR (record_kind='account_reviews' AND {OWNER})
+        OR (record_kind='audit_events' AND ({OWNER} OR ({admin} AND audit_actor_id={IDENTITY})))"""
     parent_owner += """ AND record_kind NOT IN
-        ('identity_migration_previews','avatar_identity_changes','avatar_identity_jobs','agent_pending_inputs')"""
+        ('identity_migration_previews','avatar_identity_changes','avatar_identity_jobs','agent_pending_inputs',
+         'account_reviews','audit_events','agent_protocol_controls')"""
     parent_owner += f" AND (record_kind NOT IN ('agent_request_receipts','agent_dialogue_controls') OR {task_participant('receipt_task_id')})"
     policy(connection, (schema, PARENT), runtime, service, parent_owner,
            read=f"{IDENTITY} IS NOT NULL AND ({other_read})")
@@ -206,7 +228,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('CREATE POLICY avatar_insert ON {} FOR INSERT TO {} WITH CHECK ({})').format(
         sql.Identifier(schema, PARENT), sql.Identifier(runtime),
         sql.SQL(f"(record_kind='agent_notifications' AND admin_only=0 AND {participants}) "
-                f"OR ({pending_input} AND {OWNER})")))
+                f"OR ({pending_input} AND {OWNER}) OR ({audit_insert}) OR ({control_insert})")))
     for table in ('chat_message_tables', *sorted(set(PRIVATE) - RECORDS.keys())):
         rule = OWNER
         if table == 'agent_notifications':
@@ -313,16 +335,19 @@ def verify_row_security(connection, runtime, service):
     partitions = {table for _, table in all_user_tables(connection)}
     attached = {table for (table,) in connection.execute("""SELECT c.relname FROM pg_inherits i
         JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='avatar_user_data'::regclass""")}
-    if partitions != attached:
+    if partitions | {identity.SYSTEM_PARTITION} != attached:
         raise ValueError('User data partitions do not match the account registry')
     if not private_records_migrated(connection):
         raise ValueError('Private account record migration is required')
     if not account_records_migrated(connection):
         raise ValueError('Account record migration is required')
+    if not identity_records_migrated(connection):
+        raise ValueError('Identity record migration is required')
+    expected_views = ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
-          AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(ACCOUNT_RECORD_VIEWS),))}
-    if views != ACCOUNT_RECORD_VIEWS:
+          AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}
+    if views != expected_views:
         raise ValueError('Account record views are missing or unsafe')
     expected = phase | partitions
     rows = connection.execute("""SELECT c.relname,c.relrowsecurity,

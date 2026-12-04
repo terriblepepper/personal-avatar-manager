@@ -112,7 +112,11 @@ class ProvisionWorker:
             if signed_name:
                 profile['avatar_name'] = signed_name
                 saved_input = {**saved_input,'name':signed_name}
-            db.execute("INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,acs_input,acs_document) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET aic=excluded.aic,identity_status='active',certificate=excluded.certificate,profile=excluded.profile,acs_input=excluded.acs_input,acs_document=excluded.acs_document,last_modified_at=excluded.last_modified_at,updated_at=excluded.updated_at",
+            db.execute("""INSERT INTO avatar_user_data(id,record_kind,user_id,avatar_aic,avatar_certificate,avatar_profile,last_modified_at,created_at,updated_at,acs_input,acs_document,avatar_identity_status)
+                VALUES(-16,'avatar_records',?,?,?,?,?,?,?,?,?,'active') ON CONFLICT(user_id,id) DO UPDATE
+                SET avatar_aic=excluded.avatar_aic,avatar_identity_status='active',avatar_certificate=excluded.avatar_certificate,
+                    avatar_profile=excluded.avatar_profile,acs_input=excluded.acs_input,acs_document=excluded.acs_document,
+                    last_modified_at=excluded.last_modified_at,updated_at=excluded.updated_at""",
                        (job["user_id"], identity["aic"], dump(identity["certificate"]), dump(profile), job["last_modified_at"], now(), now(), dump(saved_input), dump(document)))
             # 先写入该用户当前 AIC，再迁移会话引用；参与者触发器会核验账户归属。
             if retired and old['aic']!=identity['aic']:

@@ -150,7 +150,7 @@ class SystemManagementService:
 
     def directory(self, command, *, db=None):
         with (nullcontext(db) if db is not None else self.database.connect()) as connection:
-            rows = connection.execute("""SELECT a.aic,a.profile FROM avatar_records a JOIN users u ON u.id=a.user_id
+            rows = connection.execute("""SELECT a.aic,a.profile FROM avatar_directory a JOIN users u ON u.id=a.user_id
                 WHERE a.identity_status='active' AND u.account_status='active' AND a.aic NOT LIKE 'DEMO-%'
                 ORDER BY a.aic""").fetchall()
         query = command.query.casefold()

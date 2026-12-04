@@ -51,7 +51,7 @@ def conversations(request: Request, channel: str = 'avatar', personal: bool=Fals
             children = {(c['parent_id'],c['target_aic']): c for c in db.execute("""
                 SELECT c.parent_id,c.target_aic,c.summary_through,c.summary_profile_modified_at,c.compression_count,
                     greatest(a.last_modified_at, f.updated_at, s.updated_at) AS revision
-                FROM chat_conversations c JOIN avatar_records a ON a.aic=c.target_aic
+                FROM chat_conversations c JOIN avatar_directory a ON a.aic=c.target_aic
                 LEFT JOIN attachment_collections f ON f.user_id=a.user_id
                 LEFT JOIN agent_skill_collections s ON s.user_id=a.user_id
                 WHERE c.platform='dingdang' AND c.parent_id=ANY(?::text[])""", ([r['id'] for r in rows],))}

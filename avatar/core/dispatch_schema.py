@@ -90,7 +90,7 @@ TRIGGERS = (
 )
 
 
-def install_dispatch(connection, *, account_records):
+def install_dispatch(connection, *, account_records, identity_records):
     connection.execute('''CREATE TABLE IF NOT EXISTS avatar_dispatch_events (
         id BIGSERIAL PRIMARY KEY, payload TEXT NOT NULL)''')
     connection.execute("""
@@ -127,6 +127,19 @@ def install_dispatch(connection, *, account_records):
             if key == 'identity':
                 operation = operation.replace('status','identity_job_status')
                 body = body.replace('NEW.status','NEW.identity_job_status')
+            body = ("IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END) "
+                    f"<> '{kind}' THEN RETURN NULL; END IF;") + body
+        if identity_records and key in ('controls','overview_avatar','topology_avatar','audit'):
+            kind, table = table, 'avatar_user_data'
+            if key == 'controls':
+                operation = operation.replace('status,next_attempt','control_status,control_next_attempt')
+                body = body.replace('NEW.status','NEW.control_status')
+            elif key == 'audit':
+                body = body.replace('NEW.actor_id','NEW.audit_actor_id').replace("NEW.user_id","nullif(NEW.user_id,'')")
+            else:
+                for column in ('identity_status','aic','profile'):
+                    operation = operation.replace(column, f'avatar_{column}')
+                    body = body.replace(f'OLD.{column}', f'OLD.avatar_{column}').replace(f'NEW.{column}',f'NEW.avatar_{column}')
             body = ("IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END) "
                     f"<> '{kind}' THEN RETURN NULL; END IF;") + body
         name = sql.Identifier(f'avatar_dispatch_{key}')

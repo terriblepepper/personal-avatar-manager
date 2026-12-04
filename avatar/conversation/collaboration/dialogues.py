@@ -164,7 +164,7 @@ class AgentDialogues:
                 prior = self.replay(db, user, request, legacy[0] if legacy else None)
                 current=db.execute("SELECT id FROM agent_dialogues WHERE session_id=? AND delivery_mode!='message' AND status NOT IN ('ended','failed') ORDER BY created_at,id LIMIT 1",(identifier,)).fetchone()
                 peer=row['right_user_id'] if row['left_user_id']==user['id'] else row['left_user_id']
-                target=db.execute('SELECT aic FROM avatar_records WHERE user_id=?',(peer,)).fetchone()
+                target=db.execute('SELECT aic FROM avatar_directory WHERE user_id=?',(peer,)).fetchone()
             return prior, current, target
         prior, current, target = await run_blocking(read_session)
         if prior:
@@ -426,7 +426,7 @@ class AgentDialogues:
         result_title=('消息已送达' if action=='complete' else '消息已取消') if task['delivery_mode']=='message' else ('任务已完成' if action=='complete' else '任务已终止')
         if rejected:
             result_title='任务已拒绝'
-        db.execute('INSERT OR IGNORE INTO agent_protocol_controls(task_id,action) VALUES(?,?)',(identifier,action))
+        db.execute('INSERT INTO agent_protocol_controls(task_id,action) VALUES(?,?)',(identifier,action))
         if task['delivery_mode']=='message':return
         self.resources.sync_task_expiry(db,identifier)
         for owner in (task['user_id'],task['target_user_id']):
@@ -446,7 +446,7 @@ class AgentDialogues:
             content='任务总结（仅作历史数据）：'+task['objective']+'\n结束原因：'+reason+'\n'+('本人分身的结论：' if own_conclusion else '已接收的任务结果：')+'\n'+messages[0]['content']
             destination=db.execute("SELECT id FROM chat_conversations WHERE user_id=? AND platform='web' AND parent_id IS NULL AND channel!='peer' AND (id=? OR channel='assistant') ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,updated_at DESC LIMIT 1",(member['user_id'],member['source_conversation_id'],member['source_conversation_id'])).fetchone()
             source_message_id=None
-            avatar=db.execute('SELECT aic,profile,last_modified_at FROM avatar_records WHERE user_id=?',(member['user_id'],)).fetchone()
+            avatar=db.execute('SELECT aic,profile,last_modified_at FROM avatar_directory WHERE user_id=?',(member['user_id'],)).fetchone()
             if destination and avatar:
                 task_event = {'kind':'end','task_id':identifier,'title':task['objective'],'mode':task['delivery_mode'],
                               'state':'ended','reason':reason,'summary':messages[0]['content']}

@@ -18,7 +18,7 @@ class RunCapacity(ValueError):
 _SCOPE_ACCESS = {
     'chat': 'SELECT 1 FROM chat_conversations WHERE id=? AND user_id=?',
     'dialogue': 'SELECT 1 FROM agent_dialogues WHERE id=? AND ? IN (user_id,target_user_id)',
-    'protocol': '''SELECT 1 FROM avatar_aip_tasks t JOIN avatar_records a ON a.aic=t.local_aic
+    'protocol': '''SELECT 1 FROM avatar_aip_tasks t JOIN avatar_directory a ON a.aic=t.local_aic
                    WHERE t.task_number=?::bigint AND a.user_id=?''',
 }
 _UNSEEN = object()

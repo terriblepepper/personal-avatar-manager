@@ -23,7 +23,7 @@ class PeerSessions:
     def participants(self,db,user_id,target_aic):
         rows=[]
         for field,value in [('user_id',user_id),('aic',target_aic)]:
-            row=db.execute(f"SELECT a.*,u.username,u.account_status FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE a.{field}=? AND a.identity_status='active' AND u.account_status='active'",(value,)).fetchone()
+            row=db.execute(f"SELECT a.*,u.username,u.account_status FROM avatar_directory a JOIN users u ON u.id=a.user_id WHERE a.{field}=? AND a.identity_status='active' AND u.account_status='active'",(value,)).fetchone()
             if not row:raise HTTPException(409,'双方均需有已创建且可用的分身')
             rows.append(dict(row))
         if rows[0]['user_id']==rows[1]['user_id']:raise HTTPException(422,'请选择其他分身')
@@ -214,8 +214,8 @@ class PeerSessions:
             auto_accept=self.auto_accept_enabled(db,user['id'],peer)
             auto_accept_available=self.auto_accept_available(db,identifier)
             embedding_status={'configured':EmbeddingSettings.configured(db,user['id']),'peerConfigured':EmbeddingSettings.configured(db,peer)}
-            avatar=db.execute('SELECT aic,profile FROM avatar_records WHERE user_id=?',(peer,)).fetchone()
-            own=db.execute('SELECT aic FROM avatar_records WHERE user_id=?',(user['id'],)).fetchone()
+            avatar=db.execute('SELECT aic,profile FROM avatar_directory WHERE user_id=?',(peer,)).fetchone()
+            own=db.execute('SELECT aic FROM avatar_directory WHERE user_id=?',(user['id'],)).fetchone()
             acps=getattr(self.transport(),'acps',None)
             protocol=current_protocol(own['aic'],avatar['aic'],ready=bool(acps and acps.ready(user['id'],peer))) if own and avatar else ''
             chat=db.execute("SELECT * FROM agent_dialogues d WHERE session_id=? AND delivery_mode='message' AND NOT EXISTS(SELECT 1 FROM agent_task_members v WHERE v.task_id=d.id AND v.user_id=? AND v.hidden=1) AND (status!='ended' OR ?='' OR avatar_utc_time(COALESCE(ended_at,updated_at))>avatar_utc_time(?)) ORDER BY updated_at DESC,id DESC LIMIT 1",(identifier,user['id'],pair['cleared_at'],pair['cleared_at'])).fetchone()
@@ -236,7 +236,7 @@ class PeerSessions:
         if any(r['speaker_role']=='user' and r['speaker_name']=='用户补充要求' for r in rows):
             users = {uid for r in rows for uid in (r['speaker_user_id'],r['initiator_id'],r['recipient_id']) if uid}
             authors = {r['id']:r['name'] or r['username'] for r in db.execute("""SELECT u.id,u.username,a.profile::jsonb->>'name' AS name
-                FROM users u LEFT JOIN avatar_records a ON a.user_id=u.id WHERE u.id=ANY(?::text[])""",(list(users),))}
+                FROM users u LEFT JOIN avatar_directory a ON a.user_id=u.id WHERE u.id=ANY(?::text[])""",(list(users),))}
         messages=[]
         for r in rows:
             item=dict(r)
@@ -270,7 +270,7 @@ class PeerSessions:
     def sessions(self,user,offset=0,search='',*,summary=False):
         if not 0<=offset<=2**63-1 or len(search)>200:raise HTTPException(422,'分页或搜索无效')
         with self.database.connect() as db:
-            source="agent_peer_sessions s JOIN agent_session_members m ON m.session_id=s.id JOIN avatar_records a ON a.user_id=CASE WHEN s.left_user_id=m.user_id THEN s.right_user_id ELSE s.left_user_id END"
+            source="agent_peer_sessions s JOIN agent_session_members m ON m.session_id=s.id JOIN avatar_directory a ON a.user_id=CASE WHEN s.left_user_id=m.user_id THEN s.right_user_id ELSE s.left_user_id END"
             where="m.user_id=? AND m.hidden=0";values=[user['id']]
             if search:where+=" AND strpos(lower(COALESCE((a.profile::jsonb->>'avatar_name'),'')||' '||COALESCE((a.profile::jsonb->>'name'),'')||' '||a.aic),lower(?))>0";values.append(search)
             total=db.execute('SELECT COUNT(*) FROM '+source+' WHERE '+where,values).fetchone()[0]

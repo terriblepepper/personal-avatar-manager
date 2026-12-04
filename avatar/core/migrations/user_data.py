@@ -3,7 +3,7 @@ from psycopg import sql
 
 from avatar.core.chat_messages import all_user_tables, ensure_user_table, install_message_view
 from avatar.core.postgres_helpers import install_model_sources
-from avatar.core.migrations import account_record_types as account, private_record_types as private
+from avatar.core.migrations import account_record_types as account, identity_record_types as identity, private_record_types as private
 from avatar.core.schema.performance import first_migration
 
 MIGRATION = 'user-data-partitions-v1'
@@ -82,10 +82,13 @@ def _predicate(name, identifier):
     return f"record_kind = '{name}' AND {bound}"
 
 
-def _shape_constraint(*, account_records=False):
+def _shape_constraint(*, account_records=False, identity_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
-    optional = private.NULLABLE.union(TOWN_FIELDS, ('visibility',))
+    if identity_records:
+        layouts = layouts | identity.FIELDS
+        records = records | identity.RECORDS
+    optional = private.NULLABLE.union(TOWN_FIELDS, ('visibility',), identity.NULLABLE)
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -172,16 +175,20 @@ def _legacy_table(connection, table):
         WHERE relnamespace=current_schema()::regnamespace AND relname=%s""", (table,)).fetchone() == ('r',)
 
 
-def _copy_records(connection, table, owner, fields, identifier):
+def _copy_records(connection, table, owner, fields, identifier, *, source=None):
+    names = COLUMN_NAMES | identity.COLUMN_NAMES if table in identity.RECORDS else COLUMN_NAMES
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())
-    names = COLUMN_NAMES | account.DIALOGUE_ID if table == 'agent_dialogue_controls' else COLUMN_NAMES
+    if table == 'agent_dialogue_controls':
+        names = names | account.DIALOGUE_ID
     source_fields = [sql.SQL('old.xmin::text') if field == 'source_xmin'
                      else sql.Identifier('old', names.get(field, field))
                      for field in fields]
     columns = sql.SQL(',').join(map(sql.Identifier, ('user_id', *fields)))
-    if table == 'chat_agent_pauses':
+    if source is not None:
+        origin = source.format(sql.SQL(',').join(source_fields))
+    elif table == 'chat_agent_pauses':
         origin = sql.SQL('SELECT c.user_id,{} FROM {} old JOIN chat_conversations c ON c.id=old.conversation_id')
         origin = origin.format(sql.SQL(',').join(source_fields), sql.Identifier(table))
     else:
@@ -203,18 +210,22 @@ def _copy_records(connection, table, owner, fields, identifier):
 def _install_views(connection, records):
     for table, (identifier, fields, defaults, _) in records.items():
         owner = 'user_id AS owner_id' if table in ('town_access_limits','town_visitor_requests') else 'user_id'
-        names = COLUMN_NAMES | account.DIALOGUE_ID if table == 'agent_dialogue_controls' else COLUMN_NAMES
+        names = COLUMN_NAMES
+        if table in identity.RECORDS:
+            names = names | identity.COLUMN_NAMES
+        if table == 'agent_dialogue_controls':
+            names = names | account.DIALOGUE_ID
         projections = [f'{column} AS {names[column]}'
                        if column in names else column for column in fields.split()]
         if table in account.RECORDS:
             projections.insert(account.OWNER_OFFSET.get(table, 0), owner)
-        else:
+        elif table != 'agent_protocol_controls':
             projections.insert(int(table in CONVERSATION_RECORDS | private.OWNER_SECOND), owner)
         if table == 'model_artifact_cache':
             projections.append('octet_length(value)::bigint AS byte_size')
         # Keep storage defaults available to the updatable view without changing SELECT *.
         business = ', '.join(column.rsplit(' AS ', 1)[-1] for column in projections)
-        write_view = account.WRITE_VIEW_PREFIX + table if table in account.RECORDS else table
+        write_view = account.WRITE_VIEW_PREFIX + table if table in account.RECORDS or table in identity.RECORDS else table
         storage_id = 'storage_id' if 'id' in projections or any(
             projection.endswith(' AS id') for projection in projections) else 'id'
         projections.extend(('id' if storage_id=='id' else 'id AS storage_id', 'record_kind'))

@@ -14,8 +14,8 @@ def full_page(service, db, user, ids):
             peer_models.embedding_configured AS embedded,own_models.embedding_configured AS own_embedded,
             auto.user_id IS NOT NULL AS auto_accept,EXISTS(SELECT 1 FROM agent_dialogues WHERE session_id=s.id) AS has_task
         FROM agent_peer_sessions s JOIN agent_session_members m ON m.session_id=s.id AND m.user_id=? AND m.hidden=0
-        JOIN avatar_records a ON a.user_id=CASE WHEN s.left_user_id=m.user_id THEN s.right_user_id ELSE s.left_user_id END
-        LEFT JOIN avatar_records own ON own.user_id=m.user_id
+        JOIN avatar_directory a ON a.user_id=CASE WHEN s.left_user_id=m.user_id THEN s.right_user_id ELSE s.left_user_id END
+        LEFT JOIN avatar_directory own ON own.user_id=m.user_id
         JOIN avatar_model_sources peer_models ON peer_models.user_id=a.user_id
         JOIN avatar_model_sources own_models ON own_models.user_id=m.user_id
         LEFT JOIN agent_shared_workspaces w ON w.scope='session' AND w.scope_id=s.id

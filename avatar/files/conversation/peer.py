@@ -41,7 +41,7 @@ class PeerResources:
     def new_workspace(self,db,user_id,title,*,files=True):
         """创建不继承聊天、文件、工具设置的工作区。"""
         identifier=str(uuid.uuid4());stamp=now()
-        avatar=db.execute('SELECT aic FROM avatar_records WHERE user_id=?',(user_id,)).fetchone()
+        avatar=db.execute('SELECT aic FROM avatar_directory WHERE user_id=?',(user_id,)).fetchone()
         if not avatar:raise HTTPException(404,'本人分身不存在')
         db.execute("INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at) VALUES(?,?,'peer',?,?,'web',?,?,?)",(identifier,user_id,avatar['aic'],user_id,title,stamp,stamp))
         if files:self.files.directory.workspace(user_id,identifier,create=True)

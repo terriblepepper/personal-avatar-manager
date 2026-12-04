@@ -20,9 +20,9 @@ STYLE_FIELDS = ('soul', 'soul_version')
 def source_snapshot(db, user_id, parent_id, owner, aic):
     if owner != user_id:
         db.execute("SELECT set_config('avatar.model_user_id',?,true)", (owner,))
-    row = db.execute("""SELECT a.last_modified_at, a.identity_status, md5(a.profile) AS profile,
+    row = db.execute("""SELECT a.last_modified_at, a.identity_status, a.profile_checksum AS profile,
         b.id AS soul, b.checksum AS soul_version, models.llm_checksum AS model,
-        models.embedding_checksum AS embedding FROM avatar_records a JOIN users u ON u.id=a.user_id
+        models.embedding_checksum AS embedding FROM avatar_directory a JOIN users u ON u.id=a.user_id
         LEFT JOIN active_souls s ON s.user_id=a.user_id
         LEFT JOIN avatar_approved_soul_styles b ON b.id=s.build_id AND b.user_id=a.user_id
         JOIN avatar_model_sources models ON models.user_id=a.user_id
@@ -75,7 +75,7 @@ def source_guard(user_id,parent_id,binding,sources):
         if user_id != binding['owner']:
             db.execute("SELECT set_config('avatar.model_user_id',?,true)", (binding['owner'],))
         # Tuple revisions cover direct updates. The common path skips hashing full source content.
-        row=db.execute("""SELECT a.xmin::text,u.account_status,t.account_status,p.tools_config,p.skills_updated_at,
+        row=db.execute("""SELECT a.row_version,u.account_status,t.account_status,p.tools_config,p.skills_updated_at,
             models.llm_row_version,models.embedding_row_version,s.row_version,b.row_version,pinned.row_version,ac.updated_at,sc.updated_at,
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM attachments WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(path||':'||row_version,0)) FROM account_record_material_folders WHERE user_id=a.user_id),
@@ -86,7 +86,7 @@ def source_guard(user_id,parent_id,binding,sources):
                 AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP))
             FROM chat_conversations p JOIN users u ON u.id=p.user_id
             JOIN chat_conversations child ON child.id=? AND child.user_id=u.id AND (child.id=p.id OR child.parent_id=p.id)
-            JOIN avatar_records a ON a.user_id=? AND a.aic=? JOIN users t ON t.id=a.user_id
+            JOIN avatar_directory a ON a.user_id=? AND a.aic=? JOIN users t ON t.id=a.user_id
             JOIN avatar_model_sources models ON models.user_id=a.user_id
             LEFT JOIN active_souls s ON s.user_id=a.user_id
             LEFT JOIN avatar_approved_soul_styles b ON b.id=s.build_id AND b.user_id=a.user_id

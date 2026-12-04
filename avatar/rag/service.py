@@ -232,7 +232,7 @@ class MaterialRag(FileRag):
                     if (chat_ids is None or item['id'] in chat_ids)
                     and (file_keys is None or ('chat', item['id']) in file_keys)]
         with self.database.connect() as db:
-            if not db.execute('SELECT 1 FROM avatar_records WHERE user_id=? AND aic=?', (owner_id, aic)).fetchone():
+            if not db.execute('SELECT 1 FROM avatar_directory WHERE user_id=? AND aic=?', (owner_id, aic)).fetchone():
                 raise HTTPException(404, '目标分身不存在')
             rows = []
             if profile_ids is None or profile_ids:

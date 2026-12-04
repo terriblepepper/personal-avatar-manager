@@ -44,3 +44,37 @@ def install_shared_sources(connection):
                  'boundaries',coalesce(b.document::jsonb->'boundaries','""'::jsonb),'examples',coalesce(b.document::jsonb->'examples','""'::jsonb))::text AS style
         FROM soul_builds b WHERE b.status='approved' AND avatar_peer_metadata_allowed(b.user_id)
     """)
+
+
+def install_avatar_directory(connection, profile_fields, fixed_public_fields):
+    fields = sql.SQL(',').join(sql.SQL('({},{},{},{})').format(
+        sql.Literal(key), sql.Literal(audience), sql.Literal(default), sql.Literal(key in fixed_public_fields))
+        for key, _, _, audience, default in profile_fields)
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE VIEW avatar_directory WITH (security_barrier=true) AS
+        SELECT a.user_id,a.avatar_aic AS aic,a.last_modified_at,a.avatar_identity_status AS identity_status,
+            a.xmin::text AS row_version,u.account_status,
+            CASE WHEN avatar_peer_metadata_allowed(a.user_id) THEN md5(a.avatar_profile) END AS profile_checksum,
+            (coalesce(visible.data,'{{}}'::jsonb) || jsonb_build_object(
+                'person_type',CASE WHEN p.doc ? 'person_type' THEN p.doc->>'person_type' ELSE 'student' END,
+                'visibility',coalesce(visible.flags,'{{}}'::jsonb)))::text AS profile
+        FROM avatar_user_data a JOIN users u ON u.id=a.user_id
+        CROSS JOIN LATERAL (SELECT CASE WHEN a.avatar_profile IS JSON OBJECT
+            THEN a.avatar_profile::jsonb ELSE '{{}}'::jsonb END AS doc) p
+        CROSS JOIN LATERAL (
+            SELECT jsonb_object_agg(f.key,p.doc->f.key) AS data,jsonb_object_agg(f.key,'public'::text) AS flags
+            FROM (VALUES {}) f(key,audience,default_visibility,fixed_public)
+            WHERE p.doc ? f.key AND f.audience IN ('both',CASE WHEN p.doc ? 'person_type'
+                THEN p.doc->>'person_type' ELSE 'student' END)
+              AND (f.fixed_public OR CASE WHEN (p.doc->'visibility') ? f.key
+                  THEN p.doc->'visibility'->>f.key ELSE f.default_visibility END='public')
+        ) visible
+        WHERE a.record_kind='avatar_records'
+    """).format(fields))
+    connection.execute("""
+        CREATE OR REPLACE VIEW avatar_published_acs WITH (security_barrier=true) AS
+        SELECT a.user_id,a.acs_document,a.avatar_aic AS aic FROM avatar_user_data a JOIN users u ON u.id=a.user_id
+        WHERE a.record_kind='avatar_records' AND a.avatar_identity_status='active'
+          AND u.account_status='active' AND a.avatar_aic NOT LIKE 'DEMO-%'
+    """)
+    connection.execute('REVOKE ALL ON avatar_directory,avatar_published_acs FROM PUBLIC')

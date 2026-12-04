@@ -158,7 +158,7 @@ class AvatarService:
     # 结果与约束：返回 AIC 与经过逐字段隐私过滤的资料；不存在返回 404，不暴露 Key、私密字段或会话历史。
     def public_avatar(self, aic, *, db=None):
         with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            row = db.execute("SELECT user_id,profile FROM avatar_records WHERE aic=?", (aic,)).fetchone()
+            row = db.execute("SELECT user_id,profile FROM avatar_directory WHERE aic=?", (aic,)).fetchone()
             if not row:raise HTTPException(404, "分身不存在")
             files=self.attachments.public_context(row['user_id'],db=db,target_aic=aic)
         visible=public_profile(json.loads(row['profile']))
