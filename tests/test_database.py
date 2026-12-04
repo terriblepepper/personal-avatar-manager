@@ -989,6 +989,25 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         conn.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
                             VALUES ('other-fixture','peer','','s','forged','forged','{}')""")
 
+                    from hashlib import sha256
+                    from avatar.knowledge.everos_storage import archive_blob, load_blob, queue_upsert
+
+                    owner_a = (sha256(b'rls-a').hexdigest(), 'e' * 24)
+                    owner_b = (sha256(b'rls-b').hexdigest(), 'e' * 24)
+                    entries = [{'md_path': 'notes.md', 'kind': 'episode', 'mtime': 1}]
+                    assert queue_upsert(conn, owner_a, 'learning', entries) == 1
+                    assert queue_upsert(conn, owner_a, 'learning', entries) == 0
+                    archive_blob(conn, owner_a, 'synthetic', 'archive', b'fixture')
+                    assert load_blob(conn, owner_a, 'synthetic', 'archive')['payload'] == b'fixture'
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        archive_blob(conn, owner_b, 'synthetic', 'archive', b'forged')
+                    with pytest.raises(psycopg.errors.CheckViolation), conn.raw.transaction():
+                        conn.execute("""UPDATE account_record_everos_queue SET owner_hash=?
+                            WHERE project_id='learning'""", (owner_b[0],))
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("""INSERT INTO account_record_everos_queue(user_id,owner_hash,index_signature,
+                            project_id,md_path,kind,mtime) VALUES('rls-b',?,?,'learning','x','episode',1)""", owner_b)
+
                     assert [row[0] for row in conn.execute("SELECT token FROM sessions")] == ['a-session']
                     assert conn.execute("DELETE FROM sessions WHERE token='b-session'").rowcount == 0
                     assert conn.execute("DELETE FROM sessions WHERE token='a-session'").rowcount == 1
@@ -1122,6 +1141,10 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         insert(conn, a, 'rls-a')
                 with account_database_access('rls-b'), database.connect(write=True) as conn:
+                    assert load_blob(conn, owner_a, 'synthetic', 'archive') is None
+                    assert conn.execute("SELECT count(*) FROM everos_queue").fetchone()[0] == 0
+                    assert conn.raw.execute(sql.SQL("SELECT count(*) FROM {} WHERE record_kind='everos_queue'")
+                                            .format(table_identifier(a))).fetchone() == (0,)
                     b = ensure_user_table(conn, 'rls-b')
                     insert(conn, b, 'rls-b')
                     assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]

@@ -280,11 +280,14 @@ def test_postgres_bridge_scope_and_vector_round_trip(pg_database,monkeypatch):
     bridge=EverOSMemory(SimpleNamespace(database=pg_database))
     transactions=[]
     connect=pg_database.connect
+    owner='owner'
+    with connect(write=True) as db:
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','x')",
+                   (owner, owner))
     def tracked(write=False, *, account_scope=None):
         transactions.append((write,account_scope))
         return connect(write=write,account_scope=account_scope)
     monkeypatch.setattr(pg_database,'connect',tracked)
-    owner='owner'
     index='3'*24
     project='build-'+'4'*32
     assert bridge.postgres(owner,{'operation':'ensure','project':project,'index_signature':index})=={'ready':True}
@@ -295,7 +298,7 @@ def test_postgres_bridge_scope_and_vector_round_trip(pg_database,monkeypatch):
     assert bridge.postgres(owner,{'operation':'vector_commit','project':project,'index_signature':index,'generation':'5'*32})=={'committed':1}
     found=bridge.postgres(owner,{'operation':'search','project':project,'index_signature':index,'query':'C','method':'hybrid','embedding':[1.0,0.0]})
     assert found['rows'][0]['record_id']=='one'
-    assert transactions==[(True,None)]+[(True,owner)]*3+[(False,None)]
+    assert transactions==[(True,owner)]*3+[(False,None)]
 
 
 # PostgreSQL-only EverOS queue, real[] vectors, and scope isolation
@@ -305,7 +308,11 @@ def pg_connection(postgres_url):
     from avatar.core.postgres import PostgresDatabase
     database=PostgresDatabase(postgres_url)
     try:
-        with database.connect(write=True) as connection:yield connection
+        database.initialize()
+        with database.connect(write=True) as connection:
+            connection.executemany("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','x')",
+                                   [('everos-a','everos-a'),('everos-b','everos-b')])
+            yield connection
     finally:
         database.close()
 
@@ -313,11 +320,10 @@ def pg_connection(postgres_url):
 def test_scoped_queue_claim_and_real_array_vectors(pg_connection):
     from avatar.knowledge import everos_storage
 
-    owner_a, owner_b = 'a' * 64, 'b' * 64
+    owner_a, owner_b = hashlib.sha256(b'everos-a').hexdigest(), hashlib.sha256(b'everos-b').hexdigest()
     index = 'c' * 24
     project = 'build-' + 'd' * 32
     other_project = 'build-' + 'e' * 32
-    everos_storage.ensure_schema(pg_connection)
     everos_storage.queue_upsert(pg_connection, (owner_a, index), project, [{'md_path':'episodes/a.md','kind':'episode','mtime':1}])
     everos_storage.queue_upsert(pg_connection, (owner_a, index), other_project, [{'md_path':'episodes/a.md','kind':'episode','mtime':2}])
     everos_storage.queue_upsert(pg_connection, (owner_b, index), project, [{'md_path':'episodes/a.md','kind':'episode','mtime':3}])
@@ -332,6 +338,9 @@ def test_scoped_queue_claim_and_real_array_vectors(pg_connection):
     assert found[0]['record_id'] == 'record-a' and found[0]['score'] > 0
     assert everos_storage.search_vectors(pg_connection, (owner_b, index), project, 'A style', method='hybrid', embedding=[1.0,0.0,0.0]) == []
     assert 'embedding' not in found[0] and 'subject_embedding' not in found[0]
+    kinds = ('everos_queue', 'everos_vectors', 'everos_archive_rows', 'everos_archive_blobs', 'everos_vector_stage')
+    assert all(pg_connection.execute("SELECT relkind FROM pg_class WHERE oid=CAST(? AS regclass)", (kind,))
+               .fetchone()[0] == 'v' for kind in kinds)
     declared = pg_connection.execute("SELECT pg_typeof(embedding) AS kind FROM everos_vectors LIMIT 1").fetchone()['kind']
     assert str(declared) == 'real[]'
 
@@ -339,9 +348,8 @@ def test_scoped_queue_claim_and_real_array_vectors(pg_connection):
 def test_vector_replacement_removes_only_current_project(pg_connection):
     from avatar.knowledge import everos_storage
 
-    owner, index = 'f' * 64, '1' * 24
+    owner, index = hashlib.sha256(b'everos-a').hexdigest(), '1' * 24
     project_a, project_b = 'build-' + '2' * 32, 'build-' + '3' * 32
-    everos_storage.ensure_schema(pg_connection)
     base = {'kind':'episode','group':'daily','title':'T','summary':'S','content':'C','metadata':{},'embedding':[1.0,0.0]}
     everos_storage.replace_vectors(pg_connection, (owner, index), project_a, [{**base,'record_id':'a'}])
     everos_storage.replace_vectors(pg_connection, (owner, index), project_b, [{**base,'record_id':'b'}])
@@ -359,9 +367,8 @@ def test_worker_entry_has_no_sqlite_or_lancedb_startup():
 
 def test_staged_vector_generation_leaves_live_index_unchanged_on_abort(pg_connection):
     from avatar.knowledge import everos_storage
-    owner, index = '4' * 64, '5' * 24
+    owner, index = hashlib.sha256(b'everos-a').hexdigest(), '5' * 24
     project = 'build-' + '6' * 32
-    everos_storage.ensure_schema(pg_connection)
     base = {'kind':'episode','group':'daily','title':'old','summary':'old','content':'old','metadata':{},'embedding':[1.0,0.0]}
     everos_storage.replace_vectors(pg_connection,(owner,index),project,[{**base,'record_id':'old'}])
     everos_storage.vector_begin(pg_connection,(owner,index),project,'7'*32)
@@ -371,9 +378,8 @@ def test_staged_vector_generation_leaves_live_index_unchanged_on_abort(pg_connec
 
 def test_import_queue_preserves_retry_and_resets_processing(pg_connection):
     from avatar.knowledge import everos_storage
-    owner, index = '8' * 64, '9' * 24
+    owner, index = hashlib.sha256(b'everos-a').hexdigest(), '9' * 24
     project = 'build-' + 'a' * 32
-    everos_storage.ensure_schema(pg_connection)
     everos_storage.import_queue_rows(pg_connection,(owner,index),project,[
         {'md_path':'episodes/failed.md','kind':'episode','change_type':'modified','lsn':9,'mtime':1,'status':'failed','retryable':True,'retry_count':2,'error':'synthetic'},
         {'md_path':'episodes/processing.md','kind':'episode','mtime':2,'status':'processing','retry_count':1,'error':''},
@@ -387,9 +393,8 @@ def test_import_queue_preserves_retry_and_resets_processing(pg_connection):
 
 def test_queue_keeps_done_until_file_changes_and_preserves_failed(pg_connection):
     from avatar.knowledge import everos_storage
-    owner,index='a'*64,'b'*24
+    owner,index=hashlib.sha256(b'everos-a').hexdigest(),'b'*24
     project='build-'+'c'*32
-    everos_storage.ensure_schema(pg_connection)
     row={'md_path':'episodes/a.md','kind':'episode','mtime':1,'change_type':'modified'}
     everos_storage.queue_upsert(pg_connection,(owner,index),project,[row]);pg_connection.raw.commit()
     claimed=everos_storage.queue_claim(pg_connection,(owner,index),project);pg_connection.raw.commit()
@@ -408,9 +413,8 @@ def test_queue_keeps_done_until_file_changes_and_preserves_failed(pg_connection)
 
 def test_keyword_hybrid_profiles_and_no_embedding_leak(pg_connection):
     from avatar.knowledge import everos_storage
-    owner,index='a'*63+'1','b'*24
+    owner,index=hashlib.sha256(b'everos-a').hexdigest(),'b'*24
     project='build-'+'c'*32
-    everos_storage.ensure_schema(pg_connection)
     base={'kind':'episode','group':'daily','title':'风格','summary':'说话简洁','content':'表达喜欢直接和简短',
           'metadata':{'owner_id':owner},'content_sha256':'x','md_path':'episodes/1.md'}
     everos_storage.upsert_file_vectors(pg_connection,(owner,index),project,'episodes/1.md',[
@@ -431,8 +435,7 @@ def test_keyword_hybrid_profiles_and_no_embedding_leak(pg_connection):
 
 def test_copy_vectors_preserves_history_for_new_project(pg_connection):
     from avatar.knowledge import everos_storage
-    owner,index='f'*64,'e'*24;source='build-'+'1'*32;target='build-'+'2'*32
-    everos_storage.ensure_schema(pg_connection)
+    owner,index=hashlib.sha256(b'everos-a').hexdigest(),'e'*24;source='build-'+'1'*32;target='build-'+'2'*32
     record={'kind':'episode','record_id':owner+'_ep_1','entry_id':'ep_1','md_path':'episodes/a.md','content_sha256':'same','group':'daily','title':'T','summary':'S','content':'C','metadata':{},'embedding':[1.0,2.0],'subject_embedding':[2.0,1.0]}
     everos_storage.upsert_file_vectors(pg_connection,(owner,index),source,'episodes/a.md',[record])
     assert everos_storage.copy_vectors(pg_connection,(owner,index),source,target)==1
@@ -450,8 +453,7 @@ def test_copy_vectors_preserves_history_for_new_project(pg_connection):
 
 def test_keyword_works_without_embeddings_and_hybrid_uses_dense_history(pg_connection):
     from avatar.knowledge import everos_storage
-    owner,index='0'*63+'1','2'*24;project='build-'+'3'*32
-    everos_storage.ensure_schema(pg_connection)
+    owner,index=hashlib.sha256(b'everos-a').hexdigest(),'2'*24;project='build-'+'3'*32
     everos_storage.upsert_file_vectors(pg_connection,(owner,index),project,'episodes/a.md',[
         {'kind':'episode','record_id':owner+'_a','entry_id':'a','md_path':'episodes/a.md','content_sha256':'a','group':'daily','title':'口语','summary':'简短','content':'吃饭了吗？','metadata':{},'embedding':None,'subject_embedding':None},
         {'kind':'episode','record_id':owner+'_b','entry_id':'b','md_path':'episodes/a.md','content_sha256':'b','group':'daily','title':'正式','summary':'long','content':'Please provide a formal answer.','metadata':{},'embedding':[0.0,1.0],'subject_embedding':[0.0,1.0]},
@@ -473,7 +475,7 @@ def _worker_vector(text):
 def _storage_reply(conn,message):
     from avatar.knowledge import everos_storage
     operation=message['operation'];scope=(message['owner'],message['index_signature']);project=message['project']
-    if operation=='ensure':everos_storage.ensure_schema(conn)
+    if operation=='ensure':return {'ready':True}
     elif operation=='queue_sync':everos_storage.queue_sync(conn,scope,project,message['rows'])
     elif operation=='queue_claim':return {'rows':everos_storage.queue_claim(conn,scope,project,message.get('limit',50))}
     elif operation=='queue_complete':everos_storage.queue_complete(conn,scope,project,message['rows'])
@@ -519,7 +521,7 @@ def _run_worker(conn,tmp_path,payload,embedding_calls):
 def test_actual_build_pg_e2e_reuses_vectors_and_restarts(pg_connection,tmp_path):
     from everos.core.persistence import MemoryRoot
     from tools.everos import worker
-    owner='7'*64;project='build-'+'8'*32;index='9'*24
+    owner=hashlib.sha256(b'everos-a').hexdigest();project='build-'+'8'*32;index='9'*24
     payload={'owner':owner,'project':project,'root':str(tmp_path),'source_id':'a'*64,
              'dimensions':8,'embedding_model':'synthetic','index_signature':index,
              'embedding_enabled':True,'media':[{'filename':'sample.txt','caption':'synthetic','marker':'fixture'}],
@@ -561,8 +563,7 @@ def test_incremental_embedding_reuse_and_missing_history_repair():
 
 def test_import_preserves_all_queue_timestamps(pg_connection):
     from avatar.knowledge import everos_storage
-    owner,index='d'*64,'e'*24;project='build-'+'f'*32
-    everos_storage.ensure_schema(pg_connection)
+    owner,index=hashlib.sha256(b'everos-a').hexdigest(),'e'*24;project='build-'+'f'*32
     everos_storage.import_queue_rows(pg_connection,(owner,index),project,[{
         'md_path':'episodes/a.md','kind':'episode','change_type':'modified','lsn':7,'mtime':1.5,
         'status':'failed','retryable':True,'retry_count':2,'error':'synthetic',
@@ -576,8 +577,7 @@ def test_import_preserves_all_queue_timestamps(pg_connection):
 
 def test_archive_rows_blobs_and_source_summary_round_trip(pg_connection):
     from avatar.knowledge import everos_storage
-    owner,index='a'*63+'2','b'*24
-    everos_storage.ensure_schema(pg_connection)
+    owner,index=hashlib.sha256(b'everos-a').hexdigest(),'b'*24
     everos_storage.archive_rows(pg_connection,(owner,index),'memorize_inbox',[{
         'source_row_id':'1','row_data':{'status':'success','attempt':1},'digest':'r1'}],'schema-v1')
     payload=b'opaque-lance-index-bytes'
@@ -593,7 +593,7 @@ def test_archive_rows_blobs_and_source_summary_round_trip(pg_connection):
 def test_actual_build_without_embeddings_stays_keyword_only(pg_connection,tmp_path):
     from everos.core.persistence import MemoryRoot
     from tools.everos import worker
-    owner='5'*64;project='build-'+'6'*32;index='4'*24
+    owner=hashlib.sha256(b'everos-a').hexdigest();project='build-'+'6'*32;index='4'*24
     payload={'owner':owner,'project':project,'root':str(tmp_path),'source_id':'3'*64,
              'dimensions':8,'embedding_model':'keyword-only','index_signature':index,
              'embedding_enabled':False,'media':[],

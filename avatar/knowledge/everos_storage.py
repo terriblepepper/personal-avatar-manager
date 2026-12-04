@@ -12,84 +12,12 @@ from collections import Counter
 import numpy as np
 from psycopg.rows import dict_row
 
-from avatar.core.postgres import Connection, lock_schema_transaction
 
 
 def project_for_build(row):
     value=row.get('memory_tree') or {}
     if isinstance(value,str):value=json.loads(value)
     return value.get('project') or ('learning' if row['origin']=='learning' else 'build-'+hashlib.sha256(row['id'].encode()).hexdigest()[:32])
-
-
-DDL = (
-    """CREATE TABLE IF NOT EXISTS everos_queue(
-      owner_hash TEXT NOT NULL,index_signature TEXT NOT NULL,project_id TEXT NOT NULL,
-      md_path TEXT NOT NULL,kind TEXT NOT NULL,change_type TEXT NOT NULL DEFAULT 'modified',
-      lsn BIGINT NOT NULL DEFAULT 0,mtime DOUBLE PRECISION NOT NULL,
-      status TEXT NOT NULL DEFAULT 'pending',retryable BOOLEAN,retry_count INTEGER NOT NULL DEFAULT 0,
-      error TEXT NOT NULL DEFAULT '',first_seen_at TEXT NOT NULL DEFAULT '',
-      last_changed_at TEXT NOT NULL DEFAULT '',last_attempt_at TEXT,lease_until DOUBLE PRECISION NOT NULL DEFAULT 0,
-      updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-      PRIMARY KEY(owner_hash,index_signature,project_id,md_path))""",
-    "ALTER TABLE everos_queue ADD COLUMN IF NOT EXISTS first_seen_at TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_queue ADD COLUMN IF NOT EXISTS last_changed_at TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_queue ADD COLUMN IF NOT EXISTS last_attempt_at TEXT",
-    """CREATE INDEX IF NOT EXISTS everos_queue_pending
-      ON everos_queue(owner_hash,index_signature,project_id,status,mtime,md_path)""",
-    """CREATE TABLE IF NOT EXISTS everos_vectors(
-      owner_hash TEXT NOT NULL,index_signature TEXT NOT NULL,project_id TEXT NOT NULL,
-      kind TEXT NOT NULL,record_id TEXT NOT NULL,entry_id TEXT NOT NULL DEFAULT '',
-      md_path TEXT NOT NULL DEFAULT '',content_sha256 TEXT NOT NULL DEFAULT '',
-      group_name TEXT NOT NULL DEFAULT '',title TEXT NOT NULL DEFAULT '',
-      summary TEXT NOT NULL DEFAULT '',content TEXT NOT NULL,tokens TEXT NOT NULL DEFAULT '',
-      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,embedding REAL[],
-      subject_embedding REAL[],updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-      PRIMARY KEY(owner_hash,index_signature,project_id,record_id))""",
-    """CREATE INDEX IF NOT EXISTS everos_vectors_scope
-      ON everos_vectors(owner_hash,index_signature,project_id,kind,md_path)""",
-    """CREATE TABLE IF NOT EXISTS everos_archive_rows(
-      owner_hash TEXT NOT NULL,index_signature TEXT NOT NULL,source_table TEXT NOT NULL,
-      source_row_id TEXT NOT NULL,row_data JSONB NOT NULL,source_schema TEXT NOT NULL DEFAULT '',
-      digest TEXT NOT NULL DEFAULT '',PRIMARY KEY(owner_hash,index_signature,source_table,source_row_id))""",
-    """CREATE TABLE IF NOT EXISTS everos_archive_blobs(
-      owner_hash TEXT NOT NULL,index_signature TEXT NOT NULL,kind TEXT NOT NULL,
-      record_id TEXT NOT NULL,media_type TEXT NOT NULL DEFAULT 'application/octet-stream',
-      payload BYTEA NOT NULL,digest TEXT NOT NULL DEFAULT '',
-      PRIMARY KEY(owner_hash,index_signature,kind,record_id))""",
-    """CREATE TABLE IF NOT EXISTS everos_vector_stage(
-      owner_hash TEXT NOT NULL,index_signature TEXT NOT NULL,project_id TEXT NOT NULL,
-      generation TEXT NOT NULL,kind TEXT NOT NULL,record_id TEXT NOT NULL,
-      entry_id TEXT NOT NULL DEFAULT '',md_path TEXT NOT NULL DEFAULT '',
-      content_sha256 TEXT NOT NULL DEFAULT '',group_name TEXT NOT NULL DEFAULT '',
-      title TEXT NOT NULL DEFAULT '',summary TEXT NOT NULL DEFAULT '',content TEXT NOT NULL,
-      tokens TEXT NOT NULL DEFAULT '',metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
-      embedding REAL[],subject_embedding REAL[],
-      PRIMARY KEY(owner_hash,index_signature,project_id,generation,record_id))""",
-)
-
-MIGRATIONS = (
-    "ALTER TABLE everos_vectors ADD COLUMN IF NOT EXISTS entry_id TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vectors ADD COLUMN IF NOT EXISTS md_path TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vectors ADD COLUMN IF NOT EXISTS content_sha256 TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vectors ADD COLUMN IF NOT EXISTS subject_embedding REAL[]",
-    "ALTER TABLE everos_vectors ADD COLUMN IF NOT EXISTS tokens TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vectors ALTER COLUMN embedding DROP NOT NULL",
-    "CREATE INDEX IF NOT EXISTS everos_vectors_keyword ON everos_vectors USING gin (to_tsvector('simple',tokens))",
-    "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS entry_id TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS md_path TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS content_sha256 TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS subject_embedding REAL[]",
-    "ALTER TABLE everos_vector_stage ADD COLUMN IF NOT EXISTS tokens TEXT NOT NULL DEFAULT ''",
-    "ALTER TABLE everos_vector_stage ALTER COLUMN embedding DROP NOT NULL",
-)
-
-
-def ensure_schema(conn):
-    lock_schema_transaction(conn.raw if isinstance(conn, Connection) else conn, 118163509)
-    for statement in DDL:
-        conn.execute(statement)
-    for statement in MIGRATIONS:
-        conn.execute(statement)
 
 
 def _retryable(value):
@@ -103,6 +31,10 @@ def _scope(scope):
     return owner_hash,index_signature
 
 
+def _write_owner(conn, owner_hash):
+    return conn.execute('SELECT avatar_everos_owner(?)', (owner_hash,)).fetchone()[0]
+
+
 def _stamp():
     return datetime.now(timezone.utc).isoformat()
 
@@ -111,6 +43,7 @@ def queue_upsert(conn,scope,project,rows):
     if not rows:
         return 0
     owner_hash,index_signature=_scope(scope)
+    user_id = _write_owner(conn, owner_hash)
     entries={row['md_path']:{'md_path':row['md_path'],'kind':row['kind'],
         'change_type':row.get('change_type','modified'),'mtime':float(row.get('mtime',0))} for row in rows}
     stamp=_stamp()
@@ -118,18 +51,18 @@ def queue_upsert(conn,scope,project,rows):
         SELECT coalesce(max(lsn),0) AS lsn FROM everos_queue WHERE owner_hash=? AND index_signature=?
       ), incoming AS (
         SELECT item,ordinality FROM jsonb_array_elements(CAST(? AS jsonb)) WITH ORDINALITY AS x(item,ordinality)
-      ) INSERT INTO everos_queue(owner_hash,index_signature,project_id,md_path,kind,change_type,lsn,mtime,status,retryable,retry_count,error,
+      ) INSERT INTO account_record_everos_queue(user_id,owner_hash,index_signature,project_id,md_path,kind,change_type,lsn,mtime,status,retryable,retry_count,error,
                                 first_seen_at,last_changed_at,last_attempt_at,lease_until,updated_at)
-      SELECT ?,?,?,item->>'md_path',item->>'kind',item->>'change_type',mark.lsn+ordinality,
+      SELECT ?,?,?,?,item->>'md_path',item->>'kind',item->>'change_type',mark.lsn+ordinality,
              (item->>'mtime')::double precision,'pending',NULL,0,'',?,?,NULL,0,?
       FROM incoming CROSS JOIN mark
-      ON CONFLICT(owner_hash,index_signature,project_id,md_path) DO UPDATE SET
+      ON CONFLICT(user_id,owner_hash,index_signature,project_id,md_path) WHERE record_kind='everos_queue' DO UPDATE SET
         kind=excluded.kind,change_type=excluded.change_type,lsn=excluded.lsn,mtime=excluded.mtime,
         status='pending',retryable=NULL,retry_count=0,error='',last_changed_at=excluded.last_changed_at,
         last_attempt_at=NULL,lease_until=0,updated_at=excluded.updated_at
-      WHERE everos_queue.mtime IS DISTINCT FROM excluded.mtime
-         OR everos_queue.change_type IS DISTINCT FROM excluded.change_type""",
-      (owner_hash,index_signature,json.dumps(list(entries.values())),owner_hash,index_signature,project,stamp,stamp,time.time()))
+      WHERE account_record_everos_queue.mtime IS DISTINCT FROM excluded.mtime
+         OR account_record_everos_queue.change_type IS DISTINCT FROM excluded.change_type""",
+      (owner_hash,index_signature,json.dumps(list(entries.values())),user_id,owner_hash,index_signature,project,stamp,stamp,time.time()))
     return result.rowcount
 
 
@@ -151,18 +84,19 @@ def queue_sync(conn,scope,project,rows,*,resume=False):
 
 def import_queue_rows(conn,scope,project,rows):
     owner_hash,index_signature=_scope(scope);stamp=time.time()
+    user_id = _write_owner(conn, owner_hash)
     for row in rows:
         status=str(row.get('status','pending'))
         if status=='processing':status='pending'
         if status not in ('pending','done','failed'):raise ValueError('Invalid EverOS queue status')
-        conn.execute("""INSERT INTO everos_queue(owner_hash,index_signature,project_id,md_path,kind,change_type,lsn,mtime,status,retryable,retry_count,error,first_seen_at,last_changed_at,last_attempt_at,lease_until,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,CAST(? AS boolean),?,?,?,?,?,0,?)
-          ON CONFLICT(owner_hash,index_signature,project_id,md_path) DO UPDATE SET
+        conn.execute("""INSERT INTO account_record_everos_queue(user_id,owner_hash,index_signature,project_id,md_path,kind,change_type,lsn,mtime,status,retryable,retry_count,error,first_seen_at,last_changed_at,last_attempt_at,lease_until,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,CAST(? AS boolean),?,?,?,?,?,0,?)
+          ON CONFLICT(user_id,owner_hash,index_signature,project_id,md_path) WHERE record_kind='everos_queue' DO UPDATE SET
             kind=excluded.kind,change_type=excluded.change_type,lsn=excluded.lsn,mtime=excluded.mtime,
             status=excluded.status,retryable=excluded.retryable,retry_count=excluded.retry_count,
             error=excluded.error,first_seen_at=excluded.first_seen_at,last_changed_at=excluded.last_changed_at,
             last_attempt_at=excluded.last_attempt_at,lease_until=0,updated_at=excluded.updated_at""",
-          (owner_hash,index_signature,project,row['md_path'],row['kind'],str(row.get('change_type','modified')),
+          (user_id,owner_hash,index_signature,project,row['md_path'],row['kind'],str(row.get('change_type','modified')),
            int(row.get('lsn',0)),float(row['mtime']),status,_retryable(row.get('retryable')),
            int(row.get('retry_count',0)),str(row.get('error',''))[:1000],str(row.get('first_seen_at','')),
            str(row.get('last_changed_at','')),row.get('last_attempt_at'),stamp))
@@ -215,27 +149,29 @@ def _sha256(payload):
 
 def archive_rows(conn,scope,table,rows,source_schema=''):
     owner_hash,index_signature=_scope(scope)
+    user_id = _write_owner(conn, owner_hash)
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,62}',table):raise ValueError('Invalid archive table')
     values=[]
     for row in rows:
         payload=json.dumps(row.get('row_data',{}),ensure_ascii=False,sort_keys=True)
-        values.append((owner_hash,index_signature,table,str(row['source_row_id']),payload,source_schema,
+        values.append((user_id,owner_hash,index_signature,table,str(row['source_row_id']),payload,source_schema,
                        row.get('digest') or _sha256(payload.encode())))
-    conn.executemany("""INSERT INTO everos_archive_rows(owner_hash,index_signature,source_table,source_row_id,row_data,source_schema,digest)
-      VALUES(?,?,?,?,CAST(? AS jsonb),?,?)
-      ON CONFLICT(owner_hash,index_signature,source_table,source_row_id) DO UPDATE SET
+    conn.executemany("""INSERT INTO account_record_everos_archive_rows(user_id,owner_hash,index_signature,source_table,source_row_id,row_data,source_schema,digest)
+      VALUES(?,?,?,?,?,CAST(? AS jsonb),?,?)
+      ON CONFLICT(user_id,owner_hash,index_signature,source_table,source_row_id) WHERE record_kind='everos_archive_rows' DO UPDATE SET
         row_data=excluded.row_data,source_schema=excluded.source_schema,digest=excluded.digest""",values)
     return len(rows)
 
 
 def archive_blob(conn,scope,kind,record_id,payload,media_type='application/octet-stream'):
     owner_hash,index_signature=_scope(scope)
+    user_id = _write_owner(conn, owner_hash)
     if not isinstance(payload,(bytes,bytearray,memoryview)):raise TypeError('Archive payload must be bytes')
-    raw=bytes(payload);conn.execute("""INSERT INTO everos_archive_blobs(owner_hash,index_signature,kind,record_id,media_type,payload,digest)
-      VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(owner_hash,index_signature,kind,record_id) DO UPDATE SET
+    raw=bytes(payload);conn.execute("""INSERT INTO account_record_everos_archive_blobs(user_id,owner_hash,index_signature,kind,record_id,media_type,payload,digest)
+      VALUES(?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_id,owner_hash,index_signature,kind,record_id) WHERE record_kind='everos_archive_blobs' DO UPDATE SET
         media_type=excluded.media_type,payload=excluded.payload,digest=excluded.digest""",
-      (owner_hash,index_signature,kind,record_id,media_type,raw,_sha256(raw)))
+      (user_id,owner_hash,index_signature,kind,record_id,media_type,raw,_sha256(raw)))
     return len(raw)
 
 
@@ -270,24 +206,26 @@ def existing_vectors(conn,scope,project,md_path=None,*,include_embeddings=True):
 
 def copy_vectors(conn,scope,source,target):
     owner_hash,index_signature=_scope(scope)
-    result=conn.execute("""INSERT INTO everos_vectors(owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
-      SELECT owner_hash,index_signature,?,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,?
+    user_id = _write_owner(conn, owner_hash)
+    result=conn.execute("""INSERT INTO account_record_everos_vectors(user_id,owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
+      SELECT ?,owner_hash,index_signature,?,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,?
       FROM everos_vectors WHERE owner_hash=? AND index_signature=? AND project_id=?
-      ON CONFLICT(owner_hash,index_signature,project_id,record_id) DO UPDATE SET
+      ON CONFLICT(user_id,owner_hash,index_signature,project_id,record_id) WHERE record_kind='everos_vectors' DO UPDATE SET
         kind=excluded.kind,entry_id=excluded.entry_id,md_path=excluded.md_path,content_sha256=excluded.content_sha256,
         group_name=excluded.group_name,title=excluded.title,summary=excluded.summary,content=excluded.content,
         tokens=excluded.tokens,metadata=excluded.metadata,embedding=excluded.embedding,subject_embedding=excluded.subject_embedding,updated_at=excluded.updated_at""",
-      (target,time.time(),owner_hash,index_signature,source))
+      (user_id,target,time.time(),owner_hash,index_signature,source))
     return result.rowcount
 
 
 
 def upsert_file_vectors(conn,scope,project,md_path,records):
     owner_hash,index_signature=_scope(scope);stamp=time.time()
+    user_id = _write_owner(conn, owner_hash)
     conn.execute('DELETE FROM everos_vectors WHERE owner_hash=? AND index_signature=? AND project_id=? AND md_path=?',(owner_hash,index_signature,project,md_path))
-    conn.executemany("""INSERT INTO everos_vectors(owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]),?)""",
-      [(owner_hash,index_signature,project,*_record_values(record),stamp) for record in records])
+    conn.executemany("""INSERT INTO account_record_everos_vectors(user_id,owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]),?)""",
+      [(user_id,owner_hash,index_signature,project,*_record_values(record),stamp) for record in records])
     return len(records)
 
 
@@ -305,49 +243,53 @@ def vector_begin(conn,scope,project,generation):
 
 def vector_chunk(conn,scope,project,generation,records):
     owner_hash,index_signature=_scope(scope)
+    user_id = _write_owner(conn, owner_hash)
     if not re.fullmatch(r'[a-f0-9]{32}',generation):raise ValueError('Invalid vector generation')
-    conn.executemany("""INSERT INTO everos_vector_stage(owner_hash,index_signature,project_id,generation,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]))""",
-      [(owner_hash,index_signature,project,generation,*_record_values(record)) for record in records])
+    conn.executemany("""INSERT INTO account_record_everos_vector_stage(user_id,owner_hash,index_signature,project_id,generation,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CAST(? AS jsonb),CAST(? AS real[]),CAST(? AS real[]))""",
+      [(user_id,owner_hash,index_signature,project,generation,*_record_values(record)) for record in records])
     return len(records)
 
 
 def vector_commit_file(conn,scope,project,generation,md_path):
     owner_hash,index_signature=_scope(scope);stamp=time.time()
+    user_id = _write_owner(conn, owner_hash)
     if not re.fullmatch(r'[a-f0-9]{32}',generation):raise ValueError('Invalid vector generation')
     count=conn.execute('SELECT count(*) FROM everos_vector_stage WHERE owner_hash=? AND index_signature=? AND project_id=? AND generation=? AND md_path=?',
                        (owner_hash,index_signature,project,generation,md_path)).fetchone()[0]
     conn.execute('DELETE FROM everos_vectors WHERE owner_hash=? AND index_signature=? AND project_id=? AND md_path=?',(owner_hash,index_signature,project,md_path))
-    conn.execute("""INSERT INTO everos_vectors(owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
-      SELECT owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,?
+    conn.execute("""INSERT INTO account_record_everos_vectors(user_id,owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
+      SELECT ?,owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,?
       FROM everos_vector_stage WHERE owner_hash=? AND index_signature=? AND project_id=? AND generation=? AND md_path=?""",
-      (stamp,owner_hash,index_signature,project,generation,md_path))
+      (user_id,stamp,owner_hash,index_signature,project,generation,md_path))
     conn.execute('DELETE FROM everos_vector_stage WHERE owner_hash=? AND index_signature=? AND project_id=?',(owner_hash,index_signature,project))
     return int(count)
 
 
 def vector_commit(conn,scope,project,generation):
     owner_hash,index_signature=_scope(scope);stamp=time.time()
+    user_id = _write_owner(conn, owner_hash)
     if not re.fullmatch(r'[a-f0-9]{32}',generation):raise ValueError('Invalid vector generation')
     count=conn.execute('SELECT count(*) FROM everos_vector_stage WHERE owner_hash=? AND index_signature=? AND project_id=? AND generation=?',
                        (owner_hash,index_signature,project,generation)).fetchone()[0]
     conn.execute('DELETE FROM everos_vectors WHERE owner_hash=? AND index_signature=? AND project_id=?',(owner_hash,index_signature,project))
-    conn.execute("""INSERT INTO everos_vectors(owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
-      SELECT owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,?
+    conn.execute("""INSERT INTO account_record_everos_vectors(user_id,owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,updated_at)
+      SELECT ?,owner_hash,index_signature,project_id,kind,record_id,entry_id,md_path,content_sha256,group_name,title,summary,content,tokens,metadata,embedding,subject_embedding,?
       FROM everos_vector_stage WHERE owner_hash=? AND index_signature=? AND project_id=? AND generation=?""",
-      (stamp,owner_hash,index_signature,project,generation))
+      (user_id,stamp,owner_hash,index_signature,project,generation))
     conn.execute('DELETE FROM everos_vector_stage WHERE owner_hash=? AND index_signature=? AND project_id=?',(owner_hash,index_signature,project))
     return int(count)
 
 
 def archive_source(conn,scope,table,source_schema,source_count,digest):
     owner_hash,index_signature=_scope(scope)
+    user_id = _write_owner(conn, owner_hash)
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,62}',table):raise ValueError('Invalid archive table')
-    conn.execute("""INSERT INTO everos_archive_rows(owner_hash,index_signature,source_table,source_row_id,row_data,source_schema,digest)
-      VALUES(?,?,?,?,CAST(? AS jsonb),?,?)
-      ON CONFLICT(owner_hash,index_signature,source_table,source_row_id) DO UPDATE SET
+    conn.execute("""INSERT INTO account_record_everos_archive_rows(user_id,owner_hash,index_signature,source_table,source_row_id,row_data,source_schema,digest)
+      VALUES(?,?,?,?,?,CAST(? AS jsonb),?,?)
+      ON CONFLICT(user_id,owner_hash,index_signature,source_table,source_row_id) WHERE record_kind='everos_archive_rows' DO UPDATE SET
         row_data=excluded.row_data,source_schema=excluded.source_schema,digest=excluded.digest""",
-      (owner_hash,index_signature,table,'__source__',json.dumps({'source_count':int(source_count),'digest':digest},sort_keys=True),source_schema,digest))
+      (user_id,owner_hash,index_signature,table,'__source__',json.dumps({'source_count':int(source_count),'digest':digest},sort_keys=True),source_schema,digest))
 
 
 def replace_vectors(conn,scope,project,records):
