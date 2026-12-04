@@ -111,8 +111,10 @@ class EntityLifecycleService:
                 job_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'avatar-renew:'+row['aic']+':'+row['fingerprint']))
                 inserted = db.execute("""INSERT INTO avatar_identity_jobs
                     (id,user_id,actor,action,expected_aic,status,created_at,updated_at,remote_aic)
-                    VALUES(?,?,'system','renew',?,'queued',?,?,?) ON CONFLICT DO NOTHING""",
-                    (job_id,row['user_id'],row['aic'],timestamp,timestamp,row['aic']))
+                    SELECT ?,?,'system','renew',?,'queued',?,?,?
+                    WHERE NOT EXISTS (SELECT 1 FROM avatar_identity_jobs WHERE id=?)
+                    ON CONFLICT DO NOTHING""",
+                    (job_id,row['user_id'],row['aic'],timestamp,timestamp,row['aic'],job_id))
                 if inserted.rowcount:
                     event(db,row['user_id'],'system','证书到期自动续签已排队',job_id)
 

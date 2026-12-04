@@ -1352,6 +1352,7 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_p
     from avatar.core.config import Settings
     from avatar.protocols.registration.entity import entity_identity_paths
     from avatar.runtime.personal_aip import PersonalAipRuntime
+    from avatar.core.chat_messages import ensure_user_table
     from tests.test_wit_transport import Identity, issue, new_aic, records, signing_leaves
 
     ca = issue('Ephemeral peer CA')
@@ -1368,6 +1369,7 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_p
             db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                           VALUES(?,?,'{}','{}','now','now','now')""", (user,identity.aic))
             db.execute('INSERT INTO oidc_identities(issuer,subject,user_id,username) VALUES(?,?,?,?)', (issuer,user,user,user))
+            ensure_user_table(db,user)
             db.execute('INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)', (user,identity.port))
         db.execute("""INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,created_at,updated_at)
                       VALUES('session','alice','bob','alice','now','now')""")

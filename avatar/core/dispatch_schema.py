@@ -90,7 +90,7 @@ TRIGGERS = (
 )
 
 
-def install_dispatch(connection):
+def install_dispatch(connection, *, account_records):
     connection.execute('''CREATE TABLE IF NOT EXISTS avatar_dispatch_events (
         id BIGSERIAL PRIMARY KEY, payload TEXT NOT NULL)''')
     connection.execute("""
@@ -122,6 +122,13 @@ def install_dispatch(connection):
             table = 'avatar_user_data'
             body = """IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END)
                            <> 'agent_notifications' THEN RETURN NULL; END IF;""" + body.replace('NEW.kind','NEW.notice_kind')
+        elif account_records and key in ('topology_port', 'identity'):
+            kind, table = table, 'avatar_user_data'
+            if key == 'identity':
+                operation = operation.replace('status','identity_job_status')
+                body = body.replace('NEW.status','NEW.identity_job_status')
+            body = ("IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END) "
+                    f"<> '{kind}' THEN RETURN NULL; END IF;") + body
         name = sql.Identifier(f'avatar_dispatch_{key}')
         connection.execute(sql.SQL("""
             CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $$

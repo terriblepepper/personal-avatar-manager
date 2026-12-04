@@ -24,22 +24,10 @@ STATEMENTS = (
       cleared_through BIGINT NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
       summary_through BIGINT NOT NULL DEFAULT 0, source_conversation_id TEXT REFERENCES chat_conversations(id) ON DELETE SET NULL, cleared_at TEXT NOT NULL DEFAULT '', resource_conversation_id TEXT REFERENCES chat_conversations(id) ON DELETE SET NULL,
       PRIMARY KEY(session_id,user_id))""",
-    """CREATE TABLE IF NOT EXISTS agent_dialogue_controls (
-      dialogue_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
-      user_id TEXT NOT NULL REFERENCES users(id), request_id TEXT NOT NULL,
-      PRIMARY KEY(dialogue_id,user_id,request_id))""",
     """CREATE TABLE IF NOT EXISTS agent_dialogue_messages (
       id BIGSERIAL PRIMARY KEY, dialogue_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
       turn BIGINT NOT NULL, speaker_aic TEXT NOT NULL, speaker_name TEXT NOT NULL, content TEXT NOT NULL,
       usage TEXT NOT NULL, created_at TEXT NOT NULL, speaker_role TEXT NOT NULL DEFAULT 'agent', transport_mode TEXT NOT NULL DEFAULT '', task_action TEXT NOT NULL DEFAULT '', speaker_user_id TEXT REFERENCES users(id), state TEXT NOT NULL DEFAULT '', state_detail TEXT NOT NULL DEFAULT '', tool_activity TEXT NOT NULL DEFAULT '[]', UNIQUE(dialogue_id,turn))""",
-    """CREATE TABLE IF NOT EXISTS agent_request_receipts (
-      user_id TEXT NOT NULL REFERENCES users(id), scope TEXT NOT NULL, request_id TEXT NOT NULL,
-      fingerprint TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
-      PRIMARY KEY(user_id,scope,request_id))""",
-    """CREATE TABLE IF NOT EXISTS agent_pending_inputs (
-      id BIGSERIAL PRIMARY KEY, task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
-      user_id TEXT NOT NULL REFERENCES users(id), request_id TEXT NOT NULL, message TEXT NOT NULL,
-      applied BIGINT NOT NULL DEFAULT 0, skill_commands TEXT NOT NULL DEFAULT '', removed_skills TEXT NOT NULL DEFAULT '[]', UNIQUE(task_id,user_id,request_id))""",
     """CREATE TABLE IF NOT EXISTS agent_protocol_controls (
       task_id TEXT PRIMARY KEY REFERENCES agent_dialogues(id) ON DELETE CASCADE, action TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'queued', next_attempt DOUBLE PRECISION NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '')""",
@@ -125,4 +113,19 @@ ON agent_intents FOR EACH ROW EXECUTE FUNCTION avatar_trigger_agent_intent_messa
     """CREATE OR REPLACE TRIGGER task_memory_message_owner BEFORE INSERT OR UPDATE OF user_id,source_message_id
 ON agent_task_memories FOR EACH ROW EXECUTE FUNCTION avatar_trigger_task_memory_message_owner()""",
     *MESSAGE_REFERENCE_INDEXES,
+)
+
+ACCOUNT_RECORDS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS agent_dialogue_controls (
+      dialogue_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id), request_id TEXT NOT NULL,
+      PRIMARY KEY(dialogue_id,user_id,request_id))""",
+    """CREATE TABLE IF NOT EXISTS agent_request_receipts (
+      user_id TEXT NOT NULL REFERENCES users(id), scope TEXT NOT NULL, request_id TEXT NOT NULL,
+      fingerprint TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
+      PRIMARY KEY(user_id,scope,request_id))""",
+    """CREATE TABLE IF NOT EXISTS agent_pending_inputs (
+      id BIGSERIAL PRIMARY KEY, task_id TEXT NOT NULL REFERENCES agent_dialogues(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL REFERENCES users(id), request_id TEXT NOT NULL, message TEXT NOT NULL,
+      applied BIGINT NOT NULL DEFAULT 0, skill_commands TEXT NOT NULL DEFAULT '', removed_skills TEXT NOT NULL DEFAULT '[]', UNIQUE(task_id,user_id,request_id))""",
 )
