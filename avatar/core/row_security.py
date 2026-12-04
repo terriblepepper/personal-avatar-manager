@@ -11,6 +11,8 @@ from avatar.core.migrations import everos_record_types as everos
 from avatar.core.migrations.everos_records import everos_records_migrated
 from avatar.core.migrations import rag_record_types as rag
 from avatar.core.migrations.rag_records import rag_records_migrated
+from avatar.core.migrations import session_skill_types as skills
+from avatar.core.migrations.session_skill_records import session_skills_migrated
 from avatar.core.migrations import usage_record_types as usage
 from avatar.core.migrations.usage_records import usage_records_migrated
 from avatar.core.migrations import account_record_types as account, identity_record_types as identity, wire_record_types as wire
@@ -32,7 +34,7 @@ MATERIAL_READ = {
 }
 RAG = ('file_rag_documents', 'file_rag_nodes', 'rag_publications')
 MIGRATION_ONLY = ('avatar_schema_version', 'data_migrations', 'chat_message_tables', 'avatar_rls_configuration')
-CHAT = ('chat_conversations', 'chat_files', 'chat_session_skills')
+CHAT = ('chat_conversations', 'chat_files')
 COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messages',
                  'agent_task_files', 'agent_shared_workspaces')
 POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *CHAT, *COLLABORATION,
@@ -184,7 +186,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW}:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -362,8 +364,6 @@ def install_conversation_policies(connection, schema, runtime, service):
     task_file = f"""EXISTS (SELECT FROM agent_task_files l JOIN agent_task_members m ON m.task_id=l.task_id
         WHERE l.file_id=chat_files.id AND m.user_id={IDENTITY} AND m.hidden=0)"""
     apply('chat_files', chat_file_owner, task_file)
-    apply('chat_session_skills', f"""EXISTS (SELECT FROM chat_conversations c
-        WHERE c.id=chat_session_skills.conversation_id AND c.user_id={IDENTITY})""")
 
 
 def install_collaboration_policies(connection, schema, runtime, service):
@@ -422,7 +422,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Model usage record migration is required')
     if not chat_references_migrated(connection):
         raise ValueError('Chat reference migration is required')
-    expected_views = refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not session_skills_migrated(connection):
+        raise ValueError('Session skill record migration is required')
+    expected_views = {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}

@@ -80,7 +80,7 @@ def source_guard(user_id,parent_id,binding,sources):
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM attachments WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(path||':'||row_version,0)) FROM account_record_material_folders WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(id||':'||row_version,0)) FROM agent_skills WHERE user_id=a.user_id),
-            (SELECT bit_xor(hashtextextended(skill_id||':'||xmin::text,0)) FROM chat_session_skills WHERE conversation_id=p.id),
+            (SELECT bit_xor(hashtextextended(skill_id||':'||xmin::text,0)) FROM account_record_chat_session_skills WHERE conversation_id=p.id AND user_id=p.user_id),
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM chat_files WHERE user_id=p.user_id AND
                 conversation_id=p.id AND referenced=1 AND origin!='attachment'
                 AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP))

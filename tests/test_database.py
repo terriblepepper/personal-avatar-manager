@@ -966,6 +966,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     ('other-fixture','historic-fixture','command','legacy fingerprint','other document')""")
                 assert admin.execute("SELECT relkind FROM pg_class WHERE oid='users'::regclass").fetchone() == ('v',)
                 assert admin.execute("SELECT relkind FROM pg_class WHERE oid='model_calls'::regclass").fetchone() == ('v',)
+                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='chat_session_skills'::regclass").fetchone() == ('v',)
                 assert admin.execute("""SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
                     WHERE attrelid='avatar_account_ids'::regclass AND attnum>0 AND NOT attisdropped""").fetchone() == (['id'],)
                 admin.execute("""INSERT INTO sessions(token,user_id,csrf,expires)
