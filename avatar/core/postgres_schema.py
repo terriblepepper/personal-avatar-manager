@@ -1,4 +1,6 @@
 """Install the PostgreSQL domains and upgrade existing data in one locked transaction."""
+from avatar.core.migrations.auth_record_types import IDENTITY_INDEX
+from avatar.core.migrations.auth_records import auth_records_migrated, finish_account_index, migrate_auth_records
 from avatar.core.chat_messages import install_chat_table_functions
 from avatar.core.migrations.identity_records import identity_records_migrated, migrate_identity_records
 from avatar.core.migrations.user_data import (account_records_migrated, install_port_lookup,
@@ -9,22 +11,31 @@ from avatar.core.dispatch_schema import install_dispatch
 from avatar.core.postgres_helpers import STATEMENTS as HELPERS, install_file_search_key
 from avatar.core.private_access import install_shared_sources
 from avatar.core.postgres_schema_runs import STATEMENTS as RUNS
+from avatar.core.row_security import install_row_security
 from avatar.core.schema import accounts, assets, chat, collaboration, protocol
 from avatar.core.schema.performance import install_business_keys, install_indexes
 from avatar.core.schema.upgrades import upgrade
 
 
-def install_core_schema(connection):
+def install_core_schema(connection, *, install_directory=None):
     install_business_keys(connection)
     migrated = private_records_migrated(connection)
     accounts_migrated = account_records_migrated(connection)
     identities_migrated = identity_records_migrated(connection)
+    auth_migrated = auth_records_migrated(connection)
+    if not auth_migrated:
+        for statement in accounts.AUTH_LEGACY:
+            connection.execute(statement)
     if not wire_records_migrated(connection):
         for statement in protocol.WIRE_RECORDS_LEGACY:
             connection.execute(statement)
     for domain in (accounts, assets, chat, protocol, collaboration):
         for statement in domain.STATEMENTS:
-            connection.execute(statement)
+            connection.execute(statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
+                               if auth_migrated else statement)
+        if domain is accounts and not auth_migrated:
+            for statement in accounts.PROVISION_LEGACY:
+                connection.execute(statement)
         if not migrated:
             for statement in getattr(domain, 'PRIVATE_LEGACY', ()):
                 connection.execute(statement)
@@ -35,18 +46,28 @@ def install_core_schema(connection):
             for statement in getattr(domain, 'IDENTITY_RECORDS_LEGACY', ()):
                 connection.execute(statement)
     for statement in (*HELPERS, *RUNS):
-        connection.execute(statement)
+        connection.execute(statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
+                           if auth_migrated else statement)
     install_user_data_parent(connection)
-    install_chat_table_functions(connection)
+    install_chat_table_functions(connection, account_relation=IDENTITY_INDEX if auth_migrated else "users")
     install_file_search_key(connection)
-    upgrade(connection, private_records=migrated, account_records=accounts_migrated)
+    upgrade(connection, private_records=migrated, account_records=accounts_migrated, auth_migrated=auth_migrated)
     migrate_user_data(connection)
     install_indexes(connection)
     migrate_private_records(connection)
     migrate_account_records(connection)
     migrate_identity_records(connection)
     migrate_wire_records(connection)
+    migrate_auth_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
-                     identity_records=identity_records_migrated(connection))
+                     identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection))
     install_port_lookup(connection)
     install_shared_sources(connection)
+    if install_directory and identity_records_migrated(connection):
+        install_directory(connection)
+    if auth_records_migrated(connection):
+        if not auth_migrated and connection.execute("SELECT to_regclass('avatar_rls_configuration')").fetchone()[0]:
+            runtime, service, revision = connection.execute(
+                'SELECT runtime_role::text,service_role::text,revision FROM avatar_rls_configuration').fetchone()
+            install_row_security(connection, runtime, service, protect_collaboration=revision == 2)
+        finish_account_index(connection)

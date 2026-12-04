@@ -65,6 +65,11 @@ def test_login_aliases_and_shared_throttle(context, identifier):
         r = client.post('/api/auth/login', json={'username': 'tester' if n % 2 else 'tester@example.com', 'password': 'wrongpass'})
         assert r.status_code == 401
     assert client.post('/api/auth/login', json={'username': '13800000001', 'password': 'testpassword123'}).status_code == 429
+    user_id = identity(user)['id']
+    with app.state.database.connect() as db:
+        assert [row[0] for row in db.execute("""SELECT auth_attempts FROM avatar_user_data
+            WHERE user_id=? AND record_kind='account_auth_limits' AND auth_limit_kind='login_limits'""", (user_id,))] == [10]
+
 
 def test_password_change_checks_current_csrf_invalidates_all_sessions(context):
     app, user, admin = context
@@ -1191,6 +1196,7 @@ def test_account_page_uses_one_snapshot_when_another_connection_registers(contex
                 result = execute(sql, params)
                 if not inserted and sql.startswith('SELECT COUNT(*)'):
                     with connect(write=True) as writer:
+                        writer.execute("SET LOCAL lock_timeout='5s'")
                         writer.execute('INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)',
                                        (str(uuid4()), username, 'unused', 'user', now()))
                     inserted = True

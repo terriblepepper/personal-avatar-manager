@@ -133,6 +133,25 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 
 升级前保留停写恢复点，并在隔离库对照所有列和全局键。已经发生新版写入时，回退前另存最新数据，在隔离库复原旧布局并核对回填。
 
+## 用户数据归属与迁移清单
+
+以 v5 后的 39 张实体表及 `users` 账号字段为清单。每批以旧表及新分区的逐列对照、键和约束、实际角色验收作为切换依据。文件原件与 Markdown 仍由用户文件目录管理。
+
+| 批次 | 旧关系与物理归属 |
+| --- | --- |
+| 账号与认证（v6，6 张及 `users`） | `users`、`platform_bindings`、`oidc_identities`、`oidc_identity_links`、`sessions` 按账户归属。 `platform_entry_tokens` 在签发或消费确认账户时归入用户，未确认时在系统分区。 `provision_jobs` 跟随审核提交归属。 |
+| 聊天（7 张） | `chat_conversations`、`chat_generation_jobs`、`chat_files`、`conversation_diagrams`、`chat_file_usages`、`chat_message_materials`、`chat_session_skills` 保留会话和文件所有者、队列号及引用完整性。 |
+| 协作与执行（9 张） | `agent_peer_sessions` 归创建者，`agent_dialogues` 归发起者，`agent_session_members`、`agent_task_members` 归对应成员。 `agent_dialogue_messages`、`agent_task_files`、`agent_shared_workspaces` 归会话或任务。 `agent_loop_runs` 按 owner，`agent_loop_chunks` 归父运行记录。 |
+| AIP（3 张） | `avatar_aip_tasks`、`avatar_aip_task_commands`、`avatar_direct_receipts` 使用已核验的本地 AIC，系统身份需明确标记。核对任务全局键、检查点外键、状态戳与重放。 |
+| 资料、RAG、档案与用量（9 张） | `attachments`、`file_rag_documents`、`file_rag_nodes`、`rag_publications`、`rag_lexical_records`、`rag_vector_records`、`profile_submissions`、`soul_builds`、`model_calls` 按用户归属，保留公开与共享授权、索引、审核与 NULL 归属。 |
+| EverOS（5 张） | `everos_queue`、`everos_vectors`、`everos_archive_rows`、`everos_archive_blobs`、`everos_vector_stage` 按明确匹配的 owner_hash，保留租约、代次、重试与归档摘要。 |
+
+### 账号和认证存储
+
+`user-data-auth-records-v6` 将账号资料及六张认证、绑定和配置任务关系迁入用户分区。原账号关系的主键留在 `avatar_account_ids`，原有引用通过关系重命名保留级联和外键。新账户在同一事务建立全局 ID、分区及账号记录。用户名、邮箱、手机号和认证唯一键使用只供授权函数访问的带密钥摘要，原始字段仍在分区内。
+
+普通角色沿用受限账号元数据列，账号私有字段由认证服务读取。会话记录可由本人撤销，签发和跨账户处理由认证入口完成。用户分区和兼容视图均限制这些记录。已识别账户的新限流记录随账户保存。登录前限流、无法辨别归属的旧计数及 OIDC 临时状态使用受限系统关系，只有后台认证路径访问。旧计数继续生效至自然过期或写入确认归属的计数。切回 v5 须先恢复旧布局，并在隔离库用切换后的新增记录复演查找、撤销和重复消费。
+
 ## 开发与测试隔离
 
 先创建仅供测试的数据库并允许测试角色在其中创建 schema。`TEST_POSTGRES_URL` 须显式指定库名，`test` 必须是由开头、结尾、下划线或连字符分隔的完整词，如 `avatar_test`。

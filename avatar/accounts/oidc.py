@@ -109,7 +109,7 @@ class OidcService:
         current = time.time()
         def admit():
             key = 'oidc:' + digest(ip)
-            with self.database.connect(write=True, account_scope=key) as db:
+            with service_database_access(), self.database.connect(write=True, account_scope=key) as db:
                 limit = db.execute('SELECT * FROM login_limits WHERE key=?', (key,)).fetchone()
                 if limit and limit['reset_at'] > current and limit['attempts'] >= 20:
                     raise HTTPException(429, '统一认证请求过多，请稍后重试')
@@ -122,7 +122,7 @@ class OidcService:
             return_to = '/profile'
             await asyncio.to_thread(PlatformBindingService(self.database).preview,platform_token)
         def save_state():
-            with self.database.connect(write=True, account_scope='oidc-state:' + digest(state)) as db:
+            with service_database_access(), self.database.connect(write=True, account_scope='oidc-state:' + digest(state)) as db:
                 db.execute('INSERT INTO oidc_login_states VALUES(?,?,?,?,?,?,?,?)',
                            (digest(state), digest(browser), verifier, nonce, 'student', return_to, platform_token, current + 300))
         await asyncio.to_thread(save_state)
@@ -135,6 +135,7 @@ class OidcService:
     # 职责：校验并一次性取出当前浏览器的授权事务。
     # 输入：state 来自 OIDC 回调，browser 来自 HttpOnly 短期 Cookie。
     # 结果与约束：过期、缺失、错误浏览器和重放均拒绝；正确状态先消费再进行远程请求，失败须重新发起登录。
+    @service_database_access()
     def consume(self, state, browser):
         with self.database.connect(write=True, account_scope='oidc-state:' + digest(state)) as db:
             row = db.execute('SELECT * FROM oidc_login_states WHERE state_hash=?', (digest(state),)).fetchone()

@@ -6,8 +6,9 @@ from avatar.core.migrations.task_workspaces import install_task_workspaces
 from avatar.core.migrations.user_chat_messages import migrate_user_chat_messages
 
 
-def upgrade(connection, *, private_records, account_records):
-    connection.execute("""ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_stage
+def upgrade(connection, *, private_records, account_records, auth_migrated=False):
+    if not auth_migrated:
+        connection.execute("""ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_stage
         TEXT NOT NULL DEFAULT 'done' CHECK (onboarding_stage IN ('welcome','tour','done'))""")
 
     # 解除旧教师注册审核的账户限制，资料及历史审核记录留在原表。

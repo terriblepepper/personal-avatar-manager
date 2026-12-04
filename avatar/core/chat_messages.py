@@ -70,8 +70,18 @@ def install_message_view(connection, schema, name):
     connection.execute('SELECT avatar_create_message_view(%s,%s)', (schema, name))
 
 
-def install_chat_table_functions(connection):
+def install_chat_table_functions(connection, *, account_relation="users"):
     schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
+    create_partition = sql.SQL("""EXECUTE format(
+        'CREATE TABLE %I.%I PARTITION OF %I.avatar_user_data FOR VALUES IN (%L)',
+        current_schema(),table_id,current_schema(),owner_id);""")
+    if account_relation != 'users':
+        # Attaching an empty table allows existing readers to keep their snapshots during registration.
+        create_partition = sql.SQL("""EXECUTE format(
+            'CREATE TABLE %I.%I (LIKE %I.avatar_user_data INCLUDING DEFAULTS INCLUDING GENERATED INCLUDING CONSTRAINTS)',
+            current_schema(),table_id,current_schema());
+            EXECUTE format('ALTER TABLE %I.avatar_user_data ATTACH PARTITION %I.%I FOR VALUES IN (%L)',
+                current_schema(),current_schema(),table_id,owner_id);""")
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_create_message_view(namespace text, table_id text) RETURNS void
         LANGUAGE plpgsql SET search_path TO {schema}, pg_temp AS $body$
@@ -82,7 +92,7 @@ def install_chat_table_functions(connection):
                 FROM %I.%I WHERE id>0 WITH LOCAL CHECK OPTION',
                 namespace,'message_view_'||table_id,namespace,table_id);
         END $body$
-    """).format(schema=schema))
+    """).format(schema=schema, account_relation=sql.Identifier(account_relation)))
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_create_message_view(text,text) FROM PUBLIC')
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_ensure_user_chat_table(owner_id text) RETURNS text
@@ -97,15 +107,14 @@ def install_chat_table_functions(connection):
                     RAISE EXCEPTION USING ERRCODE='42501', MESSAGE='chat message owner mismatch';
                 END IF;
             END IF;
-            PERFORM 1 FROM users WHERE id=owner_id FOR UPDATE;
+            PERFORM 1 FROM {account_relation} WHERE id=owner_id FOR UPDATE;
             IF NOT FOUND THEN RAISE EXCEPTION 'Chat message table requires an existing account'; END IF;
             SELECT table_name INTO registered FROM chat_message_tables WHERE user_id=owner_id;
             IF FOUND THEN
                 IF registered <> table_id THEN RAISE EXCEPTION 'Chat message table registry does not match its owner'; END IF;
                 RETURN registered;
             END IF;
-            EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.avatar_user_data FOR VALUES IN (%L)',
-                           current_schema(),table_id,current_schema(),owner_id);
+            {create_partition}
             PERFORM avatar_create_message_view(current_schema(),table_id);
             EXECUTE format('CREATE INDEX %I ON %I.%I (conversation_id,profile_modified_at,id)',
                            table_id||'_conversation_profile',current_schema(),table_id);
@@ -126,7 +135,7 @@ def install_chat_table_functions(connection):
             END IF;
             RETURN table_id;
         END $body$
-    """).format(schema=schema))
+    """).format(schema=schema, account_relation=sql.Identifier(account_relation), create_partition=create_partition))
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_drop_user_chat_table(owner_id text) RETURNS void
         LANGUAGE plpgsql SECURITY DEFINER SET search_path TO {schema}, pg_temp AS $body$
@@ -134,7 +143,7 @@ def install_chat_table_functions(connection):
             table_id text;
             found_row integer;
         BEGIN
-            PERFORM 1 FROM users WHERE id=owner_id FOR UPDATE;
+            PERFORM 1 FROM {account_relation} WHERE id=owner_id FOR UPDATE;
             IF NOT FOUND THEN RETURN; END IF;
             SELECT table_name INTO table_id FROM chat_message_tables WHERE user_id=owner_id;
             IF NOT FOUND THEN RETURN; END IF;
@@ -151,5 +160,5 @@ def install_chat_table_functions(connection):
                            current_schema(), current_schema(), table_id);
             EXECUTE format('DROP TABLE %I.%I', current_schema(), table_id);
         END $body$
-    """).format(schema=schema))
+    """).format(schema=schema, account_relation=sql.Identifier(account_relation)))
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text), avatar_drop_user_chat_table(text) FROM PUBLIC')

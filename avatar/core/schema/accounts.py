@@ -11,6 +11,16 @@ STATEMENTS = (
               platform_token TEXT, expires DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS recovery_limits (key TEXT PRIMARY KEY, attempts BIGINT NOT NULL, reset_at DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS profile_submissions (
+              id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), last_modified_at TEXT NOT NULL,
+              snapshot TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
+              reviewer TEXT REFERENCES users(id), submitted_at TEXT NOT NULL, reviewed_at TEXT, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}')""",
+    """CREATE INDEX IF NOT EXISTS submission_owner_time ON profile_submissions(user_id,submitted_at)""",
+    """CREATE TABLE IF NOT EXISTS avatar_schema_version(version BIGINT PRIMARY KEY)""",
+    """INSERT INTO avatar_schema_version(version) VALUES (1) ON CONFLICT DO NOTHING""",
+)
+
+AUTH_LEGACY = (
     """CREATE TABLE IF NOT EXISTS users (
               id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
               password TEXT NOT NULL, role TEXT NOT NULL, created_at TEXT NOT NULL, is_root BIGINT NOT NULL DEFAULT 0, person_type TEXT NOT NULL DEFAULT 'student', student_id TEXT, teacher_id TEXT, account_status TEXT NOT NULL DEFAULT 'active', account_reason TEXT NOT NULL DEFAULT '', email TEXT, phone TEXT)""",
@@ -31,23 +41,19 @@ STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS platform_entry_tokens (
               token_hash TEXT PRIMARY KEY, platform TEXT NOT NULL, account_id TEXT NOT NULL,
               issued_for_user_id TEXT REFERENCES users(id), expires DOUBLE PRECISION NOT NULL, used_at TEXT)""",
-    """CREATE TABLE IF NOT EXISTS profile_submissions (
-              id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), last_modified_at TEXT NOT NULL,
-              snapshot TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
-              reviewer TEXT REFERENCES users(id), submitted_at TEXT NOT NULL, reviewed_at TEXT, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}')""",
     """CREATE TABLE IF NOT EXISTS sessions (
               token TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id),
               csrf TEXT NOT NULL, expires DOUBLE PRECISION NOT NULL, auth_method TEXT NOT NULL DEFAULT 'local', access_scope TEXT NOT NULL DEFAULT 'full')""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS single_root_account ON users(is_root) WHERE is_root=1""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_email ON users(email) WHERE email IS NOT NULL""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_phone ON users(phone) WHERE phone IS NOT NULL""",
+)
+
+PROVISION_LEGACY = (
     """CREATE TABLE IF NOT EXISTS provision_jobs (
               id TEXT PRIMARY KEY, submission_id TEXT UNIQUE REFERENCES profile_submissions(id),
               status TEXT NOT NULL, attempts BIGINT NOT NULL DEFAULT 0,
               error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0, registration_phase TEXT NOT NULL DEFAULT 'queued')""",
-    """CREATE INDEX IF NOT EXISTS submission_owner_time ON profile_submissions(user_id,submitted_at)""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS single_root_account ON users(is_root) WHERE is_root=1""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_email ON users(email) WHERE email IS NOT NULL""",
-    """CREATE UNIQUE INDEX IF NOT EXISTS unique_account_phone ON users(phone) WHERE phone IS NOT NULL""",
-    """CREATE TABLE IF NOT EXISTS avatar_schema_version(version BIGINT PRIMARY KEY)""",
-    """INSERT INTO avatar_schema_version(version) VALUES (1) ON CONFLICT DO NOTHING""",
 )
 
 PRIVATE_LEGACY = (

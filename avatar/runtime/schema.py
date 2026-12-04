@@ -1,6 +1,7 @@
 """Install the application stores inside the database startup transaction."""
+from functools import partial
+
 from avatar.contracts.profile_fields import FIELDS, FIXED_PUBLIC_FIELDS
-from avatar.core.migrations.identity_records import identity_records_migrated
 from avatar.core.postgres_schema import install_core_schema
 from avatar.core.private_access import install_avatar_directory
 from avatar.knowledge.everos_storage import ensure_schema
@@ -9,9 +10,8 @@ from avatar.rag.stores.postgres import install_vector_schema
 
 
 def install_schema(connection):
-    install_core_schema(connection)
-    if identity_records_migrated(connection):
-        install_avatar_directory(connection, FIELDS, FIXED_PUBLIC_FIELDS)
+    install_core_schema(connection, install_directory=partial(install_avatar_directory,
+        profile_fields=FIELDS, fixed_public_fields=FIXED_PUBLIC_FIELDS))
     initialize_system_tasks(connection)
     install_vector_schema(connection)
     ensure_schema(connection)
