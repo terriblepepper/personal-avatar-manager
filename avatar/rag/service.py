@@ -15,7 +15,7 @@ from avatar.rag.indexing.service import FileRag,revision
 from avatar.rag.invalidation import signature
 from avatar.files.library.catalog import fit_catalog, fit_text_rows
 from avatar.rag.query import FileQuery, file_catalog
-from avatar.conversation.tools.material_search import MaterialDiscovery
+from avatar.rag.material_search import MaterialDiscovery
 from avatar.files.library.folders import with_folder_captions
 
 

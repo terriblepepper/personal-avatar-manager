@@ -24,7 +24,7 @@ async def answer_town(chat, files, target, context, session, *, principal=None, 
     user = {'id': target['user_id'], 'username': target['username'], 'account_status': target['account_status']}
     question = '\n\n用户补充：'.join(resume['inputs'])
     request = ChatRequest(channel='avatar', message=question)
-    overview, model = await run_blocking(chat.context, user, request, target, private_access=False)
+    overview, model = await run_blocking(chat.context, user, request, target, private_access=False, town=True)
     config, key, system, history = model
     config = {**config, '_aip_stream_state':stream_state, '_omit_source_citations':True}
     if not config.get('_direct_chat'):
@@ -57,6 +57,7 @@ async def answer_town(chat, files, target, context, session, *, principal=None, 
     try:
         with model_io_scope(progress,private=False):
             if config.get('_direct_chat'):
+                config['_aip_status'] = progress
                 progress({'type':'status','stage':'result_writing'})
                 model = await chat.prepare_direct(model, conversation, question)
                 result = await chat.model_client.generate(*model, question)

@@ -3,7 +3,7 @@ import uuid
 from typing import Annotated
 from fastapi import HTTPException
 from pydantic import ConfigDict, Field, field_validator
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 
 
 class PublicMaterialRequest(ToolArguments):

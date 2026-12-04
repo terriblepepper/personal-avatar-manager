@@ -6,7 +6,6 @@ import time
 import uuid
 from weakref import WeakValueDictionary
 from contextlib import ExitStack
-from datetime import datetime, timezone
 from fastapi import HTTPException
 from avatar.accounts.auth import prune_auth_limits
 from avatar.core.text_budget import fits_text_budget
@@ -26,7 +25,7 @@ from avatar.protocols.tasks.town_files import TownFiles
 from avatar.protocols.tasks.visitor_quota import charge_visitor, visitor_busy
 from avatar.protocols.tasks.guest_maintenance import expire_guests, expired_guest
 from avatar.protocols.tasks.town_answer import answer_town
-from avatar.protocols.tasks.town_progress import PROGRESS_INTERVAL, WORKING_TIMEOUT, WorkingProgress
+from avatar.protocols.tasks.town_progress import WORKING_TIMEOUT, WorkingProgress, working_snapshot
 
 
 log = logging.getLogger('uvicorn.error.' + __name__)
@@ -151,11 +150,7 @@ class PersonalTaskService:
         if progress and progress.result_id==result['id']:
             return progress.view(result)
         # Another worker can own the lease. Keep the leader connected while its status is checked.
-        tick = int(time.time()) // PROGRESS_INTERVAL * PROGRESS_INTERVAL
-        stamp = datetime.fromtimestamp(tick,timezone.utc).isoformat()
-        return {**result, 'id':uuid.uuid5(uuid.NAMESPACE_OID,f"{result['id']}:{tick}").hex,
-                'sentAt':max(result['sentAt'],stamp),'status':{**result['status'],'dataItems':[
-                    {'type':'text','text':'任务已受理，正在等待执行进度更新'}]}}
+        return working_snapshot(result, '任务已受理，正在等待执行进度更新')
 
     # 职责：原子认领任务并处理幂等查询、完成及取消。
     # 输入：command、context 已由真实传输认证，aic/user_id 为固定端点身份。
@@ -290,9 +285,11 @@ class PersonalTaskService:
             return self.admit_in(db, cleanup, command, context, user_id, aic, target, principal,
                                  public, scope, operation, session)
 
-    def admit_in(self, db, cleanup, command, context, user_id, aic, target, principal, public, scope, operation, session):
+    def admit_in(self, db, cleanup, command, context, user_id, aic, target, principal, public, scope, operation, session,
+                 *, receipt_accepted_at=None):
         scope_peer = scope[1]
         row = self.task_row(db, scope, replace_expired=(operation == 'start'))
+        max_concurrent = self.settings.town_gateway_concurrency if public and principal.get('shared_gateway') else 1
         run = {}
         deliveries = []
         restarting = False
@@ -323,7 +320,7 @@ class PersonalTaskService:
             if restarting:
                 if turns.work_expired(document):
                     return 'view', scope, turns.expire_in(db,row,document)
-                if public and visitor_busy(db,aic,scope_peer):
+                if public and visitor_busy(db, aic, scope_peer, document['sessionId'], max_concurrent):
                     return 'view', scope, turns.public_result(document)
             if not restarting:
                 if operation != 'continue':
@@ -354,7 +351,7 @@ class PersonalTaskService:
             if sum(len(text) + 8 for text in inputs) > 16000:
                 raise ManagementTaskError(-32602,'本任务补充内容已达上限，请结束后使用新任务整理要求')
             if public:
-                charge_visitor(db, user_id, aic, scope_peer, principal['visitor_id'])
+                charge_visitor(db, user_id, aic, scope_peer, principal['visitor_id'], session, max_concurrent)
             run.update(run_id=run.get('run_id') or uuid.uuid4().hex, owner=user_id, sources=revision, skills=selected,
                        inputs=inputs, input_id=command['id'], supplement=question if len(inputs)>1 else '')
         accepted_at = time.time()
@@ -362,9 +359,11 @@ class PersonalTaskService:
             run['work_until'] = accepted_at + WORKING_TIMEOUT
         run['automatic'] = bool(restarting)
         run.pop('restart', None)
-        result = {'type': 'task-result', 'id': uuid.uuid4().hex, 'sentAt': now(), 'senderRole': 'partner',
+        previous = document['status'].get('stateChangedAt') if row else receipt_accepted_at
+        stamp = turns.next_state_time(previous)
+        result = {'type': 'task-result', 'id': uuid.uuid4().hex, 'sentAt': stamp, 'senderRole': 'partner',
                   'senderId': aic, 'mentions': [context.peer_aic], 'taskId': scope[-1],
-                  'sessionId': session or uuid.uuid4().hex, 'status': {'state': 'working', 'stateChangedAt': now()}, 'products': []}
+                  'sessionId': session or uuid.uuid4().hex, 'status': {'state': 'working', 'stateChangedAt': stamp}, 'products': []}
         if context.group_id:
             result['groupId'] = context.group_id
         if deliveries:

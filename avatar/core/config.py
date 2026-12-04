@@ -141,7 +141,11 @@ class Settings:
     sandbox_pool_scale_window: float = 300
     sandbox_ready_timeout: float = 45
 
+    town_gateway_concurrency: int = 4
+
     def __post_init__(self):
+        if not 1 <= self.town_gateway_concurrency <= 8:
+            raise ValueError('小镇匿名网关并发须为 1 至 8')
         if self.amp_heartbeat_interval != 0 and not 5 <= self.amp_heartbeat_interval <= 300:
             raise ValueError('AMP 心跳周期须为 0 或 5 至 300 秒')
         if self.amp_heartbeat_log_max_bytes < 1 or not 0 <= self.amp_heartbeat_log_backups <= 100:
@@ -231,4 +235,5 @@ class Settings:
                    amp_heartbeat_interval=float(interval),
                    amp_heartbeat_log_max_bytes=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
                    amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
-                   amp_kafka_brokers=brokers)
+                   amp_kafka_brokers=brokers,
+                   town_gateway_concurrency=int(os.getenv('AVATAR_TOWN_GATEWAY_CONCURRENCY') or 4))

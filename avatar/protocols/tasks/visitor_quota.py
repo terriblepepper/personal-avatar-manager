@@ -49,16 +49,18 @@ def check_quota(db, owner, visitor, day):
 
 
 
-def charge_visitor(db, owner, aic, scope_peer, visitor):
+def charge_visitor(db, owner, aic, scope_peer, visitor, session, max_concurrent):
     timestamp = now()
     check_quota(db, owner, visitor, timestamp[:10])
-    if visitor_busy(db, aic, scope_peer):
+    if visitor_busy(db, aic, scope_peer, session, max_concurrent):
         raise ManagementTaskError(-32010, '该访客已有请求正在处理')
     db.execute('INSERT INTO town_visitor_requests VALUES(?,?,?)', (owner, visitor, timestamp))
 
 
-def visitor_busy(db, aic, peer):
-    return db.execute("""SELECT 1 FROM avatar_aip_tasks WHERE local_aic=? AND peer_aic=?
-        AND ((document::jsonb->'status'->>'state')='working' OR document::jsonb->'_wit'->>'writer' IS NOT NULL)
-        AND deadline>? LIMIT 1""",
-        (aic,peer,time.time())).fetchone() is not None
+def visitor_busy(db, aic, peer, session, max_concurrent):
+    # Admission already holds the owner's PostgreSQL write lock across the check and insert.
+    return db.execute("""SELECT count(*) >= ? OR coalesce(bool_or(
+            coalesce(nullif(session_id,''), document::jsonb->>'sessionId') = nullif(?,'')), false)
+        FROM avatar_aip_tasks WHERE local_aic=? AND peer_aic=?
+        AND (document::jsonb#>>'{status,state}'='working' OR document::jsonb->'_wit'->>'writer' IS NOT NULL)
+        AND deadline>?""", (max_concurrent, session, aic, peer, time.time())).fetchone()[0]

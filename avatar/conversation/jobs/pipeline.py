@@ -114,6 +114,6 @@ def sandbox_inputs(chat, user_id, parent_id, files, saved=(), pause_id=None, *, 
             path = materials.new(user_id,name) if directory is materials else file_directory.path(user_id,parent_id,name)
             inputs[identifier] = {
                 'path':'inputs/'+identifier+'/'+Path(item['filename']).name,
-                'scan':lambda maximum, keep, path=path, expected=item.get('sha256'): read(path, expected, maximum, keep),
+                'scan':lambda maximum, keep, path=path, expected=dict(item).get('sha256'): read(path, expected, maximum, keep),
             }
     return inputs

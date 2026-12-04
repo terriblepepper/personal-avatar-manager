@@ -1,7 +1,7 @@
 """Apply anchored edits to a previously read original, then use the normal creation validator."""
 from pydantic import BaseModel, ConfigDict, Field
 
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 
 

@@ -180,6 +180,8 @@ class ModelClient:
             async for event in events:
                 if event['type']=='result':
                     return event['result']
+                if event['type'] == 'status' and (progress := config.get('_aip_status')):
+                    progress(event)
                 if report and event.get('stage') in ('waiting', 'processing', 'model_progress', 'stream_retry'):
                     message = f"{purpose}{attempt} · {event['message']}"
                     if event['stage'] == 'stream_retry':

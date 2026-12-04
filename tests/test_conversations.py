@@ -456,6 +456,7 @@ def test_sandbox_zip_upload_stays_in_the_authorized_chat(context, tmp_path, monk
 def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch):
     import asyncio,json
     from avatar.conversation.jobs.pipeline import generation_scope
+    from avatar.sandbox.tool import PythonArguments
     app,client,_=context;store,user,_,cid=jobs;chat=app.state.chat
     with app.state.database.connect(write=True) as db:
         db.execute('UPDATE chat_conversations SET tools_config=? WHERE id=?',('{"python":false}',cid))
@@ -484,18 +485,18 @@ def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch)
     context=({'context_tokens':32768,'max_tokens':16},'key','system\n'+json.dumps({'available_skills':[]}),[])
     async def use_sandbox():
         public=await chat.prepare(user,request(cid,'inputs'),{**overview,'_private_context':False},context,session)
-        public_tool=public[0]['_execute_entry_tool']
+        public_tool=public[0]['_tool_turn'].tools['run_python'].execute
         assert public[0]['_sandbox_https_enabled'] is False
         with pytest.raises(ValueError,match='未授权文件'):
-            await public_tool('run_python',{'code':'print(1)','input_file_ids':[original]})
-        assert (await public_tool('run_python',{'code':'print(2)'}))['status']=='success'
+            await public_tool(PythonArguments(code='print(1)', input_file_ids=[original]))
+        assert (await public_tool(PythonArguments(code='print(2)')))['status']=='success'
         captured.clear()
         prepared=await chat.prepare(user,request(cid,'inputs'),overview,context,session)
-        tool=prepared[0]['_execute_entry_tool']
+        tool=prepared[0]['_tool_turn'].tools['run_python'].execute
         with pytest.raises(ValueError,match='未授权文件'):
-            await tool('run_python',{'code':'print(1)','input_file_ids':[late]})
+            await tool(PythonArguments(code='print(1)', input_file_ids=[late]))
         assert not captured
-        receipt=await tool('run_python',{'code':'print(1)','input_file_ids':[original]})
+        receipt=await tool(PythonArguments(code='print(1)', input_file_ids=[original]))
         assert receipt['status']=='success'
         assert captured['inputs/'+original+'/original.txt']==b'original'
         with store.database.connect(write=True) as db:db.execute('DELETE FROM attachments WHERE id=?',(original,))
@@ -733,3 +734,34 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     assert rows[0]['task_event']['can_retry']
     assert rows[0]['attachments'][0]['promoted_id']==own_copy
     assert app.state.chat.chat_files.list(owner,cid)[0]['promoted_id']==own_copy
+
+
+def test_model_attachment_catalog_is_bounded_and_public_profile_is_complete(provisioned_context):
+    from avatar.core.db import now
+    from avatar.core.tokens import estimate
+
+    app, client, _ = provisioned_context
+    user = client.get('/api/auth/me').json()['user']
+    stamp = now()
+    with app.state.database.connect(write=True) as db:
+        for i in range(81):
+            db.execute("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extraction_status,
+                created_at,saved_at,visibility,relative_path) VALUES(?,?,?,'text/plain',1,?,'ready',?,?,?,?)""",
+                (f'file-{i}', user['id'], f'material-{i}.txt', f'{i:064x}', stamp, stamp,
+                 'public' if i < 80 else 'private', f'material-{i}.txt'))
+    req = ChatRequest(channel='avatar', message='请介绍 material-79.txt')
+    from avatar.conversation.tools.builtin import MERMAID_INSTRUCTIONS
+    overview, model = app.state.chat.context(user, req, town=True)
+    assert MERMAID_INSTRUCTIONS not in model[2]
+    background = json.loads(model[2].split('\n', 1)[1])
+    shown = background['attachments']
+    assert len(shown) <= 12 and shown[0]['id'] == 'file-79'
+    catalog = {key:background[key] for key in ('attachments','attachments_summary')}
+    assert estimate(json.dumps(catalog, ensure_ascii=False)) <= 800
+    assert not any({'text_excerpt','excerpt_only','download_url'} & row.keys() for row in shown)
+    assert background['attachments_summary']['total'] == 80
+    assert background['attachments_summary']['shown'] == len(shown)
+    aic = overview['agent']['aic']
+    files = app.state.service.public_avatar(aic)['profile']['attachments']
+    assert len(files) == 80 and {row['id'] for row in files} == {f'file-{i}' for i in range(80)}
+    assert all(row['download_url'] == f"/api/avatars/{aic}/attachments/{row['id']}" for row in files)

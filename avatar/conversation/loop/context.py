@@ -4,7 +4,7 @@ import json
 
 from pydantic import Field
 
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 from avatar.conversation.loop.store import MemoryRunStore, RunConflict
 from avatar.core.execution import run_blocking
 from avatar.core.tokens import estimate

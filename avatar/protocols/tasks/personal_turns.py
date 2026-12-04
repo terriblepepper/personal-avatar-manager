@@ -1,4 +1,5 @@
 """小镇个人任务的执行权、恢复条件和原子协议回执。"""
+from datetime import datetime, timedelta
 import hashlib
 import json
 import logging
@@ -36,6 +37,15 @@ def audit_outcome(document, run, reason, *, previous_run=None):
 def without_file_products(products):
     return [{**product,'dataItems':[item for item in product['dataItems'] if item['type']!='file']}
             for product in products]
+
+
+def next_state_time(previous=None):
+    stamp = now()
+    if previous is None:
+        return stamp
+    # Distinct transitions must stay ordered even when the wall clock stalls or moves back.
+    return max(datetime.fromisoformat(stamp),
+               datetime.fromisoformat(previous) + timedelta(microseconds=1)).isoformat()
 
 
 def public_result(document):
@@ -76,10 +86,11 @@ def close_in(db, row, document, state, message=None, *, reason=None):
         document['products'] = without_file_products(document.get('products',()))
     lease_release(db, run)
     clear_run(db, row, run)
-    status = {'state':state,'stateChangedAt':now()}
+    stamp = next_state_time(document['status'].get('stateChangedAt'))
+    status = {'state':state,'stateChangedAt':stamp}
     if message:
         status['dataItems']=[{'type':'text','text':message}]
-    document.update(id=uuid.uuid4().hex,sentAt=now(),status=status)
+    document.update(id=uuid.uuid4().hex,sentAt=stamp,status=status)
     db.execute('UPDATE avatar_aip_tasks SET document=?,deadline=NULL WHERE task_number=?',(dump(document),row['task_number']))
     if 'direct_peer' in row.keys() and row['direct_peer']:
         settle_in(db, row['task_number'], 'interrupted' if reason=='interrupted' else state)
@@ -112,7 +123,8 @@ def interrupt_in(db, row, document):
         clear_run(db, row, run)
         document.pop('_file_deliveries',None)
         state, message = 'failed', '上一次操作缺少可安全恢复的回执，请核对已有结果后重新发起任务'
-    document.update(id=uuid.uuid4().hex, sentAt=now(), status={'state':state, 'stateChangedAt':now(),
+    stamp = next_state_time(document['status'].get('stateChangedAt'))
+    document.update(id=uuid.uuid4().hex, sentAt=stamp, status={'state':state, 'stateChangedAt':stamp,
                     'dataItems':[{'type':'text','text':message}]})
     db.execute('UPDATE avatar_aip_tasks SET document=?,deadline=NULL WHERE task_number=?', (dump(document), row['task_number']))
     audit_outcome(document, run, 'writer_interrupted')
@@ -165,7 +177,8 @@ def finish_in(db, rowid, result, run, state, message, *, reason=None, delivery=N
         return public_result(current)
     if current['_agent_resume'].get('owner') != run['owner']:
         raise RunConflict('原任务账户已改变')
-    document = {**result,'id':uuid.uuid4().hex,'sentAt':now(),'status':{'state':state,'stateChangedAt':now()}}
+    stamp = next_state_time(current['status'].get('stateChangedAt'))
+    document = {**result,'id':uuid.uuid4().hex,'sentAt':stamp,'status':{'state':state,'stateChangedAt':stamp}}
     lease_release(db,current['_agent_resume'])
     if state=='awaiting-completion':
         document['_audit_run_id'] = run['run_id']

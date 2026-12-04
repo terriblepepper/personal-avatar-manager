@@ -11,7 +11,7 @@ from avatar.core.text_budget import AgentText
 from avatar.core.execution import run_blocking
 from avatar.rag.reading import ReadRequest
 from avatar.conversation.tools.material_delivery import SearchArguments
-from avatar.conversation.tools.schemas import ToolArguments
+from avatar.contracts.tool_arguments import ToolArguments
 from avatar.conversation.avatar_assistant import LIST_AVATARS, CatalogArguments
 from avatar.conversation.loop.file_context import load_explicit_files
 from avatar.conversation.loop.runtime import SUPPORTED_CHECKPOINTS

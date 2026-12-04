@@ -20,7 +20,7 @@ from avatar.protocols.tasks.store import ManagementTaskError
 
 
 TERMINAL = ('completed', 'canceled', 'failed', 'rejected')
-log = logging.getLogger(__name__)
+log = logging.getLogger('uvicorn.error.' + __name__)
 
 
 class PersonalDirect:
@@ -75,7 +75,13 @@ class PersonalDirect:
         incoming = asyncio.Event()
         self.admissions[incoming] = context.local_aic
         try:
-            return await self.admitted(command, context, owner, target, principal, authorize, audit)
+            result = await self.admitted(command, context, owner, target, principal, authorize, audit)
+            op = command['command']
+            if op in ('get', 'cancel', 'complete'):
+                trace = log.debug if op == 'get' else log.info
+                trace('Personal AIP op=%s taskId=%.128r sessionId=%.128r peer=%.128r state=%s resultId=%.128r',
+                      op, result['taskId'], result['sessionId'], context.peer_aic, result['status']['state'], result['id'])
+            return result
         finally:
             self.admissions.pop(incoming, None)
             incoming.set()
@@ -162,11 +168,14 @@ class PersonalDirect:
                         or op == 'cancel' and state in TERMINAL
                         or op == 'continue' and state not in ('awaiting-input','awaiting-completion')):
                     raise ManagementTaskError(-32004, '当前任务状态不允许此操作')
+            accepted_at = turns.now() if op == 'start' else None
             action, scope, payload = self.tasks.admit_in(db, cleanup, command, context, owner, scope[0],
-                target, principal, principal is not None, scope, op, scope[3])
+                target, principal, principal is not None, scope, op, scope[3], receipt_accepted_at=accepted_at)
             if action == 'start':
                 rowid, working, _, _ = payload
-                receipt = {**working, 'id':uuid4().hex, 'status':{**working['status'], 'state':'accepted' if op=='start' else 'working'}}
+                receipt = {**working, 'id':uuid4().hex}
+                if accepted_at is not None:
+                    receipt.update(sentAt=accepted_at, status={'state':'accepted', 'stateChangedAt':accepted_at})
             else:
                 rowid = row['task_number']
                 receipt = payload[1] if action == 'cancel' else payload

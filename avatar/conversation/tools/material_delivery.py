@@ -5,8 +5,8 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import ConfigDict, Field, model_validator
 
-from avatar.conversation.tools.schemas import ToolArguments
-from avatar.conversation.tools.material_search import MaterialDiscovery
+from avatar.contracts.tool_arguments import ToolArguments
+from avatar.rag.material_search import MaterialDiscovery
 from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.text_budget import AgentText
 from avatar.core.execution import run_blocking
