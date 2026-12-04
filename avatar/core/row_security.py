@@ -2,10 +2,11 @@
 from psycopg import sql
 
 from avatar.core.chat_messages import all_user_tables, table_name_for
-from avatar.core.migrations import account_record_types as account, identity_record_types as identity
+from avatar.core.migrations import account_record_types as account, identity_record_types as identity, wire_record_types as wire
 from avatar.core.migrations.identity_records import identity_records_migrated
 from avatar.core.migrations.user_data import (KEY_TABLE, PARENT, PEER_METADATA, RECORDS,
                                              account_records_migrated, private_records_migrated)
+from avatar.core.migrations.wire_records import wire_records_migrated
 from avatar.core.private_access import IDENTITY, OWNER
 
 PRIVATE = (
@@ -33,8 +34,7 @@ APPLICATION_AUTHORIZED = frozenset("""
     account_reviews active_souls agent_activity_cursors agent_dialogue_controls agent_dialogue_preferences
     agent_intents agent_loop_chunks agent_loop_runs agent_notifications agent_peer_auto_accept agent_pending_inputs
     agent_protocol_controls agent_request_receipts agent_session_members agent_skill_collections agent_skills
-    agent_task_members agent_task_memories agent_wire_audits agent_wire_command_times agent_wire_delegated_results
-    agent_wire_receipts agent_wire_results attachment_collections audit_events avatar_aip_task_commands
+    agent_task_members agent_task_memories attachment_collections audit_events avatar_aip_task_commands
     avatar_aip_tasks avatar_direct_receipts avatar_dispatch_events avatar_entity_ports avatar_identity_changes
     avatar_identity_jobs avatar_records embedding_settings everos_archive_blobs everos_archive_rows everos_queue
     everos_vector_stage everos_vectors identity_migration_previews knowledge_asset_updates knowledge_assets
@@ -166,7 +166,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys():
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -178,6 +178,8 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
             restricted = sql.SQL('UPDATE, DELETE') if table in ('audit_events','agent_protocol_controls') else sql.SQL('INSERT, UPDATE, DELETE')
             connection.execute(sql.SQL('REVOKE {} ON {} FROM {}').format(restricted,relation,sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {} TO {}').format(PORT_LOOKUP, roles))
+    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_wire_insert_owner(text),'
+                               'avatar_wire_reverse_fingerprint(text,text,text) TO {}').format(roles))
     connection.execute(sql.SQL('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(ns, roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text) TO {}').format(roles))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_drop_user_chat_table(text) TO {}').format(sql.Identifier(service)))
@@ -343,7 +345,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Account record migration is required')
     if not identity_records_migrated(connection):
         raise ValueError('Identity record migration is required')
-    expected_views = ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS
+    if not wire_records_migrated(connection):
+        raise ValueError('Peer protocol record migration is required')
+    expected_views = ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys()
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}

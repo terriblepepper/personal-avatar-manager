@@ -1,6 +1,8 @@
 """Consolidate typed personal records in the existing account message partitions."""
 from psycopg import sql
 
+from avatar.core.migrations import wire_record_types as wire
+
 from avatar.core.chat_messages import all_user_tables, ensure_user_table, install_message_view
 from avatar.core.postgres_helpers import install_model_sources
 from avatar.core.migrations import account_record_types as account, identity_record_types as identity, private_record_types as private
@@ -82,13 +84,17 @@ def _predicate(name, identifier):
     return f"record_kind = '{name}' AND {bound}"
 
 
-def _shape_constraint(*, account_records=False, identity_records=False):
+def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
         layouts = layouts | identity.FIELDS
         records = records | identity.RECORDS
     optional = private.NULLABLE.union(TOWN_FIELDS, ('visibility',), identity.NULLABLE)
+    if wire_records:
+        layouts = layouts | wire.FIELDS
+        records = records | wire.RECORDS
+        optional = optional | wire.NULLABLE
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -177,6 +183,8 @@ def _legacy_table(connection, table):
 
 def _copy_records(connection, table, owner, fields, identifier, *, source=None):
     names = COLUMN_NAMES | identity.COLUMN_NAMES if table in identity.RECORDS else COLUMN_NAMES
+    if table in wire.RECORDS:
+        names = wire.COLUMN_NAMES
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())

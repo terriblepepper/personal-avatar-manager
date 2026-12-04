@@ -181,7 +181,8 @@ class AgentDialogues:
 
     async def cancel(self,user,identifier):
         def pause():
-            with self.database.connect(write=True) as db:
+            # A verified task member can pause the other participant's active protocol command.
+            with service_database_access(), self.database.connect(write=True) as db:
                 row=self.session_store.owned(db,user,identifier)
                 if row['status'] in ('ended','paused') or row['status']=='awaiting_input' and row['agent_checkpoint']:
                     return self.session_store.views(db,[row],user)[0]

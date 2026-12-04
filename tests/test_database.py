@@ -105,6 +105,7 @@ def seed_legacy_chat_messages(conn):
     with (patch('avatar.core.postgres_schema.migrate_private_records'),
           patch('avatar.core.postgres_schema.migrate_account_records'),
           patch('avatar.core.postgres_schema.migrate_identity_records'),
+          patch('avatar.core.postgres_schema.migrate_wire_records'),
           patch('avatar.core.postgres_schema.install_shared_sources')):
         install_schema(conn)
     conn.execute("DELETE FROM data_migrations WHERE name='user-chat-message-tables-v1'")
@@ -156,6 +157,12 @@ def seed_legacy_chat_messages(conn):
 def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_sequence):
     with psycopg.connect(postgres_url) as conn:
         seed_legacy_chat_messages(conn)
+        conn.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES ('a','current-a','{}','{}','x','x','x')""")
+        conn.execute("""INSERT INTO avatar_identity_changes(user_id,old_aic,new_aic,created_at)
+            VALUES ('a','legacy-a','current-a','x')""")
+        conn.execute("""INSERT INTO agent_wire_results VALUES
+            ('legacy-command','legacy-a','external-peer','session','task','completed','{}',42)""")
         conn.execute("SELECT setval('chat_messages_id_seq',%s)", (legacy_sequence,))
         install_schema(conn)
         tables = dict(all_user_tables(conn))
@@ -174,6 +181,12 @@ def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_seque
                             "AND connamespace=current_schema()::regnamespace").fetchone() == (0,)
 
         install_schema(conn)
+        assert conn.execute("SELECT result_number,document FROM agent_wire_results").fetchone() == (42, '{}')
+        assert conn.execute(sql.SQL("SELECT wire_local_aic FROM {} WHERE record_kind='agent_wire_results'")
+                            .format(a)).fetchone() == ('legacy-a',)
+        assert conn.execute("""INSERT INTO agent_wire_results VALUES
+            ('new-command','current-a','external-peer','session','task','working','{}')
+            RETURNING result_number""").fetchone() == (43,)
         assert conn.execute(rows.format(a)).fetchall() == expected
         assert conn.execute("SELECT message_id,position FROM chat_message_materials").fetchone() == (200, 2)
         assert conn.execute("""SELECT (SELECT message_id FROM chat_file_usages),
@@ -928,6 +941,13 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     '{"name":"Public Name","email":"private email","bio":"unset bio","visibility":{"name":"private","email":"private","bio":null}}','x','x','x','retired')""")
                 admin.execute("INSERT INTO account_reviews(user_id,approved,reason,created_at) VALUES ('rls-a',1,'private review','x')")
                 admin.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES (NULL,'system','private system event','','x')")
+                ensure_user_table(admin, 'rls-b')
+                admin.execute("""INSERT INTO avatar_identity_changes(user_id,old_aic,new_aic,created_at)
+                    VALUES ('rls-a','historic-fixture','formal-fixture','x'),
+                           ('rls-b','other-fixture','next-fixture','x')""")
+                admin.execute("""INSERT INTO agent_wire_receipts VALUES
+                    ('historic-fixture','other-fixture','reverse','private-a','private document'),
+                    ('other-fixture','historic-fixture','command','legacy fingerprint','other document')""")
                 install_row_security(admin, runtime, worker)
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
@@ -952,6 +972,18 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     for _ in range(2):
                         conn.execute("INSERT INTO agent_peer_auto_accept(user_id,peer_user_id) VALUES ('rls-a','rls-b') ON CONFLICT DO NOTHING")
                     assert conn.execute('SELECT count(*) FROM agent_peer_auto_accept').fetchone()[0] == 1
+                    conn.execute("""INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at)
+                        VALUES ('historic-fixture','other-fixture','command','x')""")
+                    assert conn.execute("SELECT fingerprint FROM agent_wire_receipts").fetchone()[0] == 'private-a'
+                    assert conn.execute("SELECT avatar_wire_reverse_fingerprint('historic-fixture','other-fixture','command')").fetchone()[0] == 'legacy fingerprint'
+                    assert conn.execute("SELECT avatar_wire_reverse_fingerprint('other-fixture','historic-fixture','reverse')").fetchone()[0] is None
+                    for statement in (
+                        "INSERT INTO agent_wire_receipts VALUES ('other-fixture','historic-fixture','forged','x',NULL)",
+                        """INSERT INTO avatar_user_data(id,user_id,record_kind,wire_local_aic,wire_peer_aic,wire_command_id,wire_fingerprint)
+                           VALUES(-12000,'rls-a','agent_wire_receipts','other-fixture','historic-fixture','spoof','x')""",
+                    ):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                            conn.execute(statement)
                     insert(conn, a, 'rls-a')
                     assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
                     conn.execute("INSERT INTO model_settings(user_id,model_config,updated_at) VALUES ('rls-a','{}','x')")
@@ -975,6 +1007,8 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.info.backend_pid == pid
                     assert conn.raw.execute(paths(a)).fetchall() == []
                     assert conn.execute("SELECT port FROM avatar_entity_ports WHERE user_id='rls-a'").fetchone() is None
+                    assert conn.execute("SELECT document FROM agent_wire_receipts").fetchone()[0] == 'other document'
+                    assert conn.execute("DELETE FROM agent_wire_receipts WHERE local_aic='historic-fixture'").rowcount == 0
                     assert conn.execute("SELECT count(*) FROM avatar_records").fetchone()[0]==0
                     assert conn.execute("SELECT count(*) FROM account_reviews").fetchone()[0]==0
                     assert conn.execute("SELECT count(*) FROM audit_events").fetchone()[0]==0

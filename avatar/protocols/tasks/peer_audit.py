@@ -38,9 +38,11 @@ class PeerAudit:
         db.execute("""INSERT INTO agent_wire_audits(local_aic,peer_aic,command_id,task_id,session_id,operation,intent_pending,started)
             SELECT ?,?,?,?,?,CASE WHEN command_id=? THEN 'start' ELSE 'continue' END,FALSE,TRUE
             FROM agent_wire_results WHERE local_aic=? AND peer_aic=? AND task_id=? AND session_id=?
-            ORDER BY result_number LIMIT 1 ON CONFLICT(local_aic,peer_aic,command_id) DO NOTHING""",
+            AND NOT EXISTS (SELECT 1 FROM agent_wire_audits a WHERE (a.local_aic,a.peer_aic,a.command_id)=(?,?,?))
+            ORDER BY result_number LIMIT 1""",
             (row['local_aic'], row['peer_aic'], row['command_id'], row['task_id'], row['session_id'], row['command_id'],
-             row['local_aic'], row['peer_aic'], row['task_id'], row['session_id']))
+             row['local_aic'], row['peer_aic'], row['task_id'], row['session_id'],
+             row['local_aic'], row['peer_aic'], row['command_id']))
 
     def pending_entities(self):
         with self.database.connect() as db:
