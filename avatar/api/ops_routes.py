@@ -6,6 +6,7 @@ from fastapi.responses import JSONResponse
 
 from avatar.accounts import auth
 from avatar.accounts.roles import can_view_ops
+from avatar.core.database_access import service_database_access
 from avatar.api.auth_routes import password_session
 from avatar.accounts.schemas import LoginRequest
 
@@ -13,10 +14,11 @@ router = APIRouter(prefix='/api/ops', tags=['运行监控'])
 PRIVATE = {'Cache-Control': 'private, no-store'}
 
 
-def ops_admin(user=Depends(auth.current_user)):
+async def ops_admin(user=Depends(auth.current_user)):
     if user['access_scope'] != 'full' or not can_view_ops(user):
         raise HTTPException(403, '运行监控仅向根管理员和超级管理员开放')
-    return user
+    with service_database_access():
+        yield user
 
 
 @router.post('/login')

@@ -4,6 +4,7 @@ from avatar.accounts.oidc import OidcService
 from avatar.conversation.collaboration.dialogues import AgentDialogues
 from avatar.conversation.jobs.runner import GenerationRunner
 from avatar.core.config import require_database_url, runtime_environment
+from avatar.core.database_access import service_database_access
 from avatar.core.dispatch import Changes
 from avatar.core.monitoring import PlatformMonitor
 from avatar.knowledge.build_worker import SoulBuildWorker
@@ -21,6 +22,7 @@ from avatar.runtime.system_registration import SystemRegistrationRuntime
 from avatar.runtime.wit_runtime import AvatarRuntime
 
 
+@service_database_access()
 def configure(state, settings, provider, run_worker, model_client):
     require_database_url(settings.database_url)
     state.settings = settings

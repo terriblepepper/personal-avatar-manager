@@ -26,6 +26,36 @@ export DATABASE_URL='postgresql:///avatar?user=avatar_app'
 
 连接池按进程配置。 `AVATAR_PG_POOL_MIN` 默认 1，`AVATAR_PG_POOL_MAX` 默认 10，`AVATAR_PG_POOL_TIMEOUT` 默认 30 秒。通过运行监控的连接申请等待和写锁等待指标判断瓶颈。
 
+## PostgreSQL 行级安全
+
+RLS 部署使用独立的迁移所有者、普通运行角色和后台角色。迁移所有者保留建表权限和完整备份能力。用 DBA 创建两个普通登录角色，分别设置 SCRAM 密码。运行角色不得属于所有者或后台角色，也不得拥有业务表、建表、TRUNCATE 或 BYPASSRLS 权限。
+
+    CREATE ROLE avatar_runtime LOGIN NOSUPERUSER NOBYPASSRLS;
+    CREATE ROLE avatar_service LOGIN NOSUPERUSER NOBYPASSRLS;
+
+保留部署现有的迁移所有者。停写并验证恢复点后，通过受保护的会话向迁移命令提供所有者 DSN `AVATAR_PG_MIGRATION_URL`。生产服务的 `.env` 保存 `DATABASE_URL`（普通角色）和 `AVATAR_PG_SERVICE_URL`（后台角色）。迁移 DSN 仅供离线迁移命令使用。普通角色启动时检查已发布策略及授权。
+
+    .venv/bin/python -m avatar.runtime.schema --runtime-role avatar_runtime --service-role avatar_service --phase private
+
+启动并核对注册、登录、历史、附件与后台认领。再停写应用，执行相同命令并指定 `--phase collaboration`。验证双边会话、私有工作区与已共享文件。两个阶段均可重跑。回退协作阶段使用 `--phase collaboration --rollback`。完整回退停写后执行 `--rollback` 并切回原所有者 DSN 与匹配代码。用原所有者或获准的完整备份角色执行 pg_dump，验证隔离恢复的记录计数。
+
+### 表和授权边界
+
+| 范围 | 表 | 普通角色的访问与例外 |
+| --- | --- | --- |
+| 历史及新建消息 | `chat_message_tables`、`chat_messages_u_*` | 注册表只读本人行。消息 CRUD 限表所属账号。创建和授权在同一事务，清空后的删表限后台运维。 |
+| 私有聊天和生成 | `chat_conversations`、`chat_pending`、`chat_generation_jobs`、`conversation_diagrams` | 按内部用户 ID 读写。登记的可见协作工作区允许成员读会话，后台可认领和恢复任务。 |
+| 聊天引用 | `chat_agent_pauses`、`chat_session_skills`、`chat_file_usages`、`chat_message_materials` | 通过会话、文件或资料所有者限制访问。已获准查看共享文件的成员可读其使用关联。 |
+| 上传和共享原件 | `chat_files`、`attachments`、`material_folders` | 普通原件按所有者。当前工作区成员管理共享文件，已有分享记录仅扩大相应文件的读取。已保存公开资料和显式公开目录可读。 |
+| 索引、向量和清理 | `file_rag_documents`、`file_rag_nodes`、`rag_publications`、`rag_lexical_records`、`rag_vector_records`、`file_rag_epochs`、`file_rag_gc`、`rag_schedule_users` | 只写本人索引。公开资料沿文件关系允许检索，公开向量须经当前节点及已发布清单。调度和回收走后台角色。 |
+| 协作 | `agent_peer_sessions`、`agent_dialogues`、`agent_dialogue_messages`、`agent_task_files`、`agent_shared_workspaces` | 会话及任务按双方身份。消息、文件和工作区从所属任务或会话验证。普通角色只可更新消息的发言者索引、状态和传输方式。 |
+| 启动与迁移 | `avatar_schema_version`、`data_migrations`、`avatar_rls_configuration` | 运行时只读。 |
+| 其余表 | `avatar/core/row_security.py` 中的 `APPLICATION_AUTHORIZED` | 会话认证、管理、资料审批、EverOS、协议账本、协作成员及其他既有业务仍由应用授权。新增表须先登记，迁移会拒绝未分类表。 |
+
+HTTP 在认证与 CSRF 校验后绑定内部用户 ID。个人 AIP 按认证后绑定的端点身份执行。聊天生成以持久任务所有者执行，轮询及恢复使用受限后台角色。事务用 `SET LOCAL avatar.user_id`，提交和回滚后作用域随事务释放。账户写锁保持原有含义。
+
+定向验收使用 `tests/test_database.py` 的真实角色回归，并运行会话、资料与协作用例。检查无身份拒绝、跨用户读写、回滚后的连接复用、新表策略和回退后数据完整性。此设计防范应用漏写归属过滤。拥有任意 SQL 执行能力或数据库凭据的主体可以设置事务变量。本机认证和数据库管理员边界由 PostgreSQL 运维单独管理。
+
 ## 历史版本
 
 v1.5.0 直接使用已完成迁移的 PostgreSQL 与账户文件布局。已退役的 SQLite、Chroma 和 EverOS 导入工具及其操作说明保存在 Git 标签 `v1.4.5`。保留旧文件备份供恢复演练。

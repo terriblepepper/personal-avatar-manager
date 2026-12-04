@@ -68,10 +68,11 @@ class PlatformMonitor:
 
     def _postgres(self):
         pool_stats = self.database.pool.get_stats()
+        metrics_pool = getattr(self.database, "service_pool", None) or self.database.pool
         pool = {key: pool_stats.get(key, 0) for key in
                 ('pool_size', 'pool_available', 'requests_waiting', 'requests_queued', 'requests_errors')}
         try:
-            with self.database.pool.connection(timeout=.75) as connection:
+            with metrics_pool.connection(timeout=.75) as connection:
                 connection.execute("SET LOCAL statement_timeout='1s'")
                 backends, commits, rollbacks, deadlocks = connection.execute("""
                     SELECT numbackends,xact_commit,xact_rollback,deadlocks

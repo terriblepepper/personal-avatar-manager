@@ -1,11 +1,19 @@
 # 模块说明：根管理员旧账号迁移接口；输入指定业务账号及真实 User ID 或已登录用户名，先预览再确认，不提供普通用户自助接管。
 from typing import Literal
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from avatar.accounts.auth import current_user
 from avatar.api.dependencies import PageOffset, ShortPageSearch
+from avatar.core.database_access import service_database_access
 
 router = APIRouter(prefix='/api/admin/identity-migration')
+
+async def migration_root(user=Depends(current_user)):
+    if not user['is_root']:
+        raise HTTPException(403, '需要根管理员权限')
+    with service_database_access():
+        yield user
+
 
 
 # 职责：限定迁移预览的目标和显式空账号清理开关。
@@ -42,7 +50,7 @@ class MigrationCommitRequest(BaseModel):
 # 输入：搜索和分页，user 经会话与 CSRF 依赖检查。
 # 结果与约束：服务再次读取数据库确认根权限；不返回用户凭据，不调用 Keycloak 管理接口。
 @router.get('')
-def migration_inventory(request: Request, search: ShortPageSearch = '', offset: PageOffset = 0, user=Depends(current_user)):
+def migration_inventory(request: Request, search: ShortPageSearch = '', offset: PageOffset = 0, user=Depends(migration_root)):
     return request.app.state.identity_migration.inventory(user, search, offset)
 
 
@@ -50,7 +58,7 @@ def migration_inventory(request: Request, search: ShortPageSearch = '', offset: 
 # 输入：固定字段预览请求与根管理员会话。
 # 结果与约束：只创建短期预览记录，不执行迁移、不变更原资料，返回五分钟凭据。
 @router.post('/preview')
-def migration_preview(body: MigrationPreviewRequest, request: Request, user=Depends(current_user)):
+def migration_preview(body: MigrationPreviewRequest, request: Request, user=Depends(migration_root)):
     return request.app.state.identity_migration.preview(user, body)
 
 
@@ -58,5 +66,5 @@ def migration_preview(body: MigrationPreviewRequest, request: Request, user=Depe
 # 输入：一次性凭据和审计备注，不允许提交新的目标覆盖预览。
 # 结果与约束：事务内再校验权限和指纹，冲突整体回滚；迁移不更改原角色/档案/AIC/Key/文件/会话历史。
 @router.post('/commit')
-def migration_commit(body: MigrationCommitRequest, request: Request, user=Depends(current_user)):
+def migration_commit(body: MigrationCommitRequest, request: Request, user=Depends(migration_root)):
     return request.app.state.identity_migration.commit(user, body)

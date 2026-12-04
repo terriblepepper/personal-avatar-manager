@@ -823,3 +823,84 @@ def test_postgres_upgrade_preserves_original_skill(pg_database):
             await runtime.close()
 
     asyncio.run(check())
+
+
+def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url, monkeypatch):
+    from uuid import uuid4
+
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from avatar.core.chat_messages import ensure_user_table
+    from avatar.core.database_access import account_database_access, service_database_access
+    from avatar.core.postgres import PostgresDatabase
+    from avatar.core.row_security import install_row_security, remove_row_security
+
+    suffix = uuid4().hex
+    runtime, worker = 'runtime_' + suffix, 'service_' + suffix
+    roles = sql.SQL(',').join(map(sql.Identifier, (runtime, worker)))
+    options = conninfo_to_dict(postgres_url)
+    password = suffix
+    with psycopg.connect(postgres_url, autocommit=True) as admin:
+        if not admin.execute('SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname=current_user').fetchone()[0]:
+            pytest.skip('requires an isolated PostgreSQL test administrator')
+        try:
+            with admin.transaction():
+                for role in (runtime, worker):
+                    admin.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}')
+                                  .format(sql.Identifier(role), sql.Literal(password)))
+                install_schema(admin)
+                admin.execute("""INSERT INTO users(id,username,password,role,created_at)
+                                  VALUES ('rls-a','a','fixture','user','x'),('rls-b','b','fixture','user','x')""")
+                a = ensure_user_table(admin, 'rls-a')
+                install_row_security(admin, runtime, worker)
+            monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
+            monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
+            with closing(PostgresDatabase(make_conninfo(**{**options, 'user': runtime, 'password': password}),
+                         service_url=make_conninfo(**{**options, 'user': worker, 'password': password}))) as database:
+                database.initialize()
+                def paths(table):
+                    return sql.SQL('SELECT content FROM {}').format(table_identifier(table))
+                def insert(conn, table, uid):
+                    conn.raw.execute(sql.SQL("""INSERT INTO {} (user_id,channel,role,content,created_at)
+                        VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
+                with account_database_access('rls-a'), database.connect(write=True, account_scope='rls-b') as conn:
+                    pid = conn.raw.info.backend_pid
+                    insert(conn, a, 'rls-a')
+                    assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
+                    for statement in (sql.SQL('TRUNCATE {}').format(table_identifier(a)),
+                                      sql.SQL('SET ROLE {}').format(sql.Identifier(worker))):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                            conn.raw.execute(statement)
+                with pytest.raises(RuntimeError), account_database_access('rls-b'), database.connect(write=True) as conn:
+                    assert conn.raw.info.backend_pid == pid
+                    assert conn.raw.execute(paths(a)).fetchall() == []
+                    conn.raw.execute(sql.SQL('DELETE FROM {}').format(table_identifier(a)))
+                    b = ensure_user_table(conn, 'rls-b')
+                    insert(conn, b, 'rls-b')
+                    raise RuntimeError('rollback the new table and user identity')
+                with database.connect() as conn:
+                    assert conn.raw.info.backend_pid == pid
+                    assert conn.raw.execute(paths(a)).fetchall() == []
+                    assert conn.execute('SELECT count(*) FROM chat_message_tables').fetchone()[0] == 0
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        insert(conn, a, 'rls-a')
+                with account_database_access('rls-b'), database.connect(write=True) as conn:
+                    b = ensure_user_table(conn, 'rls-b')
+                    insert(conn, b, 'rls-b')
+                    assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
+                    assert conn.raw.execute(paths(a)).fetchall() == []
+                with account_database_access('rls-a'), database.connect() as conn:
+                    assert conn.raw.execute(paths(b)).fetchall() == []
+                    assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
+                with service_database_access(), database.connect() as conn:
+                    assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
+            with admin.transaction():
+                remove_row_security(admin, runtime, worker)
+                assert (admin.execute(paths(a)).fetchall(), admin.execute(paths(b)).fetchall()) == (
+                    [('rls-a',)], [('rls-b',)])
+        finally:
+            for role in (worker, runtime):
+                exists = admin.execute('SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=%s)', (role,)).fetchone()[0]
+                if exists:
+                    admin.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
+            admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(roles))

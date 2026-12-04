@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 
+from avatar.core.database_access import service_database_access
 from avatar.core.performance import record_duration
 from avatar.core.resource_limits import ServiceLimits
 from avatar.files.parsing import text_worker
@@ -40,7 +41,8 @@ async def lifespan(app):
     tasks = []
 
     def start(coroutine, name):
-        tasks.append(asyncio.create_task(coroutine, name=name))
+        with service_database_access():
+            tasks.append(asyncio.create_task(coroutine, name=name))
 
     async with AsyncExitStack() as stack:
         stack.push_async_callback(asyncio.to_thread, state.database.close)

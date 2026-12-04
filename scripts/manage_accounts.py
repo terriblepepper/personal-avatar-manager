@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 from avatar.accounts.auth import hash_password
 from avatar.core.chat_messages import ensure_user_table
 from avatar.core.config import Settings
+from avatar.core.database_access import service_database_access
 from avatar.core.db import Database, event, now, dump
 from avatar.accounts.schemas import Credentials
 from pydantic import ValidationError
@@ -75,7 +76,7 @@ def main():
         except ValidationError:
             parser.error("用户名或密码不符合要求；用户名 3–40 位指定字符，密码 8–128 位")
     try:
-        with Database.open_existing((args.data_dir or settings.data_dir).resolve(), settings.database_url) as database:
+        with service_database_access(), Database.open_existing((args.data_dir or settings.data_dir).resolve(), settings.database_url, service_url=settings.database_service_url) as database:
             if args.action == "create-admin":
                 create_admin(database, credentials)
             else:

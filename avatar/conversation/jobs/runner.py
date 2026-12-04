@@ -1,6 +1,7 @@
 """Application-owned generation; browsers only observe persisted snapshots."""
 import asyncio
 
+from avatar.core.database_access import account_database_access
 from avatar.core.dispatch import begin_work, wait_work
 import json
 import logging
@@ -214,7 +215,8 @@ class GenerationRunner:
                     queued = await run_blocking(self.store.recover, active)
                     rows = await self.claim(capacity) if queued and capacity > 0 else ()
                     for row in rows:
-                        task = asyncio.create_task(self.execute(row), name='chat-' + row['task_id'])
+                        with account_database_access(row['user_id']):
+                            task = asyncio.create_task(self.execute(row), name='chat-' + row['task_id'])
                         self.tasks.add(task)
                         self.active_jobs[row['task_id']] = (row, task)
                         task.add_done_callback(self.completed)

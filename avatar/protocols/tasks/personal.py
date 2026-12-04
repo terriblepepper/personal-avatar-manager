@@ -1,5 +1,7 @@
 # 模块说明：个人分身 Direct 任务、Keycloak 用户鉴权、会话隔离和真实模型问答。
 import asyncio
+
+from avatar.core.database_access import account_database_access
 import json
 import logging
 import time
@@ -195,7 +197,12 @@ class PersonalTaskService:
         return scope
 
     async def _handle(self, command, context, user_id, aic):
-        target, principal, peer = await self.access(command, context, user_id, aic)
+        with account_database_access(None):
+            target, principal, peer = await self.access(command, context, user_id, aic)
+        with account_database_access(target['user_id']):
+            return await self._authorized(command, context, user_id, aic, target, principal, peer)
+
+    async def _authorized(self, command, context, user_id, aic, target, principal, peer):
         if peer is not None:
             return await peer.handle(command, context, user_id)
         public = principal is not None

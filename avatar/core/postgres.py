@@ -7,15 +7,23 @@ from itertools import chain
 from time import perf_counter
 from contextlib import contextmanager
 
+from psycopg import sql as psql
 from psycopg_pool import ConnectionPool
 
+from avatar.core.database_access import database_access
 from avatar.core.performance import measure, record_duration
 from avatar.core.postgres_schema import install_core_schema
+from avatar.core.row_security import verify_row_security
 
 
 WRITE_LOCK = 1096172626
 SCHEMA_LOCK = 1096172627
 ACCOUNT_WRITE_LOCK = 1096172628
+
+
+def set_database_user(raw, user_id):
+    # SET LOCAL leaves read-only/repeatable-read callers free to set transaction isolation.
+    raw.execute(psql.SQL('SET LOCAL avatar.user_id TO {}').format(psql.Literal(user_id or '')))
 
 
 def lock_schema_transaction(raw, domain, *, account_scope=None, dispatch=None):
@@ -145,6 +153,9 @@ class Connection:
         self.metadata = metadata
         self.compile_static = compile_static
 
+    def bind_new_account(self, user_id):
+        set_database_user(self.raw, user_id)
+
     def _plan(self, sql, constants):
         # Source literals may be cached; runtime-built SQL and its literals stay request-local.
         static = len(sql) <= 8192 and sql in constants
@@ -190,16 +201,21 @@ class Connection:
 
 
 class PostgresDatabase:
-    def __init__(self, url, *, schema=install_core_schema):
+    def __init__(self, url, *, schema=install_core_schema, service_url=None):
         self.install_schema = schema
-        self.pool = ConnectionPool(
+        self.pool = self._pool(url)
+        self.service_pool = self._pool(service_url) if service_url else None
+        self.metadata = {}
+        self.dispatch_enabled = False
+        self.compile_static = lru_cache(maxsize=512)(partial(_compile_sql, self.metadata))
+
+    @staticmethod
+    def _pool(url):
+        return ConnectionPool(
             url, min_size=int(os.getenv('AVATAR_PG_POOL_MIN', '1')),
             max_size=int(os.getenv('AVATAR_PG_POOL_MAX', '10')),
             timeout=float(os.getenv('AVATAR_PG_POOL_TIMEOUT', '30')), open=True,
         )
-        self.metadata = {}
-        self.dispatch_enabled = False
-        self.compile_static = lru_cache(maxsize=512)(partial(_compile_sql, self.metadata))
 
     @staticmethod
     def _has_root(raw):
@@ -212,7 +228,21 @@ class PostgresDatabase:
             lock_schema_transaction(raw, WRITE_LOCK)
             if existing_data and not self._has_root(raw):
                 raise ValueError('数据目录已有账户或旧库，须先完成离线迁移并核对 DATABASE_URL')
-            self.install_schema(raw)
+            rls = raw.execute("SELECT to_regclass('avatar_rls_configuration')").fetchone()[0]
+            if rls or self.service_pool:
+                if not rls or not self.service_pool:
+                    raise ValueError('RLS requires a migrated schema and both runtime and service database roles')
+                roles = raw.execute('SELECT runtime_role::text, service_role::text FROM avatar_rls_configuration').fetchone()
+                identity_query = ('SELECT session_user::text,current_database(),current_schema(),'
+                                  'inet_server_addr(),inet_server_port()')
+                role, *location = raw.execute(identity_query).fetchone()
+                with self.service_pool.connection() as service:
+                    service_role, *service_location = service.execute(identity_query).fetchone()
+                    if (role, service_role) != roles or location != service_location:
+                        raise ValueError('Unexpected RLS database role or schema')
+                    verify_row_security(service, *roles)
+            else:
+                self.install_schema(raw)
             self._load_metadata(raw)
 
     def _load_metadata(self, raw):
@@ -238,8 +268,12 @@ class PostgresDatabase:
     @contextmanager
     def connect(self, write=False, *, account_scope=None):
         started = perf_counter()
-        with self.pool.connection() as raw:
+        user_id, service_access = database_access()
+        pool = self.service_pool if service_access and self.service_pool else self.pool
+        with pool.connection() as raw:
             record_duration('db_pool_acquire', perf_counter() - started)
+            if self.service_pool:
+                set_database_user(raw, user_id)
             if write:
                 with measure('db_write_lock'):
                     lock_schema_transaction(raw, WRITE_LOCK, account_scope=account_scope,
@@ -248,3 +282,5 @@ class PostgresDatabase:
 
     def close(self):
         self.pool.close()
+        if self.service_pool:
+            self.service_pool.close()
