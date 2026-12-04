@@ -23,8 +23,8 @@ class LexicalStore:
         ids,metadata,texts=records
         for identifier,meta,text in zip(ids,metadata,texts,strict=True):
             terms=' '.join(tokens(meta.get('filename','')+' '+meta.get('section','')+' '+text))
-            db.execute("""INSERT INTO rag_lexical_records(user_id,collection,record_id,file_id,source,text,metadata,tokens)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,collection,record_id) DO UPDATE SET
+            db.execute("""INSERT INTO account_record_rag_lexical_records(user_id,collection,record_id,file_id,source,text,metadata,tokens)
+                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,record_kind,collection,record_id) DO UPDATE SET
                 file_id=excluded.file_id,source=excluded.source,text=excluded.text,metadata=excluded.metadata,tokens=excluded.tokens""",
                 (user_id,collection,identifier,meta['file_id'],meta['source'],text,json.dumps(meta,ensure_ascii=False),terms))
 

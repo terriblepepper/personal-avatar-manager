@@ -210,11 +210,18 @@ class PostgresDatabase:
         self.compile_static = lru_cache(maxsize=512)(partial(_compile_sql, self.metadata))
 
     @staticmethod
+    def _configure_pool_connection(raw):
+        # Declarative partition pruning does not need to inspect wide row-shape checks.
+        raw.execute('SET constraint_exclusion TO off')
+        raw.commit()
+
+    @staticmethod
     def _pool(url):
         return ConnectionPool(
             url, min_size=int(os.getenv('AVATAR_PG_POOL_MIN', '1')),
             max_size=int(os.getenv('AVATAR_PG_POOL_MAX', '10')),
-            timeout=float(os.getenv('AVATAR_PG_POOL_TIMEOUT', '30')), open=True,
+            timeout=float(os.getenv('AVATAR_PG_POOL_TIMEOUT', '30')),
+            configure=PostgresDatabase._configure_pool_connection, open=True,
         )
 
     @staticmethod

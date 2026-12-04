@@ -13,44 +13,7 @@ from math import log
 
 import numpy as np
 from psycopg.types.json import Jsonb
-from avatar.core.schema.performance import first_migration
 from avatar.rag.stores.tokenization import tokens
-
-
-def install_vector_schema(connection):
-    account_ids = ('avatar_account_ids' if connection.execute("SELECT to_regclass('avatar_account_ids')").fetchone()[0]
-                   else 'users')
-    connection.execute(f"""
-        CREATE TABLE IF NOT EXISTS rag_vector_records(
-            user_id text NOT NULL REFERENCES {account_ids}(id) ON DELETE CASCADE,
-            collection text NOT NULL,
-            record_id text NOT NULL,
-            document text NOT NULL,
-            metadata jsonb NOT NULL,
-            embedding real[] NOT NULL CHECK (
-                array_ndims(embedding)=1 AND cardinality(embedding)>0
-                AND array_position(embedding,NULL) IS NULL
-                AND NOT embedding && ARRAY['NaN','Infinity','-Infinity']::real[]
-            ),
-            PRIMARY KEY(user_id,collection,record_id)
-        )
-    """)
-    if not first_migration(connection, 'file-rag-filename-revisions-v1'):
-        return
-    # Old revisions omitted the filename. Use the name that was actually embedded.
-    connection.execute("""UPDATE rag_publications p SET revision=p.revision||':'||
-        encode(sha256(convert_to(v.metadata->>'filename', 'UTF8')), 'hex')
-        FROM rag_vector_records v WHERE length(p.revision)=64 AND v.user_id=p.user_id
-        AND v.collection=p.collection AND v.record_id=(p.record_ids::jsonb->>0)
-        AND v.metadata->>'filename' IS NOT NULL""")
-    connection.execute("""UPDATE file_rag_documents d SET revision=p.revision FROM rag_publications p
-        JOIN (SELECT 'profile' AS source,id,user_id,filename FROM attachments
-              UNION ALL SELECT 'chat',id,user_id,filename FROM chat_files) f
-            ON (f.source,f.id,f.user_id)=(p.source,p.file_id,p.user_id)
-        WHERE p.id=d.active_publication AND length(d.revision)=64
-        AND p.revision=d.revision||':'||encode(sha256(convert_to(f.filename,'UTF8')),'hex')""")
-    connection.execute("""UPDATE file_rag_documents SET status='queued',error='',generation=generation+1
-        WHERE status='ready' AND length(revision)=64""")
 
 
 def _cache_bytes(value):
@@ -201,7 +164,7 @@ class PostgresFiles:
             if previous and previous[0] != dimension:
                 raise ValueError('Embedding dimension differs from existing collection')
             with db.raw.cursor() as cursor:
-                cursor.executemany("""INSERT INTO rag_vector_records
+                cursor.executemany("""INSERT INTO account_record_rag_vector_records
                     (user_id,collection,record_id,document,metadata,embedding)
                     VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
                     ((user_id, name, key, text, Jsonb(meta), [float(value) for value in vector])
@@ -216,8 +179,8 @@ class PostgresFiles:
         if not ids:
             return []
         with (nullcontext(connection) if connection is not None else self.database.connect()) as db:
-            rows = db.execute("""SELECT v.record_id,v.document,v.metadata,l.tokens,v.xmin::text FROM rag_vector_records v
-                LEFT JOIN rag_lexical_records l USING (user_id,collection,record_id)
+            rows = db.execute("""SELECT v.record_id,v.document,v.metadata,l.tokens,v.xmin::text FROM account_record_rag_vector_records v
+                LEFT JOIN account_record_rag_lexical_records l USING (user_id,collection,record_id)
                 WHERE v.user_id=? AND v.collection=? AND v.record_id=ANY(?::text[]) ORDER BY v.record_id""",
                 (user_id, name, list(ids)))
             return [dict(id=key, text=text, metadata=meta, tokens=terms, version=version)
@@ -289,8 +252,8 @@ class PostgresFiles:
 
     def _corpus(self, db, user_id, name, identifiers):
         with db.raw.cursor() as cursor:
-            cursor.execute("""SELECT v.record_id, v.xmin::text, l.xmin::text FROM rag_vector_records v
-                LEFT JOIN rag_lexical_records l USING (user_id,collection,record_id)
+            cursor.execute("""SELECT v.record_id, v.xmin::text, l.xmin::text FROM account_record_rag_vector_records v
+                LEFT JOIN account_record_rag_lexical_records l USING (user_id,collection,record_id)
                 WHERE v.user_id=%s AND v.collection=%s AND v.record_id=ANY(%b::text[]) ORDER BY v.record_id""",
                 (user_id, name, list(identifiers)))
             versions = cursor.fetchall()

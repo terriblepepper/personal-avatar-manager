@@ -5,14 +5,12 @@ from avatar.contracts.profile_fields import FIELDS, FIXED_PUBLIC_FIELDS
 from avatar.core.postgres_schema import install_core_schema
 from avatar.core.private_access import install_avatar_directory
 from avatar.protocols.tasks.store import initialize_system_tasks
-from avatar.rag.stores.postgres import install_vector_schema
 
 
 def install_schema(connection):
     install_core_schema(connection, install_directory=partial(install_avatar_directory,
         profile_fields=FIELDS, fixed_public_fields=FIXED_PUBLIC_FIELDS))
     initialize_system_tasks(connection)
-    install_vector_schema(connection)
 
 
 def main():

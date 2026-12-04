@@ -983,6 +983,8 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                         VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
                 with account_database_access('rls-a'), database.connect(write=True, account_scope='rls-b') as conn:
                     pid = conn.raw.info.backend_pid
+                    assert conn.execute("SHOW constraint_exclusion").fetchone()[0] == 'off'
+                    assert conn.execute("SHOW enable_partition_pruning").fetchone()[0] == 'on'
                     assert [row[0] for row in conn.execute("SELECT task_id FROM avatar_aip_tasks")] == ['a-task']
                     assert conn.execute("DELETE FROM avatar_aip_tasks WHERE task_id='b-task'").rowcount == 0
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
@@ -1017,6 +1019,26 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.execute("SELECT certificate FROM avatar_records").fetchone()[0]=='private certificate'
                     conn.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES ('rls-a','a','private owned event','','x')")
                     assert conn.execute("SELECT action FROM audit_events").fetchone()[0]=='private owned event'
+                    for visibility in ('private', 'public'):
+                        conn.execute("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,
+                            extraction_status,created_at,saved_at,visibility) VALUES(?,'rls-a',?,
+                            'text/plain',1,?,'ready','x','x',?)""",
+                                     (visibility, visibility+'.txt', visibility, visibility))
+                        conn.execute("""INSERT INTO account_record_rag_lexical_records
+                            (user_id,collection,record_id,file_id,source,text,metadata,tokens)
+                            VALUES('rls-a','test',?,?,'profile','content','{}','content')""", (visibility, visibility))
+                        conn.execute("""INSERT INTO account_record_rag_vector_records
+                            (user_id,collection,record_id,document,metadata,embedding)
+                            VALUES('rls-a','test',?,'content','{}',ARRAY[1]::real[])""", (visibility,))
+                        conn.execute("""INSERT INTO file_rag_nodes(source,file_id,user_id,ordinal,collection,record_id)
+                            VALUES('profile',?,'rls-a',1,'test',?)""", (visibility, visibility))
+                        conn.execute("UPDATE file_rag_documents SET active_publication=? WHERE file_id=?",
+                                     (visibility, visibility))
+                    for table in ('rag_lexical_records', 'rag_vector_records'):
+                        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 2
+                        conn.execute("SELECT set_config('avatar.user_id','',true)")
+                        assert [row[0] for row in conn.execute(f"SELECT record_id FROM {table}")] == ['public']
+                        conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
                     assert conn.execute("SELECT reason FROM account_reviews").fetchone()[0]=='private review'
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         conn.execute("INSERT INTO audit_events(actor,action,detail,created_at) VALUES ('system','forged','','x')")
@@ -1136,11 +1158,16 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.info.backend_pid == pid
                     assert conn.raw.execute(paths(a)).fetchall() == []
                     assert conn.execute('SELECT count(*) FROM chat_message_tables').fetchone()[0] == 0
-                    assert conn.execute('SELECT count(*) FROM avatar_user_data').fetchone()[0] == 0
+                    visible = conn.execute("SELECT record_kind,record_id FROM avatar_user_data ORDER BY record_kind").fetchall()
+                    assert [tuple(row) for row in visible] == [
+                        ('rag_lexical_records','public'), ('rag_vector_records','public')]
                     assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] is None
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         insert(conn, a, 'rls-a')
                 with account_database_access('rls-b'), database.connect(write=True) as conn:
+                    for table in ('rag_lexical_records', 'rag_vector_records'):
+                        assert [row[0] for row in conn.execute(f"SELECT record_id FROM {table}")] == ['public']
+                        assert conn.execute(f"DELETE FROM {table}").rowcount == 0
                     assert load_blob(conn, owner_a, 'synthetic', 'archive') is None
                     assert conn.execute("SELECT count(*) FROM everos_queue").fetchone()[0] == 0
                     assert conn.raw.execute(sql.SQL("SELECT count(*) FROM {} WHERE record_kind='everos_queue'")

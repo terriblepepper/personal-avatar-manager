@@ -18,8 +18,6 @@ STATEMENTS = [
          AND nullif(config->>'encrypted_key','') IS NOT NULL
       FROM (SELECT document::jsonb AS config) parsed
     $$""",
-    """CREATE INDEX IF NOT EXISTS rag_lexical_records_tokens ON rag_lexical_records
-      USING gin (to_tsvector('simple', tokens))""",
     """CREATE OR REPLACE FUNCTION datetime(value text, modifier text DEFAULT NULL) RETURNS text
       LANGUAGE plpgsql STABLE SET TIME ZONE 'UTC' AS $$
       DECLARE result timestamptz;
