@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from avatar.conversation.jobs.pipeline import current_generation, validate_authorization
 from avatar.conversation.jobs.store import GenerationStore
 from avatar.conversation.pause_state import available_outputs, checked, pending, settle_run_usage, settlement_write
+from avatar.models.usage import insert_usage
 from avatar.core.chat_messages import insert_message
 from avatar.core.db import dump, now
 from avatar.conversation.loop.personal import validate_sources_in, run_id_for
@@ -142,8 +143,8 @@ def pause(chat, user, request, work, parent, session, overview, error, previous,
         db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),parent['id']))
         if result['usage']:
             cfg=owner.get('model_config') or state.get('binding',{})
-            db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,caller_id,conversation_id) VALUES(?,?,?,?,?,?,?)',
-                       (owner['user_id'],cfg['provider'],cfg['model'],dump(result['usage']),now(),user['id'],session['id']))
+            insert_usage(db, owner['user_id'], cfg['provider'], cfg['model'], dump(result['usage']), now(),
+                         caller_id=user['id'], conversation_id=session['id'])
             if state:
                 RunStore.mark_usage_recorded_for_in(db,user['id'],'chat',parent['id'],run_id)
         update_waiters(db,user['id'],parent['id'],request.agent_pause_id,'awaiting_input',result)

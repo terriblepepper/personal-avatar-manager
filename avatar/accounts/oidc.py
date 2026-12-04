@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 import jwt
 from fastapi import HTTPException
+from avatar.core.database_access import service_database_access
 from avatar.core.http_pool import HttpTransportPool
 from avatar.accounts.sessions import issue_session
 from avatar.core.chat_messages import ensure_user_table
@@ -173,6 +174,7 @@ class OidcService:
     # 职责：以经签名验证的 Keycloak 账号主体关联本地业务身份。
     # 输入：claims 含可信 issuer/sub 及可选 preferred_username/name，transaction 含平台绑定令牌及返回入口。
     # 结果与约束：身份只由固定 issuer/sub 决定；用户名仅用于展示，手机号不参与登录、同步或合并；根账号禁止外部绑定。
+    @service_database_access()
     def identify(self, claims, transaction, device=None):
         identity_username = claims.get('preferred_username', '')
         identity_username = identity_username[:160] if isinstance(identity_username, str) else ''

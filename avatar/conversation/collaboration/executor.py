@@ -22,6 +22,7 @@ from avatar.conversation.loop.runtime_context import public_exports
 from avatar.conversation.tools.reply_artifacts import reply_with_artifacts, without_source_footer
 from avatar.files.conversation.resources import original_hashes
 from avatar.files.library.delivery import SavedMaterials
+from avatar.models.usage import insert_usage
 from avatar.models.context_budget import fit_turn
 
 
@@ -47,7 +48,8 @@ class PeerTurnExecutor:
         else:
             def record_usage():
                 with self.database.connect(write=True, account_scope=speaker['user_id']) as db:
-                    db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,purpose,caller_id) VALUES(?,?,?,?,?,?,?)',(speaker['user_id'],config['provider'],config['model'],dump(result.usage),now(),purpose,job['user_id']))
+                    insert_usage(db, speaker['user_id'], config['provider'], config['model'], dump(result.usage), now(),
+                                 purpose=purpose, caller_id=job['user_id'])
             await run_blocking(record_usage)
         if isinstance(result,AgentNeedsInput):raise result
         return result

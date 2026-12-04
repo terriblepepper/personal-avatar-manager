@@ -284,9 +284,6 @@ def test_soul_legacy_source_links_require_provenance_and_current_owner(context):
     source = upload_profile(user, 'source.txt', b'same content').json()
     material = user.post('/api/me/knowledge/assets', files={'file': ('copy.txt', b'same content')}).json()
     owner = current_user_id(user)
-    with app.state.database.connect(write=True) as db:
-        db.execute('ALTER TABLE knowledge_assets DROP COLUMN source_attachment_id')
-    app.state.database.initialize()
     assert app.state.knowledge.asset(owner, material['id'])['source_attachment_id'] == ''
     assets = '/api/me/knowledge/assets'
     mismatch = user.post(assets, files={'file': ('other.txt', b'other')}).json()

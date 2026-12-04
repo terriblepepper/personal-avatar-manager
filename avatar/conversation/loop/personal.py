@@ -18,11 +18,13 @@ STYLE_FIELDS = ('soul', 'soul_version')
 
 
 def source_snapshot(db, user_id, parent_id, owner, aic):
+    if owner != user_id:
+        db.execute("SELECT set_config('avatar.model_user_id',?,true)", (owner,))
     row = db.execute("""SELECT a.last_modified_at, a.identity_status, md5(a.profile) AS profile,
-        b.id AS soul, md5(b.document) AS soul_version, models.llm_checksum AS model,
+        b.id AS soul, b.checksum AS soul_version, models.llm_checksum AS model,
         models.embedding_checksum AS embedding FROM avatar_records a JOIN users u ON u.id=a.user_id
         LEFT JOIN active_souls s ON s.user_id=a.user_id
-        LEFT JOIN soul_builds b ON b.id=s.build_id AND b.user_id=a.user_id AND b.status='approved'
+        LEFT JOIN avatar_approved_soul_styles b ON b.id=s.build_id AND b.user_id=a.user_id
         JOIN avatar_model_sources models ON models.user_id=a.user_id
         WHERE a.user_id=? AND a.aic=? AND u.account_status='active'""",(owner,aic)).fetchone()
     parent = db.execute("""SELECT c.tools_config FROM chat_conversations c JOIN users u ON u.id=c.user_id
@@ -70,12 +72,14 @@ def source_guard(user_id,parent_id,binding,sources):
     stamp=None
     def check(db, *, full=False):
         nonlocal stamp
+        if user_id != binding['owner']:
+            db.execute("SELECT set_config('avatar.model_user_id',?,true)", (binding['owner'],))
         # Tuple revisions cover direct updates. The common path skips hashing full source content.
         row=db.execute("""SELECT a.xmin::text,u.account_status,t.account_status,p.tools_config,p.skills_updated_at,
-            models.llm_row_version,models.embedding_row_version,s.row_version,b.xmin::text,pinned.xmin::text,ac.updated_at,sc.updated_at,
+            models.llm_row_version,models.embedding_row_version,s.row_version,b.row_version,pinned.row_version,ac.updated_at,sc.updated_at,
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM attachments WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(path||':'||xmin::text,0)) FROM material_folders WHERE user_id=a.user_id),
-            (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM agent_skills WHERE user_id=a.user_id),
+            (SELECT bit_xor(hashtextextended(id||':'||row_version,0)) FROM agent_skills WHERE user_id=a.user_id),
             (SELECT bit_xor(hashtextextended(skill_id||':'||xmin::text,0)) FROM chat_session_skills WHERE conversation_id=p.id),
             (SELECT bit_xor(hashtextextended(id||':'||xmin::text,0)) FROM chat_files WHERE user_id=p.user_id AND
                 conversation_id=p.id AND referenced=1 AND origin!='attachment'
@@ -85,8 +89,8 @@ def source_guard(user_id,parent_id,binding,sources):
             JOIN avatar_records a ON a.user_id=? AND a.aic=? JOIN users t ON t.id=a.user_id
             JOIN avatar_model_sources models ON models.user_id=a.user_id
             LEFT JOIN active_souls s ON s.user_id=a.user_id
-            LEFT JOIN soul_builds b ON b.id=s.build_id AND b.user_id=a.user_id AND b.status='approved'
-            LEFT JOIN soul_builds pinned ON pinned.id=? AND pinned.user_id=a.user_id
+            LEFT JOIN avatar_approved_soul_styles b ON b.id=s.build_id AND b.user_id=a.user_id
+            LEFT JOIN avatar_approved_soul_styles pinned ON pinned.id=? AND pinned.user_id=a.user_id
             LEFT JOIN attachment_collections ac ON ac.user_id=a.user_id
             LEFT JOIN agent_skill_collections sc ON sc.user_id=a.user_id
             WHERE p.user_id=? AND p.id=?""",(binding['session_id'],binding['owner'],binding['aic'],sources['identity']['soul'],user_id,parent_id)).fetchone()

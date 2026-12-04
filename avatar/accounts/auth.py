@@ -9,7 +9,7 @@ from fastapi import HTTPException, Request
 from avatar.accounts.sessions import issue_session
 from avatar.accounts.roles import ADMIN_ROLES, can_view_ops
 from avatar.core.chat_messages import ensure_user_table
-from avatar.core.database_access import account_database_access
+from avatar.core.database_access import account_database_access, service_database_access
 from avatar.core.db import event, now, dump
 from avatar.core.execution import run_blocking
 from avatar.accounts.schemas import normalize_email, normalize_phone
@@ -58,6 +58,7 @@ def bootstrap(database, data_dir):
 # 职责：注册普通学生或教师账户并初始化资料。
 # 输入：credentials 为已校验的注册请求，包含登录联系方式、身份及可选平台入口令牌。
 # 结果与约束：学生与教师注册后均激活；平台绑定在同一事务中完成，失败整体回滚；返回用户 ID，唯一性冲突返回 409。
+@service_database_access()
 def create_user(database, credentials):
     user_id = str(uuid.uuid4())
     # Reject existing contact conflicts cheaply; recheck under the write lock after hashing.
@@ -65,7 +66,7 @@ def create_user(database, credentials):
         _check_contact_conflicts(db, credentials.email, credentials.phone, user_id, credentials.username)
     password_hash = hash_password(credentials.password)
     try:
-        with account_database_access(user_id), database.connect(write=True) as db:
+        with database.connect(write=True) as db:
             _check_contact_conflicts(db, credentials.email, credentials.phone, user_id, credentials.username)
             db.execute("INSERT INTO users(id,username,password,role,created_at,person_type,student_id,teacher_id,email,phone,onboarding_stage) VALUES(?,?,?,?,?,?,?,?,?,?,'welcome')",
                        (user_id, credentials.username, password_hash, "user", now(), credentials.person_type, credentials.student_id or None, None, credentials.email, credentials.phone or None))
@@ -105,6 +106,7 @@ def prune_auth_limits(database):
 # 职责：按用户名、邮箱或手机号验证密码并签发完整会话。
 # 输入：credentials 为登录请求，ip 用于限流，root_only 表示仅根账户可用本地密码；登录标识按联系方式规范化。
 # 结果与约束：成功返回会话三元组；失败计入 15 分钟限流，用户名优先匹配，错误统一返回 401，未知账户仍计算虚拟密码哈希；统一认证启用后仅根账号可使用本地密码；关闭时预关联的旧账号仍可本地登录。
+@service_database_access()
 def login(database, credentials, ip, root_only=False, *, ops_only=False):
     identifier = credentials.username.strip()
     try:
@@ -148,6 +150,7 @@ async def current_user(request: Request):
         yield user
 
 
+@service_database_access()
 def _authenticated_user(request: Request):
     token = request.cookies.get("avatar_session", "")
     with request.app.state.database.connect() as db:
@@ -205,6 +208,7 @@ def _check_credential(db, user_id, stored):
 # 职责：验证当前密码后修改本人密码。
 # 输入：user 为已登录账户，body 含当前密码与新密码。
 # 结果与约束：拒绝错误旧密码及相同新密码；事务内撤销全部会话和未使用入口并记事件，返回重新登录提示。
+@service_database_access()
 def change_password(database, user, body):
     if user.get('auth_source') == 'oidc':
         raise HTTPException(403, '登录凭据由 Keycloak 管理，请前往统一账户中心修改')
@@ -233,6 +237,7 @@ def _replace_password(db, user_id, password_hash):
 # 职责：按 Demo 简化需求匹配注册联系方式并重置密码。
 # 输入：body 含规范化注册邮箱或手机号及新密码，ip 用于找回限流。
 # 结果与约束：不验证联系方式持有人，排除根账户及 OIDC 账户；每 15 分钟最多 5 次，成功撤销旧会话和入口。
+@service_database_access()
 def recover_password(database, body, ip):
     """Explicitly simplified demo recovery: matching registered contact only.
 
@@ -287,6 +292,7 @@ def _check_contact_conflicts(db, email, phone, user_id, username=None):
 # 职责：验证当前密码并更新本人登录联系方式。
 # 输入：user 为当前账户，body 含规范化邮箱、可选手机号及当前密码。
 # 结果与约束：检查唯一性与别名冲突后更新 users 并记事件；不会同步覆盖个人资料公开联系方式。
+@service_database_access()
 def change_contacts(database, user, body):
     if user.get('auth_source') == 'oidc':
         raise HTTPException(403, '登录手机号由 Keycloak 管理，请前往统一账户中心换绑')

@@ -62,6 +62,9 @@ STATEMENTS = (
       PRIMARY KEY(local_aic,peer_aic,group_id,session_id,command_id),
       FOREIGN KEY(local_aic,peer_aic,group_id,session_id,task_id)
         REFERENCES avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id) ON DELETE CASCADE)""",
+)
+
+PRIVATE_LEGACY = (
     """CREATE TABLE IF NOT EXISTS town_visitor_requests (
               owner_id TEXT NOT NULL REFERENCES users(id), visitor_id TEXT NOT NULL,
               created_at TEXT NOT NULL)""",

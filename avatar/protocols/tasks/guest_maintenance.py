@@ -38,6 +38,6 @@ def expire_guests(database, memory, batch_size):
                             AND (r.outcome IS NOT NULL OR NOT r.settled))
             ORDER BY document::jsonb->>'sentAt' LIMIT ?)""", (cutoff, current, batch_size))
         old_requests = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        db.execute("""DELETE FROM town_visitor_requests WHERE ctid IN (
-            SELECT ctid FROM town_visitor_requests WHERE created_at<? ORDER BY created_at LIMIT ?)""",
+        db.execute("""DELETE FROM town_visitor_requests WHERE (owner_id,id) IN (
+            SELECT owner_id,id FROM town_visitor_requests WHERE created_at<? ORDER BY created_at LIMIT ?)""",
             (old_requests, batch_size))

@@ -115,6 +115,13 @@ def install_dispatch(connection):
         $$
     """)
     for key, table, operation, body in TRIGGERS:
+        if key == 'overview_profile':
+            table, operation = 'avatar_user_data', 'INSERT OR UPDATE OF profile_status,profile_reason,profile_draft'
+            body = "IF NEW.record_kind <> 'profile_records' THEN RETURN NULL; END IF;" + body
+        elif key == 'inbox':
+            table = 'avatar_user_data'
+            body = """IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END)
+                           <> 'agent_notifications' THEN RETURN NULL; END IF;""" + body.replace('NEW.kind','NEW.notice_kind')
         name = sql.Identifier(f'avatar_dispatch_{key}')
         connection.execute(sql.SQL("""
             CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $$

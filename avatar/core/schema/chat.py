@@ -27,7 +27,7 @@ STATEMENTS = (
       created_at TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS chat_session_skills (
       conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-      skill_id TEXT NOT NULL REFERENCES agent_skills(id) ON DELETE CASCADE,
+      skill_id TEXT NOT NULL,
       enabled BIGINT NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),last_used_at TEXT NOT NULL DEFAULT '', authorized BIGINT NOT NULL DEFAULT 0,
       PRIMARY KEY(conversation_id,skill_id))""",
     """CREATE TABLE IF NOT EXISTS conversation_diagrams (

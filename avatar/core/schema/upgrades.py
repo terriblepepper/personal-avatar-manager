@@ -1,13 +1,12 @@
 """Idempotent upgrades for installations predating the current domain schema."""
 from avatar.core.schema.performance import first_migration
-from avatar.core.dispatch_schema import install_dispatch
 from avatar.core.migrations.peer_states import migrate_peer_states
 from avatar.core.migrations.soul import clear_invalid_asset_sources
 from avatar.core.migrations.task_workspaces import install_task_workspaces
 from avatar.core.migrations.user_chat_messages import migrate_user_chat_messages
 
 
-def upgrade(connection):
+def upgrade(connection, *, private_records):
     connection.execute("""ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_stage
         TEXT NOT NULL DEFAULT 'done' CHECK (onboarding_stage IN ('welcome','tour','done'))""")
 
@@ -17,7 +16,8 @@ def upgrade(connection):
 
     connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS agent_checkpoint TEXT, ADD COLUMN IF NOT EXISTS pending_file_delivery TEXT, ADD COLUMN IF NOT EXISTS message_prepared INTEGER NOT NULL DEFAULT 0 CHECK(message_prepared IN (0,1))")
     connection.execute("ALTER TABLE agent_task_files ADD COLUMN IF NOT EXISTS source_file_id TEXT")
-    connection.execute("ALTER TABLE profile_records ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
+    if not private_records:
+        connection.execute("ALTER TABLE profile_records ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
     connection.execute("ALTER TABLE profile_submissions ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
 
     if first_migration(connection, 'inherited-public-material-save-v1'):
@@ -88,7 +88,8 @@ def upgrade(connection):
         connection.execute("ALTER TABLE knowledge_assets ADD COLUMN source_attachment_id TEXT NOT NULL DEFAULT ''")
     if first_migration(connection, 'soul-live-asset-sources-v1'):
         clear_invalid_asset_sources(connection)
-    connection.execute("CREATE INDEX IF NOT EXISTS knowledge_asset_owner_source ON knowledge_assets(user_id,source_attachment_id)")
+    if not private_records:
+        connection.execute("CREATE INDEX IF NOT EXISTS knowledge_asset_owner_source ON knowledge_assets(user_id,source_attachment_id)")
 
     state_check = connection.execute("""SELECT pg_get_constraintdef(oid) FROM pg_constraint
         WHERE conrelid='chat_generation_jobs'::regclass AND conname='chat_generation_jobs_state_check'""").fetchone()
@@ -116,7 +117,6 @@ def upgrade(connection):
                 AND m.user_id=chat_files.user_id)""")
 
 
-    install_dispatch(connection)
     connection.execute('''CREATE TABLE IF NOT EXISTS ops_metric_minutes (
         minute BIGINT PRIMARY KEY, metrics JSONB NOT NULL)''')
 

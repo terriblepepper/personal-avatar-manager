@@ -14,9 +14,8 @@ def decode_build(row):
 
 def approved_style(db, user_id, *, build_id=None):
     if build_id is None:
-        row=db.execute("SELECT b.document FROM active_souls a JOIN soul_builds b ON b.id=a.build_id WHERE a.user_id=? AND b.user_id=? AND b.status='approved'",(user_id,user_id)).fetchone()
+        row=db.execute("SELECT b.style FROM active_souls a JOIN avatar_approved_soul_styles b ON b.id=a.build_id WHERE a.user_id=? AND b.user_id=?",(user_id,user_id)).fetchone()
     else:
-        row=db.execute("SELECT document FROM soul_builds WHERE id=? AND user_id=? AND status='approved'",(build_id,user_id)).fetchone()
+        row=db.execute("SELECT style FROM avatar_approved_soul_styles WHERE id=? AND user_id=?",(build_id,user_id)).fetchone()
     if not row:return None
-    doc=json.loads(row['document'])
-    return {key:doc.get(key,'') for key in FIELDS if key!='uncertainties'}
+    return json.loads(row['style'])

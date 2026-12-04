@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.execution import run_blocking, check_execution_async, check_execution
 from avatar.core.tokens import estimate
+from avatar.models.usage import insert_usage
 from avatar.models.limits import check_context, context_window, tool_budget
 from avatar.conversation.tools.activity import memory_evidence
 from avatar.models.context_budget import compression_budget, fit_turn, input_budget, json_text_view, retained_budget
@@ -320,7 +321,8 @@ class ConversationMemory:
                 notice='记忆摘要未返回正文，本轮沿用已有历史并继续处理。'
                 def record_usage(usage):
                     with self.database.connect(write=True, account_scope=billing_user_id or session['user_id']) as db:
-                        db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,purpose,caller_id,conversation_id) VALUES(?,?,?,?,?,?,?,?)',(billing_user_id or session['user_id'],config['provider'],config['model'],dump(usage),now(),'memory',session['caller_id'],session['id']))
+                        insert_usage(db, billing_user_id or session['user_id'], config['provider'], config['model'], dump(usage), now(),
+                                     purpose='memory', caller_id=session['caller_id'], conversation_id=session['id'])
                 await run_blocking(record_usage, getattr(exc, 'model_usage', None))
                 logging.getLogger(__name__).warning('%s',notice)
                 if progress:progress({'type':'status','stage':'compression_skipped','message':'压缩未得到正文，原历史仍可放入窗口，本轮继续回答'})
@@ -331,7 +333,8 @@ class ConversationMemory:
                 # 仅在摘要通过有效性及预算检查后提交；原始消息保留供历史查看或导出。
                 with self.database.connect(write=True, account_scope=session['user_id'] if billing_user_id in (None,session['user_id']) else None) as db:
                     db.execute('UPDATE chat_conversations SET summary=?,summary_profile_modified_at=?,summary_through=?,compression_count=compression_count+1,updated_at=? WHERE id=?', (result.text,context_revision or profile_modified_at,older[-1]['id'],now(),session['id']))
-                    db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,purpose,caller_id,conversation_id) VALUES(?,?,?,?,?,?,?,?)', (billing_user_id or session['user_id'],config['provider'],config['model'],dump(result.usage),now(),'memory',session['caller_id'],session['id']))
+                    insert_usage(db, billing_user_id or session['user_id'], config['provider'], config['model'], dump(result.usage), now(),
+                                 purpose='memory', caller_id=session['caller_id'], conversation_id=session['id'])
             await run_blocking(persist)
             notice='会话记忆已压缩，正在继续处理当前问题；原始聊天记录已保留。'
             config={**config,'_workflow_notices':config.get('_workflow_notices',[])+[notice]}

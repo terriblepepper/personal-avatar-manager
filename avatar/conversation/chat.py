@@ -5,6 +5,7 @@ from contextlib import ExitStack
 import json
 from fastapi import HTTPException
 from avatar.conversation.tools.registry import ConversationTools
+from avatar.models.usage import insert_usage
 from avatar.models.effort import with_chat_effort
 from avatar.conversation.schemas import ChatRequest
 from avatar.core.chat_messages import existing_user_table, insert_message, message_query
@@ -487,8 +488,8 @@ class AvatarChat:
             if model:
                 # 访客发问也由目标分身所有人支付，因此计费归属不能简单使用当前登录用户。
                 config = overview['agent']['model_config']
-                db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,caller_id,conversation_id) VALUES(?,?,?,?,?,?,?)',
-                           (overview['agent']['user_id'], config['provider'], config['model'], dump(usage), now(),caller_id or user['id'],request.conversation_id))
+                insert_usage(db, overview['agent']['user_id'], config['provider'], config['model'], dump(usage), now(),
+                             caller_id=caller_id or user['id'], conversation_id=request.conversation_id)
             generated=[{'id':item['id'],'filename':item['filename'],'origin':'generated','download_url':'/api/conversations/'+overview.get('_parent_id',request.conversation_id)+'/files/'+item['id']} for item in outputs]
             if materials:
                 generated += SavedMaterials(self.service.attachments,user['id']).attach(db,message_id,materials)

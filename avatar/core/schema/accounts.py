@@ -40,10 +40,6 @@ STATEMENTS = (
               user_id TEXT NOT NULL REFERENCES users(id),subject TEXT NOT NULL,
               allow_empty_transfer BIGINT NOT NULL,issuer TEXT NOT NULL,
               fingerprint TEXT NOT NULL,expires DOUBLE PRECISION NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS login_devices (
-              user_id TEXT NOT NULL REFERENCES users(id),device_hash TEXT NOT NULL,
-              os TEXT NOT NULL,browser TEXT NOT NULL,webview TEXT NOT NULL,ip TEXT NOT NULL,
-              first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,PRIMARY KEY(user_id,device_hash))""",
     """CREATE TABLE IF NOT EXISTS oidc_identities (
               issuer TEXT NOT NULL, subject TEXT NOT NULL,
               user_id TEXT NOT NULL UNIQUE REFERENCES users(id),
@@ -61,10 +57,6 @@ STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS platform_entry_tokens (
               token_hash TEXT PRIMARY KEY, platform TEXT NOT NULL, account_id TEXT NOT NULL,
               issued_for_user_id TEXT REFERENCES users(id), expires DOUBLE PRECISION NOT NULL, used_at TEXT)""",
-    """CREATE TABLE IF NOT EXISTS profile_records (
-              user_id TEXT PRIMARY KEY REFERENCES users(id), draft TEXT NOT NULL DEFAULT '{}',
-              last_modified_at TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft',
-              reason TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}')""",
     """CREATE TABLE IF NOT EXISTS profile_submissions (
               id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), last_modified_at TEXT NOT NULL,
               snapshot TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
@@ -91,4 +83,15 @@ RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
 END IF;
 RETURN NEW; END $avatar$""",
     """CREATE OR REPLACE TRIGGER avatar_owner_immutable BEFORE UPDATE OF user_id ON avatar_records FOR EACH ROW EXECUTE FUNCTION avatar_trigger_avatar_owner_immutable()""",
+)
+
+PRIVATE_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS profile_records (
+              user_id TEXT PRIMARY KEY REFERENCES users(id), draft TEXT NOT NULL DEFAULT '{}',
+              last_modified_at TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft',
+              reason TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}')""",
+    """CREATE TABLE IF NOT EXISTS login_devices (
+              user_id TEXT NOT NULL REFERENCES users(id),device_hash TEXT NOT NULL,
+              os TEXT NOT NULL,browser TEXT NOT NULL,webview TEXT NOT NULL,ip TEXT NOT NULL,
+              first_seen TEXT NOT NULL,last_seen TEXT NOT NULL,PRIMARY KEY(user_id,device_hash))""",
 )

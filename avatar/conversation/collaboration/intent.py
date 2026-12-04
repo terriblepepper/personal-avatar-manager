@@ -11,6 +11,7 @@ from avatar.core.chat_messages import existing_user_table, insert_message, messa
 from avatar.core.db import dump, now
 from avatar.core.execution import call_with_retry, recoverable, run_blocking, authorization
 from avatar.core.text_budget import AgentText
+from avatar.models.usage import insert_usage
 from avatar.models.context_budget import fit_turn
 from avatar.models.effort import with_chat_effort
 from avatar.models.embedding import EmbeddingSettings
@@ -79,8 +80,8 @@ class DialogueIntent:
         finally:
             def record_usage():
                 with self.dialogues.database.connect(write=True, account_scope=uid) as db:
-                    db.execute('INSERT INTO model_calls(user_id,provider,model,usage,created_at,purpose,caller_id,conversation_id) VALUES(?,?,?,?,?,?,?,?)',
-                               (uid,config['provider'],config['model'],dump(usage),now(),'agent_intent',uid,conversation_id))
+                    insert_usage(db, uid, config['provider'], config['model'], dump(usage), now(),
+                                 purpose='agent_intent', caller_id=uid, conversation_id=conversation_id)
             await run_blocking(record_usage)
 
     async def navigate(self, user, message, parent):

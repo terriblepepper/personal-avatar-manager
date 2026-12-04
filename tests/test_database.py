@@ -2,12 +2,13 @@
 import json
 from contextlib import closing
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import psycopg
 import pytest
 from psycopg import sql
 
-from avatar.core.chat_messages import all_user_tables, table_identifier
+from avatar.core.chat_messages import all_user_tables, ensure_user_table, table_identifier
 from avatar.core.db import Database
 from avatar.runtime.schema import install_schema
 from avatar.protocols.tasks.management import SystemManagementService
@@ -83,6 +84,8 @@ def test_schema_initializes_and_rejects_cross_account_owner(postgres_url):
             assert indexes.isdisjoint({'avatar_aip_working_deadline', 'avatar_aip_guest_sent_at'})
             conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('schema-u','schema-u','x','user','x')")
             conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('schema-v','schema-v','x','user','x')")
+            ensure_user_table(conn,'schema-u')
+            ensure_user_table(conn,'schema-v')
             conn.execute("INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at,relative_path) VALUES ('schema-a','schema-u','x','x',1,'x','x','x','x','x')")
             with pytest.raises(psycopg.IntegrityError):
                 with conn.transaction():
@@ -99,7 +102,9 @@ def test_existing_account_stays_out_of_first_run_on_upgrade(postgres_url):
 
 
 def seed_legacy_chat_messages(conn):
-    install_schema(conn)
+    with (patch('avatar.core.postgres_schema.migrate_private_records'),
+          patch('avatar.core.postgres_schema.install_shared_sources')):
+        install_schema(conn)
     conn.execute("DELETE FROM data_migrations WHERE name='user-chat-message-tables-v1'")
     conn.execute("""CREATE TABLE chat_messages (
         id BIGINT PRIMARY KEY DEFAULT nextval('chat_messages_id_seq'), user_id TEXT REFERENCES users(id),
@@ -155,14 +160,14 @@ def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_seque
         assert tables.keys() == {'a', 'b', 'empty'}
         a, b, empty = (table_identifier(tables[owner]) for owner in ('a', 'b', 'empty'))
         expected = [(100, 'a', 'question', '[]'), (200, 'a', 'answer', '[1]')]
-        rows = sql.SQL('SELECT id,user_id,content,tool_events FROM {} ORDER BY id')
+        rows = sql.SQL('SELECT id,user_id,content,tool_events FROM {} WHERE id>0 ORDER BY id')
         assert conn.execute(rows.format(a)).fetchall() == expected
         assert conn.execute(rows.format(b)).fetchall() == [(300, 'b', 'other', '[]')]
         assert conn.execute(rows.format(empty)).fetchall() == []
         assert conn.execute("SELECT to_regclass('chat_messages')").fetchone() == (None,)
-        assert conn.execute("SELECT to_regclass('agent_intents_message'), "
-                            "to_regclass('agent_task_memories_source_message')").fetchone() == (
-                                'agent_intents_message', 'agent_task_memories_source_message')
+        assert conn.execute("SELECT to_regclass('private_intent_owner_message'), "
+                            "to_regclass('private_memory_owner_message')").fetchone() == (
+                                'private_intent_owner_message', 'private_memory_owner_message')
         assert conn.execute("SELECT count(*) FROM pg_constraint WHERE conname='legacy_ref' "
                             "AND connamespace=current_schema()::regnamespace").fetchone() == (0,)
 
@@ -194,7 +199,7 @@ def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_seque
         new_id = conn.execute(sql.SQL("""INSERT INTO {}(user_id,channel,role,content,created_at,conversation_id)
             VALUES ('b','assistant','user','new','x','b-root') RETURNING id""").format(b)).fetchone()[0]
         assert new_id == max(300, legacy_sequence) + 1
-        conn.execute(sql.SQL('DELETE FROM {}').format(a))
+        conn.execute(sql.SQL('DELETE FROM {} WHERE id>0').format(a))
         assert not conn.execute("SELECT 1 FROM chat_file_usages").fetchone()
         assert not conn.execute("SELECT 1 FROM chat_message_materials").fetchone()
         assert conn.execute("""SELECT (SELECT generated_message_id FROM chat_files),
@@ -225,7 +230,11 @@ def test_legacy_chat_message_migration_rejects_inconsistent_data(postgres_url):
 def test_personal_records_share_the_message_partition(postgres_url):
     with psycopg.connect(postgres_url) as conn:
         seed_legacy_chat_messages(conn)
+        conn.execute('ALTER TABLE knowledge_assets DROP COLUMN source_attachment_id')
+        conn.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at)
+            VALUES ('legacy-material','a','x','text/plain',1,'hash','document','x')""")
         install_schema(conn)
+        assert conn.execute("SELECT source_attachment_id FROM knowledge_assets WHERE id='legacy-material'").fetchone() == ('',)
         conn.execute("DELETE FROM data_migrations WHERE name='user-data-partitions-v1'")
         conn.execute("DROP VIEW model_settings, knowledge_asset_updates")
         conn.execute("""CREATE TABLE model_settings(user_id text PRIMARY KEY REFERENCES users(id),
@@ -258,6 +267,7 @@ def test_personal_records_share_the_message_partition(postgres_url):
         conn.execute(sql.SQL("DELETE FROM {} WHERE conversation_id='a-child'").format(table_identifier(dict(all_user_tables(conn))['a'])))
         conn.execute("DELETE FROM chat_conversations WHERE id='a-child'")
         assert conn.execute("SELECT 1 FROM chat_agent_pauses").fetchone() is None
+        assert conn.execute("SELECT 1 FROM agent_intents WHERE id='intent'").fetchone() is None
 
 
 # postgres runtime
@@ -909,21 +919,50 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
                     conn.execute("INSERT INTO model_settings(user_id,model_config,updated_at) VALUES ('rls-a','{}','x')")
                     conn.execute("INSERT INTO attachment_collections(user_id,updated_at) VALUES ('rls-a','visible date')")
+                    conn.execute("INSERT INTO profile_records(user_id,updated_at) VALUES ('rls-a','private profile')")
+                    conn.execute("INSERT INTO style_learning_settings VALUES ('private-conversation','rls-a',0,0,'x')")
+                    conn.execute("INSERT INTO agent_notifications(user_id,kind,title,content,created_at,dedupe_key) VALUES ('rls-a','activity','private','private','x','private')")
+                    conn.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,
+                        profile_revision,status,stage,created_at,updated_at,document)
+                        VALUES('private-build','rls-a','private prompt','[]','{}','x','approved','','x','x',
+                        '{"voice":"public style","uncertainties":"private notes"}')""")
+                    conn.execute("INSERT INTO active_souls(user_id,build_id) VALUES ('rls-a','private-build')")
                     for statement in (sql.SQL('TRUNCATE {}').format(table_identifier(a)),
-                                      sql.SQL('SET ROLE {}').format(sql.Identifier(worker))):
+                                      sql.SQL('SET ROLE {}').format(sql.Identifier(worker)),
+                                      'SELECT password FROM users',
+                                      "UPDATE users SET role='admin' WHERE id='rls-a'",
+                                      'SELECT business_key FROM avatar_user_record_keys'):
                         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                             conn.raw.execute(statement)
                 with pytest.raises(RuntimeError), account_database_access('rls-b'), database.connect(write=True) as conn:
                     assert conn.raw.info.backend_pid == pid
                     assert conn.raw.execute(paths(a)).fetchall() == []
                     assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone() is None
-                    assert conn.execute("SELECT updated_at FROM attachment_collections WHERE user_id='rls-a'").fetchone()[0] == 'visible date'
+                    assert conn.execute("SELECT updated_at FROM attachment_collections WHERE user_id='rls-a'").fetchone() is None
+                    for relation in ('profile_records','style_learning_settings','agent_notifications'):
+                        assert conn.execute(f"SELECT count(*) FROM {relation} WHERE user_id='rls-a'").fetchone()[0] == 0
                     assert conn.execute("SELECT content FROM avatar_user_data WHERE user_id='rls-a' AND id>0").fetchone() is None
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         conn.execute("UPDATE model_settings SET user_id='rls-a' WHERE user_id='rls-b'")
                         conn.execute("INSERT INTO model_settings(user_id,updated_at) VALUES ('rls-a','other')")
                     conn.execute("SELECT set_config('avatar.model_user_id','rls-a',true)")
-                    assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone()[0] == '{}'
+                    assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone() is None
+                    conn.execute("INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,accepted,created_at,updated_at) VALUES ('rls-pair','rls-a','rls-b','rls-b',1,'x','x')")
+                    conn.execute("INSERT INTO agent_session_members(session_id,user_id) VALUES ('rls-pair','rls-b')")
+                    assert conn.execute("SELECT updated_at FROM attachment_collections WHERE user_id='rls-a'").fetchone()[0] == 'visible date'
+                    assert conn.execute("SELECT 1 FROM soul_builds WHERE user_id='rls-a'").fetchone() is None
+                    assert conn.execute("SELECT style::jsonb->>'voice', style::jsonb->>'uncertainties' FROM avatar_approved_soul_styles WHERE user_id='rls-a'").fetchone()[:] == ('public style', None)
+                    conn.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
+                        objective,request_id,created_at,updated_at,session_id)
+                        VALUES('rls-task','rls-b','b','rls-a','a','x','x','x','x','rls-pair')""")
+                    conn.execute("""INSERT INTO agent_notifications(user_id,kind,session_id,task_id,title,
+                        content,created_at,dedupe_key) VALUES ('rls-a','request','rls-pair','rls-task','x','x','x','sent')""")
+                    assert conn.execute("SELECT 1 FROM agent_notifications WHERE dedupe_key='sent'").fetchone() is None
+                    from avatar.models.usage import insert_usage
+                    insert_usage(conn, 'rls-a', 'fixture', 'model', '{}', 'x', caller_id='rls-b')
+                    assert conn.execute("SELECT 1 FROM model_calls WHERE user_id='rls-a'").fetchone() is None
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        insert_usage(conn, 'rls-a', 'fixture', 'model', '{}', 'x', caller_id='rls-a')
                     assert conn.execute("UPDATE model_settings SET updated_at='denied' WHERE user_id='rls-a'").rowcount == 0
                     conn.raw.execute(sql.SQL('DELETE FROM {}').format(table_identifier(a)))
                     b = ensure_user_table(conn, 'rls-b')
