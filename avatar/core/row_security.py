@@ -5,6 +5,8 @@ from avatar.core.chat_messages import all_user_tables, table_name_for
 from avatar.core.migrations import aip_record_types as aip
 from avatar.core.migrations.aip_records import aip_records_migrated
 from avatar.core.migrations import auth_record_types as auth
+from avatar.core.migrations import chat_reference_types as refs
+from avatar.core.migrations.chat_references import chat_references_migrated
 from avatar.core.migrations import everos_record_types as everos
 from avatar.core.migrations.everos_records import everos_records_migrated
 from avatar.core.migrations import rag_record_types as rag
@@ -30,8 +32,7 @@ MATERIAL_READ = {
 }
 RAG = ('file_rag_documents', 'file_rag_nodes', 'rag_publications')
 MIGRATION_ONLY = ('avatar_schema_version', 'data_migrations', 'chat_message_tables', 'avatar_rls_configuration')
-CHAT = ('chat_conversations', 'chat_files', 'chat_session_skills',
-        'chat_file_usages', 'chat_message_materials')
+CHAT = ('chat_conversations', 'chat_files', 'chat_session_skills')
 COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messages',
                  'agent_task_files', 'agent_shared_workspaces')
 POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *CHAT, *COLLABORATION,
@@ -183,7 +184,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys():
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -246,6 +247,8 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     auth_kinds = ','.join(repr(kind) for kind in sorted(auth.PRIVATE_KINDS))
     parent_owner += f" AND record_kind NOT IN ({auth_kinds})"
     other_read += f" OR ({AUTH_READ_RULE})"
+    install_chat_reference_read(connection, schema, roles)
+    other_read += f" OR (record_kind='{refs.FILES}' AND avatar_chat_usage_visible(chat_ref_file_id))"
     install_rag_read_functions(connection, schema, roles)
     lexical_read = f"record_kind='{rag.LEXICAL}' AND avatar_rag_lexical_visible(user_id,source,file_id)"
     vector_read = f"record_kind='{rag.VECTORS}' AND avatar_rag_vector_visible(user_id,collection,record_id)"
@@ -308,6 +311,17 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     verify_row_security(connection, runtime, service)
 
 
+def install_chat_reference_read(connection, schema, roles):
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE FUNCTION avatar_chat_usage_visible(file_key text)
+        RETURNS boolean LANGUAGE sql STABLE SET search_path TO {}, pg_temp AS $body$
+            SELECT EXISTS (SELECT FROM chat_files WHERE id=file_key)
+        $body$
+    """).format(sql.Identifier(schema)))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_chat_usage_visible(text) FROM PUBLIC')
+    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_chat_usage_visible(text) TO {}').format(roles))
+
+
 def install_rag_read_functions(connection, schema, roles):
     # Keep RAG subplans out of unrelated user-partition queries.
     ns = sql.Identifier(schema)
@@ -350,11 +364,6 @@ def install_conversation_policies(connection, schema, runtime, service):
     apply('chat_files', chat_file_owner, task_file)
     apply('chat_session_skills', f"""EXISTS (SELECT FROM chat_conversations c
         WHERE c.id=chat_session_skills.conversation_id AND c.user_id={IDENTITY})""")
-    apply('chat_file_usages', f"""EXISTS (SELECT FROM chat_files f
-        WHERE f.id=chat_file_usages.file_id AND f.user_id={IDENTITY})""",
-        'EXISTS (SELECT FROM chat_files f WHERE f.id=chat_file_usages.file_id)')
-    apply('chat_message_materials', f"""EXISTS (SELECT FROM attachments f
-        WHERE f.id=chat_message_materials.attachment_id AND f.user_id={IDENTITY})""")
 
 
 def install_collaboration_policies(connection, schema, runtime, service):
@@ -411,7 +420,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('RAG search record migration is required')
     if not usage_records_migrated(connection):
         raise ValueError('Model usage record migration is required')
-    expected_views = usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not chat_references_migrated(connection):
+        raise ValueError('Chat reference migration is required')
+    expected_views = refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}

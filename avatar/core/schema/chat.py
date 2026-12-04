@@ -45,15 +45,10 @@ STATEMENTS = (
       extracted_text TEXT NOT NULL DEFAULT '', extraction_status TEXT NOT NULL,
       created_at TEXT NOT NULL,
       promoted_id TEXT REFERENCES attachments(id) ON DELETE SET NULL, origin TEXT NOT NULL DEFAULT 'upload', generated_message_id BIGINT, referenced BIGINT NOT NULL DEFAULT 1 CHECK(referenced IN (0,1)), source_label TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', parse_checked BIGINT NOT NULL DEFAULT 0, extraction_version BIGINT NOT NULL DEFAULT 0, sha256 TEXT NOT NULL DEFAULT '', md5 TEXT NOT NULL DEFAULT '', expires_at TEXT)""",
-    """CREATE TABLE IF NOT EXISTS chat_file_usages (
-      message_id BIGINT NOT NULL,
-      file_id TEXT NOT NULL REFERENCES chat_files(id) ON DELETE CASCADE,
-      PRIMARY KEY(message_id,file_id))""",
     """CREATE UNIQUE INDEX IF NOT EXISTS chat_generation_active
       ON chat_generation_jobs(conversation_id) WHERE state IN ('queued','running')""",
     """CREATE INDEX IF NOT EXISTS chat_generation_queue ON chat_generation_jobs(state,created_at)""",
     """CREATE INDEX IF NOT EXISTS chat_conversations_parent ON chat_conversations(parent_id)""",
-    """CREATE INDEX IF NOT EXISTS chat_file_usages_file ON chat_file_usages(file_id,message_id)""",
     """CREATE INDEX IF NOT EXISTS chat_files_user ON chat_files(user_id)""",
     """CREATE INDEX IF NOT EXISTS chat_files_conversation ON chat_files(conversation_id,created_at)""",
     """CREATE INDEX IF NOT EXISTS diagram_conversation ON conversation_diagrams(conversation_id)""",
@@ -135,20 +130,6 @@ LANGUAGE plpgsql AS $avatar$ BEGIN
     UPDATE agent_task_memories SET source_message_id=NULL WHERE user_id=OLD.user_id AND source_message_id=OLD.id;
     RETURN OLD;
 END $avatar$""",
-    """CREATE OR REPLACE FUNCTION avatar_trigger_chat_file_usage_owner() RETURNS trigger
-LANGUAGE plpgsql AS $avatar$
-DECLARE
-    file_owner text;
-    file_conversation text;
-BEGIN
-    SELECT user_id,conversation_id INTO file_owner,file_conversation FROM chat_files WHERE id=NEW.file_id FOR KEY SHARE;
-    IF NOT avatar_user_chat_file_message_exists(file_owner,NEW.message_id,'user',file_conversation) THEN
-        RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='chat file usage mismatch';
-    END IF;
-    RETURN NEW;
-END $avatar$""",
-    """CREATE OR REPLACE TRIGGER chat_file_usage_owner BEFORE INSERT OR UPDATE OF message_id,file_id
-ON chat_file_usages FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_file_usage_owner()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_chat_file_owner_insert() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 IF NOT EXISTS (SELECT 1 FROM chat_conversations c WHERE c.id=NEW.conversation_id AND c.user_id=NEW.user_id AND c.parent_id IS NULL AND c.platform='web') THEN
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'chat file owner mismatch';
@@ -232,4 +213,26 @@ UPDATE conversation_diagrams SET expires_at=to_char((CURRENT_TIMESTAMP AT TIME Z
 END IF;
 RETURN NEW; END $avatar$""",
     """CREATE OR REPLACE TRIGGER peer_diagram_expiry AFTER INSERT ON conversation_diagrams FOR EACH ROW EXECUTE FUNCTION avatar_trigger_peer_diagram_expiry()""",
+)
+
+CHAT_FILE_USAGE_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS chat_file_usages (
+      message_id BIGINT NOT NULL,
+      file_id TEXT NOT NULL REFERENCES chat_files(id) ON DELETE CASCADE,
+      PRIMARY KEY(message_id,file_id))""",
+    """CREATE INDEX IF NOT EXISTS chat_file_usages_file ON chat_file_usages(file_id,message_id)""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_chat_file_usage_owner() RETURNS trigger
+LANGUAGE plpgsql AS $avatar$
+DECLARE
+    file_owner text;
+    file_conversation text;
+BEGIN
+    SELECT user_id,conversation_id INTO file_owner,file_conversation FROM chat_files WHERE id=NEW.file_id FOR KEY SHARE;
+    IF NOT avatar_user_chat_file_message_exists(file_owner,NEW.message_id,'user',file_conversation) THEN
+        RAISE EXCEPTION USING ERRCODE='23514', MESSAGE='chat file usage mismatch';
+    END IF;
+    RETURN NEW;
+END $avatar$""",
+    """CREATE OR REPLACE TRIGGER chat_file_usage_owner BEFORE INSERT OR UPDATE OF message_id,file_id
+ON chat_file_usages FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_file_usage_owner()""",
 )

@@ -479,7 +479,8 @@ class AvatarChat:
                     responder_name=target['name'] if target else None, **details)
                 if role=='user':
                     for file_id in dict.fromkeys(overview.get('_attachment_ids',request.attachment_ids)):
-                        db.execute('INSERT OR IGNORE INTO chat_file_usages(message_id,file_id) VALUES(?,?)',(message_id,file_id))
+                        db.execute('INSERT OR IGNORE INTO account_record_chat_file_usages(user_id,message_id,file_id) '
+                                   'VALUES(?,?,?)',(user['id'],message_id,file_id))
             outputs=overview.get('_generated_files',[])
             materials=overview.get('_material_outputs',())
             if outputs:resources.enter_context(self.chat_files.storing_outputs(db,user['id'],overview.get('_parent_id',request.conversation_id),message_id,outputs))

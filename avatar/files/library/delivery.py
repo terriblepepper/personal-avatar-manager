@@ -70,8 +70,9 @@ class SavedMaterials:
             if (source['filename']!=item['filename'] or (source['relative_path'] or source['filename'])!=item['relative_path']
                     or self.original_version(source)!=item['version']):
                 raise HTTPException(409,'资料文件已改变，请重新请求')
-            db.execute('INSERT OR IGNORE INTO chat_message_materials(message_id,attachment_id,position) VALUES(?,?,?)',
-                       (message_id,source['id'],position))
+            db.execute('INSERT OR IGNORE INTO account_record_chat_message_materials(user_id,message_id,attachment_id,position) '
+                       'VALUES(?,?,?,?)',
+                       (self.owner,message_id,source['id'],position))
             cards.append(material_card(source))
         return cards
 
