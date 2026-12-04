@@ -84,7 +84,7 @@ class EmbeddingSettings:
                 check_chat_key(config, chat)
             previous = automatic(db, owner, explicit, embedding=True) if complete(explicit) else platform_defaults.current(db, 'embedding')
             updated = next_modified_at(stamp or '')
-            db.execute('INSERT INTO embedding_settings VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at',(owner,dump(config),updated))
+            db.execute('INSERT INTO embedding_settings VALUES(?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at',(owner,dump(config),updated))
             self.changed(db, owner, previous, config)
             event(db, owner, user['username'], '保存嵌入模型配置', actor_id=owner)
         return self.get(owner)

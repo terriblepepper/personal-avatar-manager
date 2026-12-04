@@ -77,7 +77,7 @@ class AttachmentService:
         row=db.execute('SELECT updated_at FROM attachment_collections WHERE user_id=?',(user_id,)).fetchone()
         agent=db.execute('SELECT last_modified_at FROM avatar_records WHERE user_id=?',(user_id,)).fetchone()
         modified=next_modified_at(max(row['updated_at'] if row else '',agent['last_modified_at'] if agent else ''))
-        db.execute('INSERT INTO attachment_collections(user_id,updated_at) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET updated_at=excluded.updated_at',(user_id,modified))
+        db.execute('INSERT INTO attachment_collections(user_id,updated_at) VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET updated_at=excluded.updated_at',(user_id,modified))
         return modified
 
     # 职责：核对账户文件集合的并发日期，不检查个人资料审核状态。

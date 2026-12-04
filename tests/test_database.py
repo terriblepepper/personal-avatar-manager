@@ -222,6 +222,44 @@ def test_legacy_chat_message_migration_rejects_inconsistent_data(postgres_url):
         assert not conn.execute("SELECT 1 FROM data_migrations WHERE name='user-chat-message-tables-v1'").fetchone()
 
 
+def test_personal_records_share_the_message_partition(postgres_url):
+    with psycopg.connect(postgres_url) as conn:
+        seed_legacy_chat_messages(conn)
+        install_schema(conn)
+        conn.execute("DELETE FROM data_migrations WHERE name='user-data-partitions-v1'")
+        conn.execute("DROP VIEW model_settings, knowledge_asset_updates")
+        conn.execute("""CREATE TABLE model_settings(user_id text PRIMARY KEY REFERENCES users(id),
+            model_config text NOT NULL, updated_at text NOT NULL)""")
+        conn.execute("""CREATE TABLE knowledge_asset_updates(user_id text PRIMARY KEY REFERENCES users(id),
+            revision text NOT NULL, error text NOT NULL DEFAULT '', updated_at text NOT NULL)""")
+        old_version = conn.execute("INSERT INTO model_settings VALUES ('a','{}','model') RETURNING xmin::text").fetchone()[0]
+        conn.execute("INSERT INTO knowledge_asset_updates(user_id,revision,updated_at) VALUES ('a','r','update')")
+        conn.commit()
+        install_schema(conn)
+        conn.execute("INSERT INTO attachment_collections(user_id,updated_at) VALUES ('b','files')")
+        conn.execute("""INSERT INTO chat_agent_pauses(conversation_id,user_id,pause_id,document)
+            VALUES ('a-child','a','pause','{}')""")
+        assert conn.execute("""SELECT DISTINCT tableoid::regclass::text FROM avatar_user_data
+            WHERE user_id='a'""").fetchall() == [(dict(all_user_tables(conn))['a'],)]
+        assert conn.execute("SELECT id FROM avatar_user_data WHERE user_id='a' AND id>0 ORDER BY id").fetchall() == [(100,), (200,)]
+        assert conn.execute("SELECT attempts,error FROM knowledge_asset_updates WHERE user_id='a'").fetchone() == (0, '')
+        assert conn.execute("SELECT llm_revision,llm_row_version FROM avatar_model_sources WHERE user_id='a'").fetchone() == ('model', old_version)
+        assert conn.execute("""SELECT DISTINCT relkind FROM pg_class
+            WHERE relnamespace=current_schema()::regnamespace
+            AND relname IN ('model_settings','knowledge_asset_updates','attachment_collections')""").fetchall() == [('v',)]
+        install_schema(conn)
+        assert conn.execute("SELECT revision FROM knowledge_asset_updates WHERE user_id='a'").fetchone() == ('r',)
+        conn.execute("UPDATE model_settings SET updated_at='saved' WHERE user_id='a'")
+        revision, version = conn.execute("SELECT llm_revision,llm_row_version FROM avatar_model_sources WHERE user_id='a'").fetchone()
+        assert revision == 'saved' and version != old_version
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute("""INSERT INTO chat_agent_pauses(conversation_id,user_id,pause_id,document)
+                VALUES ('b-root','a','wrong','{}')""")
+        conn.execute(sql.SQL("DELETE FROM {} WHERE conversation_id='a-child'").format(table_identifier(dict(all_user_tables(conn))['a'])))
+        conn.execute("DELETE FROM chat_conversations WHERE id='a-child'")
+        assert conn.execute("SELECT 1 FROM chat_agent_pauses").fetchone() is None
+
+
 # postgres runtime
 
 @pytest.mark.quick
@@ -250,6 +288,7 @@ def test_literal_placeholders_and_json_projection(pg_database):
 
 
 def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
+    from avatar.core.chat_messages import ensure_user_table
     from avatar.models import artifact_cache
     db = pg_database
     db.initialize()
@@ -258,6 +297,7 @@ def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
         assert tx.execute("""SELECT count(*) FROM information_schema.columns
             WHERE table_schema=current_schema() AND column_name='_rowid'""").fetchone()[0] == 0
         tx.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('cache-user','cache-user','hash','user','2026')")
+        ensure_user_table(tx, 'cache-user')
         cursor = tx.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(NULL,'test','test','','2026')")
         assert tx.execute('SELECT action FROM audit_events WHERE id=?', (cursor.lastrowid,)).fetchone()[0] == 'test'
     cache = artifact_cache.ArtifactCache(db)
@@ -859,7 +899,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                          service_url=make_conninfo(**{**options, 'user': worker, 'password': password}))) as database:
                 database.initialize()
                 def paths(table):
-                    return sql.SQL('SELECT content FROM {}').format(table_identifier(table))
+                    return sql.SQL('SELECT content FROM {} WHERE id>0').format(table_identifier(table))
                 def insert(conn, table, uid):
                     conn.raw.execute(sql.SQL("""INSERT INTO {} (user_id,channel,role,content,created_at)
                         VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
@@ -867,6 +907,8 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     pid = conn.raw.info.backend_pid
                     insert(conn, a, 'rls-a')
                     assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
+                    conn.execute("INSERT INTO model_settings(user_id,model_config,updated_at) VALUES ('rls-a','{}','x')")
+                    conn.execute("INSERT INTO attachment_collections(user_id,updated_at) VALUES ('rls-a','visible date')")
                     for statement in (sql.SQL('TRUNCATE {}').format(table_identifier(a)),
                                       sql.SQL('SET ROLE {}').format(sql.Identifier(worker))):
                         with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
@@ -874,6 +916,15 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 with pytest.raises(RuntimeError), account_database_access('rls-b'), database.connect(write=True) as conn:
                     assert conn.raw.info.backend_pid == pid
                     assert conn.raw.execute(paths(a)).fetchall() == []
+                    assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone() is None
+                    assert conn.execute("SELECT updated_at FROM attachment_collections WHERE user_id='rls-a'").fetchone()[0] == 'visible date'
+                    assert conn.execute("SELECT content FROM avatar_user_data WHERE user_id='rls-a' AND id>0").fetchone() is None
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("UPDATE model_settings SET user_id='rls-a' WHERE user_id='rls-b'")
+                        conn.execute("INSERT INTO model_settings(user_id,updated_at) VALUES ('rls-a','other')")
+                    conn.execute("SELECT set_config('avatar.model_user_id','rls-a',true)")
+                    assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone()[0] == '{}'
+                    assert conn.execute("UPDATE model_settings SET updated_at='denied' WHERE user_id='rls-a'").rowcount == 0
                     conn.raw.execute(sql.SQL('DELETE FROM {}').format(table_identifier(a)))
                     b = ensure_user_table(conn, 'rls-b')
                     insert(conn, b, 'rls-b')
@@ -882,6 +933,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.info.backend_pid == pid
                     assert conn.raw.execute(paths(a)).fetchall() == []
                     assert conn.execute('SELECT count(*) FROM chat_message_tables').fetchone()[0] == 0
+                    assert conn.execute('SELECT count(*) FROM avatar_user_data').fetchone()[0] == 0
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         insert(conn, a, 'rls-a')
                 with account_database_access('rls-b'), database.connect(write=True) as conn:

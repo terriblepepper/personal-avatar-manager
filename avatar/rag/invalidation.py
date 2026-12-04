@@ -9,7 +9,7 @@ from avatar.models.embedding import index_identity
 def invalidate(db,user_id,*,force=False):
     if force:
         epoch=uuid.uuid4().hex
-        db.execute('INSERT OR REPLACE INTO file_rag_epochs VALUES(?,?)',(user_id,epoch))
+        db.execute('INSERT INTO file_rag_epochs(user_id,epoch) VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET epoch=excluded.epoch',(user_id,epoch))
         db.execute("UPDATE file_rag_documents SET cache_epoch=?,force_rebuild=1 WHERE user_id=?",(epoch,user_id))
     db.execute("UPDATE file_rag_documents SET status='queued',error='',generation=generation+1 WHERE user_id=?",(user_id,))
 

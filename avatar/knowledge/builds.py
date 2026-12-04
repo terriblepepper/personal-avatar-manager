@@ -287,6 +287,6 @@ class SoulBuildService:
                    (status,'审核通过' if decision.approve else '审核退回',admin['id'],decision.reason,stamp,stamp,identifier))
         if decision.approve:
             if not active:self.learning.reset_settings(db,row['user_id'])
-            db.execute('INSERT INTO active_souls VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET build_id=excluded.build_id',(row['user_id'],identifier))
+            db.execute('INSERT INTO active_souls VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET build_id=excluded.build_id',(row['user_id'],identifier))
             db.execute('UPDATE style_learning_memory SET document=?,updated_at=? WHERE user_id=?',(row['document'],stamp,row['user_id']))
         event(db,row['user_id'],admin['username'],'soul 审核通过' if decision.approve else 'soul 审核退回',decision.reason,actor_id=admin['id'])

@@ -43,11 +43,11 @@ RLS 部署使用独立的迁移所有者、普通运行角色和后台角色。�
 
 | 范围 | 表 | 普通角色的访问与例外 |
 | --- | --- | --- |
-| 历史及新建消息 | `chat_message_tables`、`chat_messages_u_*` | 注册表只读本人行。消息 CRUD 限表所属账号。创建和授权在同一事务，清空后的删表限后台运维。 |
-| 私有聊天和生成 | `chat_conversations`、`chat_pending`、`chat_generation_jobs`、`conversation_diagrams` | 按内部用户 ID 读写。登记的可见协作工作区允许成员读会话，后台可认领和恢复任务。 |
-| 聊天引用 | `chat_agent_pauses`、`chat_session_skills`、`chat_file_usages`、`chat_message_materials` | 通过会话、文件或资料所有者限制访问。已获准查看共享文件的成员可读其使用关联。 |
+| 用户综合数据 | `avatar_user_data`、`chat_message_tables`、`chat_messages_u_*` | 写入和私有读取限所有者。协作读取轮次偏好、集合版本和生效 Soul 指针。已核验目标的模型调用可在事务内读取目标的 LLM 配置和能力快照。后台角色负责调度和管理。 |
+| 私有聊天和生成 | `chat_conversations`、`chat_generation_jobs`、`conversation_diagrams` | 按内部用户 ID 读写。登记的可见协作工作区允许成员读会话，后台可认领和恢复任务。 |
+| 聊天引用 | `chat_session_skills`、`chat_file_usages`、`chat_message_materials` | 通过会话、文件或资料所有者限制访问。已获准查看共享文件的成员可读其使用关联。 |
 | 上传和共享原件 | `chat_files`、`attachments`、`material_folders` | 普通原件按所有者。当前工作区成员管理共享文件，已有分享记录仅扩大相应文件的读取。已保存公开资料和显式公开目录可读。 |
-| 索引、向量和清理 | `file_rag_documents`、`file_rag_nodes`、`rag_publications`、`rag_lexical_records`、`rag_vector_records`、`file_rag_epochs`、`file_rag_gc`、`rag_schedule_users` | 只写本人索引。公开资料沿文件关系允许检索，公开向量须经当前节点及已发布清单。调度和回收走后台角色。 |
+| 索引、向量和清理 | `file_rag_documents`、`file_rag_nodes`、`rag_publications`、`rag_lexical_records`、`rag_vector_records` | 只写本人索引。公开资料沿文件关系允许检索，公开向量须经当前节点及已发布清单。调度和回收走后台角色。 |
 | 协作 | `agent_peer_sessions`、`agent_dialogues`、`agent_dialogue_messages`、`agent_task_files`、`agent_shared_workspaces` | 会话及任务按双方身份。消息、文件和工作区从所属任务或会话验证。普通角色只可更新消息的发言者索引、状态和传输方式。 |
 | 启动与迁移 | `avatar_schema_version`、`data_migrations`、`avatar_rls_configuration` | 运行时只读。 |
 | 其余表 | `avatar/core/row_security.py` 中的 `APPLICATION_AUTHORIZED` | 会话认证、管理、资料审批、EverOS、协议账本、协作成员及其他既有业务仍由应用授权。新增表须先登记，迁移会拒绝未分类表。 |
@@ -82,6 +82,15 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 2. 将转储恢复到隔离数据库，使用候选版本初始化，核对迁移登记、历史分页与附件引用。
 3. 演练通过后启动新版。核对 `chat_message_tables` 与 `users` 的计数一致，且 `to_regclass('chat_messages')` 为 NULL。抽查历史分页、附件、压缩、清理和发送。
 4. 回退旧版前先停止写入并留存切换后的数据，再恢复迁移前的配套备份。
+
+## 用户数据合并升级
+
+`user-data-partitions-v1` 将历史消息表原地挂到 `avatar_user_data`，其他纳入数据按用户写入同一物理表。迁移为每个旧表锁定数据，比较新旧记录的完整字段和数量，完成校验后移除旧物理表。原表名继续提供 SQL 视图。任何不匹配都会回滚迁移事务。账户建表、登记和 RLS 授权随注册事务提交。
+
+1. 停写并用迁移所有者创建完整备份。先恢复到隔离库，使用目标版本执行本文的迁移命令两次。
+2. 验证 `pg_inherits` 中父表直接分区与 `chat_message_tables` 登记一致。确认迁移登记、模型配置回退、消息正 ID、会话级联、后台 RAG 认领和普通角色隔离。
+3. 上线时保持停写并执行同一迁移。数据库账号和代码升级后恢复业务流量。
+4. 回退存储布局须恢复停写快照及配套代码。若切换后已有新增修改，先留存当前数据并核对补录范围。RLS 的 `--rollback` 只处理角色策略。
 
 ## 开发与测试隔离
 

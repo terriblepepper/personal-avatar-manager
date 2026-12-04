@@ -33,7 +33,7 @@ class PeerSessions:
         with self.database.connect(write=value is not None) as db:
             if value is not None:
                 if isinstance(value,bool) or not isinstance(value,int) or not 1<=value<=1000:raise HTTPException(422,'最大轮次需为 1～1000')
-                db.execute('INSERT INTO agent_dialogue_preferences VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET max_rounds=excluded.max_rounds',(user_id,value))
+                db.execute('INSERT INTO agent_dialogue_preferences VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET max_rounds=excluded.max_rounds',(user_id,value))
                 db.execute("UPDATE agent_dialogues SET round_limit=LEAST(round_limit,?) WHERE (user_id=? OR target_user_id=?) AND status NOT IN ('ended','failed')",(value,user_id,user_id))
             row=db.execute('SELECT max_rounds FROM agent_dialogue_preferences WHERE user_id=?',(user_id,)).fetchone()
         return {'max_rounds':row[0] if row else 10}

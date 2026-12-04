@@ -201,9 +201,9 @@ class StyleLearning:
             stamp=now();notes=[{'filename':'本人对话用户气泡','coverage':f'本次 {sample_count} 条；未使用助手、其他用户、任务或访客气泡'}]
             if inherited:notes=[*json.loads(inherited['notes']),*notes]
             db.execute("UPDATE soul_builds SET status='approved',phase='draft',progress=100,stage='学习完成，已自动更新风格',document=?,notes=?,reason='本人已授权对话风格学习自动通过',reviewed_at=?,updated_at=? WHERE id=?",(dump(document),dump(notes),stamp,stamp,row['id']))
-            db.execute('INSERT INTO active_souls VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET build_id=excluded.build_id',(row['user_id'],row['id']))
+            db.execute('INSERT INTO active_souls VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET build_id=excluded.build_id',(row['user_id'],row['id']))
             db.execute('UPDATE soul_builds SET observations=? WHERE id=?',(dump(traits),row['id']))
-            db.execute('INSERT INTO style_learning_memory VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET document=excluded.document,updated_at=excluded.updated_at',(row['user_id'],dump(document),stamp))
+            db.execute('INSERT INTO style_learning_memory VALUES(?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET document=excluded.document,updated_at=excluded.updated_at',(row['user_id'],dump(document),stamp))
             for source in json.loads(run['sources']):
                 db.execute('UPDATE style_learning_settings SET last_message_id=GREATEST(last_message_id,?),updated_at=? WHERE conversation_id=? AND user_id=?',(source['through'],stamp,source['conversation_id'],row['user_id']))
             db.execute("UPDATE style_learning_runs SET samples='[]' WHERE build_id=?",(row['id'],))

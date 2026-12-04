@@ -67,7 +67,7 @@ def _copy_legacy(connection, schema, source):
         if owner in expected:
             connection.execute(sql.SQL('INSERT INTO {} ({}) SELECT {} FROM {} WHERE user_id=%s')
                                .format(target, columns, columns, source), (owner,))
-        stats = connection.execute(sql.SQL('SELECT count(*),min(id),max(id) FROM {}').format(target)).fetchone()
+        stats = connection.execute(sql.SQL('SELECT count(*),min(id),max(id) FROM {} WHERE id>0').format(target)).fetchone()
         if stats != expected.get(owner, (0, None, None)):
             raise RuntimeError('单用户消息迁移校验失败，停止迁移以保留原数据')
         copied += stats[0]

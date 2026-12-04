@@ -198,6 +198,8 @@ class AvatarChat:
                 overview['_run_sources']=source_snapshot(db,user['id'],run_parent,row['user_id'],row['aic'])
             agent=self.service.decode_agent(row)
             overview['agent']=agent
+            if row['user_id'] != user['id']:
+                db.execute("SELECT set_config('avatar.model_user_id',?,true)", (row['user_id'],))
             config, custom = self.service.models.resolve_current(db, row['user_id'])
             agent['model_config'] = public_config(config)
             if not custom:

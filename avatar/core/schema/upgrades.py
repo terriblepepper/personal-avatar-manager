@@ -15,11 +15,6 @@ def upgrade(connection):
     connection.execute("""UPDATE users SET account_status='active', account_reason=''
         WHERE person_type='teacher' AND account_status IN ('pending','rejected')""")
 
-    connection.execute("""CREATE TABLE IF NOT EXISTS town_access_limits (
-        owner_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-        visitor_daily_limit BIGINT CHECK(visitor_daily_limit BETWEEN 0 AND 9007199254740991),
-        total_daily_limit BIGINT CHECK(total_daily_limit BETWEEN 0 AND 9007199254740991))""")
-
     connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS agent_checkpoint TEXT, ADD COLUMN IF NOT EXISTS pending_file_delivery TEXT, ADD COLUMN IF NOT EXISTS message_prepared INTEGER NOT NULL DEFAULT 0 CHECK(message_prepared IN (0,1))")
     connection.execute("ALTER TABLE agent_task_files ADD COLUMN IF NOT EXISTS source_file_id TEXT")
     connection.execute("ALTER TABLE profile_records ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
@@ -95,9 +90,6 @@ def upgrade(connection):
         clear_invalid_asset_sources(connection)
     connection.execute("CREATE INDEX IF NOT EXISTS knowledge_asset_owner_source ON knowledge_assets(user_id,source_attachment_id)")
 
-    connection.execute("""CREATE TABLE IF NOT EXISTS chat_agent_pauses (
-        conversation_id TEXT PRIMARY KEY REFERENCES chat_conversations(id) ON DELETE CASCADE,
-        pause_id TEXT NOT NULL, document TEXT NOT NULL)""")
     state_check = connection.execute("""SELECT pg_get_constraintdef(oid) FROM pg_constraint
         WHERE conrelid='chat_generation_jobs'::regclass AND conname='chat_generation_jobs_state_check'""").fetchone()
     if state_check and 'awaiting_input' not in state_check[0]:

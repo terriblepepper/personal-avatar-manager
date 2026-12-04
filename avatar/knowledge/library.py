@@ -14,9 +14,9 @@ MAX_SYNC_ATTEMPTS = 3
 
 def changed(db,user_id,*,analyse=True):
     stamp=now()
-    db.execute('INSERT INTO knowledge_collections VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET updated_at=excluded.updated_at',(user_id,stamp))
+    db.execute('INSERT INTO knowledge_collections VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET updated_at=excluded.updated_at',(user_id,stamp))
     if analyse and db.execute('SELECT 1 FROM active_souls WHERE user_id=?',(user_id,)).fetchone():
-        db.execute("INSERT INTO knowledge_asset_updates(user_id,revision,error,updated_at) VALUES(?,?,'',?) ON CONFLICT(user_id) DO UPDATE SET revision=excluded.revision,error='',attempts=0,updated_at=excluded.updated_at",(user_id,uuid.uuid4().hex,stamp))
+        db.execute("INSERT INTO knowledge_asset_updates(user_id,revision,error,updated_at) VALUES(?,?,'',?) ON CONFLICT(user_id,id) DO UPDATE SET revision=excluded.revision,error='',attempts=0,updated_at=excluded.updated_at",(user_id,uuid.uuid4().hex,stamp))
     return stamp
 
 
