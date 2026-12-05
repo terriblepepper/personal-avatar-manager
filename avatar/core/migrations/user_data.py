@@ -90,7 +90,7 @@ def _predicate(name, identifier):
 
 def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False, aip_records=False,
                       everos_records=False, rag_records=False, usage_records=False, chat_references=False, session_skills=False,
-                      loop_records=False, submission_records=False, soul_build_records=False, diagram_records=False):
+                      loop_records=False, submission_records=False, soul_build_records=False, diagram_records=False, extra_business=None):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
@@ -142,6 +142,11 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
         layouts = layouts | diagrams.FIELDS
         records = records | diagrams.RECORDS
         optional = optional | diagrams.NULLABLE
+    if extra_business:
+        extra_fields, extra_records, extra_nullable = extra_business
+        layouts = layouts | extra_fields
+        records = records | extra_records
+        optional = optional | extra_nullable
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -164,12 +169,15 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
     return ' OR '.join(branches)
 
 
-def install_user_data_parent(connection, *, soul_builds=False):
+def install_user_data_parent(connection, *, soul_builds=False, business_records=False):
     columns = ', '.join(f'{field} {kind}' for field, kind in FIELDS.items())
     if not soul_builds:
         connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS avatar_soul_build_owner ON soul_builds(user_id,id)')
     connection.execute('CREATE SEQUENCE IF NOT EXISTS avatar_user_record_id_seq AS bigint INCREMENT -1 START -1000')
-    connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS chat_conversations_owner_key ON chat_conversations(user_id,id)')
+    if not business_records:
+        connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS chat_conversations_owner_key ON chat_conversations(user_id,id)')
+    chat_reference = ('' if business_records else 'FOREIGN KEY(user_id,pending_conversation) REFERENCES '
+                      'chat_conversations(user_id,id) ON DELETE CASCADE,')
     soul_reference = '' if soul_builds else 'FOREIGN KEY(user_id,soul_build_id) REFERENCES soul_builds(user_id,id),'
     connection.execute(f"""CREATE TABLE IF NOT EXISTS {PARENT} (
         id bigint NOT NULL DEFAULT nextval('chat_messages_id_seq'), user_id text NOT NULL,
@@ -180,7 +188,7 @@ def install_user_data_parent(connection, *, soul_builds=False):
         PRIMARY KEY(user_id,id), UNIQUE(user_id,path), UNIQUE(user_id,record_kind,collection,record_id),
         UNIQUE(user_id,record_kind,pending_conversation), UNIQUE(user_id,kind,signature,digest),
         {soul_reference}
-        FOREIGN KEY(user_id,pending_conversation) REFERENCES chat_conversations(user_id,id) ON DELETE CASCADE,
+        {chat_reference}
         CONSTRAINT avatar_user_record_shape CHECK ({_shape_constraint()})
     ) PARTITION BY LIST (user_id)""")
     connection.execute(f"""CREATE INDEX IF NOT EXISTS avatar_user_cache_recent

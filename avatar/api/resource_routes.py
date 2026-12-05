@@ -2,6 +2,7 @@
 import asyncio
 from fastapi import APIRouter,Depends,Request,HTTPException
 from avatar.api.dependencies import admin
+from avatar.core.database_access import service_database_access
 from avatar.core.execution import finish_on_cancel
 from avatar.core.resource_budget import ResourcePolicy
 from avatar.core.resource_limits import ServiceLimits
@@ -20,6 +21,7 @@ def status(request:Request,user=Depends(admin)):
 @router.put('')
 async def save(body:ResourcePolicy,request:Request,user=Depends(admin)):
     controller=request.app.state.rag_resources
+    @service_database_access()
     def persist():
         with request.app.state.database.connect(write=True) as db:
             db.execute("INSERT INTO settings(key,value) VALUES('rag_resource_policy',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(body.model_dump_json(),))

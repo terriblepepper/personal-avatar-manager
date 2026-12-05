@@ -46,7 +46,7 @@
 - `POST /api/auth/register`、`POST /api/auth/login`、`POST /api/auth/logout`
 - `GET /api/auth/me` 返回当前会话及 `user.profile_name`。侧栏使用该字段显示资料草稿中的姓名。
 - 登录会话中的 `user.onboarding_stage` 为 welcome、tour 或 done。`POST /api/me/onboarding/{stage}` 仅允许本人凭 CSRF 将进度推进到 tour 或 done，响应返回实际阶段。
-- `POST /api/auth/recover-password`、`POST /api/auth/change-password`、`PUT /api/auth/contacts`
+- `POST /api/auth/change-password`、`PUT /api/auth/contacts`
 - `GET /api/auth/config`、`POST /api/auth/oidc/start`、`GET /api/auth/oidc/callback`（OIDC 三个端点在 `oidc_routes.py`）。登录配置中的 `version` 为当前服务启动版本，由 `AVATAR_VERSION` 或项目包版本确定。
 - `GET /api/profile-fields` — 资料字段定义
 - `GET /api/me`、`PUT /api/me/profile`

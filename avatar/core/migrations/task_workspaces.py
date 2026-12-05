@@ -1,16 +1,18 @@
 """Independent task workspaces share the task's completion-based deadline."""
 
-def install_task_workspaces(connection, *, account_records, diagrams_migrated=False):
-    connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS rejected INTEGER NOT NULL DEFAULT 0 CHECK(rejected IN (0,1))")
+def install_task_workspaces(connection, *, account_records, diagrams_migrated=False, business_records=False):
+    if not business_records:
+        connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS rejected INTEGER NOT NULL DEFAULT 0 CHECK(rejected IN (0,1))")
     if not account_records:
         connection.execute("""CREATE TABLE IF NOT EXISTS agent_peer_auto_accept (
             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             peer_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             PRIMARY KEY(user_id,peer_user_id), CHECK(user_id<>peer_user_id))""")
-    connection.execute("""CREATE TABLE IF NOT EXISTS agent_shared_workspaces (
-        scope TEXT NOT NULL CHECK(scope IN ('task','session')), scope_id TEXT NOT NULL,
-        conversation_id TEXT NOT NULL UNIQUE REFERENCES chat_conversations(id) ON DELETE CASCADE,
-        PRIMARY KEY(scope,scope_id))""")
+    if not business_records:
+        connection.execute("""CREATE TABLE IF NOT EXISTS agent_shared_workspaces (
+            scope TEXT NOT NULL CHECK(scope IN ('task','session')), scope_id TEXT NOT NULL,
+            conversation_id TEXT NOT NULL UNIQUE REFERENCES chat_conversations(id) ON DELETE CASCADE,
+            PRIMARY KEY(scope,scope_id))""")
     connection.execute("""CREATE OR REPLACE FUNCTION avatar_trigger_peer_file_scope() RETURNS trigger
         LANGUAGE plpgsql AS $body$ BEGIN
           IF NOT EXISTS(SELECT 1 FROM agent_dialogues d JOIN chat_files f ON f.id=NEW.file_id
@@ -27,7 +29,8 @@ def install_task_workspaces(connection, *, account_records, diagrams_migrated=Fa
           END IF;
           RETURN NEW;
         END $body$""")
-    connection.execute("ALTER TABLE agent_task_members ADD COLUMN IF NOT EXISTS expired_files TEXT NOT NULL DEFAULT '[]'")
+    if not business_records:
+        connection.execute("ALTER TABLE agent_task_members ADD COLUMN IF NOT EXISTS expired_files TEXT NOT NULL DEFAULT '[]'")
     connection.execute("""CREATE OR REPLACE FUNCTION avatar_workspace_expiry(
         conversation text, owner_id text, supplied_deadline text, is_insert boolean
     ) RETURNS text LANGUAGE plpgsql AS $body$
@@ -62,7 +65,7 @@ def install_task_workspaces(connection, *, account_records, diagrams_migrated=Fa
             NEW.expires_at := avatar_workspace_expiry(NEW.conversation_id,NEW.user_id,NEW.expires_at,TG_OP='INSERT');
             RETURN NEW;
         END $body$""")
-    triggers = [('chat_files','peer_file_expiry')]
+    triggers = [] if business_records else [('chat_files','peer_file_expiry')]
     if not diagrams_migrated:
         triggers.append(('conversation_diagrams','peer_diagram_expiry'))
     for table, trigger in triggers:

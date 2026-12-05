@@ -470,7 +470,7 @@ def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(contex
 
     def states(db):
         return {row['file_id']:tuple(row)[1:] for row in db.execute("""SELECT d.file_id,d.status,d.revision,
-            p.revision,d.xmin::text,p.xmin::text FROM file_rag_documents d JOIN rag_publications p ON p.id=d.active_publication
+            p.revision,d.xmin::text,p.xmin::text FROM account_record_file_rag_documents d JOIN account_record_rag_publications p ON p.id=d.active_publication
             WHERE d.file_id=ANY(?::text[])""", ([kept,renamed],))}
 
     with rag.database.connect() as db:

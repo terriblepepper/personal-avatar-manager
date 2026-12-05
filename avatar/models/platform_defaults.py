@@ -3,6 +3,7 @@ import json
 
 from fastapi import HTTPException
 
+from avatar.core.database_access import service_database_access
 from avatar.core.db import dump, event
 from avatar.core.revisions import next_modified_at
 from avatar.models.model_config import complete, public_config
@@ -81,6 +82,7 @@ def write(db, kind, previous, config, stamp, on_change):
         on_change(db, owner[0], previous, config, embedding=embedding, embedding_key_changed=key_changed)
 
 
+@service_database_access()
 def save(database, actor, kind, config, baseline, on_change, *, expected=None, chat_key=None, admin_roles):
     with database.connect(write=True) as db:
         actor_role = db.execute('SELECT role FROM users WHERE id=?', (actor['id'],)).fetchone()

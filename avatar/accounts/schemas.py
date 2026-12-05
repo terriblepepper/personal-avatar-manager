@@ -50,22 +50,6 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
 
 
-# 职责：定义 Demo 简化密码找回请求。
-# 输入：contact 只能是邮箱或手机号，new_password 为符合长度的新密码。
-# 结果与约束：联系人字段规范化，业务仅匹配注册联系方式，不证明联系方式持有人。
-class RecoveryRequest(BaseModel):
-    contact: str = Field(min_length=3, max_length=160)
-    new_password: str = Field(min_length=8, max_length=128)
-
-    # 职责：按邮箱或手机号规则校验找回联系人。
-    # 输入：value 为 contact 字段，以是否含 @ 选择规范化方法。
-    # 结果与约束：返回规范化联系人，格式错误由 Pydantic 转为请求校验错误。
-    @field_validator("contact")
-    @classmethod
-    def valid_contact(cls, value):
-        return normalize_email(value) if '@' in value else normalize_phone(value)
-
-
 # 职责：定义登录后修改密码的输入。
 # 输入：current_password 与 new_password 均须满足密码长度限制。
 # 结果与约束：实际验证旧密码和拒绝相同新密码由认证服务完成。

@@ -11,7 +11,6 @@ from typing import Literal
 import avatar.accounts.auth as auth
 from avatar.core.database_access import service_database_access
 from avatar.accounts.schemas import LoginRequest
-from avatar.accounts.schemas import RecoveryRequest
 from avatar.accounts.schemas import PasswordChangeRequest
 from avatar.accounts.schemas import ContactChangeRequest
 from avatar.accounts.schemas import RegistrationRequest
@@ -132,16 +131,6 @@ async def logout(request: Request, response: Response, user=Depends(auth.current
         if endpoint:
             result['logout_url'] = endpoint + '?' + urlencode({'client_id': settings.oidc_client_id, 'post_logout_redirect_uri': settings.oidc_public_url + '/'})
     return result
-
-
-# 职责：提供按注册邮箱或手机号匹配的 Demo 找回接口。
-# 输入：body 为规范化联系人与新密码，client_address(request) 用于限流。
-# 结果与约束：无需旧会话，统一返回匹配提示；身份强度受 Demo 简化要求限制，实际重置和撤销由认证服务完成。
-@router.post("/auth/recover-password")
-def recover_password(body: RecoveryRequest, request: Request):
-    if request.app.state.settings.oidc_enabled:
-        raise HTTPException(403, '请在 Keycloak 账户中心找回登录凭据；根管理员由本地运维恢复')
-    return auth.recover_password(request.app.state.database, body, client_address(request))
 
 
 # 职责：修改登录账户密码并清除当前 Cookie。

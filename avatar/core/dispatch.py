@@ -154,7 +154,8 @@ class Changes:
                 self.set_ready('kafka', False)
 
     async def _listen_postgres(self):
-        async with await AsyncConnection.connect(self.database.pool.conninfo, autocommit=True, connect_timeout=2) as conn:
+        pool = getattr(self.database, 'service_pool', None) or self.database.pool
+        async with await AsyncConnection.connect(pool.conninfo, autocommit=True, connect_timeout=2) as conn:
             db, schema, channel = await (await conn.execute("""
                 SELECT current_database(), current_schema(), 'avatar_dispatch_' || md5(current_schema()::text)
                 FROM pg_advisory_lock(hashtextextended('avatar.dispatch:' || current_schema(), 0))

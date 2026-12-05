@@ -28,7 +28,7 @@ def install_business_keys(connection):
 # Existing TEXT timestamps include both UTC SQLite dates and ISO offsets.
 # An immutable projection accepts absolute ISO dates only, fixing the session's timezone and date style.
 UTC_TIME = """CREATE OR REPLACE FUNCTION avatar_utc_time(value text) RETURNS timestamptz
-    LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE SET TIME ZONE 'UTC' SET DateStyle='ISO,YMD' AS $$
+    LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL UNSAFE SET TIME ZONE 'UTC' SET DateStyle='ISO,YMD' AS $$
     BEGIN
         IF value !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?(Z|[+-][0-9]{2}(:?[0-9]{2})?)?)?$' THEN
             RETURN NULL;
@@ -90,9 +90,9 @@ ORDER BY 1,2"""
 
 
 def install_indexes(connection):
+    connection.execute(UTC_TIME)
     if not first_migration(connection, 'postgres-access-paths-v1'):
         return
-    connection.execute(UTC_TIME)
     for index in INDEXES:
         connection.execute('CREATE INDEX IF NOT EXISTS ' + index)
     # Each superseded non-unique index has an equivalent full FK index, timestamp projection or prefix.

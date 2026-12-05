@@ -125,7 +125,8 @@ class SystemTaskStore:
 
     def _acquire(self):
         # A second listener must not recover the first listener's live workers.
-        owner = psycopg.connect(self.database.pool.conninfo, autocommit=True)
+        pool = getattr(self.database, 'service_pool', None) or self.database.pool
+        owner = psycopg.connect(pool.conninfo, autocommit=True)
         try:
             locked = owner.execute("SELECT pg_try_advisory_lock(hashtextextended(current_schema() || %s,0))",
                                    ('/system-management/' + self.aic,)).fetchone()[0]

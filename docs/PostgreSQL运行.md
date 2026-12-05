@@ -37,7 +37,7 @@ RLS 部署使用独立的迁移所有者、普通运行角色和后台角色。�
 
     .venv/bin/python -m avatar.runtime.schema --runtime-role avatar_runtime --service-role avatar_service --phase private
 
-启动并核对注册、登录、历史、附件与后台认领。再停写应用，执行相同命令并指定 `--phase collaboration`。验证双边会话、私有工作区与已共享文件。两个阶段均可重跑。回退协作阶段使用 `--phase collaboration --rollback`。完整回退停写后执行 `--rollback` 并切回原所有者 DSN 与匹配代码。用原所有者或获准的完整备份角色执行 pg_dump，验证隔离恢复的记录计数。
+启动并核对注册、登录、历史、附件与后台认领。再停写应用，执行相同命令并指定 `--phase collaboration`。验证双边会话、私有工作区与已共享文件。两个阶段均可重跑。v16 及以前可使用 `--phase collaboration --rollback` 回退协作阶段。完整回退停写后执行 `--rollback` 并切回原所有者 DSN 与匹配代码。用原所有者或获准的完整备份角色执行 pg_dump，验证隔离恢复的记录计数。
 
 ### 表和授权边界
 
@@ -195,6 +195,35 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 ### 会话图表
 
 `user-data-conversation-diagrams-v16` 将图表按会话所属账户迁入分区。保留字节图像、SVG、全局 ID、缓存键、会话删除级联、附件清除及共享工作区有效期。旧接口执行调用者 RLS。
+
+### 聊天、协作与资料索引
+
+`user-data-business-records-v17` 迁入聊天 3 表、协作 7 表和资料及 RAG 4 表。全局受限目录维护原业务键，历史序列保留高水位。旧名保留调用者权限视图，底层约束承接外键、级联、置空和幂等写入。聊天工作区按成员授权，协作数据仅存一份。已保存公开资料与获授权且未过期的聊天文件仍可用于检索。文件原件留在原用户目录。
+
+v17 之后，协作与用户记录共用父表策略。若需回退协作的存储或 RLS，先停写并留存新增数据，再按恢复点切回旧布局和匹配代码。
+
+## 本机认证
+
+自管 PostgreSQL 使用 0700 的专用 socket 目录和 socket 权限。服务和迁移所有者分别使用既有身份。普通运行角色和后台角色通过回环 TCP 使用 SCRAM。迁移或备份可用明确的 PostgreSQL `peer` 映射，将部署系统账号映射到指定数据库所有者。复制也必须验证身份。
+
+在 `pg_ident.conf` 填写实际系统账号和数据库所有者。在 `pg_hba.conf` 将该映射放在一般本地规则之前，并保留所需的回环 TCP 规则。以下为占位示例。
+
+```text
+# pg_ident.conf
+avatar_local_owner deploy_account avatar_app
+
+# pg_hba.conf
+local avatar avatar_app peer map=avatar_local_owner
+local replication all scram-sha-256
+local all all scram-sha-256
+host avatar avatar_runtime,avatar_service 127.0.0.1/32 scram-sha-256
+```
+
+在 `postgresql.conf` 配置 `unix_socket_directories` 与 `unix_socket_permissions=0700`。启动前创建指定目录并设为 0700。选择简短且仅部署账号可访问的绝对路径。保留现有管理身份所需规则。
+
+先保存配置和可恢复的数据库备份，通过临时实例验证角色连接与回退。规则重载后确认所有者通过 peer 登录，两种应用角色均须使用凭据。切换目录与权限时停应用并重启 PostgreSQL。备份和迁移命令使用新 socket，应用的回环 TCP DSN 继续使用。重启后验证原 socket 已移除、复制无 trust 规则及应用健康。
+
+普通角色仅可读取系统设置和平台模型默认值。调度事件和系统管理账本由服务角色访问。业务事务中的调度触发器按固定事件契约发出通知。
 
 ## 开发与测试隔离
 

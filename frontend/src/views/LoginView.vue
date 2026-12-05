@@ -10,11 +10,11 @@ import type { SessionResponse } from '../types'
 import { isAdministrator } from '../utils/accountRole'
 const props = defineProps<{ platformToken: string }>()
 const session = useSessionStore(), route = useRoute(), router = useRouter()
-const mode = ref<'login' | 'register' | 'recover'>('login'), busy = ref(false), error = ref(''), message = ref(''), platformAccount = ref('')
+const mode = ref<'login' | 'register'>('login'), busy = ref(false), error = ref(''), message = ref(''), platformAccount = ref('')
 const local = ref(route.path.startsWith('/admin') || route.query.login === 'local')
-const form = reactive({ username: local.value ? 'admin' : '', password: '', confirm_password: '', email: '', phone: '', person_type: 'student', student_id: '', name: '', contact: '', new_password: '' })
-const title = computed(() => mode.value === 'register' ? '创建你的账户' : mode.value === 'recover' ? '找回密码' : '登录镜像')
-const subtitle = computed(() => mode.value === 'register' ? '选择学生或教师身份后填写注册表单。' : mode.value === 'recover' ? '填写注册邮箱或手机号，匹配后即可设置新密码。' : '支持用户名、注册邮箱或手机号登录。')
+const form = reactive({ username: local.value ? 'admin' : '', password: '', email: '', phone: '', person_type: 'student', student_id: '', name: '' })
+const title = computed(() => mode.value === 'register' ? '创建你的账户' : '登录镜像')
+const subtitle = computed(() => mode.value === 'register' ? '选择学生或教师身份后填写注册表单。' : '支持用户名、注册邮箱或手机号登录。')
 async function authenticated(result: SessionResponse) {
   session.accept(result)
   if (props.platformToken && result.user.access_scope !== 'profile') await request('/platform/bind', 'POST', { token: props.platformToken })
@@ -29,14 +29,10 @@ async function submit() {
   busy.value = true; error.value = ''; message.value = ''
   try {
     if (mode.value === 'login') await authenticated(await request<SessionResponse>('/auth/login', 'POST', { username: form.username, password: form.password }))
-    else if (mode.value === 'register') {
+    else {
       const value = await request<{ message: string; user?: SessionResponse['user']; csrf?: string }>('/auth/register', 'POST', { username: form.username, password: form.password, email: form.email, phone: form.phone, person_type: form.person_type, student_id: form.person_type === 'student' ? form.student_id : '', name: form.name, ...(props.platformToken ? { platform_entry_token: props.platformToken } : {}) })
       if (value.user && value.csrf) await authenticated({ user: value.user, csrf: value.csrf })
       else { message.value = value.message; mode.value = 'login'; form.password = '' }
-    } else {
-      if (form.new_password !== form.confirm_password) throw Error('两次新密码输入不一致')
-      const value = await request<{ message: string }>('/auth/recover-password', 'POST', { contact: form.contact, new_password: form.new_password })
-      message.value = value.message; mode.value = 'login'; form.new_password = ''; form.confirm_password = ''
     }
   } catch (e) { error.value = e instanceof Error ? e.message : '操作失败，请稍后重试' }
   finally { busy.value = false }
@@ -80,7 +76,6 @@ onMounted(async () => {
           <div class="tabs">
             <button type="button" :class="{ active: mode === 'login' }" @click="mode = 'login'; error = ''">{{ platformToken ? '登录并绑定' : '登录' }}</button>
             <button type="button" :class="{ active: mode === 'register' }" @click="mode = 'register'; error = ''">注册账户</button>
-            <button type="button" :class="{ active: mode === 'recover' }" @click="mode = 'recover'; error = ''">找回密码</button>
           </div>
           <form @submit.prevent="submit">
             <template v-if="mode === 'register'">
@@ -90,15 +85,13 @@ onMounted(async () => {
               <label class="field">邮箱 *<input placeholder=" " class="form-control" name="email" v-model="form.email" type="email" required maxlength="160" autocomplete="email"></label>
               <label class="field">手机号（选填）<input placeholder=" " class="form-control" name="phone" v-model="form.phone" type="tel" maxlength="40" autocomplete="tel"></label>
             </template>
-            <label v-if="mode !== 'recover'" class="field">{{ mode === 'register' ? '用户名' : '用户名 / 邮箱 / 手机号' }}<input placeholder=" " class="form-control" name="username" v-model="form.username" required minlength="3" :maxlength="mode === 'register' ? 40 : 160" :pattern="mode === 'register' ? '[a-zA-Z0-9_.-]+' : undefined" autocomplete="username"></label>
-            <label v-if="mode === 'recover'" class="field">注册邮箱 / 手机号<input placeholder=" " class="form-control" name="contact" v-model="form.contact" required maxlength="160" autocomplete="username"></label>
-            <label class="field">{{ mode === 'recover' ? '新密码' : '密码' }}<input class="form-control" v-if="mode === 'recover'" name="new_password" v-model="form.new_password" type="password" required minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位字符"><input class="form-control" v-else name="password" v-model="form.password" type="password" required minlength="8" maxlength="128" :autocomplete="mode === 'login' ? 'current-password' : 'new-password'" placeholder="至少 8 位字符"></label>
-            <label v-if="mode === 'recover'" class="field">确认新密码<input placeholder=" " class="form-control" name="confirm_password" v-model="form.confirm_password" type="password" required minlength="8" maxlength="128" autocomplete="new-password"></label>
+            <label class="field">{{ mode === 'register' ? '用户名' : '用户名 / 邮箱 / 手机号' }}<input placeholder=" " class="form-control" name="username" v-model="form.username" required minlength="3" :maxlength="mode === 'register' ? 40 : 160" :pattern="mode === 'register' ? '[a-zA-Z0-9_.-]+' : undefined" autocomplete="username"></label>
+            <label class="field">密码<input class="form-control" name="password" v-model="form.password" type="password" required minlength="8" maxlength="128" :autocomplete="mode === 'login' ? 'current-password' : 'new-password'" placeholder="至少 8 位字符"></label>
             <p v-if="message" class="sub" role="status">{{ message }}</p>
             <div class="error-text" role="alert">{{ error }}</div>
-            <button class="button primary" type="submit" :disabled="busy">{{ mode === 'recover' ? '重置密码 →' : mode === 'register' ? '注册账户 →' : '登录工作台 →' }}</button>
+            <button class="button primary" type="submit" :disabled="busy">{{ mode === 'register' ? '注册账户 →' : '登录工作台 →' }}</button>
           </form>
-          <p class="sub" style="margin-top:24px">{{ mode === 'recover' ? 'DEMO 简化找回：仅匹配注册联系方式，未验证邮箱或手机持有人。' : '手机号选填。登录联系方式与资料公开性独立管理。' }}</p>
+          <p class="sub" style="margin-top:24px">手机号选填。登录联系方式与资料公开性独立管理。</p>
           <div v-if="session.authConfig?.oidc_enabled" class="actions"><ElButton @click="local = false; error = ''; form.username = ''">返回 Keycloak 登录</ElButton></div>
         </template>
       </div>
