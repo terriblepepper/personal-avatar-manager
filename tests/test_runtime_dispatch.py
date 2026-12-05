@@ -60,6 +60,10 @@ def test_dispatch_listens_for_commit_and_drains_preexisting_work(pg_database, mo
                     db.execute("SELECT avatar_emit('reviews')")
                 await asyncio.wait_for(event.wait(), 1)
                 assert event.take() == {'reviews'} and invalidated.is_set()
+            # A local update arrives before the relay acknowledges its durable outbox record.
+            async with asyncio.timeout(2):
+                while await asyncio.to_thread(pending):
+                    await asyncio.sleep(.01)
         finally:
             listener.cancel()
             await asyncio.wait_for(asyncio.gather(listener, return_exceptions=True), 2)

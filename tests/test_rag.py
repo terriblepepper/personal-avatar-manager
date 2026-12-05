@@ -195,7 +195,8 @@ def test_index_dispatch_is_globally_bounded_and_fair(pg_database):
     from avatar.core.chat_messages import ensure_user_table
     from avatar.rag.indexing.service import FileRag
 
-    users = [f"owner-{index:03}" for index in range(100)]
+    policy = ResourcePolicy(max_jobs=8, query_reserved=2)
+    users = [f"owner-{index:03}" for index in range(policy.max_jobs + 1)]
     with pg_database.connect(write=True) as db:
         db.executemany(
             "INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'hash','user','2026-01-01')",
@@ -206,19 +207,24 @@ def test_index_dispatch_is_globally_bounded_and_fair(pg_database):
         db.executemany(
             "INSERT INTO file_rag_documents(source,file_id,user_id,status,updated_at) "
             "VALUES('profile',?,?,'queued','2026-01-01')",
-            [(f"{uid}-{file_index}", uid) for uid in users for file_index in range(10)],
+            [(f"{uid}-{file_index}", uid) for uid in users for file_index in range(3)],
         )
 
     async def check():
-        controller=ResourceController(ResourcePolicy(max_jobs=8,query_reserved=2),sampler=lambda:quiet())
+        controller = ResourceController(policy, sampler=quiet)
+        capacity = controller.available('index')
+        assert 1 < capacity < len(users)
         async def wait(row,lease=None):await asyncio.Event().wait()
         rag=FileRag.__new__(FileRag)
         rag.database, rag.running, rag.resources, rag.queued_index = pg_database, {}, controller, wait
         pending={}
         try:
             await rag.dispatch(pending)
-            assert 1<len(pending)<=controller.status()['limits']['index']
-            assert len({row[2] for row in pending.values()})==len(pending)
+            assert len(pending) == capacity
+            assert len({row[2] for row in pending.values()}) == capacity
+            scheduled = pending.copy()
+            await rag.dispatch(pending)
+            assert pending == scheduled
         finally:
             for task in pending:task.cancel()
             await asyncio.gather(*pending,return_exceptions=True)

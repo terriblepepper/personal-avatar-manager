@@ -419,6 +419,21 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
             assert error.value.error['code'] == -32001
             path = identity.paths.root / 'amp-logs' / identity.aic / 'audit.log'
             assert not path.exists() or health['taskId'] not in path.read_text()
+
+            from fastapi import FastAPI
+            from avatar.accounts.auth import current_user
+            from avatar.api.admin_routes import router
+            api = FastAPI()
+            api.include_router(router, prefix='/api')
+            api.state.personal_aip = runtime
+            api.dependency_overrides[current_user] = lambda: {'role': 'user'}
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api), base_url='http://test') as client:
+                endpoint = '/api/admin/agents/owner/health'
+                assert (await client.post(endpoint)).status_code == 403
+                api.dependency_overrides[current_user] = lambda: {'role': 'admin'}
+                response = await client.post(endpoint)
+                assert response.status_code == 200 and response.json()['ok'] is True
+
             start = command(identity, identity, 'personal-task', 'start', question=question)
             with use_local_entity(await runtime.directories['owner'].select(identity.aic)):
                 result = await agent.context.get(DIRECT_LEADER).start_task(start, context=context, endpoint=identity.url)

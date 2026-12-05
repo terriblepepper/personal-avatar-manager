@@ -5,7 +5,7 @@ import httpx
 import pytest
 from fastapi import HTTPException
 from avatar.models.client import ModelClient
-from tests.support import current_user_id
+from tests.support import current_user_id, fake_dns
 
 
 def test_platform_default_needs_original_vault_key(pg_database):
@@ -374,3 +374,41 @@ def test_preset_provider_addresses_cannot_be_overridden(context):
     assert user.get('/api/me/embedding-settings').json()==old
     result=user.post('/api/me/model-options',json={'provider':'deepseek','base_url':'https://different.example/v1','api_key':'local'})
     assert result.status_code==422
+
+
+def test_model_and_embedding_catalog_routes(context, monkeypatch, request):
+    from fastapi.testclient import TestClient
+
+    app, user, admin = context
+
+    def upstream(request):
+        assert request.method == 'GET' and request.url.path == '/v1/models'
+        assert request.headers['Authorization'] == 'Bearer catalog-fixture-key'
+        return httpx.Response(200, json={'data': [
+            {'id': 'text-model', 'type': 'text'},
+            {'id': 'vector-model', 'type': 'embedding', 'dimensions': 64},
+        ]})
+
+    monkeypatch.setattr(app.state.chat, 'model_client',
+                        ModelClient(httpx.MockTransport(upstream), resolver=fake_dns))
+    parameters = {'provider': 'custom', 'base_url': 'https://catalog.example/v1',
+                  'api_key': 'catalog-fixture-key'}
+    effort = '/api/model-providers/effort-levels?provider=custom&api_format=gemini&model=gemini-3-pro'
+    anonymous = TestClient(app)
+    request.addfinalizer(anonymous.close)
+    assert anonymous.get('/api/model-providers').status_code == 401
+    assert anonymous.get(effort).status_code == 401
+    assert {item['id'] for item in user.get('/api/model-providers').json()} >= {'custom', 'deepseek'}
+    assert user.get(effort).json() == ['low', 'high']
+    personal = user.post('/api/me/model-options', json=parameters)
+    assert personal.status_code == 200 and {item['id'] for item in personal.json()['models']} == {'text-model', 'vector-model'}
+    embedding = {**parameters, 'model': 'vector-model', 'dimensions': 64}
+    assert user.post('/api/admin/model-defaults/embedding/options', json=embedding).status_code == 403
+    for client, route in [
+        (user, '/api/me/embedding-settings/options'),
+        (admin, '/api/admin/model-defaults/embedding/options'),
+    ]:
+        response = client.post(route, json=embedding)
+        assert response.status_code == 200, response.text
+        assert [item['id'] for item in response.json()['models']] == ['vector-model']
+        assert 'catalog-fixture-key' not in response.text

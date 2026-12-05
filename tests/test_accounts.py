@@ -600,6 +600,66 @@ def test_oidc_new_account_keeps_its_own_onboarding_progress(context, monkeypatch
                               (existing_account['id'],)).fetchone()[0] == 'welcome'
 
 
+def test_verified_platform_entry_binds_only_its_account_and_logout_revokes_the_entry_session(context):
+    from contextlib import closing
+    from urllib.parse import parse_qs, urlsplit
+
+    from avatar.accounts.platform_binding import PLATFORM, VerifiedPlatformIdentity
+
+    app, user, root = context
+    binding = app.state.runtime.services.binding
+    account_id = 'platform-account-fixture'
+
+    def issue_entry(account):
+        link = binding.issue_entry_link(VerifiedPlatformIdentity(account), app.state.settings.oidc_public_url)
+        return {'token': parse_qs(urlsplit(link).fragment)['token'][0]}
+
+    with closing(TestClient(app)) as entry:
+        assert entry.get('/api/platform/binding').status_code == 401
+        unbound = issue_entry(account_id)
+        preview = entry.post('/api/platform/entry/preview', json=unbound)
+        assert preview.status_code == 200 and preview.json()['mode'] == 'register'
+        assert preview.json()['account_id'] == account_id
+        assert entry.post('/api/platform/entry/session', json=unbound).status_code == 409
+        assert not entry.cookies.get('avatar_session')
+        assert entry.post('/api/platform/bind', json=unbound).status_code == 401
+
+        bound = root.post('/api/platform/bind', json=unbound)
+        assert bound.status_code == 200 and bound.json()['message'] == '已绑定北邮小镇叮当平台账号'
+        assert entry.post('/api/platform/entry/preview', json=unbound).status_code == 410
+        bindings = root.get('/api/platform/binding')
+        assert bindings.status_code == 200
+        record, = bindings.json()
+        assert (record['platform'], record['account_id']) == (PLATFORM, account_id)
+        others = user.get('/api/platform/binding')
+        assert others.status_code == 200 and others.json() == []
+
+        linked = issue_entry(account_id)
+        preview = entry.post('/api/platform/entry/preview', json=linked)
+        assert preview.status_code == 200 and preview.json()['mode'] == 'profile'
+        redeemed = entry.post('/api/platform/entry/session', json=linked)
+        assert redeemed.status_code == 200
+        profile = redeemed.json()
+        account = profile['user']
+        assert account['id'] == current_user_id(root)
+        assert (account['role'], account['is_root'], account['access_scope']) == ('user', 0, 'profile')
+        attributes = set(redeemed.headers['set-cookie'].lower().split('; '))
+        assert {'httponly', 'samesite=strict', 'max-age=1800'} <= attributes
+        assert entry.post('/api/platform/entry/session', json=linked).status_code == 410
+        assert entry.get('/api/admin/overview').status_code == 403
+        csrf = {'X-CSRF-Token': profile['csrf']}
+        assert entry.post('/api/platform/bind', json=issue_entry('another-platform-account'),
+                          headers=csrf).status_code == 403
+
+        assert entry.post('/api/auth/logout').status_code == 403
+        retired_session = entry.cookies['avatar_session']
+        logged_out = entry.post('/api/auth/logout', headers=csrf)
+        assert logged_out.status_code == 200 and logged_out.json() == {'message': '已退出'}
+        assert not entry.cookies.get('avatar_session')
+        assert entry.get('/api/auth/me', headers={'Cookie': 'avatar_session=' + retired_session}).status_code == 401
+        assert identity(root)['is_root'] == 1
+
+
 def test_profile_entry_can_finish_guide_and_open_only_the_user_manual(context):
     from avatar.accounts.auth import issue_session
     app, user, _ = context
@@ -754,9 +814,46 @@ def test_review_badge_tracks_transaction_and_session(context):
     assert admin.get(path).json() == {'pending': 0}
     item = submit(user)
     assert admin.get(path).json() == {'pending': 1}
+    dismiss = '/api/admin/review-queue/delete'
+    selection = {'items': [{'kind': 'profile', 'id': item}]}
+    assert user.post(dismiss, json=selection).status_code == 403
+    assert admin.post(dismiss, json=selection).status_code == 409
     approve(admin, item)
     assert admin.get(path).json() == {'pending': 0}
     assert user.get('/api/auth/me').json()['user']['profile_name'] == '测试用户'
+    fields = user.get('/api/profile-fields')
+    assert fields.status_code == 200 and fields.json()
+
+    settings = {'public_url': 'https://avatar.example'}
+    assert user.put('/api/admin/settings', json=settings).status_code == 403
+    assert admin.put('/api/admin/settings', json=settings).status_code == 200
+    assert admin.get('/api/admin/settings').json()['settings']['public_url'] == settings['public_url']
+
+    with app.state.database.connect(write=True) as db:
+        job = db.execute("UPDATE provision_jobs SET status='failed' WHERE submission_id=? RETURNING id",
+                         (item,)).fetchone()[0]
+    retry = f'/api/admin/jobs/{job}/retry'
+    assert user.post(retry).status_code == 403
+    result = admin.post(retry)
+    assert result.status_code == 200 and result.json() == {'status': 'queued'}
+    assert admin.post(retry).status_code == 409
+    assert asyncio.run(app.state.worker.once())
+
+    renew = f'/api/admin/agents/{current_user_id(user)}/renew'
+    assert user.post(renew).status_code == 403
+    result = admin.post(renew)
+    assert result.status_code == 200 and result.json()['generation'] > 1
+
+    removed = admin.post(dismiss, json=selection)
+    assert removed.status_code == 200 and removed.json() == {'deleted': 1}
+    remaining = admin.get('/api/admin/review-queue?status=approved')
+    assert remaining.status_code == 200
+    assert item not in {row['id'] for row in remaining.json()['items']}
+    dismiss_all = dismiss + '-all'
+    assert user.post(dismiss_all).status_code == 403
+    result = admin.post(dismiss_all)
+    assert result.status_code == 200 and result.json() == {'deleted': 0}
+    assert item in {row['id'] for row in user.get('/api/me').json()['history']}
 
 
 def test_cache_outage_uses_database(context, tmp_path):
@@ -889,6 +986,18 @@ def test_unread_count_projects_visible_events_and_follows_read_state(context):
     rows = check(admin)
     request_item = next(item for item in rows if item['category'] == 'request')
     assert all(item['id'] != request_item['id'] for item in check(user))
+    batch = '/api/notifications/batch'
+    change = {'ids': [early['id'], request_item['id']], 'action': 'unread'}
+    assert user.post(batch, json=change).status_code == 404
+    assert early['id'] not in {item['id'] for item in check(user)}
+    change['ids'].pop()
+    response = user.post(batch, json=change)
+    assert response.status_code == 200 and response.json() == {'updated': 1}
+    assert early['id'] in {item['id'] for item in check(user)}
+    removed = user.post('/api/notifications/delete-all')
+    assert removed.status_code == 200 and removed.json()['deleted'] >= 2
+    assert check(user) == []
+    assert request_item['id'] in {item['id'] for item in check(admin)}
     changed = admin.post(f"/api/notifications/{request_item['id']}/read")
     assert changed.status_code == 200
     assert request_item['id'] not in {item['id'] for item in check(admin)}
