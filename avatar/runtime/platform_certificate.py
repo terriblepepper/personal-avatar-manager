@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
+from avatar.core.database_access import service_database_access
 from avatar.core.execution import run_blocking
 from avatar.core.db import dump, event, now
 from avatar.protocols.identity.atr_config import read_atr_config
@@ -57,6 +58,7 @@ class PlatformCertificate:
         with self.database.connect() as db:
             return {'certificate': certificate, 'renewal': self.job(db)}
 
+    @service_database_access()
     def queue(self, current, actor, *, automatic=False):
         with self.database.connect(write=True) as db:
             last = self.job(db)
@@ -75,6 +77,7 @@ class PlatformCertificate:
         finally:
             self.wake.set()
 
+    @service_database_access()
     def claim(self):
         with self.database.connect(write=True) as db:
             job = self.job(db)
@@ -84,6 +87,7 @@ class PlatformCertificate:
             self.save(db, job)
             return job
 
+    @service_database_access()
     def finish(self, job, state):
         with self.database.connect(write=True) as db:
             self.save(db, {**job, 'state':state, 'updated_at':now()})
@@ -111,6 +115,7 @@ class PlatformCertificate:
             raise
         await run_blocking(self.finish, job, 'done')
 
+    @service_database_access()
     def recover(self):
         with self.database.connect(write=True) as db:
             job = self.job(db)

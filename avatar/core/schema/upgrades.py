@@ -6,7 +6,7 @@ from avatar.core.migrations.task_workspaces import install_task_workspaces
 from avatar.core.migrations.user_chat_messages import migrate_user_chat_messages
 
 
-def upgrade(connection, *, private_records, account_records, auth_migrated=False, refs_migrated=False, submissions_migrated=False, diagrams_migrated=False):
+def upgrade(connection, *, private_records, account_records, auth_migrated=False, refs_migrated=False, submissions_migrated=False, diagrams_migrated=False, business_records=False):
     if not auth_migrated:
         connection.execute("""ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_stage
         TEXT NOT NULL DEFAULT 'done' CHECK (onboarding_stage IN ('welcome','tour','done'))""")
@@ -15,8 +15,9 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
     connection.execute("""UPDATE users SET account_status='active', account_reason=''
         WHERE person_type='teacher' AND account_status IN ('pending','rejected')""")
 
-    connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS agent_checkpoint TEXT, ADD COLUMN IF NOT EXISTS pending_file_delivery TEXT, ADD COLUMN IF NOT EXISTS message_prepared INTEGER NOT NULL DEFAULT 0 CHECK(message_prepared IN (0,1))")
-    connection.execute("ALTER TABLE agent_task_files ADD COLUMN IF NOT EXISTS source_file_id TEXT")
+    if not business_records:
+        connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS agent_checkpoint TEXT, ADD COLUMN IF NOT EXISTS pending_file_delivery TEXT, ADD COLUMN IF NOT EXISTS message_prepared INTEGER NOT NULL DEFAULT 0 CHECK(message_prepared IN (0,1))")
+        connection.execute("ALTER TABLE agent_task_files ADD COLUMN IF NOT EXISTS source_file_id TEXT")
     if not private_records:
         connection.execute("ALTER TABLE profile_records ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
     if not submissions_migrated:
@@ -56,14 +57,15 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
             (p.draft::jsonb->>'avatar_name' IS DISTINCT FROM n.name OR
              (p.acs_input::jsonb ? 'name' AND p.acs_input::jsonb->>'name' IS DISTINCT FROM n.name))""")
 
-    for table in ('attachments', 'chat_files'):
-        connection.execute(f"""ALTER TABLE {table}
-            ADD COLUMN IF NOT EXISTS animation_metadata TEXT NOT NULL DEFAULT '{{}}',
-            ADD COLUMN IF NOT EXISTS animation_digest TEXT NOT NULL DEFAULT ''""")
-    connection.execute("""CREATE INDEX IF NOT EXISTS attachment_animation_digest ON attachments(user_id,animation_digest)
-        WHERE animation_digest<>''""")
-    connection.execute("""ALTER TABLE chat_files ADD COLUMN IF NOT EXISTS source_animation_id
-        TEXT REFERENCES attachments(id) ON DELETE CASCADE""")
+    if not business_records:
+        for table in ('attachments', 'chat_files'):
+            connection.execute(f"""ALTER TABLE {table}
+                ADD COLUMN IF NOT EXISTS animation_metadata TEXT NOT NULL DEFAULT '{{}}',
+                ADD COLUMN IF NOT EXISTS animation_digest TEXT NOT NULL DEFAULT ''""")
+        connection.execute("""CREATE INDEX IF NOT EXISTS attachment_animation_digest ON attachments(user_id,animation_digest)
+            WHERE animation_digest<>''""")
+        connection.execute("""ALTER TABLE chat_files ADD COLUMN IF NOT EXISTS source_animation_id
+            TEXT REFERENCES attachments(id) ON DELETE CASCADE""")
     if not refs_migrated:
         connection.execute("""CREATE TABLE IF NOT EXISTS chat_message_materials (
             message_id BIGINT NOT NULL,
@@ -83,7 +85,8 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
             END $avatar$""")
         connection.execute("""CREATE OR REPLACE TRIGGER chat_message_material_owner BEFORE INSERT OR UPDATE OF message_id,attachment_id
             ON chat_message_materials FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_message_material_owner()""")
-    connection.execute("CREATE INDEX IF NOT EXISTS attachments_owner_hash ON attachments(user_id,sha256)")
+    if not business_records:
+        connection.execute("CREATE INDEX IF NOT EXISTS attachments_owner_hash ON attachments(user_id,sha256)")
 
     asset_source = connection.execute("""SELECT 1 FROM information_schema.columns
         WHERE table_schema=current_schema() AND table_name='knowledge_assets' AND column_name='source_attachment_id'""")
@@ -94,14 +97,15 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
     if not private_records:
         connection.execute("CREATE INDEX IF NOT EXISTS knowledge_asset_owner_source ON knowledge_assets(user_id,source_attachment_id)")
 
-    state_check = connection.execute("""SELECT pg_get_constraintdef(oid) FROM pg_constraint
-        WHERE conrelid='chat_generation_jobs'::regclass AND conname='chat_generation_jobs_state_check'""").fetchone()
-    if state_check and 'awaiting_input' not in state_check[0]:
-        connection.execute("""ALTER TABLE chat_generation_jobs DROP CONSTRAINT chat_generation_jobs_state_check,
-            ADD CONSTRAINT chat_generation_jobs_state_check CHECK
-            (state IN ('queued','running','succeeded','failed','cancelled','indeterminate','awaiting_input'))""")
+    if not business_records:
+        state_check = connection.execute("""SELECT pg_get_constraintdef(oid) FROM pg_constraint
+            WHERE conrelid='chat_generation_jobs'::regclass AND conname='chat_generation_jobs_state_check'""").fetchone()
+        if state_check and 'awaiting_input' not in state_check[0]:
+            connection.execute("""ALTER TABLE chat_generation_jobs DROP CONSTRAINT chat_generation_jobs_state_check,
+                ADD CONSTRAINT chat_generation_jobs_state_check CHECK
+                (state IN ('queued','running','succeeded','failed','cancelled','indeterminate','awaiting_input'))""")
 
-    install_task_workspaces(connection, account_records=account_records, diagrams_migrated=diagrams_migrated)
+    install_task_workspaces(connection, account_records=account_records, diagrams_migrated=diagrams_migrated, business_records=business_records)
     migrate_peer_states(connection)
     if first_migration(connection, 'personal-task-message-ids-v1'):
         connection.execute("""UPDATE avatar_aip_tasks SET document=(document::jsonb ||

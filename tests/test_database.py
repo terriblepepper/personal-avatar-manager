@@ -422,8 +422,13 @@ def test_upgrade_preserves_protocol_file_and_checkpoint_keys(postgres_url):
     with psycopg.connect(postgres_url) as raw:
         install_schema(raw)
         install_schema(raw)
-        for name in ('agent_loop_runs', 'agent_loop_chunks', 'conversation_diagrams'):
-            assert raw.execute("SELECT relkind FROM pg_class WHERE oid=%s::regclass", (name,)).fetchone() == ('v',)
+        migrated = ('agent_loop_runs', 'agent_loop_chunks', 'conversation_diagrams',
+                    'chat_conversations', 'chat_files', 'chat_generation_jobs', 'agent_peer_sessions',
+                    'agent_dialogues', 'agent_dialogue_messages', 'agent_session_members',
+                    'agent_task_members', 'agent_task_files', 'agent_shared_workspaces',
+                    'attachments', 'file_rag_documents', 'file_rag_nodes', 'rag_publications')
+        for name in migrated:
+            assert raw.execute('SELECT relkind FROM pg_class WHERE oid=%s::regclass', (name,)).fetchone() == ('v',)
         assert raw.execute("""SELECT t.task_number, t.document::jsonb->>'id',t.document::jsonb->>'file_token',
             t.document::jsonb->>'sentAt' IS NOT NULL FROM avatar_aip_tasks t
             JOIN agent_loop_runs r ON r.protocol_id=t.task_number""").fetchone() == (key,'existing','keep',True)
@@ -1007,6 +1012,15 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 call_id, = admin.execute("""INSERT INTO model_calls(user_id,provider,model,usage,created_at)
                     VALUES(NULL,'system','fixture','{}','x') RETURNING id""").fetchone()
                 install_row_security(admin, runtime, worker)
+                for table in ('settings','platform_model_defaults','avatar_dispatch_events',
+                              'system_management_tasks','system_management_receipts','system_management_continuations',
+                              'ops_metric_minutes','protocol_message_versions'):
+                    assert admin.execute("SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
+                                         (runtime, table)).fetchone() == (False,)
+                    assert admin.execute("SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
+                                         (worker, table)).fetchone() == (True,)
+                assert admin.execute("SELECT has_function_privilege(%s,'avatar_emit(text[])','EXECUTE')",
+                                     (runtime,)).fetchone() == (False,)
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
             with closing(PostgresDatabase(make_conninfo(**{**options, 'user': runtime, 'password': password}),
@@ -1162,6 +1176,15 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     conn.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
                         objective,request_id,created_at,updated_at,session_id)
                         VALUES('rls-task','rls-b','b','rls-a','a','x','x','x','x','rls-pair')""")
+                    conn.execute("""INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
+                        VALUES('rls-task',1,'a','fixture','protected text','{}','x')""")
+                    assert conn.execute("UPDATE agent_dialogue_messages SET state='sent' WHERE dialogue_id='rls-task'").rowcount == 1
+                    with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.raw.transaction():
+                        conn.execute("""INSERT INTO account_record_agent_dialogue_messages
+                            (user_id,dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
+                            VALUES('rls-a','rls-task',2,'a','fixture','wrong owner','{}','x')""")
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("UPDATE avatar_user_data SET pmsg_content='forged' WHERE pmsg_dialogue_id='rls-task'")
                     b = ensure_user_table(conn, 'rls-b')
                     conn.execute("UPDATE agent_dialogues SET status='ended' WHERE id='rls-task'")
                     conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
@@ -1186,6 +1209,9 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     conn.execute("""INSERT INTO agent_notifications(user_id,kind,session_id,task_id,title,
                         content,created_at,dedupe_key) VALUES ('rls-a','request','rls-pair','rls-task','x','x','x','sent')""")
                     assert conn.execute("SELECT 1 FROM agent_notifications WHERE dedupe_key='sent'").fetchone() is None
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("""INSERT INTO agent_notifications(user_id,kind,task_id,title,content,created_at,dedupe_key)
+                            VALUES('rls-a','request','rls-task','x','x','x','wrong-session')""")
                     assert conn.execute("SELECT count(*) FROM model_calls WHERE user_id IS NULL").fetchone()[0] == 0
                     with pytest.raises(psycopg.errors.UniqueViolation), conn.raw.transaction():
                         conn.execute("""INSERT INTO model_calls(id,user_id,provider,model,usage,created_at)
@@ -1205,6 +1231,7 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.execute('SELECT count(*) FROM chat_message_tables').fetchone()[0] == 0
                     visible = conn.execute("SELECT record_kind,record_id FROM avatar_user_data ORDER BY record_kind").fetchall()
                     assert [tuple(row) for row in visible] == [
+                        ('attachments',None), ('file_rag_documents',None), ('file_rag_nodes',None),
                         ('rag_lexical_records','public'), ('rag_vector_records','public')]
                     assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] is None
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
@@ -1230,6 +1257,16 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.execute("SELECT user_id FROM audit_events WHERE action='private system event'").fetchone()[0] is None
             with admin.transaction():
                 remove_row_security(admin, runtime, worker)
+                assert admin.execute("SELECT to_regprocedure('avatar_visible_rag_records()') IS NULL").fetchone() == (True,)
+                assert admin.execute('''SELECT COUNT(*) FROM pg_proc p CROSS JOIN unnest(%s::name[]) AS app_role
+                    WHERE p.pronamespace=current_schema()::regnamespace AND p.prosecdef
+                      AND has_function_privilege(app_role,p.oid,'EXECUTE')''', ([runtime, worker],)).fetchone() == (0,)
+                admin.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
+                    objective,request_id,created_at,updated_at)
+                    VALUES('rollback-task','rls-a','a','rls-b','b','x','x','x','x')""")
+                admin.execute("""INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
+                    VALUES('rollback-task',1,'x','x','text','{}','x')""")
+                assert admin.execute("UPDATE agent_dialogue_messages SET state='sent' WHERE dialogue_id='rollback-task'").rowcount == 1
                 assert (admin.execute(paths(a)).fetchall(), admin.execute(paths(b)).fetchall()) == (
                     [('rls-a',)], [('rls-b',)])
         finally:

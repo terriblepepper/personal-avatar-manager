@@ -1,4 +1,4 @@
-# 模块说明：认证服务：密码哈希、注册、会话、CSRF、联系方式及 Demo 简化找回；平台核验由独立适配器负责。
+# 模块说明：认证服务：密码哈希、注册、会话、CSRF及联系方式；平台核验由独立适配器负责。
 import hashlib
 import hmac
 import secrets
@@ -260,46 +260,10 @@ def _replace_password(db, user_id, password_hash):
     db.execute("UPDATE users SET password=? WHERE id=?", (password_hash, user_id))
     db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
     db.execute('UPDATE platform_entry_tokens SET used_at=? WHERE issued_for_user_id=? AND used_at IS NULL',(now(),user_id))
-    # 找回后清理按账户累计的登录限制，使持有人可使用新密码重新登录。
+    # 改密后清理按账户累计的登录限制，使持有人可使用新密码重新登录。
     db.execute("DELETE FROM login_limits WHERE key LIKE ?", ("%:"+user_id,))
     db.execute("""DELETE FROM avatar_user_data WHERE user_id=? AND record_kind='account_auth_limits'
         AND auth_limit_kind='login_limits'""", (user_id,))
-
-
-# 职责：按 Demo 简化需求匹配注册联系方式并重置密码。
-# 输入：body 含规范化注册邮箱或手机号及新密码，ip 用于找回限流。
-# 结果与约束：不验证联系方式持有人，排除根账户及 OIDC 账户；每 15 分钟最多 5 次，成功撤销旧会话和入口。
-@service_database_access()
-def recover_password(database, body, ip):
-    """Explicitly simplified demo recovery: matching registered contact only.
-
-    Not possession verification; replace this boundary with platform recovery when
-    deploying beyond the demo. No profile contact or arbitrary username can reset.
-    """
-    key = "recover:" + ip
-    column = "email" if '@' in body.contact else "phone"
-    lookup = (f"SELECT id,password FROM users WHERE {column}=? AND is_root=0 AND account_status='active' "
-              "AND NOT EXISTS (SELECT 1 FROM oidc_identities o WHERE o.user_id=users.id) "
-              "AND NOT EXISTS (SELECT 1 FROM oidc_identity_links o WHERE o.user_id=users.id)")
-    with database.connect(write=True, account_scope=key) as db:
-        current = time.time()
-        snapshot = db.execute(lookup, (body.contact,)).fetchone()
-        target = snapshot['id'] if snapshot else hashlib.sha256(body.contact.encode()).hexdigest()
-        for bucket, maximum, owner in ((key, 50, None), (key + ':' + target, 5, snapshot['id'] if snapshot else None)):
-            limit = _rate_limit(db, 'recovery_limits', bucket, current, owner)
-            if limit and limit['attempts'] >= maximum:
-                raise HTTPException(429, "找回尝试过多，请 15 分钟后重试")
-            _save_rate_limit(db, 'recovery_limits', bucket, limit['attempts'] + 1 if limit else 1,
-                             limit['reset_at'] if limit else current + 900, owner)
-    if snapshot:
-        password_hash = hash_password(body.new_password)
-        with database.connect(write=True, account_scope=snapshot['id']) as db:
-            row = db.execute(lookup + ' FOR UPDATE', (body.contact,)).fetchone()
-            if row and row['id'] == snapshot['id'] and row['password'] == snapshot['password']:
-                _replace_password(db, row['id'], password_hash)
-                event(db, row['id'], "demo-recovery", "通过注册联系方式重置密码")
-    # 联系方式未匹配也返回相同提示，避免通过找回响应公开枚举账户。
-    return {"message": "如联系方式与注册账户匹配，密码已重置，请使用新密码登录"}
 
 
 # 职责：检查登录邮箱、手机号及用户名别名是否冲突。

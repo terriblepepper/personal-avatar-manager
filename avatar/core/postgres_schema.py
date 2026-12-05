@@ -4,6 +4,8 @@ from avatar.core.migrations.aip_records import aip_records_migrated, migrate_aip
 from avatar.core.migrations.auth_record_types import IDENTITY_INDEX
 from avatar.core.migrations.auth_records import auth_records_migrated, finish_account_index, migrate_auth_records
 from avatar.core.chat_messages import install_chat_table_functions
+from avatar.core.migrations.business_record_types import legacy_ddl
+from avatar.core.migrations.business_records import business_records_migrated, migrate_business_records
 from avatar.core.migrations.chat_references import chat_references_migrated, migrate_chat_references
 from avatar.core.migrations.diagram_records import diagrams_migrated, migrate_diagrams
 from avatar.core.migrations.everos_records import everos_records_migrated, install_everos_records
@@ -48,6 +50,7 @@ def install_core_schema(connection, *, install_directory=None):
     submissions_migrated = submission_records_migrated(connection)
     builds_migrated = soul_builds_migrated(connection)
     diagrams_installed = diagrams_migrated(connection)
+    business_installed = business_records_migrated(connection)
     for domain in (accounts, assets, chat, protocol, collaboration):
         statements = domain.STATEMENTS
         if domain is accounts and not submissions_migrated:
@@ -57,6 +60,8 @@ def install_core_schema(connection, *, install_directory=None):
         if domain is chat and not diagrams_installed:
             statements += chat.DIAGRAMS_LEGACY
         for statement in statements:
+            if business_installed and legacy_ddl(statement):
+                continue
             connection.execute(statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
                                if auth_migrated else statement)
         if domain is accounts and not auth_migrated:
@@ -85,12 +90,12 @@ def install_core_schema(connection, *, install_directory=None):
             statement = statement.replace('REFERENCES avatar_aip_tasks(task_number)',
                                           f'REFERENCES {AIP_REGISTRY}(task_number)')
         connection.execute(statement)
-    install_user_data_parent(connection, soul_builds=builds_migrated)
+    install_user_data_parent(connection, soul_builds=builds_migrated, business_records=business_installed)
     install_chat_table_functions(connection, account_relation=IDENTITY_INDEX if auth_migrated else "users")
     install_file_search_key(connection)
     upgrade(connection, private_records=migrated, account_records=accounts_migrated,
             auth_migrated=auth_migrated, refs_migrated=refs_migrated, submissions_migrated=submissions_migrated,
-            diagrams_migrated=diagrams_installed)
+            diagrams_migrated=diagrams_installed, business_records=business_installed)
     migrate_user_data(connection)
     install_indexes(connection)
     migrate_private_records(connection)
@@ -118,16 +123,18 @@ def install_core_schema(connection, *, install_directory=None):
         migrate_soul_build_records(connection)
     if soul_builds_migrated(connection):
         migrate_diagrams(connection)
+    if diagrams_migrated(connection):
+        migrate_business_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection),
                      submission_records=submission_records_migrated(connection),
-                     soul_build_records=soul_builds_migrated(connection))
+                     soul_build_records=soul_builds_migrated(connection), business_records=business_records_migrated(connection))
     install_port_lookup(connection)
     install_shared_sources(connection, soul_build_records=soul_builds_migrated(connection))
     if install_directory and identity_records_migrated(connection):
         install_directory(connection)
     if auth_records_migrated(connection):
-        if not auth_migrated and connection.execute("SELECT to_regclass('avatar_rls_configuration')").fetchone()[0]:
+        if (not auth_migrated or not business_installed) and connection.execute("SELECT to_regclass('avatar_rls_configuration')").fetchone()[0]:
             runtime, service, revision = connection.execute(
                 'SELECT runtime_role::text,service_role::text,revision FROM avatar_rls_configuration').fetchone()
             install_row_security(connection, runtime, service, protect_collaboration=revision == 2)

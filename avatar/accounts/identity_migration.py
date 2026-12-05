@@ -78,8 +78,11 @@ class IdentityMigrationService:
         for key, table in [('files_modified_at', 'attachment_collections'), ('model_modified_at', 'model_settings'), ('skills_modified_at', 'agent_skill_collections')]:
             row = db.execute('SELECT updated_at FROM ' + table + ' WHERE user_id=?', (user_id,)).fetchone()
             result[key] = row['updated_at'] if row else None
-        result['dialogues']=db.execute('SELECT count(*) FROM agent_dialogues WHERE user_id=? OR target_user_id=?',(user_id,user_id)).fetchone()[0]
-        result['dialogues_modified_at']=db.execute('SELECT max(updated_at) FROM agent_dialogues WHERE user_id=? OR target_user_id=?',(user_id,user_id)).fetchone()[0]
+        # Cross-account checks keep the snapshot and release unrelated partition locks after reading.
+        with db.raw.transaction(force_rollback=True):
+            result['dialogues'], result['dialogues_modified_at'] = db.execute(
+                'SELECT count(*),max(updated_at) FROM agent_dialogues WHERE user_id=? OR target_user_id=?',
+                (user_id, user_id)).fetchone()
         identity = db.execute('SELECT issuer,subject,username,phone,verified_at FROM oidc_identities WHERE user_id=?', (user_id,)).fetchone()
         result['identity'] = dict(identity) if identity else None
         return result
@@ -99,7 +102,8 @@ class IdentityMigrationService:
         if user['is_root'] or user['role'] != 'user' or not user['username'].startswith('kc_') or summary['aic'] or any(summary[k] for k in ('submissions', 'files', 'messages', 'model_settings', 'model_calls', 'platform_bindings', 'account_reviews', 'skills', 'chat_files', 'dialogues')) or summary['skills_modified_at']:
             raise HTTPException(409, '该 Keycloak 身份已有业务资料，不能自动合并；请保留两边数据并人工核对')
         table = existing_user_table(db, user_id)
-        for conversation in db.execute('SELECT * FROM chat_conversations WHERE user_id=?', (user_id,)):
+        conversations = db.execute('SELECT * FROM chat_conversations WHERE user_id=?', (user_id,)).fetchall()
+        for conversation in conversations:
             expected = str(uuid.uuid5(uuid.NAMESPACE_URL, 'avatar-default:' + dump([conversation['platform'], user_id, conversation['channel'], conversation['target_aic'], conversation['caller_id']])))
             if (conversation['id'] != expected or conversation['title'] != '默认会话' or conversation['platform'] != 'web'
                     or conversation['caller_id'] != user_id or conversation['parent_id'] or conversation['selected_aic']
@@ -107,9 +111,13 @@ class IdentityMigrationService:
                     or conversation['summary_profile_modified_at'] or conversation['lease_until']
                     or json.loads(conversation['tools_config']) or conversation['tools_updated_at']
                     or conversation['skills_updated_at'] or conversation['title_source'] == 'manual'
-                    or (table and message_query(db, table, 'SELECT 1 FROM {messages} WHERE conversation_id=?', (conversation['id'],)).fetchone())
-                    or db.execute('SELECT 1 FROM chat_conversations WHERE parent_id=?', (conversation['id'],)).fetchone()):
+                    or (table and message_query(db, table, 'SELECT 1 FROM {messages} WHERE conversation_id=?', (conversation['id'],)).fetchone())):
                 raise HTTPException(409, '占位账号已有有效或自建会话，不能清理')
+        if conversations:
+            with db.raw.transaction(force_rollback=True):
+                if db.execute('SELECT 1 FROM chat_conversations WHERE parent_id=ANY(?::text[]) LIMIT 1',
+                              ([conversation['id'] for conversation in conversations],)).fetchone():
+                    raise HTTPException(409, '占位账号已有有效或自建会话，不能清理')
         p = db.execute('SELECT * FROM profile_records WHERE user_id=?', (user_id,)).fetchone()
         if not p or p['status'] != 'draft' or json.loads(p['acs_input']) or json.loads(p['acs_document']):
             raise HTTPException(409, '占位账号已有资料变更，不能清理')
@@ -118,10 +126,11 @@ class IdentityMigrationService:
             raise HTTPException(409, '占位账号已有资料变更，不能清理')
         if db.execute("SELECT 1 FROM audit_events WHERE user_id=? AND action NOT IN ('统一认证首次建立业务账户','统一认证登录')", (user_id,)).fetchone():
             raise HTTPException(409, '占位账号有其他操作历史，不能清理')
-        if db.execute('SELECT 1 FROM chat_conversations WHERE caller_id=? AND user_id<>caller_id', (user_id,)).fetchone():
-            raise HTTPException(409, '占位账号存在其他业务引用，不能清理')
+        with db.raw.transaction(force_rollback=True):
+            if db.execute('SELECT 1 FROM chat_conversations WHERE caller_id=? AND user_id<>caller_id LIMIT 1', (user_id,)).fetchone():
+                raise HTTPException(409, '占位账号存在其他业务引用，不能清理')
         if table and db.execute(f"SELECT 1 FROM {table_identifier(table).as_string()} "
-                                "WHERE id<0 AND record_kind NOT IN ('users','oidc_identities','sessions','account_auth_limits','attachment_collections','profile_records','login_devices','identity_migration_previews','audit_events') LIMIT 1").fetchone():
+                                "WHERE id<0 AND record_kind NOT IN ('users','oidc_identities','sessions','account_auth_limits','attachment_collections','profile_records','login_devices','identity_migration_previews','audit_events','chat_conversations') LIMIT 1").fetchone():
             raise HTTPException(409, '占位账号已有个人状态，不能清理')
         # 首登可产生这些记录。提交时显式迁移或撤销，其余外键引用包括级联删除项一律阻止。
         transferable = {
@@ -130,16 +139,17 @@ class IdentityMigrationService:
             ('avatar_system_records','audit_actor_id'), ('identity_migration_previews','user_id'),
             ('chat_message_tables','user_id'),
         }
+        # 受保护的任务键和记录键已随所属分区的正文一并检查。
         checks = []
         for ref in db.execute("""SELECT t.relname AS tab,a.attname AS col,
                     format('SELECT 1 FROM %I.%I WHERE %I=', n.nspname,t.relname,a.attname) AS query
                 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
                 JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
                 WHERE t.relkind IN ('r','p') AND n.nspname=current_schema()
-                    AND t.relname NOT IN ('avatar_user_data','avatar_user_record_keys') AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
+                    AND t.relname NOT IN ('avatar_user_data','avatar_user_record_keys','avatar_aip_task_keys') AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
                     a.attname IN ('user_id','owner_id') OR EXISTS (
                         SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND c.contype='f'
-                        AND c.confrelid='users'::regclass AND a.attnum=ANY(c.conkey)))"""):
+                        AND c.confrelid='avatar_account_ids'::regclass AND a.attnum=ANY(c.conkey)))"""):
             if (ref['tab'], ref['col']) not in transferable:
                 checks.append('EXISTS (' + ref['query'] + '?)')
         if checks and db.execute('SELECT ' + ' OR '.join(checks), [user_id] * len(checks)).fetchone()[0]:

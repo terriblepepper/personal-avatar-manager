@@ -88,24 +88,23 @@ def test_password_change_checks_current_csrf_invalidates_all_sessions(context):
     assert user.post('/api/auth/login', json={'username': 'tester', 'password': 'testpassword123'}).status_code == 401
     login(user, 'tester@example.com', 'updated-pass-123')
 
-@pytest.mark.parametrize('contact', [' TESTER@EXAMPLE.COM ', '+86 13800000001'])
-def test_simple_contact_recovery_invalidates_sessions(context, contact):
-    app, user, admin = context
-    anonymous = TestClient(app)
-    body = {'contact': contact, 'new_password': 'recovered-pass-123'}
-    response = anonymous.post('/api/auth/recover-password', json=body)
-    assert response.status_code == 200, response.text
-    assert user.get('/api/me').status_code == 401
-    assert 'recovered-pass' not in response.text
-    login(user, 'tester', 'recovered-pass-123')
-    assert anonymous.post('/api/auth/recover-password', json={**body, 'contact': 'missing@example.com'}).json() == response.json()
-    assert anonymous.post('/api/auth/recover-password', json={**body, 'contact': 'tester'}).status_code == 422
-    login(user, 'tester', 'recovered-pass-123')
-    for n in range(3):
-        assert anonymous.post('/api/auth/recover-password', json={**body, 'contact': 'unknown@example.com'}).status_code == 200
-    for _ in range(4):
-        assert anonymous.post('/api/auth/recover-password', json=body).status_code == 200
-    assert anonymous.post('/api/auth/recover-password', json=body).status_code == 429
+@pytest.mark.parametrize('oidc_enabled', [False, True])
+def test_password_recovery_route_is_removed(context, oidc_enabled):
+    from dataclasses import replace
+
+    app, user, _ = context
+    settings = app.state.settings
+    try:
+        app.state.settings = replace(settings, oidc_enabled=oidc_enabled)
+        response = TestClient(app).post('/api/auth/recover-password', json={
+            'contact': 'tester@example.com', 'new_password': 'unused-pass-123',
+        })
+    finally:
+        app.state.settings = settings
+    assert response.status_code in (404, 405)
+    assert all(getattr(route, 'path', None) != '/api/auth/recover-password' for route in app.routes)
+    assert user.get('/api/me').status_code == 200
+
 
 def test_controlled_contacts_change_preserves_profile_and_legacy_admin(context):
     app, user, admin = context

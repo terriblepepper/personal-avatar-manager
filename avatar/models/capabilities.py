@@ -5,6 +5,7 @@ import logging
 from urllib.parse import urlsplit
 from fastapi import HTTPException
 
+from avatar.core.database_access import service_database_access
 from avatar.core.db import dump,now
 from avatar.core.execution import run_blocking
 from avatar.models.artifact_cache import UPSERT, fingerprint, prune
@@ -104,6 +105,7 @@ async def detect_default(database, kind, config, stamp, client, vault, *, on_cha
     if refreshed == config:
         return
 
+    @service_database_access()
     def publish():
         with database.connect(write=True) as db:
             previous, revision = platform_defaults.saved(db, kind)

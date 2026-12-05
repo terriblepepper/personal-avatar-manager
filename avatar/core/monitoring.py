@@ -51,7 +51,8 @@ class PlatformMonitor:
         self.services = None
 
     def _rollup(self, rows, minute, restore):
-        with self.database.pool.connection(timeout=.75) as connection:
+        pool = getattr(self.database, 'service_pool', None) or self.database.pool
+        with pool.connection(timeout=.75) as connection:
             connection.execute("SET LOCAL statement_timeout='1s'")
             history = connection.execute(
                 'SELECT minute, metrics FROM ops_metric_minutes WHERE minute >= %s ORDER BY minute',

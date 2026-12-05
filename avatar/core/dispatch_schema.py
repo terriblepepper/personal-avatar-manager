@@ -1,6 +1,8 @@
 """Commit signals for existing PostgreSQL ledgers."""
 import re
 
+from avatar.core.migrations import business_record_types as business
+
 from psycopg import sql
 
 
@@ -92,12 +94,13 @@ TRIGGERS = (
 )
 
 
-def install_dispatch(connection, *, account_records, identity_records, auth_records=False, submission_records=False, soul_build_records=False):
+def install_dispatch(connection, *, account_records, identity_records, auth_records=False, submission_records=False, soul_build_records=False, business_records=False):
     connection.execute('''CREATE TABLE IF NOT EXISTS avatar_dispatch_events (
         id BIGSERIAL PRIMARY KEY, payload TEXT NOT NULL)''')
-    connection.execute("""
+    schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
+    connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_emit(VARIADIC keys text[]) RETURNS void
-        LANGUAGE plpgsql AS $$
+        LANGUAGE plpgsql SET search_path TO {}, pg_temp AS $$
         DECLARE
             mode text := current_setting('avatar.dispatch_enabled', true);
         BEGIN
@@ -115,7 +118,8 @@ def install_dispatch(connection, *, account_records, identity_records, auth_reco
             END IF;
         END
         $$
-    """)
+    """).format(schema))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_emit(text[]) FROM PUBLIC')
     for key, table, operation, body in TRIGGERS:
         if key == 'overview_profile':
             table, operation = 'avatar_user_data', 'INSERT OR UPDATE OF profile_status,profile_reason,profile_draft'
@@ -163,16 +167,30 @@ def install_dispatch(connection, *, account_records, identity_records, auth_reco
             operation = operation.replace('status','build_status')
             body = """IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END)
                            <> 'soul_builds' THEN RETURN NULL; END IF;""" + body.replace('.status','.build_status')
+        when = ''
+        if business_records and table in business.TABLES:
+            kind, table = table, 'avatar_user_data'
+            operation = re.sub(r'(UPDATE OF )([a-z_, ]+)',lambda match: match[1]+','.join(
+                business.column(kind,field.strip()) for field in match[2].split(',')),operation)
+            body = re.sub(r'\b(NEW|OLD)\.(\w+)',lambda match:
+                          f'{match[1]}.{business.column(kind,match[2])}',body)
+            if 'INSERT' not in operation or 'DELETE' not in operation:
+                target = 'OLD' if 'DELETE' in operation else 'NEW'
+                when = f"WHEN ({target}.record_kind='{kind}') "
+            body = ("IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END) "
+                    f"<> '{kind}' THEN RETURN NULL; END IF;") + body
         name = sql.Identifier(f'avatar_dispatch_{key}')
         connection.execute(sql.SQL("""
-            CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $$
+            CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql
+            SECURITY DEFINER SET search_path TO {}, pg_temp AS $$
             BEGIN
                 {}
                 RETURN NULL;
             END
             $$
-        """).format(name, sql.SQL(body)))
+        """).format(name, schema, sql.SQL(body)))
+        connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION {}() FROM PUBLIC').format(name))
         connection.execute(sql.SQL("""
             CREATE OR REPLACE TRIGGER {} AFTER {} ON {}
-            FOR EACH ROW EXECUTE FUNCTION {}()
-        """).format(name, sql.SQL(operation), sql.Identifier(table), name))
+            FOR EACH ROW {}EXECUTE FUNCTION {}()
+        """).format(name, sql.SQL(operation), sql.Identifier(table), sql.SQL(when), name))

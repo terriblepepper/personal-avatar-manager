@@ -26,7 +26,7 @@ def normalize_email(value):
     return value
 
 
-# 职责：规范化登录或找回使用的手机号。
+# 职责：规范化账户资料和登录使用的手机号。
 # 输入：value 去空白、括号和横线；大陆 +86、0086 与本地号码统一。
 # 结果与约束：允许空值用于选填，非空要求 7–15 位数字和可选加号，非法格式抛出 ValueError。
 def normalize_phone(value):
@@ -48,22 +48,6 @@ def normalize_phone(value):
 class LoginRequest(BaseModel):
     username: str = Field(min_length=3, max_length=160)
     password: str = Field(min_length=8, max_length=128)
-
-
-# 职责：定义 Demo 简化密码找回请求。
-# 输入：contact 只能是邮箱或手机号，new_password 为符合长度的新密码。
-# 结果与约束：联系人字段规范化，业务仅匹配注册联系方式，不证明联系方式持有人。
-class RecoveryRequest(BaseModel):
-    contact: str = Field(min_length=3, max_length=160)
-    new_password: str = Field(min_length=8, max_length=128)
-
-    # 职责：按邮箱或手机号规则校验找回联系人。
-    # 输入：value 为 contact 字段，以是否含 @ 选择规范化方法。
-    # 结果与约束：返回规范化联系人，格式错误由 Pydantic 转为请求校验错误。
-    @field_validator("contact")
-    @classmethod
-    def valid_contact(cls, value):
-        return normalize_email(value) if '@' in value else normalize_phone(value)
 
 
 # 职责：定义登录后修改密码的输入。

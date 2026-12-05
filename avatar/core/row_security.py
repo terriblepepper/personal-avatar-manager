@@ -1,6 +1,9 @@
 """Versioned PostgreSQL row policies and deployment role grants."""
 from psycopg import sql
 
+from avatar.core.business_access import MESSAGE_WRITE, business_policy, install_business_access, remove_business_access
+from avatar.core.migrations import business_record_types as business
+from avatar.core.migrations.business_records import business_records_migrated
 from avatar.core.chat_messages import all_user_tables, table_name_for
 from avatar.core.migrations import aip_record_types as aip
 from avatar.core.migrations.aip_records import aip_records_migrated
@@ -65,8 +68,12 @@ APPLICATION_AUTHORIZED = frozenset("""
     system_management_tasks town_access_limits town_visitor_requests users
 """.split()) - RECORDS.keys() - account.RECORDS.keys() - identity.RECORDS.keys() - auth.RECORDS.keys() - aip.RECORDS.keys() - everos.RECORDS.keys() - POLICY_TABLES
 DML = sql.SQL('SELECT, INSERT, UPDATE, DELETE')
+RUNTIME_READ_ONLY = frozenset(('settings', 'platform_model_defaults'))
+SERVICE_TABLES = frozenset(('avatar_dispatch_events', 'system_management_tasks',
+                            'system_management_receipts', 'system_management_continuations',
+                            'ops_metric_minutes', 'protocol_message_versions'))
 POLICY_NAMES = ('avatar_account', 'avatar_read', 'avatar_service', 'avatar_insert',
-                'avatar_input_update', 'avatar_input_delete', 'avatar_session_delete')
+                'avatar_input_update', 'avatar_input_delete', 'avatar_session_delete', 'avatar_peer_message_update')
 ACCOUNT_RECORD_VIEWS = set(account.RECORDS) | {account.WRITE_VIEW_PREFIX + name for name in account.RECORDS}
 IDENTITY_RECORD_VIEWS = set(identity.RECORDS) | {
     account.WRITE_VIEW_PREFIX + name for name in ('avatar_records','agent_protocol_controls')}
@@ -143,7 +150,7 @@ def install_dynamic_policy(connection, schema):
                            current_schema(),table_id,current_schema(),'message_view_'||table_id,
                            roles.runtime_role,roles.service_role);
         END $body$
-    """).format(search_path, sql.SQL(",").join(map(sql.Literal, account.RECORDS.keys() | identity.RECORDS.keys() | auth.PRIVATE_KINDS)),
+    """).format(search_path, sql.SQL(",").join(map(sql.Literal, account.RECORDS.keys() | identity.RECORDS.keys() | auth.PRIVATE_KINDS | business.TABLES.keys())),
                 sql.Literal(AUTH_READ_RULE), sql.Literal(SESSION_DELETE_RULE)))
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_protect_chat_message_table(text) FROM PUBLIC')
 
@@ -186,6 +193,12 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
             policy(connection, (schema, name), runtime, service, 'false')
             connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(DML, table, sql.Identifier(service)))
             continue
+        if name in RUNTIME_READ_ONLY | SERVICE_TABLES:
+            connection.execute(sql.SQL('REVOKE ALL ON {} FROM PUBLIC').format(table))
+            connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(DML, table, sql.Identifier(service)))
+            if name in RUNTIME_READ_ONLY:
+                connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(table, sql.Identifier(runtime)))
+            continue
         privileges = sql.SQL('SELECT') if name in MIGRATION_ONLY else DML
         connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(privileges, table, roles))
     for view in ('avatar_model_sources','avatar_approved_soul_styles','avatar_directory'):
@@ -194,7 +207,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {SUBMISSIONS, SOUL_BUILDS, DIAGRAMS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS, account.WRITE_VIEW_PREFIX + DIAGRAMS}:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | loop.RECORDS.keys() | loop.WRITE_VIEWS | business.VIEWS | {SUBMISSIONS, SOUL_BUILDS, DIAGRAMS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS, account.WRITE_VIEW_PREFIX + DIAGRAMS}:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -220,7 +233,12 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_wire_insert_owner(text),'
                                'avatar_wire_reverse_fingerprint(text,text,text), avatar_everos_owner(text) TO {}').format(roles))
     connection.execute(sql.SQL('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(ns, roles))
-    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text) TO {}').format(roles))
+    connection.execute(sql.SQL('REVOKE ALL ON SEQUENCE {} FROM {}')
+                       .format(sql.Identifier(schema,'avatar_dispatch_events_id_seq'),sql.Identifier(runtime)))
+    connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text) FROM {}')
+                       .format(sql.Identifier(runtime)))
+    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_ensure_user_chat_table(text) TO {}')
+                       .format(sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_drop_user_chat_table(text) TO {}').format(sql.Identifier(service)))
     install_dynamic_policy(connection, schema)
     for _, table in registered:
@@ -233,15 +251,12 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
                       "AND avatar_peer_metadata_allowed(user_id)")
     admin = "avatar_account_is_admin()"
     parent_owner = f"{OWNER} AND (record_kind<>'agent_notifications' OR admin_only=0 OR {admin})"
-    def task_participant(field):
-        return (f"EXISTS (SELECT FROM agent_dialogues d WHERE d.id=avatar_user_data.{field} "
-                f"AND {IDENTITY} IN (d.user_id,d.target_user_id) "
-                "AND avatar_user_data.user_id IN (d.user_id,d.target_user_id))")
+    def task_participant(field, state='NULL'):
+        return f"avatar_business_participant('task',{field},user_id,{state})"
 
     control_read = f"record_kind='agent_protocol_controls' AND {task_participant('control_task_id')}"
-    control_insert = control_read + """ AND action IN ('cancel','complete')
-        AND control_status='queued' AND control_next_attempt=0 AND error=''
-        AND EXISTS (SELECT FROM agent_dialogues d WHERE d.id=control_task_id AND d.status='ended')"""
+    control_insert = ("record_kind='agent_protocol_controls' AND " + task_participant('control_task_id', "'ended'") +
+                      " AND action IN ('cancel','complete') AND control_status='queued' AND control_next_attempt=0 AND error=''")
     audit_insert = f"record_kind='audit_events' AND {OWNER} AND (audit_actor_id IS NULL OR audit_actor_id={IDENTITY})"
     pending_input = f"record_kind='agent_pending_inputs' AND {task_participant('input_task_id')}"
     own_identity_records = f"({OWNER} AND record_kind IN ('avatar_identity_changes','avatar_identity_jobs'))"
@@ -257,15 +272,11 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     auth_kinds = ','.join(repr(kind) for kind in sorted(auth.PRIVATE_KINDS))
     parent_owner += f" AND record_kind NOT IN ({auth_kinds})"
     other_read += f" OR ({AUTH_READ_RULE})"
-    install_chat_reference_read(connection, schema, roles)
+    install_business_access(connection, schema, roles)
     other_read += f" OR (record_kind='{refs.FILES}' AND avatar_chat_usage_visible(chat_ref_file_id))"
-    install_rag_read_functions(connection, schema, roles)
-    lexical_read = f"record_kind='{rag.LEXICAL}' AND avatar_rag_lexical_visible(user_id,source,file_id)"
-    vector_read = f"record_kind='{rag.VECTORS}' AND avatar_rag_vector_visible(user_id,collection,record_id)"
-
     parent_owner += f" AND (record_kind NOT IN ('agent_request_receipts','agent_dialogue_controls') OR {task_participant('receipt_task_id')})"
-    policy(connection, (schema, PARENT), runtime, service, parent_owner,
-           read=f"({IDENTITY} IS NOT NULL AND ({other_read})) OR ({lexical_read}) OR ({vector_read})")
+    write, read = business_policy(parent_owner, f"{IDENTITY} IS NOT NULL AND ({other_read})")
+    policy(connection, (schema, PARENT), runtime, service, write, read=read)
     parent = sql.Identifier(schema, PARENT)
     role = sql.Identifier(runtime)
     connection.execute(sql.SQL('CREATE POLICY avatar_session_delete ON {} FOR DELETE TO {} USING ({})')
@@ -274,15 +285,16 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
         USING ({}) WITH CHECK ({})""").format(parent, role, sql.SQL(pending_input), sql.SQL(pending_input)))
     connection.execute(sql.SQL("""CREATE POLICY avatar_input_delete ON {} FOR DELETE TO {}
         USING ({})""").format(parent, role, sql.SQL(pending_input)))
-    participants = f'''EXISTS (SELECT FROM agent_dialogues d WHERE d.id=notice_task_id
-        AND d.session_id=notice_session_id AND {IDENTITY} IN (d.user_id,d.target_user_id)
-        AND avatar_user_data.user_id IN (d.user_id,d.target_user_id))'''
+    participants = ("notice_session_id IS NOT NULL AND "
+                    "avatar_business_participant('task',notice_task_id,user_id,NULL,notice_session_id)")
+    connection.execute(sql.SQL("""CREATE POLICY avatar_peer_message_update ON {} FOR UPDATE TO {}
+        USING ({}) WITH CHECK ({})""").format(parent, role, sql.SQL(MESSAGE_WRITE), sql.SQL(MESSAGE_WRITE)))
     connection.execute(sql.SQL('CREATE POLICY avatar_insert ON {} FOR INSERT TO {} WITH CHECK ({})').format(
         sql.Identifier(schema, PARENT), sql.Identifier(runtime),
         sql.SQL(f"(record_kind='agent_notifications' AND admin_only=0 AND {participants}) "
                 f"OR ({pending_input} AND {OWNER}) OR ({audit_insert}) OR ({control_insert}) "
-                f"OR (record_kind='{usage.TABLE}' AND usage_caller_id={IDENTITY})")))
-    for table in ('chat_message_tables', *sorted(set(PRIVATE) - RECORDS.keys())):
+                f"OR (record_kind='{usage.TABLE}' AND usage_caller_id={IDENTITY}) OR ({MESSAGE_WRITE})")))
+    for table in ('chat_message_tables', *sorted(set(PRIVATE) - RECORDS.keys() - business.TABLES.keys())):
         rule = OWNER
         if table == 'agent_notifications':
             rule += ' AND (admin_only=0 OR avatar_account_is_admin())'
@@ -294,111 +306,37 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE SELECT, INSERT, UPDATE, DELETE ON {} FROM {}').format(users, role))
     connection.execute(sql.SQL('GRANT SELECT(id,username,role,created_at,is_root,person_type,account_status,onboarding_stage)'
                                ', UPDATE(onboarding_stage,student_id,person_type) ON {} TO {}').format(users, role))
-    policy(connection, (schema, 'agent_session_members'), runtime, service,
-           f'''EXISTS (SELECT FROM agent_peer_sessions p WHERE p.id=agent_session_members.session_id
-                    AND {IDENTITY} IN (p.left_user_id,p.right_user_id))''')
-    policy(connection, (schema, 'agent_task_members'), runtime, service,
-           f'''EXISTS (SELECT FROM agent_dialogues d WHERE d.id=agent_task_members.task_id
-                    AND {IDENTITY} IN (d.user_id,d.target_user_id))''')
-    for table, read in MATERIAL_READ.items():
-        policy(connection, (schema, table), runtime, service, OWNER, read=read)
-    for table in RAG:
-        rel = sql.Identifier(table).as_string(connection)
-        read = f'''({rel}.source='profile' AND EXISTS(SELECT FROM attachments f WHERE f.id={rel}.file_id
-                AND f.user_id={rel}.user_id AND ({MATERIAL_READ['attachments']})))
-            OR ({rel}.source='chat' AND EXISTS(SELECT FROM chat_files f WHERE f.id={rel}.file_id
-                AND f.user_id={rel}.user_id AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)))'''
-        policy(connection, (schema, table), runtime, service, OWNER, read=read)
-
-    install_conversation_policies(connection, schema, runtime, service)
-    revision = connection.execute('SELECT revision FROM avatar_rls_configuration').fetchone()[0]
-    if protect_collaboration or revision == 2:
-        install_collaboration_policies(connection, schema, runtime, service)
+    connection.execute('DROP FUNCTION IF EXISTS avatar_rag_lexical_visible(text,text,text),'
+                       'avatar_rag_vector_visible(text,text,text)')
+    messages = sql.Identifier(schema, 'agent_dialogue_messages')
+    connection.execute(sql.SQL('REVOKE UPDATE, DELETE ON {} FROM {}').format(messages, role))
+    connection.execute(sql.SQL('GRANT UPDATE (speaker_user_id,state,transport_mode) ON {} TO {}').format(messages, role))
+    if protect_collaboration:
         connection.execute('UPDATE avatar_rls_configuration SET revision=2')
     verify_row_security(connection, runtime, service)
 
 
-def install_chat_reference_read(connection, schema, roles):
-    connection.execute(sql.SQL("""
-        CREATE OR REPLACE FUNCTION avatar_chat_usage_visible(file_key text)
-        RETURNS boolean LANGUAGE sql STABLE SET search_path TO {}, pg_temp AS $body$
-            SELECT EXISTS (SELECT FROM chat_files WHERE id=file_key)
-        $body$
-    """).format(sql.Identifier(schema)))
-    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_chat_usage_visible(text) FROM PUBLIC')
-    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_chat_usage_visible(text) TO {}').format(roles))
-
-
-def install_rag_read_functions(connection, schema, roles):
-    # Keep RAG subplans out of unrelated user-partition queries.
-    ns = sql.Identifier(schema)
-    connection.execute(sql.SQL("""
-        CREATE OR REPLACE FUNCTION avatar_rag_lexical_visible(owner text, source_kind text, file_key text)
-        RETURNS boolean LANGUAGE sql STABLE SET search_path TO {}, pg_temp AS $body$
-            SELECT (source_kind='profile' AND EXISTS(SELECT FROM attachments f
-                    WHERE f.id=file_key AND f.user_id=owner AND ({})))
-                OR (source_kind='chat' AND EXISTS(SELECT FROM chat_files f WHERE f.id=file_key
-                    AND f.user_id=owner AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)))
-        $body$
-    """).format(ns, sql.SQL(MATERIAL_READ['attachments'])))
-    connection.execute(sql.SQL("""
-        CREATE OR REPLACE FUNCTION avatar_rag_vector_visible(owner text, collection_key text, record_key text)
-        RETURNS boolean LANGUAGE sql STABLE SET search_path TO {}, pg_temp AS $body$
-            SELECT EXISTS (SELECT FROM file_rag_nodes n JOIN file_rag_documents d USING(source,file_id,user_id)
-                WHERE (n.user_id,n.collection,n.record_id)=(owner,collection_key,record_key)
-                  AND d.active_publication<>'')
-        $body$
-    """).format(ns))
-    functions = sql.SQL('avatar_rag_lexical_visible(text,text,text), avatar_rag_vector_visible(text,text,text)')
-    connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION {} FROM PUBLIC').format(functions))
-    connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {} TO {}').format(functions, roles))
-
-
-def install_conversation_policies(connection, schema, runtime, service):
-    def apply(table, write, read=None):
-        policy(connection, (schema, table), runtime, service, write, read=read)
-
-    # Shared workspaces use explicitly registered, non-hidden collaboration memberships.
-    workspace = f"""EXISTS (SELECT FROM agent_shared_workspaces w WHERE w.conversation_id={{}}
-        AND ((w.scope='task' AND EXISTS(SELECT FROM agent_task_members m WHERE m.task_id=w.scope_id
-                AND m.user_id={IDENTITY} AND m.hidden=0))
-          OR (w.scope='session' AND EXISTS(SELECT FROM agent_session_members m WHERE m.session_id=w.scope_id
-                AND m.user_id={IDENTITY} AND m.hidden=0))))"""
-    apply('chat_conversations', OWNER, workspace.format('chat_conversations.id'))
-    chat_file_owner = f"({OWNER} OR {workspace.format('chat_files.conversation_id')})"
-    task_file = f"""EXISTS (SELECT FROM agent_task_files l JOIN agent_task_members m ON m.task_id=l.task_id
-        WHERE l.file_id=chat_files.id AND m.user_id={IDENTITY} AND m.hidden=0)"""
-    apply('chat_files', chat_file_owner, task_file)
-
-
-def install_collaboration_policies(connection, schema, runtime, service):
-    participant = f"{IDENTITY} IN (left_user_id,right_user_id)"
-    policy(connection, (schema, 'agent_peer_sessions'), runtime, service, participant)
-    participant = f"{IDENTITY} IN (user_id,target_user_id)"
-    policy(connection, (schema, 'agent_dialogues'), runtime, service, participant)
-    # Parent policies constrain which bilateral tasks and sessions may contribute a row.
-    for table, key in (('agent_dialogue_messages', 'dialogue_id'), ('agent_task_files', 'task_id')):
-        policy(connection, (schema, table), runtime, service,
-               f'EXISTS (SELECT FROM agent_dialogues d WHERE d.id={table}.{key})')
-    policy(connection, (schema, 'agent_shared_workspaces'), runtime, service, """
-        (scope='task' AND EXISTS (SELECT FROM agent_dialogues d WHERE d.id=agent_shared_workspaces.scope_id))
-        OR (scope='session' AND EXISTS (SELECT FROM agent_peer_sessions s WHERE s.id=agent_shared_workspaces.scope_id))
-    """)
-    messages = sql.Identifier(schema, 'agent_dialogue_messages')
-    role = sql.Identifier(runtime)
-    connection.execute(sql.SQL('REVOKE UPDATE, DELETE ON {} FROM {}').format(messages, role))
-    connection.execute(sql.SQL('GRANT UPDATE (speaker_user_id,state,transport_mode) ON {} TO {}')
-                       .format(messages, role))
-
-
 def verify_row_security(connection, runtime, service):
+    denied = (('INSERT,UPDATE,DELETE', sorted(RUNTIME_READ_ONLY)),
+              ('SELECT,INSERT,UPDATE,DELETE', sorted(SERVICE_TABLES)))
+    for privileges, names in denied:
+        if connection.execute('SELECT EXISTS (SELECT FROM unnest(%s::text[]) AS name '
+                              'WHERE has_table_privilege(%s,name,%s))', (names,runtime,privileges)).fetchone()[0]:
+            raise ValueError('Unexpected runtime privileges on a system table')
+    if connection.execute("SELECT has_function_privilege(%s,'avatar_emit(text[])','EXECUTE')", (runtime,)).fetchone()[0]:
+        raise ValueError('Unexpected runtime access to the dispatch emitter')
+    if connection.execute("""SELECT EXISTS(SELECT FROM pg_proc p
+        WHERE p.pronamespace=current_schema()::regnamespace AND p.prosecdef AND
+          (NOT EXISTS(SELECT FROM unnest(p.proconfig) cfg WHERE starts_with(cfg,'search_path='))
+           OR EXISTS(SELECT FROM aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) a
+                     WHERE a.grantee=0 AND a.privilege_type='EXECUTE')))""").fetchone()[0]:
+        raise ValueError('Unsafe SECURITY DEFINER function privileges or search path')
     invalid = connection.execute("""SELECT EXISTS(SELECT FROM pg_roles WHERE rolname IN (%s,%s)
         AND (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))""",
                                  (runtime, service)).fetchone()[0]
     if invalid:
         raise ValueError('Unexpected privileges on an RLS login role')
-    revision = connection.execute('SELECT revision FROM avatar_rls_configuration').fetchone()[0]
-    phase = POLICY_TABLES if revision == 2 else POLICY_TABLES - set(COLLABORATION)
+    phase = POLICY_TABLES - business.TABLES.keys()
     partitions = {table for _, table in all_user_tables(connection)}
     attached = {table for (table,) in connection.execute("""SELECT c.relname FROM pg_inherits i
         JOIN pg_class c ON c.oid=i.inhrelid WHERE i.inhparent='avatar_user_data'::regclass""")}
@@ -437,7 +375,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Soul build record migration is required')
     if not diagrams_migrated(connection):
         raise ValueError('Conversation diagram migration is required')
-    expected_views = {SUBMISSIONS, SOUL_BUILDS, DIAGRAMS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS, account.WRITE_VIEW_PREFIX + DIAGRAMS} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not business_records_migrated(connection):
+        raise ValueError('Business record migration is required')
+    expected_views = business.VIEWS | {SUBMISSIONS, SOUL_BUILDS, DIAGRAMS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS, account.WRITE_VIEW_PREFIX + DIAGRAMS} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}
@@ -469,7 +409,10 @@ def remove_row_security(connection, runtime, service, *, only_collaboration=Fals
         return
     if connection.execute('SELECT runtime_role::text,service_role::text FROM avatar_rls_configuration').fetchone() != (runtime, service):
         raise ValueError('Unexpected RLS role configuration')
-    tables = set(COLLABORATION) if only_collaboration else POLICY_TABLES | {
+    migrated = business_records_migrated(connection)
+    if only_collaboration and migrated:
+        raise ValueError('Restore the previous layout to roll back collaboration RLS independently')
+    tables = set(COLLABORATION) if only_collaboration else (POLICY_TABLES - (business.TABLES.keys() if migrated else set())) | {
         name for _, name in all_user_tables(connection)}
     for table in tables:
         relation = sql.Identifier(schema, table)
@@ -485,6 +428,8 @@ def remove_row_security(connection, runtime, service, *, only_collaboration=Fals
         verify_row_security(connection, runtime, service)
         return
     connection.execute('DROP FUNCTION avatar_protect_chat_message_table(text)')
+    if migrated:
+        remove_business_access(connection)
     connection.execute('DROP TABLE avatar_rls_configuration')
     roles = sql.SQL(',').join(map(sql.Identifier, (runtime, service)))
     ns = sql.Identifier(schema)
@@ -494,5 +439,7 @@ def remove_row_security(connection, runtime, service, *, only_collaboration=Fals
     connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION {} FROM {}').format(PORT_LOOKUP, roles))
     connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_find_login_account(text,text),'
                                'avatar_consume_bound_entry(text,text,text), avatar_delete_empty_account(text), avatar_account_is_admin() FROM {}').format(roles))
-    connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_aip_delivery(bigint,text,boolean) FROM {}').format(roles))
+    connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_aip_delivery(bigint,text,boolean),'
+                               'avatar_peer_metadata_allowed(text,boolean), avatar_wire_insert_owner(text),'
+                               'avatar_wire_reverse_fingerprint(text,text,text), avatar_everos_owner(text) FROM {}').format(roles))
     connection.execute(sql.SQL('REVOKE USAGE ON SCHEMA {} FROM {}').format(ns, roles))
