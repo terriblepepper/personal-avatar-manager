@@ -2,9 +2,11 @@
 import json
 import uuid
 from contextlib import nullcontext
+from time import perf_counter
 from fastapi import HTTPException
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.db import dump, event, now
+from avatar.core.performance import measure, record_duration
 from avatar.core.activity_visibility import event_scope, event_source
 from avatar.profiles.schemas import Profile
 from avatar.protocols.identity.acs import resolve_input, build_acs, public_base_url
@@ -87,7 +89,8 @@ class AvatarService:
     # 结果与约束：返回前端个人中心数据，隐藏 Key；上次修改时间直接读取资料日期，不受审核状态改变影响。
     def overview(self, user_id, *, access_scope="full", db=None):
         with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            base = db.execute('SELECT * FROM avatar_own_profile_overview(?)', (user_id,)).fetchone()
+            with measure('profile_overview'):
+                base = db.execute('SELECT * FROM avatar_own_profile_overview(?)', (user_id,)).fetchone()
             p, agent, history = base['profile'], base['agent'], base['history']
             reviewers = list({row['reviewer'] for row in history if row['reviewer']})
             names = ({row[0]:row[1] for row in db.execute(
@@ -98,16 +101,21 @@ class AvatarService:
             admin = access_scope == 'full' and bool(base['is_admin'])
             scope, values = event_scope(user_id, admin)
             source, parameters = event_source(user_id, admin)
-            events = db.execute('SELECT e.* FROM ' + source + ' WHERE ' + scope + ' ORDER BY e.id DESC LIMIT 50',
-                                (*parameters, *values)).fetchall()
+            with measure('profile_audit'):
+                events = db.execute('SELECT e.* FROM ' + source + ' WHERE ' + scope + ' ORDER BY e.id DESC LIMIT 50',
+                                    (*parameters, *values)).fetchall()
             calls, bindings = base['calls'], base['bindings']
             embedding_configured = base['embedding_configured']
-            model_settings = self.models.get(user_id, db)
-            files = self.attachments.inventory(user_id, db=db)
+            with measure('profile_models'):
+                model_settings = self.models.get(user_id, db)
+            with measure('profile_attachments'):
+                files = self.attachments.inventory(user_id, db=db)
             by_id = {item['id']: item for item in files}
             files_modified_at = base['files_modified_at']
-            draft,content,document,validation=self._draft_acs(db,user_id,p,agent)
+            with measure('profile_acs'):
+                draft,content,document,validation=self._draft_acs(db,user_id,p,agent)
             job = base['registration']
+        assemble_started = perf_counter()
         profile = dict(p) if p else {"draft": "{}", "last_modified_at": "", "status": "draft", "reason": ""}
         profile['registration'] = dict(job) if job else None
         profile["draft"] = draft
@@ -151,12 +159,14 @@ class AvatarService:
         agent_view = self.decode_agent(agent)
         if agent_view is not None:
             agent_view.update(model_config=model_settings['model_config'], attachments=profile['files'])
-        return {"profile": profile, "agent": agent_view, 'model_settings':model_settings,'embedding_configured':embedding_configured,
+        overview = {"profile": profile, "agent": agent_view, 'model_settings':model_settings,'embedding_configured':embedding_configured,
                 "files":profile['files'],"files_modified_at":files_modified_at,
                 "history": [self._submission(s, by_id=by_id) for s in history],
                 "events": [dict(e) for e in events],
                 "model_calls": [{**dict(c), "usage": json.loads(c["usage"])} for c in calls],
                 'platform_bindings':[dict(r) for r in bindings]}
+        record_duration('profile_assembly', perf_counter() - assemble_started)
+        return overview
 
     # 职责：按 AIC 查询分身可公开资料。
     # 输入：aic 为目标分身身份。

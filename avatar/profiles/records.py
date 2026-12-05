@@ -1,10 +1,12 @@
 # 模块说明：记录列表按数据库分页，复用原业务投影，普通用户只能读取本人的记录。
 import json
+from contextlib import nullcontext
 from fastapi import HTTPException
 from avatar.accounts.auth import require_admin
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.activity_visibility import event_scope, event_source
 from avatar.core.db import now
+from avatar.core.database_access import service_database_access
 from avatar.profiles.admin_reads import agent_details
 
 
@@ -71,7 +73,8 @@ def record_page(state,user,collection,scope='user',offset=0,search='',status='al
         alias={'model_calls':'c','identity_jobs':'j','jobs':'j','history':'s','events':'e'}[collection]
         where.append(f'NOT EXISTS(SELECT 1 FROM record_dismissals hidden WHERE hidden.user_id=? AND hidden.collection=? AND hidden.record_id=CAST({alias}.id AS TEXT))');values.extend((user['id'],collection))
     clause=' WHERE '+' AND '.join(where) if where else ''
-    with service.database.connect() as db:
+    # 管理记录包含普通角色不可读的登记字段。
+    with (service_database_access() if admin else nullcontext()), service.database.connect() as db:
         db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
         if collection in ('events','history'):
             page_order = 'id DESC' if collection=='events' else 'submitted_at DESC,id DESC'

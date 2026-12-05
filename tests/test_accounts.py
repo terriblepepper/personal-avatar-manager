@@ -460,25 +460,144 @@ def test_onboarding_progress_belongs_to_account_and_only_moves_forward(context):
     assert stage(user) == 'done'
 
 
-def test_oidc_new_account_keeps_its_own_onboarding_progress(context):
+def test_oidc_new_account_keeps_its_own_onboarding_progress(context, monkeypatch):
+    import base64
     import time
+    from contextlib import closing
+    from dataclasses import replace
+    from urllib.parse import parse_qs, urlsplit
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
     from avatar.accounts.oidc import OidcService
-    app, user, _ = context
-    service = OidcService(app.state.database, app.state.settings)
-    claims = {'sub': 'guide-oidc', 'exp': time.time() + 600}
-    token, csrf, account, _ = service.identify(claims, {})
-    assert account['onboarding_stage'] == 'welcome'
-    with app.state.database.connect() as db:
-        assert_user_message_table(db, account['id'])
-    client = TestClient(app)
-    try:
-        client.cookies.set('avatar_session', token)
-        assert client.post('/api/me/onboarding/done').status_code == 403
-        assert client.post('/api/me/onboarding/done', headers={'X-CSRF-Token':csrf}).status_code == 200
-    finally:
-        client.close()
-    assert service.identify(claims, {})[2]['onboarding_stage'] == 'done'
-    assert user.get('/api/auth/me').json()['user']['onboarding_stage'] == 'welcome'
+
+    app, existing, _ = context
+    existing_account = identity(existing)
+    assert existing_account['onboarding_stage'] == 'welcome'
+    public_url = 'https://app.example.test'
+    issuer = 'https://identity.example.test/realms/avatar'
+    settings = replace(app.state.settings, oidc_enabled=True, secure_cookie=True,
+                       oidc_issuer=issuer, oidc_public_url=public_url,
+                       oidc_client_id='avatar-fixture', oidc_client_secret='test-only-client-credential')
+    service = OidcService(app.state.database, settings)
+    callback_url = public_url + '/api/auth/oidc/callback'
+    discovery_url = issuer + '/.well-known/openid-configuration'
+    endpoints = {key: issuer + '/' + name for key, name in (
+        ('authorization_endpoint', 'authorize'), ('token_endpoint', 'token'),
+        ('jwks_uri', 'keys'), ('userinfo_endpoint', 'userinfo'),
+    )}
+    subject = 'oidc-http-fixture'
+    code = 'fixture-code-1'
+    signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key(), as_dict=True)
+    public_key['kid'] = 'oidc-fixture'
+    requests = []
+
+    def provider(request):
+        url = str(request.url)
+        requests.append((request.method, url))
+        if url == discovery_url:
+            return httpx.Response(200, json={
+                'issuer': issuer, 'code_challenge_methods_supported': ['S256'], **endpoints,
+            })
+        if url == endpoints['token_endpoint']:
+            form = parse_qs(request.content.decode())
+            assert form['grant_type'] == ['authorization_code']
+            assert form['code'] == [code]
+            assert form['redirect_uri'] == [callback_url]
+            assert form['client_id'] == [settings.oidc_client_id]
+            assert form['client_secret'] == [settings.oidc_client_secret]
+            verifier = form['code_verifier'][0]
+            challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
+            assert authorization['code_challenge'] == [challenge]
+            issued = int(time.time())
+            claims = {'iss': issuer, 'aud': settings.oidc_client_id, 'sub': subject,
+                      'iat': issued, 'exp': issued + 300, 'nonce': authorization['nonce'][0],
+                      'role': 'super_admin'}
+            encoded = jwt.encode(claims, signing_key, algorithm='RS256', headers={'kid': public_key['kid']})
+            return httpx.Response(200, json={'id_token': encoded, 'access_token': 'fixture-access-token'})
+        if url == endpoints['jwks_uri']:
+            return httpx.Response(200, json={'keys': [public_key]})
+        assert url == endpoints['userinfo_endpoint']
+        assert request.headers['Authorization'] == 'Bearer fixture-access-token'
+        return httpx.Response(200, json={'sub': subject, 'preferred_username': 'admin',
+                                         'name': 'OIDC 用户', 'role': 'super_admin'})
+
+    service.transport = httpx.MockTransport(provider)
+    with closing(TestClient(app, base_url=public_url, follow_redirects=False)) as browser, \
+         closing(TestClient(app, base_url=public_url, follow_redirects=False)) as other:
+        assert browser.get('/api/auth/config').json()['oidc_enabled'] is False
+        assert browser.post('/api/auth/oidc/start', json={}).status_code == 409
+        monkeypatch.setattr(app.state, 'settings', settings)
+        monkeypatch.setattr(app.state, 'oidc', service)
+
+        config = browser.get('/api/auth/config')
+        assert config.status_code == 200
+        assert config.json() == {'oidc_enabled': True, 'issuer': issuer, 'runtime_mode': settings.provider,
+                                 'client_id': settings.oidc_client_id, 'account_url': issuer + '/account',
+                                 'callback_url': callback_url, 'version': app.version}
+        assert browser.post('/api/auth/oidc/start', json={'return_to': 'https://other.example.test'}).status_code == 422
+        assert not requests
+
+        start = browser.post('/api/auth/oidc/start', json={'return_to': '/admin'})
+        assert start.status_code == 200
+        authorization_url = start.json()['authorization_url']
+        assert authorization_url.startswith(endpoints['authorization_endpoint'] + '?')
+        authorization = parse_qs(urlsplit(authorization_url).query)
+        assert authorization['response_type'] == ['code']
+        assert authorization['redirect_uri'] == [callback_url]
+        assert authorization['code_challenge_method'] == ['S256']
+        binding = start.cookies['avatar_oidc_browser']
+        cookie_attributes = set(start.headers['set-cookie'].lower().split('; '))
+        assert {'httponly', 'secure', 'samesite=lax', 'path=/api/auth/oidc', 'max-age=300'} <= cookie_attributes
+
+        callback = {'state': authorization['state'][0], 'code': code, 'iss': issuer}
+        denied = other.get('/api/auth/oidc/callback', params=callback,
+                           headers={'Cookie': 'avatar_oidc_browser=different-browser'})
+        assert denied.status_code == 303 and denied.headers['location'].startswith('/?login_error=')
+        assert not other.cookies.get('avatar_session')
+        assert requests == [('GET', discovery_url)]
+
+        complete = browser.get('/api/auth/oidc/callback', params=callback)
+        assert complete.status_code == 303 and complete.headers['location'] == '/admin'
+        assert complete.headers['cache-control'] == 'no-store'
+        assert complete.headers['referrer-policy'] == 'no-referrer'
+        assert browser.cookies.get('avatar_session') and not browser.cookies.get('avatar_oidc_browser')
+        assert requests == [('GET', discovery_url), ('GET', discovery_url),
+                            ('POST', endpoints['token_endpoint']), ('GET', endpoints['jwks_uri']),
+                            ('GET', endpoints['userinfo_endpoint'])]
+        me = browser.get('/api/auth/me')
+        assert me.status_code == 200
+        account = me.json()['user']
+        assert account['oidc_subject'] == subject and account['identity_verified']
+        assert account['auth_source'] == 'oidc' and account['profile_name'] == 'OIDC 用户'
+        assert account['username'] != 'admin' and account['role'] == 'user' and not account['is_root']
+        assert browser.get('/api/admin/overview').status_code == 403
+        assert account['onboarding_stage'] == 'welcome'
+        with app.state.database.connect() as db:
+            assert_user_message_table(db, account['id'])
+        assert browser.post('/api/me/onboarding/done').status_code == 403
+        assert browser.post('/api/me/onboarding/done', headers={'X-CSRF-Token': me.json()['csrf']}).status_code == 200
+
+        replay = other.get('/api/auth/oidc/callback', params=callback,
+                           headers={'Cookie': 'avatar_oidc_browser=' + binding})
+        assert replay.status_code == 303 and replay.headers['location'].startswith('/?login_error=')
+        assert not other.cookies.get('avatar_session')
+        assert len(requests) == 5
+
+        code = 'fixture-code-2'
+        restart = browser.post('/api/auth/oidc/start', json={})
+        assert restart.status_code == 200
+        authorization = parse_qs(urlsplit(restart.json()['authorization_url']).query)
+        resumed = browser.get('/api/auth/oidc/callback',
+                              params={'state': authorization['state'][0], 'code': code, 'iss': issuer})
+        assert resumed.status_code == 303 and resumed.headers['location'] == '/'
+        resumed_account = identity(browser)
+        assert resumed_account['id'] == account['id'] and resumed_account['onboarding_stage'] == 'done'
+        with app.state.database.connect() as db:
+            assert db.execute('SELECT onboarding_stage FROM users WHERE id=?',
+                              (existing_account['id'],)).fetchone()[0] == 'welcome'
 
 
 def test_profile_entry_can_finish_guide_and_open_only_the_user_manual(context):
@@ -1112,16 +1231,13 @@ def test_placeholder_migration_rejects_user_owned_cascade_rows(context):
 
 def test_placeholder_migration_drops_only_its_empty_message_table(context):
     import time
-    from avatar.accounts.identity_migration import IdentityMigrationService
     from avatar.accounts.oidc import OidcService
-    from avatar.api.migration_routes import MigrationCommitRequest, MigrationPreviewRequest
 
     app, user, root = context
     database = app.state.database
-    migration = IdentityMigrationService(database, app.state.settings)
+    migration = app.state.identity_migration
     oidc = OidcService(database, app.state.settings)
     target_id = identity(user)['id']
-    actor = identity(root)
     subject = 'empty-message-table-placeholder'
     _, _, account, _ = oidc.identify({'sub': subject, 'exp': time.time() + 600}, {})
     source_id = account['id']
@@ -1135,12 +1251,33 @@ def test_placeholder_migration_drops_only_its_empty_message_table(context):
         assert not db.execute('''SELECT 1 FROM pg_locks l
             JOIN chat_message_tables t ON l.relation=to_regclass(t.table_name)
             WHERE l.pid=pg_backend_pid() AND t.user_id<>?''', (source_id,)).fetchone()
-    plan = migration.preview(actor, MigrationPreviewRequest(
-        user_id=target_id, subject=subject, allow_empty_transfer=True))
-    result = migration.commit(actor, MigrationCommitRequest(
-        preview_token=plan['preview_token'], identity_verified=True, reason='回归测试'))
-    assert result['action'] == 'transfer_empty'
+    assert user.get('/api/admin/identity-migration').status_code == 403
+    inventory = root.get('/api/admin/identity-migration')
+    assert inventory.status_code == 200
+    accounts = {account['id']: account for account in inventory.json()['items']}
+    assert accounts[target_id]['migration_status'] == 'unlinked'
+    assert accounts[source_id]['migration_status'] == 'verified'
+    assert accounts[source_id]['identity']['subject'] == subject
+
+    preview = {'user_id': target_id, 'subject': subject, 'allow_empty_transfer': True}
+    assert user.post('/api/admin/identity-migration/preview', json=preview).status_code == 403
+    response = root.post('/api/admin/identity-migration/preview', json=preview)
+    assert response.status_code == 200
+    plan = response.json()
+    assert plan['action'] == 'transfer_empty' and plan['empty_account']['account']['id'] == source_id
     with database.connect() as db:
+        assert db.execute('SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?',
+                          (migration.issuer, subject)).fetchone()[0] == source_id
+
+    commit = {'preview_token': plan['preview_token'], 'identity_verified': True, 'reason': '回归测试'}
+    assert user.post('/api/admin/identity-migration/commit', json=commit).status_code == 403
+    result = root.post('/api/admin/identity-migration/commit', json=commit)
+    assert result.status_code == 200
+    assert (result.json()['action'], result.json()['user_id']) == ('transfer_empty', target_id)
+    assert root.post('/api/admin/identity-migration/commit', json=commit).status_code == 410
+    with database.connect() as db:
+        assert db.execute('SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?',
+                          (migration.issuer, subject)).fetchone()[0] == target_id
         assert not db.execute('SELECT 1 FROM users WHERE id=?', (source_id,)).fetchone()
         assert not db.execute('SELECT 1 FROM chat_conversations WHERE id=?', (conversation['id'],)).fetchone()
         assert not db.execute('SELECT 1 FROM chat_message_tables WHERE user_id=?', (source_id,)).fetchone()

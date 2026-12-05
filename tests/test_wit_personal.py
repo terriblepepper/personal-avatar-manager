@@ -82,13 +82,14 @@ def test_pg_replay_is_owned_and_preserves_the_original_receipt(endpoint, monkeyp
 
 
 def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch):
-    from avatar.core.db import now
-    from avatar.protocols.tasks.personal import PersonalTaskService
-    from fastapi import HTTPException
+    from urllib.parse import urlsplit
+
+    import httpx
 
     app, client, _ = context
     owner = current_user_id(client)
     service = PersonalTaskService(app.state.chat, app.state.settings)
+    monkeypatch.setattr(app.state.personal_aip, 'tasks', service)
     with service.database.connect(write=True) as db:
         db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
                     VALUES(?, 'local','{}','{}',?,?,?,'active')""", (owner,now(),now(),now()))
@@ -112,7 +113,7 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
     def changed(result):
         return datetime.fromisoformat(result['status']['stateChangedAt'])
 
-    async def run():
+    async def exercise(browser):
         async def issue(op, **kw):
             return await send(service, owner, command(op, **kw))
         try:
@@ -139,10 +140,14 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             assert changed(progress) < changed(result)
             text, file = result['products'][0]['dataItems']
             assert 'report</html>' in text['text']
-            row, token, identifier = file['uri'].split('/')[-3:]
-            stream, _ = service.files.download(int(row), token, identifier)
-            with stream:
-                assert stream.read() == output['data']
+            location = urlsplit(file['uri']).path
+            row, token, identifier = location.split('/')[-3:]
+            downloaded = await browser.get(location)
+            assert downloaded.status_code == 200 and downloaded.content == output['data']
+            assert downloaded.headers['content-length'] == str(len(output['data']))
+            assert downloaded.headers['content-disposition'].endswith("''result.html")
+            wrong_token = ('1' if token.startswith('0') else '0') + token[1:]
+            assert (await browser.get(f'/api/town/files/{row}/{wrong_token}/{identifier}')).status_code == 404
             with service.database.connect() as db:
                 bill = db.execute('SELECT user_id,caller_id FROM model_calls WHERE conversation_id=?',(session['id'],)).fetchone()
                 assert (bill['user_id'],bill['caller_id'])==(owner,'visitor:first')
@@ -164,12 +169,15 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
                 assert db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(session['id'],)).fetchone()[0] == 0
                 assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE owner_id=?', (owner,)).fetchone()[0] == 2
                 assert db.execute("SELECT count(*) FROM agent_loop_runs WHERE owner=? AND scope='protocol'",(owner,)).fetchone()[0] == 0
-            with pytest.raises(HTTPException):
-                service.files.download(int(row), token, identifier)
+            assert (await browser.get(location)).status_code == 404
             service.files.reap()
             assert not service.files.folder(int(row), token).exists()
         finally:
             await service.direct.stop('local')
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                     base_url=app.state.settings.oidc_public_url) as browser:
+            await exercise(browser)
     asyncio.run(run())
 
 
@@ -178,22 +186,49 @@ def test_town_http_uses_pg_with_either_personal_listener_setting(context, monkey
     from dataclasses import replace
 
     import httpx
+    from wit.acps.identity.acs import validate_registry_acs
 
-    from avatar.core.db import now
-    from avatar.protocols.tasks.personal import PersonalTaskService
+    from avatar.core.db import dump
+    from avatar.protocols.identity.ontology import build_avatar_ontology_acs
+    from avatar.protocols.identity.system import system_aip_endpoint
+    from avatar.protocols.registration.entity import build_entity_candidate
+    from tests.test_wit_transport import new_aic
 
-    app, client, _ = context
+    app, client, admin = context
     owner = current_user_id(client)
+    other_owner = current_user_id(admin)
+    public = 'https://example.test'
+    ontology = dict(build_avatar_ontology_acs(public), aic=new_aic(0), active=True)
+    identity = {'keycloakIssuer': 'https://issuer.example.test', 'keycloakSubject': other_owner}
+    registered = dict(build_entity_candidate(ontology, other_owner, {},
+                                             system_aip_endpoint(public + '/aip/rpc'), identity),
+                      aic=new_aic(1), active=True, lastModifiedTime=now())
+    validate_registry_acs(registered)
+    limits = '/api/me/town-access-limits'
+    unlimited = {'visitor_daily_limit': None, 'total_daily_limit': None}
+    limited = {'visitor_daily_limit': 2, 'total_daily_limit': 4}
+    assert client.get(limits).json() == unlimited
+    saved = client.put(limits, json=limited)
+    assert saved.status_code == 200 and saved.json() == limited
+    assert client.get(limits).json() == limited and admin.get(limits).json() == unlimited
+    assert client.put(limits, json={**limited, 'owner_id': other_owner}).status_code == 422
     settings = replace(app.state.settings, entity_aip_enabled=enabled, town_public_enabled=True)
     monkeypatch.setattr(app.state, 'settings', settings)
     personal = app.state.personal_aip
     service = PersonalTaskService(app.state.chat, settings)
     monkeypatch.setattr(personal, 'tasks', service)
+    monkeypatch.setattr(personal, 'settings', settings)
+    endpoint = public + '/aip/rpc'
     if enabled:
-        monkeypatch.setitem(personal.instances, owner, ('local', object(), object(), 'https://example.test/aip'))
+        monkeypatch.setitem(personal.instances, owner, ('local', object(), SimpleNamespace(serving=True), endpoint))
+    profile = {'avatar_name': '公开分身', 'email': 'hidden@example.test', 'visibility': {'email': 'private'}}
     with service.database.connect(write=True) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
-                    VALUES(?,'local','{}','{}',?,?,?,'active')""", (owner,now(),now(),now()))
+        db.executemany('''INSERT INTO avatar_records
+            (user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status,acs_document)
+            VALUES(?,?,'{}',?,?,?,?,'active',?)''', [
+                (owner, 'local', dump(profile), now(), now(), now(), '{}'),
+                (other_owner, registered['aic'], '{}', now(), now(), now(), dump(registered)),
+            ])
     async def answer(target, wire, session, *, principal, commit, **kwargs):
         assert principal['anonymous'] and wire.peer_aic == 'town-http'
         with service.database.connect(write=True, account_scope=owner) as db:
@@ -203,6 +238,22 @@ def test_town_http_uses_pg_with_either_personal_listener_setting(context, monkey
     async def run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url=settings.oidc_public_url) as browser:
+            assert (await browser.get(limits)).status_code == 401
+            assert (await browser.put(limits, json=limited)).status_code == 401
+            avatars = '/api/town/avatars'
+            discovery = await browser.get(avatars + '/local')
+            assert discovery.status_code == 200, discovery.text
+            found = discovery.json()
+            assert found['aic'] == 'local' and found['public_id'] == owner
+            assert found['available'] and found['public_chat_enabled'] and found['serving'] is enabled
+            assert found['endpoint'] == (endpoint if enabled else None)
+            assert found['profile']['avatar_name'] == profile['avatar_name'] and 'email' not in found['profile']
+            assert (await browser.get(avatars + '/missing')).status_code == 404
+            acs = await browser.get(f"{avatars}/{registered['aic']}/acs")
+            assert acs.status_code == 200, acs.text
+            assert acs.json() == {'source': 'local-validated-copy', 'registry_updated': False, 'acs': registered}
+            assert (await browser.get(avatars + '/local/acs')).status_code == 503
+            assert (await browser.get(avatars + '/missing/acs')).status_code == 404
             for op, state in [('start','awaiting-completion'),('get','awaiting-completion'),('complete','completed')]:
                 body = {'command_id':op, 'task_id':'same-task', 'session_id':'same-session', 'operation':op}
                 if op=='start':

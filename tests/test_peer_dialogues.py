@@ -17,6 +17,7 @@ from tests.support import (
     _react_probe_call,
     _react_probe_receipt,
     current_user_id,
+    login,
     saved_file,
 )
 
@@ -560,6 +561,202 @@ def peers(context, monkeypatch):
                        (row['id'], row['username'], '{}', '{}', now(), now(), now()))
     monkeypatch.setattr(app.state.dialogues.intent, 'requires_confirmation', AsyncMock(return_value=False))
     return app, actor, peer
+
+
+@pytest.fixture
+def unrelated_peer(peers, request):
+    from fastapi.testclient import TestClient
+
+    app, _, _ = peers
+    client = TestClient(app)
+    request.addfinalizer(client.close)
+    created = client.post('/api/auth/register', json={
+        'username': 'peer-outsider', 'password': 'outsider-password123',
+        'student_id': '20260002', 'email': 'peer-outsider@example.com', 'phone': '13800000002',
+    })
+    assert created.status_code == 201, created.text
+    login(client, 'peer-outsider', 'outsider-password123')
+    return client
+
+
+@pytest.fixture
+def public_peers(peers):
+    app, _, _ = peers
+    with app.state.database.connect(write=True) as db:
+        profile = {'avatar_name': 'Public admin', 'visibility': {'avatar_name': 'public'}}
+        db.execute("UPDATE avatar_records SET profile=? WHERE aic='admin'", (dump(profile),))
+    return peers
+
+
+def test_peer_directory_preferences_and_membership_http(public_peers, unrelated_peer):
+    _, actor, peer = public_peers
+    settings = '/api/agent-dialogue-settings'
+    changed = actor.put(settings, json={'max_rounds': 4})
+    assert changed.status_code == 200 and changed.json() == {'max_rounds': 4}, changed.text
+    assert actor.get(settings).json() == {'max_rounds': 4}
+    assert unrelated_peer.get(settings).json() == {'max_rounds': 10}
+    targets = actor.get('/api/agent-dialogues/targets')
+    assert targets.status_code == 200 and [item['aic'] for item in targets.json()] == ['admin'], targets.text
+
+    created = actor.post('/api/agent-dialogues', json={
+        'target_aic': 'admin', 'objective': 'route directory', 'request_id': 'route-directory',
+    })
+    assert created.status_code == 202, created.text
+    task_id = created.json()['id']
+    detail = actor.get(f'/api/agent-dialogues/{task_id}')
+    assert detail.status_code == 200, detail.text
+    session_id = detail.json()['session_id']
+    session = f'/api/agent-sessions/{session_id}'
+    assert actor.get('/api/agent-dialogues').json()[0]['id'] == session_id
+    assert unrelated_peer.get('/api/agent-dialogues').json() == []
+    assert unrelated_peer.get('/api/agent-sessions').json()['items'] == []
+    assert unrelated_peer.get(session).status_code == 404
+    assert unrelated_peer.get(session + '/tasks').status_code == 404
+    assert unrelated_peer.post(session + '/messages', json={
+        'request_id': 'outside-message', 'message': 'unrelated message',
+    }).status_code == 404
+    page = peer.get(session + '/tasks')
+    assert page.status_code == 200 and [item['id'] for item in page.json()['items']] == [task_id], page.text
+    assert unrelated_peer.put(session + '/auto-accept', json={'enabled': True}).status_code == 404
+    accept = peer.put(session + '/auto-accept', json={'enabled': True})
+    assert accept.status_code == 200 and accept.json() == {'auto_accept': True}, accept.text
+    assert actor.get(session).json()['auto_accept'] is False
+    assert peer.get(session).json()['auto_accept'] is True
+
+
+def test_peer_task_lifecycle_http(peers, unrelated_peer):
+    app, actor, peer = peers
+    body = {'target_aic': 'admin', 'objective': 'route lifecycle', 'request_id': 'route-rejection'}
+    rejected = actor.post('/api/agent-dialogues', json=body)
+    assert rejected.status_code == 202, rejected.text
+    path = '/api/agent-dialogues/' + rejected.json()['id']
+    assert unrelated_peer.post(path + '/reject').status_code == 404
+    assert actor.post(path + '/reject').status_code == 403
+    response = peer.post(path + '/reject')
+    assert response.status_code == 200 and response.json()['task']['rejected'], response.text
+    assert actor.get(path).json()['task']['status'] == 'ended'
+
+    created = actor.post('/api/agent-dialogues', json={**body, 'request_id': 'route-lifecycle'})
+    assert created.status_code == 202, created.text
+    task_id = created.json()['id']
+    path = '/api/agent-dialogues/' + task_id
+    assert unrelated_peer.get(path).status_code == 404
+    for action in ('accept', 'cancel', 'confirm', 'end'):
+        assert unrelated_peer.post(path + '/' + action).status_code == 404, action
+    assert unrelated_peer.post(path + '/resume', json={'request_id': 'outsider'}).status_code == 404
+    assert unrelated_peer.delete(path).status_code == 404
+    accepted = peer.post(path + '/accept')
+    assert accepted.status_code == 200 and accepted.json()['task']['status'] == 'queued', accepted.text
+    with app.state.database.connect(write=True) as db:
+        db.execute("""UPDATE agent_dialogues SET status='awaiting_input',confirmation_required=1
+            WHERE id=?""", (task_id,))
+    assert peer.post(path + '/confirm').status_code == 403
+    confirmed = actor.post(path + '/confirm')
+    assert confirmed.status_code == 200 and confirmed.json()['task']['status'] == 'queued', confirmed.text
+    paused = peer.post(path + '/cancel')
+    assert paused.status_code == 200 and paused.json()['task']['status'] == 'paused', paused.text
+    ended = actor.post(path + '/end')
+    assert ended.status_code == 200 and ended.json()['task']['status'] == 'ended', ended.text
+    deleted = actor.delete(path)
+    assert deleted.status_code == 200 and deleted.json() == {'deleted': True, 'memory_retained': True}, deleted.text
+    assert actor.get(path).status_code == 404
+    assert peer.get(path).json()['task']['status'] == 'ended'
+
+
+def test_peer_draft_and_intent_http(public_peers, unrelated_peer):
+    app, actor, peer = public_peers
+    created = actor.post('/api/agent-dialogues', json={
+        'target_aic': 'admin', 'objective': 'retry after a delivery timeout', 'request_id': 'route-retry',
+    })
+    assert created.status_code == 202, created.text
+    task_id = created.json()['id']
+    detail = actor.get(f'/api/agent-dialogues/{task_id}')
+    session_id = detail.json()['session_id']
+    task_draft = f'/api/agent-sessions/{session_id}/task-draft'
+    body = {'request_id': 'route-draft', 'message': 'editable task'}
+    assert unrelated_peer.post(task_draft, json=body).status_code == 404
+    editable = actor.post(task_draft, json=body)
+    assert editable.status_code == 200 and editable.json()['status'] == 'editing', editable.text
+    assert editable.json()['objective'] == 'editable task'
+
+    owner = current_user_id(actor)
+    with app.state.database.connect(write=True) as db:
+        db.execute("UPDATE agent_dialogues SET status='failed',retry_until=1 WHERE id=?", (task_id,))
+        pending = app.state.dialogues.intent.save_draft(
+            db, owner, editable.json()['conversation_id'], {'objective': 'choose and submit'},
+        )
+    retry = f'/api/agent-dialogues/{task_id}/retry-draft'
+    retry_body = {'request_id': 'route-retry-draft'}
+    assert unrelated_peer.post(retry, json=retry_body).status_code == 404
+    assert peer.post(retry, json=retry_body).status_code == 403
+    reopened = actor.post(retry, json=retry_body)
+    assert reopened.status_code == 200 and reopened.json()['retry_of'] == task_id, reopened.text
+
+    path = '/api/agent-intents/' + pending['id']
+    choice = {'delivery_mode': 'negotiation'}
+    confirmation = {'target_aic': 'admin', 'objective': 'chosen task'}
+    for suffix in ('', '/targets'):
+        assert unrelated_peer.get(path + suffix).status_code == 404, suffix
+    assert unrelated_peer.post(path + '/choose', json=choice).status_code == 404
+    assert unrelated_peer.post(path + '/confirm', json=confirmation).status_code == 404
+    assert unrelated_peer.post(path + '/cancel').status_code == 404
+    assert actor.get(path).json()['status'] == 'pending'
+    targets = actor.get(path + '/targets', params={'search': 'admin'})
+    assert targets.status_code == 200 and [item['aic'] for item in targets.json()['items']] == ['admin'], targets.text
+    chosen = actor.post(path + '/choose', json=choice)
+    assert chosen.status_code == 200 and chosen.json()['status'] == 'editing', chosen.text
+    submitted = actor.post(path + '/confirm', json=confirmation)
+    assert submitted.status_code == 200 and submitted.json()['task']['objective'] == 'chosen task', submitted.text
+    assert actor.get(path).json()['status'] == 'confirmed'
+    cancelled = actor.post('/api/agent-intents/' + reopened.json()['id'] + '/cancel')
+    assert cancelled.status_code == 200 and cancelled.json()['status'] == 'cancelled', cancelled.text
+
+
+def test_peer_session_history_http(peers, unrelated_peer):
+    app, actor, peer = peers
+    saved = actor.put('/api/me/model-settings', json={'model_config_input': MODEL})
+    assert saved.status_code == 200, saved.text
+    created = actor.post('/api/agent-dialogues', json={
+        'target_aic': 'admin', 'objective': 'session history', 'request_id': 'route-history',
+    })
+    assert created.status_code == 202, created.text
+    task_id = created.json()['id']
+    detail = actor.get(f'/api/agent-dialogues/{task_id}').json()
+    path = '/api/agent-sessions/' + detail['session_id']
+    with app.state.database.connect(write=True) as db:
+        db.execute("""INSERT INTO agent_dialogue_messages
+            (dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
+            VALUES(?,1,'tester','tester','preserve original','null',?)""", (task_id, now()))
+
+    params = {'task_id': task_id}
+    assert unrelated_peer.get(path + '/compact', params=params).status_code == 404
+    assert unrelated_peer.post(path + '/compact', params=params, json={'focus': 'original'}).status_code == 404
+    assert unrelated_peer.post(path + '/clear').status_code == 404
+    assert unrelated_peer.post(path + '/tasks/delete-all').status_code == 404
+    assert unrelated_peer.delete(path).status_code == 404
+    usage = actor.get(path + '/compact', params=params)
+    assert usage.status_code == 200 and usage.json()['used_tokens'] > 0, usage.text
+    compacted = actor.post(path + '/compact', params=params, json={'focus': 'original'})
+    assert compacted.status_code == 200 and compacted.json()['compressed'] is True, compacted.text
+    with app.state.database.connect() as db:
+        assert db.execute('SELECT content FROM agent_dialogue_messages WHERE dialogue_id=?', (task_id,)).fetchone()[0] == 'preserve original'
+        assert db.execute('SELECT summary FROM agent_task_members WHERE task_id=? AND user_id=?',
+                          (task_id, current_user_id(actor))).fetchone()[0]
+    assert actor.post(path + '/clear').json() == {'cleared': True}
+
+    assert actor.post(f'/api/agent-dialogues/{task_id}/end').status_code == 200
+    deleted = actor.post(path + '/tasks/delete-all')
+    assert deleted.status_code == 200 and deleted.json() == {'deleted': 1, 'sessions': 0}, deleted.text
+    assert actor.get(f'/api/agent-dialogues/{task_id}').status_code == 404
+    assert peer.get(f'/api/agent-dialogues/{task_id}').status_code == 200
+    assert unrelated_peer.post('/api/agent-sessions/delete-all').json() == {'deleted': 0, 'sessions': 0}
+    history = actor.post('/api/agent-sessions/delete-all')
+    assert history.status_code == 200 and history.json() == {'deleted': 0, 'sessions': 1}, history.text
+    assert actor.get(path).status_code == 404
+    assert peer.get(path).status_code == 200
+    assert peer.delete(path).json() == {'cleared': True}
+    assert peer.get(path).status_code == 404
+
 
 
 def test_member_settings_and_shared_file_lock_their_respective_owners(peers, monkeypatch):

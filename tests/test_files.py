@@ -84,8 +84,8 @@ def test_folder_publish_save_names_and_index_generation(context):
 
 def test_library_page_counts_search_and_directory_boundaries(context):
     app, user, admin = context
-    cid=user.post('/api/conversations',json={'channel':'assistant'}).json()['id']
-    owner=current_user_id(user)
+    cid = user.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
+    library = f'/api/conversations/{cid}/file-library'
     create=lambda path: upload(user,path.rsplit('/',1)[-1],path)
     target=create('a_%/inner/notes.txt')
     create('a_%other/unrelated.txt')
@@ -97,8 +97,12 @@ def test_library_page_counts_search_and_directory_boundaries(context):
                    ('{"title":"研究进度 Straße oﬃce οδός ıgloo","tags":["Final_%"]}',target['id']))
         has_icu=db.execute("""SELECT EXISTS(SELECT FROM pg_collation WHERE collnamespace='pg_catalog'::regnamespace
             AND collprovider='i' AND collname IN ('unicode','und-x-icu'))""").fetchone()[0]
-    def page(**kw):
-        return app.state.chat.chat_files.library(owner,cid,**kw)
+    def page(**params):
+        response = user.get(library, params=params)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert admin.get(library).status_code == 404
     root=page()
     assert root['total']==11 and len(root['items'])==10
     assert [r['id'] for r in root['items'][:2]]==['folder:a_%','folder:a_%other']
@@ -129,6 +133,153 @@ def test_batch_file_permissions_and_mixed_folder_delete_are_atomic_and_owner_onl
     assert done.json()['files'] == [] and done.json()['items'] == []
     assert not list(app.state.service.attachments.directory.glob('*.blob'))
     assert batch(user, 'delete').status_code == 422
+
+def test_material_folder_rename_and_review_download_are_scoped(context):
+    _, user, admin = context
+    folders = '/api/me/material-folders'
+    created = user.post(folders, json={'path': 'staging', 'caption': 'Review'})
+    assert created.status_code == 201 and created.json()['captions']['staging'] == 'Review'
+    original = upload(user, 'draft.txt', 'staging/draft.txt')
+    own = original['download_url']
+    review = '/api/admin/attachments/' + original['id']
+    rename = own + '/name'
+    assert admin.get(own).status_code == 404
+    assert user.get(review).status_code == 403
+    result = admin.get(review)
+    assert result.status_code == 200 and result.content == b'draft.txt'
+    assert admin.patch(rename, json={'new_name': 'revised.txt'}).status_code == 404
+    revised = user.patch(rename, json={'new_name': 'revised.txt'})
+    assert revised.status_code == 200, revised.text
+    assert revised.json()['files'][0]['relative_path'] == 'staging/revised.txt'
+    assert user.get(own).content == b'draft.txt'
+
+    rebuilt = user.post('/api/me/file-index/rebuild', json={})
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert any(row['file_id'] == original['id'] and row['status'] == 'queued' for row in rebuilt.json()['items'])
+    removal = {'path': 'staging', 'recursive': True}
+    assert admin.request('DELETE', folders, json=removal).status_code == 404
+    deleted = user.request('DELETE', folders, json=removal)
+    assert deleted.status_code == 200, deleted.text
+    assert 'staging' not in deleted.json()['items'] and user.get(own).status_code == 404
+
+
+def test_chat_file_http_lifecycle_is_scoped(context):
+    _, user, admin = context
+    cid = user.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
+    other = admin.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
+    session = f'/api/conversations/{cid}'
+    files = session + '/files'
+    assert admin.get(files).status_code == 404
+    uploaded = user.post(files, files={'file': ('work.txt', b'chat original', 'text/plain')})
+    assert uploaded.status_code == 201, uploaded.text
+    file_id = uploaded.json()['file_id']
+    original = files + '/' + file_id
+    listing = user.get(files)
+    assert listing.status_code == 200
+    assert [row['id'] for row in listing.json()] == [file_id]
+    assert admin.get(original).status_code == 404
+    assert admin.get(f'/api/conversations/{other}/files/{file_id}').status_code == 404
+
+    details = {'description': 'Context supplied by the owner'}
+    assert admin.patch(original, json=details).status_code == 404
+    result = user.patch(original, json=details)
+    assert result.status_code == 200, result.text
+    assert result.json()['items'][0]['description'] == details['description']
+    reference = original + '/reference'
+    assert admin.patch(reference, json={'enabled': False}).status_code == 404
+    result = user.patch(reference, json={'enabled': False})
+    assert result.status_code == 200 and result.json()['items'][0]['referenced'] is False
+    own = upload(user, 'notes.txt')
+    foreign = upload(admin, 'private.txt')
+    copy_url = files + '/reference'
+    assert user.post(copy_url, json={'source': 'profile', 'id': foreign['id']}).status_code == 404
+    copied = user.post(copy_url, json={'source': 'profile', 'id': own['id']})
+    assert copied.status_code == 201, copied.text
+    assert user.get(files + '/' + copied.json()['file_id']).content == b'notes.txt'
+
+    promoted = user.post(original + '/promote', json={'caption': 'Retain the original'})
+    assert promoted.status_code == 200, promoted.text
+    saved = '/api/me/attachments/' + promoted.json()['attachment_id']
+    download = user.get(original)
+    assert download.status_code == 200 and download.content == b'chat original'
+    assert admin.delete(original).status_code == 404
+    removed = user.delete(original)
+    assert removed.status_code == 200, removed.text
+    assert [row['id'] for row in removed.json()['items']] == [copied.json()['file_id']]
+    assert user.get(original).status_code == 404
+    assert user.get(saved).content == b'chat original'
+
+    effort = session + '/reasoning-effort'
+    assert admin.patch(effort, json={'reasoning_effort': None}).status_code == 404
+    updated = user.patch(effort, json={'reasoning_effort': None})
+    assert updated.status_code == 200 and updated.json() == user.get(effort).json()
+    diagram = session + '/diagrams/promote'
+    mermaid = {'source': 'graph TD; A-->B;', 'new_name': 'flow.mmd'}
+    assert admin.post(diagram, json=mermaid).status_code == 404
+    result = user.post(diagram, json=mermaid)
+    assert result.status_code == 200, result.text
+    assert user.get('/api/me/attachments/' + result.json()['attachment_id']).content == mermaid['source'].encode()
+
+
+def test_diagram_resource_http_requires_login_and_returns_checked_resources(context, monkeypatch):
+    from base64 import b64decode
+    from io import BytesIO
+
+    import httpx
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from avatar.api import diagram_routes
+
+    app, user, _ = context
+    image_path = '/api/diagrams/image'
+    icons_path = '/api/diagrams/icons'
+    image_body = {'url': 'https://diagram.example/picture.jpg'}
+    icons_body = {'prefix': 'lucide', 'names': ['activity']}
+    jpeg = BytesIO()
+    Image.new('RGB', (2, 1), 'red').save(jpeg, format='JPEG')
+    icons = {'prefix': 'lucide', 'icons': {'activity': {'body': '<path d="M1 1L2 2"/>'}}}
+    requests = []
+
+    async def resolve(host, port):
+        assert port == 443
+        return '8.8.8.8'
+
+    def fetch(request):
+        assert request.url.scheme == 'https' and request.url.host == '8.8.8.8'
+        requests.append(request.url.path)
+        if request.url.path == '/picture.jpg':
+            assert request.headers['Host'] == 'diagram.example'
+            return httpx.Response(200, content=jpeg.getvalue())
+        assert request.url.path == '/lucide.json' and request.url.params['icons'] == 'activity'
+        return httpx.Response(200, json=icons)
+
+    upstream = httpx.AsyncClient
+
+    def intercepted_client(**options):
+        options['transport'] = httpx.MockTransport(fetch)
+        return upstream(**options)
+
+    monkeypatch.setattr(diagram_routes, 'resolve_public', resolve)
+    monkeypatch.setattr(diagram_routes.httpx, 'AsyncClient', intercepted_client)
+    anonymous = TestClient(app)
+    try:
+        assert anonymous.post(image_path, json=image_body).status_code == 401
+        assert anonymous.post(icons_path, json=icons_body).status_code == 401
+    finally:
+        anonymous.close()
+    assert requests == []
+
+    result = user.post(image_path, json=image_body)
+    assert result.status_code == 200, result.text
+    prefix, data = result.json()['data_url'].split(',', 1)
+    assert prefix == 'data:image/png;base64'
+    with Image.open(BytesIO(b64decode(data, validate=True))) as image:
+        assert image.format == 'PNG' and image.size == (2, 1)
+    response = user.post(icons_path, json=icons_body)
+    assert response.status_code == 200 and response.json() == icons
+    assert requests == ['/picture.jpg', '/lucide.json']
+
 
 def test_soul_batch_delete_rejects_in_use_material_without_partial_changes(context):
     app, user, admin = context

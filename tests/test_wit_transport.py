@@ -35,14 +35,14 @@ def new_aic(instance):
     return prefix + '.' + calculate_aic_checksum(prefix)
 
 
-def issue(name, *, ca=None, usage=None):
+def issue(name, *, ca=None, usage=None, lifetime=timedelta(days=1)):
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     issuer, issuer_key = (ca[0].subject, ca[1]) if ca else (subject, key)
     now = datetime.now(UTC)
     cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(key.public_key())
             .serial_number(x509.random_serial_number()).not_valid_before(now - timedelta(minutes=5))
-            .not_valid_after(now + timedelta(days=1))
+            .not_valid_after(now + lifetime)
             .add_extension(x509.BasicConstraints(ca=not ca, path_length=None), critical=True)
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()), critical=False)
@@ -71,7 +71,7 @@ class Identity:
             self.port = sock.getsockname()[1]
         self.url = f'https://127.0.0.1:{self.port}/aip/rpc'
         if user_id == SYSTEM_ENTITY_ID:
-            candidate = build_system_acs('https://example.test', self.url)
+            candidate = build_system_acs('https://127.0.0.1', self.url)
         else:
             ontology = dict(build_avatar_ontology_acs('https://example.test'), aic=new_aic(0), active=True)
             candidate = build_entity_candidate(ontology, user_id, {}, system_aip_endpoint(self.url),
@@ -87,10 +87,10 @@ class Identity:
                           fingerprint=hashlib.sha256(encoded).hexdigest(), identity_generation=0)
         self.rotate()
 
-    def rotate(self):
+    def rotate(self, lifetime=timedelta(days=1)):
         records = []
         for kind, usage in [('client', ExtendedKeyUsageOID.CLIENT_AUTH), ('server', ExtendedKeyUsageOID.SERVER_AUTH)]:
-            cert, key = issue(self.aic, ca=self.ca, usage=usage)
+            cert, key = issue(self.aic, ca=self.ca, usage=usage, lifetime=lifetime)
             records.append(dict(usage=kind, status='issued', aic=self.aic, certificate=pem(cert),
                                 fingerprint=cert.fingerprint(hashes.SHA256()).hex(), private_key=key_pem(key),
                                 trust=pem(self.ca[0])))
@@ -241,6 +241,133 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeyp
             assert result['result']['status']['state'] == 'failed'
         finally:
             await runtime.stop()
+
+    asyncio.run(check())
+
+
+def test_admin_identity_requests_advance_registration_and_renewal(context, monkeypatch):
+    from dataclasses import replace
+
+    from avatar.profiles.entity_lifecycle import EntityLifecycleService
+    from avatar.protocols.errors import RegistrationPending
+    from avatar.protocols.identity.atr_config import read_atr_config
+    from avatar.protocols.identity.document import LocalEntityDirectory
+    from avatar.protocols.registration.entity import certificate_projection
+    from avatar.runtime.platform_certificate import PlatformCertificate
+    from avatar.runtime.system_registration import SystemRegistrationRuntime
+    from tests.support import current_user_id
+
+    app, user, admin = context
+    uid = current_user_id(user)
+    db = app.state.database
+    data = app.state.settings.data_dir
+    ca = issue('Ephemeral renewal CA')
+    system = Identity(system_identity_paths(data), new_aic(1), ca, SYSTEM_ENTITY_ID)
+    ca_file = system.paths.root / 'ca.pem'
+    ca_file.write_text(pem(ca[0]))
+    config = json.loads(system.paths.registration.read_text())
+    system.paths.registration.write_text(json.dumps({**config, 'ca_cert_path': ca_file.name}))
+    personal = Identity(entity_identity_paths(data, uid), new_aic(2), ca, uid)
+    settings = replace(app.state.settings, system_atr_enabled=True, system_aip_public_url=system.url,
+                       system_aip_aic=system.aic, registry_username='fixture-registry',
+                       registry_password='fixture-registry-password', entity_aip_enabled=True)
+    registration = SystemRegistrationRuntime(settings, app.state.system_aip)
+    platform = PlatformCertificate(db, settings)
+    app.state.system_registration = registration
+    app.state.platform_certificate = platform
+
+    with db.connect(write=True, account_scope=uid) as conn:
+        conn.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                      VALUES(?,'DEMO-fixture','{}','{}','now','now','now')""", (uid,))
+
+    async def renew(config, aic, action, *, expected_certificate):
+        assert config.paths.acs_path == system.paths.acs
+        assert (aic, action) == (system.aic, 'renew')
+        job = platform.status()['renewal']
+        assert job['state'] == 'running' and job['id'] == expected_certificate
+        system.rotate(timedelta(days=2))
+
+    registration_calls = []
+
+    async def register(owner, profile):
+        assert owner == uid and profile == {}
+        registration_calls.append(owner)
+        if len(registration_calls) == 1:
+            raise RegistrationPending('等待测试 Registry 审核')
+        identity = LocalEntityDirectory.load(read_atr_config(personal.paths.registration), personal.aic)
+        return {
+            'aic': personal.aic,
+            'acs_document': json.loads(personal.paths.acs.read_text()),
+            'certificate': certificate_projection(identity.material, identity.generation, new_aic(0)),
+        }
+
+    monkeypatch.setattr('avatar.runtime.platform_certificate.maintain_registered', renew)
+    lifecycle = EntityLifecycleService(db, settings, runner=SimpleNamespace(advance=register))
+    app.state.entity_lifecycle = lifecycle
+
+    def job(identifier):
+        with db.connect() as conn:
+            return conn.execute('SELECT status,attempts FROM avatar_identity_jobs WHERE id=?', (identifier,)).fetchone()
+
+    async def check():
+        transport = httpx.ASGITransport(app=app)
+        async with (
+            httpx.AsyncClient(transport=transport, base_url='http://testserver',
+                              cookies=dict(user.cookies), headers=user.headers) as member,
+            httpx.AsyncClient(transport=transport, base_url='http://testserver',
+                              cookies=dict(admin.cookies), headers=admin.headers) as root,
+        ):
+            refresh = '/api/admin/system/registration/refresh'
+            assert (await member.post(refresh)).status_code == 403
+            assert registration.task is None
+            try:
+                assert (await root.post(refresh)).status_code == 202
+                assert registration.task is not None
+                await asyncio.wait_for(registration.task, 8)
+                status = (await root.get('/api/admin/system/registration')).json()
+                assert status['phase'] == 'active' and status['aic'] == system.aic, status['code']
+                assert status['updated_at'] and not status['running']
+            finally:
+                await registration.stop()
+
+            certificate_url = '/api/admin/system/certificate'
+            old = (await root.get(certificate_url)).json()['certificate']
+            renew_url = f"{certificate_url}/{old['id']}/renew"
+            assert (await member.post(renew_url)).status_code == 403
+            assert (await root.post(f'{certificate_url}/stale/renew')).status_code == 409
+            assert platform.status()['renewal'] == {}
+            response = await root.post(renew_url)
+            assert response.status_code == 202 and response.json() == {'status': 'accepted'}
+            assert platform.status()['renewal']['state'] == 'queued'
+            await platform.check()
+            current = (await root.get(certificate_url)).json()
+            assert current['renewal']['state'] == 'done' and current['renewal']['id'] == old['id']
+            assert current['certificate']['aic'] == old['aic']
+            assert current['certificate']['id'] != old['id']
+            assert current['certificate']['generation'] == old['generation'] + 1
+            assert current['certificate']['expires_at'] > old['expires_at']
+            assert (await root.post(renew_url)).status_code == 409
+
+            identity_url = f'/api/admin/agents/{uid}/identity/register'
+            assert (await member.post(identity_url)).status_code == 403
+            queued = await root.post(identity_url)
+            assert queued.status_code == 202 and queued.json()['status'] == 'queued'
+            identifier = queued.json()['id']
+            assert (await root.post(identity_url)).json()['id'] == identifier
+            job_url = f'/api/admin/agents/identity-jobs/{identifier}/refresh'
+            assert (await root.post(job_url)).status_code == 409
+            assert await lifecycle.once()
+            assert tuple(job(identifier)) == ('waiting', 1)
+            assert (await member.post(job_url)).status_code == 403
+            refreshed = await root.post(job_url)
+            assert refreshed.status_code == 202 and refreshed.json() == {'status': 'queued'}
+            assert await lifecycle.once()
+            assert tuple(job(identifier)) == ('done', 2)
+            assert len(registration_calls) == 2
+            with db.connect() as conn:
+                row = conn.execute('SELECT aic,certificate FROM avatar_records WHERE user_id=?', (uid,)).fetchone()
+            assert row['aic'] == personal.aic
+            assert json.loads(row['certificate'])['id'] == personal.state['active']['client']
 
     asyncio.run(check())
 

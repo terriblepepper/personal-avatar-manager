@@ -7,10 +7,12 @@ import uuid
 import sys
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from time import perf_counter
 
 from typing import Annotated
 
 from fastapi import HTTPException
+from avatar.core.performance import record_duration
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _validator=ContextVar('execution_validator',default=None)
@@ -52,7 +54,13 @@ async def check_stream_execution(check_writer):
 
 async def run_blocking(function, *args, **kwargs):
     """A cancelled caller must outlive its transaction, lease or temporary input."""
-    return await finish_on_cancel(asyncio.to_thread(function, *args, **kwargs))
+    queued_at = perf_counter()
+
+    def invoke():
+        record_duration('thread_queue', perf_counter() - queued_at)
+        return function(*args, **kwargs)
+
+    return await finish_on_cancel(asyncio.to_thread(invoke))
 
 
 @asynccontextmanager

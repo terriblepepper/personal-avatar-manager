@@ -37,6 +37,9 @@ async def metrics(request: Request, window: Literal['1h', '24h', '7d'] = '1h',
 
 @router.get('/metrics/minutes')
 async def minutes(request: Request, start: int = Query(ge=0), count: int = Query(ge=1, le=60),
-                  user=Depends(ops_admin)):
-    series = request.app.state.monitor.read_minutes(start, count)
-    return JSONResponse({'series': series}, headers=PRIVATE)
+                  route: str | None = Query(default=None, max_length=256), user=Depends(ops_admin)):
+    monitor = request.app.state.monitor
+    result = {'series': monitor.read_minutes(start, count)}
+    if route is not None:
+        result['route_metrics'] = await monitor.read_routes(start, count, route)
+    return JSONResponse(result, headers=PRIVATE)

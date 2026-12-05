@@ -11,7 +11,9 @@ from psycopg.types.json import Jsonb
 from redis.exceptions import RedisError
 
 from avatar.core.execution import run_blocking
-from avatar.core.http_metrics import COUNTERS, HISTORY_MINUTES, HttpMetrics
+from avatar.core.http_metrics import (
+    COUNTERS, HISTORY_MINUTES, ROUTE_HISTOGRAMS, HttpMetrics, RouteSample,
+)
 from avatar.core.performance import snapshot as timings_snapshot
 
 
@@ -55,8 +57,8 @@ class PlatformMonitor:
         with pool.connection(timeout=.75) as connection:
             connection.execute("SET LOCAL statement_timeout='1s'")
             history = connection.execute(
-                'SELECT minute, metrics FROM ops_metric_minutes WHERE minute >= %s ORDER BY minute',
-                (minute - HISTORY_MINUTES,)).fetchall() if restore else ()
+                'SELECT minute, metrics - %s::text FROM ops_metric_minutes WHERE minute >= %s ORDER BY minute',
+                (ROUTE_HISTOGRAMS, minute - HISTORY_MINUTES)).fetchall() if restore else ()
             if rows:
                 with connection.cursor() as cursor:
                     cursor.executemany("""
@@ -125,7 +127,7 @@ class PlatformMonitor:
     async def persist_completed(self):
         minute = int(time() // 60)
         self.http.at(minute)
-        rows = [(key, sample.totals()) for key, sample in sorted(self.http.minutes.items())
+        rows = [(key, sample.encode()) for key, sample in sorted(self.http.minutes.items())
                 if self.pending_until < key < minute]
         if rows or not self.loaded:
             try:
@@ -137,7 +139,8 @@ class PlatformMonitor:
                     # The upsert and the in-memory history must select the same minute.
                     replacing = {key for key, _ in rows}
                     self.history.extend(row for row in previous if row[0] not in replacing)
-                self.history.extend(rows)
+                self.history.extend((key, {metric: values[metric] for metric in COUNTERS})
+                                    for key, values in rows)
                 if rows:
                     self.pending_until = rows[-1][0]
                 self.loaded = True
@@ -173,6 +176,28 @@ class PlatformMonitor:
         lower = max(start, int(time() // 60) - HISTORY_MINUTES)
         return [{'time': iso_stamp(minute * 60), 'sample_minutes': 1, **metrics}
                 for minute, metrics in self.history if lower <= minute < start + count]
+
+    def _read_routes(self, lower, upper, route):
+        pool = getattr(self.database, 'service_pool', None) or self.database.pool
+        with pool.connection(timeout=.75) as connection:
+            connection.execute("SET LOCAL statement_timeout='1s'")
+            rows = connection.execute(
+                """SELECT metrics -> %s::text -> %s::text FROM ops_metric_minutes
+                   WHERE minute >= %s AND minute < %s""",
+                (ROUTE_HISTOGRAMS, route, lower, upper),
+            ).fetchall()
+        observed = [sample for (sample,) in rows if sample is not None]
+        if not observed:
+            return []
+        summary = RouteSample()
+        for sample in observed:
+            summary.merge(RouteSample.decode(sample))
+        return [summary.metrics(route)]
+
+    async def read_routes(self, start, count, route):
+        current = int(time() // 60)
+        return await run_blocking(self._read_routes, max(start, current - HISTORY_MINUTES),
+                                  min(start + count, current), route)
 
     async def read(self, selection):
         current = int(time() // 60)

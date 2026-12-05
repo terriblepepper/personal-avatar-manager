@@ -1198,6 +1198,83 @@ def test_api_docs_require_explicit_setting(monkeypatch):
         assert client.get('/api/openapi.json').status_code == status
 
 
+def test_route_metrics_measure_completed_responses_and_first_sse_events(tmp_path, monkeypatch):
+    from fastapi import APIRouter, HTTPException
+    from starlette.background import BackgroundTask
+    from starlette.responses import JSONResponse, StreamingResponse
+    from starlette.staticfiles import StaticFiles
+    from avatar.core import http_metrics
+    from avatar.core.performance import record_duration
+
+    clock = [100.]
+    monkeypatch.setattr(http_metrics, 'perf_counter', lambda: clock[0])
+    metrics = http_metrics.HttpMetrics()
+    app = FastAPI()
+    router = APIRouter()
+
+    @router.get('/items/{item}')
+    async def item_response(item: str):
+        if item == 'forbidden':
+            raise HTTPException(403)
+        record_duration('auth', .012)
+        record_duration('db_sql', .008)
+        record_duration('db_sql', .009)
+        clock[0] += .04
+
+        def after_response():
+            record_duration('db_sql', .5)
+            clock[0] += 5
+
+        return JSONResponse({'ok': True}, background=BackgroundTask(after_response))
+
+    @router.get('/events')
+    async def event_response():
+        async def chunks():
+            clock[0] += .02
+            yield b': comment\r'
+            yield b'\n\r\n'
+            clock[0] += .01
+            yield b'event: ready\r\nda'
+            clock[0] += .011
+            yield b'ta: {}\r\n\r\n'
+            clock[0] += 25
+        return StreamingResponse(chunks(), media_type='text/event-stream')
+
+    @router.get('/broken')
+    async def broken_response():
+        async def chunks():
+            yield b': comment\n\n'
+            raise RuntimeError('fixture disconnect')
+        return StreamingResponse(chunks(), media_type='text/event-stream')
+
+    app.include_router(router, prefix='/api')
+    app.mount('/ops/assets', StaticFiles(directory=tmp_path))
+    (tmp_path / 'fixture.txt').write_text('ok')
+    app.add_middleware(http_metrics.ObserveHTTP, metrics=metrics)
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.get('/api/items/tenant-fragment').status_code == 200
+    assert client.get('/api/items/forbidden').status_code == 403
+    assert client.get('/api/events').status_code == 200
+    assert client.get('/api/broken').status_code == 200
+    assert client.get('/ops/assets/fixture.txt').status_code == 200
+    recent = metrics.recent()
+    assert set(recent['routes'][0]) == {'route', 'count', 'p95_ms'}
+    rows = {row['route']: row for row in recent['route_metrics']}
+    item = rows['GET /api/items/{item}']
+    assert item['status_codes'] == {'200': 1, '403': 1}
+    assert item['sample_count'] == 1 and item['max_ms'] == 40
+    assert item['stages']['auth']['max_ms'] == 12
+    assert item['stages']['db_sql']['max_ms'] == 17
+    stream = rows['GET /api/events']
+    assert stream['sample_count'] == 0
+    assert stream['first_event']['max_ms'] == 41
+    assert stream['stream_duration']['max_ms'] == 25041
+    assert rows['GET /api/broken']['first_event'] is None
+    assert rows['GET /api/broken']['interrupted'] == 1
+    assert 'GET /ops/assets/{path:path}' in rows
+    assert not any('tenant-fragment' in key or 'fixture.txt' in key for key in rows)
+
+
 def test_private_model_discovery_pins_socket_and_redacts_http_log(monkeypatch, caplog):
     import asyncio
     import logging
@@ -1948,3 +2025,30 @@ def test_managed_unix_ipc_requires_static_boot_and_private_mounts(tmp_path, monk
     (tmp_path / 'wheelhouse').mkdir(mode=0o700)
     targets, env = provision()
     assert targets == {'/mnt/avatar-disk', '/opt/wheelhouse'} and 'HOME=/tmp/sandbox-home' in env
+
+
+def test_ops_login_history_and_system_http_permissions(context, tmp_path):
+    app, user, admin = context
+    root_password = (tmp_path / 'initial-admin.txt').read_text().split('password: ')[1].strip()
+    with TestClient(app) as operator:
+        signed_in = operator.post('/api/ops/login', json={'username':'admin', 'password':root_password})
+        assert signed_in.status_code == 200
+        assert 'csrf' in signed_in.json()
+        current = operator.get('/api/ops/metrics?window=1h')
+        assert current.status_code == 200
+        assert 'route_metrics' in current.json()['http']
+        minute = int(time.time() // 60)
+        history_url = f'/api/ops/metrics/minutes?start={minute}&count=1&route=GET%20/api/me'
+        historical = operator.get(history_url)
+        assert historical.status_code == 200
+        assert 'route_metrics' in historical.json()
+        assert user.get('/api/ops/metrics').status_code == 403
+        assert user.get(history_url).status_code == 403
+
+        assert user.get('/api/system/acs').status_code == 200
+        status = user.get('/api/system/aip/status')
+        assert status.status_code == 200 and status.json()['serving'] is False
+        for route in ('/api/admin/system/registration', '/api/admin/system/certificate'):
+            assert admin.get(route).status_code == 200
+            assert user.get(route).status_code == 403
+        assert user.post('/aip/rpc', json={}).status_code == 403
