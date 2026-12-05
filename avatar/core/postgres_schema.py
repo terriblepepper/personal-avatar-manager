@@ -135,7 +135,7 @@ def install_core_schema(connection, *, install_directory=None):
         migrate_diagrams(connection)
     if diagrams_migrated(connection):
         migrate_business_records(connection)
-    if auth_records_migrated(connection):
+    if business_records_migrated(connection):
         install_session_lookup(connection)
         install_activity_locations(connection)
         migrate_chat_registry(connection)

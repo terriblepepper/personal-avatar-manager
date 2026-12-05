@@ -92,7 +92,7 @@ def login(body: LoginRequest, request: Request, response: Response):
 # 输入：user 来自 current_user 权限依赖。
 # 结果与约束：账户字典剔除内部 csrf 字段后单独返回 csrf；profile 会话使用受限角色呈现。
 @router.get("/auth/me")
-async def me(user=Depends(auth.current_user)):
+async def me(user=Depends(auth.current_profile_user)):
     public = {k: v for k, v in user.items() if k != "csrf"}
     return {"user": public, "csrf": user["csrf"]}
 

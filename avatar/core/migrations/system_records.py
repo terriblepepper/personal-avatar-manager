@@ -124,7 +124,7 @@ def _migrate(connection, prefixes, migration, scope):
     for relation in relations:
         _views(connection, relation, mapped[relation.name])
     if 'platform_model_defaults' in prefixes:
-        install_model_sources(connection, system_records=True)
+        install_model_sources(connection)
 
 
 def migrate_system_configuration(connection):

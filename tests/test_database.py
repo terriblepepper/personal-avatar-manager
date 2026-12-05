@@ -266,7 +266,10 @@ def test_personal_records_share_the_message_partition(postgres_url):
         conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('a',22100)")
         conn.execute("INSERT INTO avatar_identity_changes VALUES ('old','new','a','x')")
         conn.execute("INSERT INTO material_folders(user_id,path,visibility) VALUES ('a','docs','public')")
-        install_schema(conn)
+        # Rebuild the legacy tables before extending the cursor view and consolidating account keys.
+        with (patch('avatar.core.postgres_schema.install_activity_locations'),
+              patch('avatar.runtime.schema.migrate_key_directory')):
+            install_schema(conn)
         assert conn.execute("""SELECT record_kind FROM avatar_user_data WHERE user_id='a'
             AND record_kind IN ('avatar_entity_ports','avatar_identity_changes','material_folders')
             ORDER BY record_kind""").fetchall() == [
@@ -323,8 +326,8 @@ def test_personal_records_share_the_message_partition(postgres_url):
 @pytest.mark.quick
 def test_postgres_transactions_and_rows(pg_database):
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ('runtime_test', 'first'))
-        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ('runtime_test', 'second'))
+        db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('runtime_test', 'first'))
+        db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('runtime_test', 'second'))
         row = db.execute("SELECT key,value FROM settings WHERE key=?", ('runtime_test',)).fetchone()
         assert row[0] == row['key'] == 'runtime_test'
         assert dict(row)['value'] == 'second'

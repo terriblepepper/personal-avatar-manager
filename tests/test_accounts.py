@@ -538,7 +538,7 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     database = app.state.database
     with database.connect(write=True) as db:
         seed_agents(db)
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('unrelated','123')")
+        db.execute("INSERT INTO settings(key,value) VALUES('unrelated','123') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     sql = []
     connect = database.connect
 

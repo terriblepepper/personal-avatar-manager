@@ -2,6 +2,7 @@
 from functools import partial
 
 from avatar.contracts.profile_fields import FIELDS, FIXED_PUBLIC_FIELDS
+from avatar.core.migrations.business_records import business_records_migrated
 from avatar.core.postgres_schema import install_core_schema
 from avatar.core.migrations.key_directory import migrate_key_directory
 from avatar.core.migrations.schema_metadata import migrate_schema_metadata
@@ -14,10 +15,11 @@ def install_schema(connection):
     install_core_schema(connection, install_directory=partial(install_avatar_directory,
         profile_fields=FIELDS, fixed_public_fields=FIXED_PUBLIC_FIELDS))
     initialize_system_tasks(connection)
-    migrate_system_configuration(connection)
-    migrate_system_ledger(connection)
-    migrate_schema_metadata(connection)
-    migrate_key_directory(connection)
+    if business_records_migrated(connection):
+        migrate_system_configuration(connection)
+        migrate_system_ledger(connection)
+        migrate_schema_metadata(connection)
+        migrate_key_directory(connection)
 
 
 def main():

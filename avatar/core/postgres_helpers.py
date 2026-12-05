@@ -32,8 +32,9 @@ STATEMENTS = [
 ]
 
 
-def install_model_sources(connection, *, system_records=False):
-    defaults = 'avatar_system_write_platform_model_defaults' if system_records else 'platform_model_defaults'
+def install_model_sources(connection):
+    system_defaults = 'avatar_system_write_platform_model_defaults'
+    defaults = system_defaults if connection.execute('SELECT to_regclass(%s)', (system_defaults,)).fetchone()[0] else 'platform_model_defaults'
     # The view exposes revisions and hashes for peer checks. Config values stay in the protected table.
     connection.execute(f"""CREATE OR REPLACE VIEW avatar_model_sources WITH (security_barrier=true,security_invoker=false) AS
       SELECT u.id AS user_id,

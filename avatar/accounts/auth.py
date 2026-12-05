@@ -183,14 +183,16 @@ async def current_user(request: Request):
         yield user
 
 
+async def current_profile_user(request: Request):
+    return await run_blocking(_authenticated_user, request, include_profile=True)
+
+
 @service_database_access()
-def _authenticated_user(request: Request):
+def _authenticated_user(request: Request, *, include_profile=False):
     token = request.cookies.get("avatar_session")
     if not token:
         raise HTTPException(401, "请先登录")
     token_hash = hashlib.sha256(token.encode()).hexdigest()
-    route = request.scope.get('route')
-    include_profile = getattr(route, 'path', request.url.path) == '/api/auth/me'
     with request.app.state.database.connect() as db:
         row = db.execute("SELECT * FROM avatar_read_session(?,?,?,?)", (
             token_hash, time.time(), request.app.state.settings.oidc_issuer.rstrip('/'), int(include_profile),

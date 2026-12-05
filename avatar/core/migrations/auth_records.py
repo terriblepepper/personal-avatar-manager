@@ -122,7 +122,7 @@ def install_session_reader(connection):
                        i.auth_subject,i.auth_username,i.auth_verified_at,
                        CASE WHEN $4<>0 THEN (
                            SELECT p.profile_draft FROM %1$I.%2$I p
-                           WHERE p.user_id=$5 AND p.record_kind='profile_records'
+                           WHERE p.user_id=$5 AND p.id=-14 AND p.record_kind='profile_records'
                        ) END
                 FROM %1$I.%2$I s JOIN %1$I.%2$I u
                   ON u.user_id=$5 AND u.id=-17 AND u.record_kind='users'
