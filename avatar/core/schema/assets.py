@@ -16,13 +16,6 @@ STATEMENTS = (
       user_id TEXT NOT NULL REFERENCES users(id),status TEXT NOT NULL DEFAULT 'queued',
       revision TEXT NOT NULL DEFAULT '',signature TEXT NOT NULL DEFAULT '',coverage TEXT NOT NULL DEFAULT '',
       error TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL DEFAULT '', lease_until DOUBLE PRECISION NOT NULL DEFAULT 0, next_attempt_at DOUBLE PRECISION NOT NULL DEFAULT 0, generation BIGINT NOT NULL DEFAULT 0, cache_epoch TEXT NOT NULL DEFAULT '', force_rebuild BIGINT NOT NULL DEFAULT 0, collection TEXT NOT NULL DEFAULT '', active_publication TEXT NOT NULL DEFAULT '', legacy_backfill BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(source,file_id))""",
-    """CREATE TABLE IF NOT EXISTS soul_builds (
-      id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),prompt TEXT NOT NULL,
-      asset_ids TEXT NOT NULL,profile_snapshot TEXT NOT NULL,profile_revision TEXT NOT NULL,
-      status TEXT NOT NULL,progress BIGINT NOT NULL DEFAULT 0,stage TEXT NOT NULL,
-      notes TEXT NOT NULL DEFAULT '[]',document TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',
-      reviewer TEXT REFERENCES users(id),reason TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,reviewed_at TEXT, interview_rounds BIGINT NOT NULL DEFAULT 0, interview TEXT NOT NULL DEFAULT '[]', observations TEXT NOT NULL DEFAULT '[]', phase TEXT NOT NULL DEFAULT 'analysis', asset_captions TEXT NOT NULL DEFAULT '{}', question_plan TEXT NOT NULL DEFAULT '[]', interview_observations TEXT NOT NULL DEFAULT '[]', analyzed_answers BIGINT NOT NULL DEFAULT 0, bank_answers TEXT NOT NULL DEFAULT '{}', followup_rounds BIGINT NOT NULL DEFAULT 0, parent_build TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'build', memory_context TEXT NOT NULL DEFAULT '{}', memory_fingerprint TEXT NOT NULL DEFAULT '', memory_tree TEXT NOT NULL DEFAULT '{}', chat_samples TEXT NOT NULL DEFAULT '[]', rebuild BIGINT NOT NULL DEFAULT 0)""",
     """CREATE TABLE IF NOT EXISTS soul_questions (
       id TEXT PRIMARY KEY,category_id TEXT NOT NULL REFERENCES soul_question_categories(id),
       prompt TEXT NOT NULL,fingerprint TEXT NOT NULL UNIQUE,source TEXT NOT NULL,
@@ -41,8 +34,6 @@ STATEMENTS = (
     """CREATE INDEX IF NOT EXISTS rag_owner_state ON file_rag_documents(user_id,status)""",
     """CREATE INDEX IF NOT EXISTS rag_nodes_record ON file_rag_nodes(user_id,collection,record_id)""",
     """CREATE INDEX IF NOT EXISTS rag_publication_owner ON rag_publications(user_id,collection)""",
-    """CREATE INDEX IF NOT EXISTS soul_builds_queue ON soul_builds(status,created_at)""",
-    """CREATE INDEX IF NOT EXISTS soul_builds_owner ON soul_builds(user_id,created_at)""",
     """CREATE INDEX IF NOT EXISTS soul_questions_category ON soul_questions(category_id,active)""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_skill_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
@@ -87,18 +78,30 @@ IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
 END IF;
 RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE FUNCTION avatar_trigger_soul_builds_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
-IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
-RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
-END IF;
-RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER soul_builds_owner_immutable BEFORE UPDATE OF user_id ON soul_builds FOR EACH ROW EXECUTE FUNCTION avatar_trigger_soul_builds_owner_immutable()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_attachment_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
 END IF;
 RETURN NEW; END $avatar$""",
     """CREATE OR REPLACE TRIGGER attachment_owner_immutable BEFORE UPDATE OF user_id ON attachments FOR EACH ROW EXECUTE FUNCTION avatar_trigger_attachment_owner_immutable()""",
+)
+
+SOUL_BUILDS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS soul_builds (
+      id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),prompt TEXT NOT NULL,
+      asset_ids TEXT NOT NULL,profile_snapshot TEXT NOT NULL,profile_revision TEXT NOT NULL,
+      status TEXT NOT NULL,progress BIGINT NOT NULL DEFAULT 0,stage TEXT NOT NULL,
+      notes TEXT NOT NULL DEFAULT '[]',document TEXT NOT NULL DEFAULT '{}',error TEXT NOT NULL DEFAULT '',
+      reviewer TEXT REFERENCES users(id),reason TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,reviewed_at TEXT, interview_rounds BIGINT NOT NULL DEFAULT 0, interview TEXT NOT NULL DEFAULT '[]', observations TEXT NOT NULL DEFAULT '[]', phase TEXT NOT NULL DEFAULT 'analysis', asset_captions TEXT NOT NULL DEFAULT '{}', question_plan TEXT NOT NULL DEFAULT '[]', interview_observations TEXT NOT NULL DEFAULT '[]', analyzed_answers BIGINT NOT NULL DEFAULT 0, bank_answers TEXT NOT NULL DEFAULT '{}', followup_rounds BIGINT NOT NULL DEFAULT 0, parent_build TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT 'build', memory_context TEXT NOT NULL DEFAULT '{}', memory_fingerprint TEXT NOT NULL DEFAULT '', memory_tree TEXT NOT NULL DEFAULT '{}', chat_samples TEXT NOT NULL DEFAULT '[]', rebuild BIGINT NOT NULL DEFAULT 0)""",
+    """CREATE INDEX IF NOT EXISTS soul_builds_queue ON soul_builds(status,created_at)""",
+    """CREATE INDEX IF NOT EXISTS soul_builds_owner ON soul_builds(user_id,created_at)""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_soul_builds_owner_immutable() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
+IF NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'owner is immutable';
+END IF;
+RETURN NEW; END $avatar$""",
+    """CREATE OR REPLACE TRIGGER soul_builds_owner_immutable BEFORE UPDATE OF user_id ON soul_builds FOR EACH ROW EXECUTE FUNCTION avatar_trigger_soul_builds_owner_immutable()""",
 )
 
 PRIVATE_LEGACY = (

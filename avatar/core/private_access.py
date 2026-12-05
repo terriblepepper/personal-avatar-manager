@@ -5,7 +5,7 @@ IDENTITY = "nullif(current_setting('avatar.user_id', true), '')"
 OWNER = f'user_id = {IDENTITY}'
 
 
-def install_shared_sources(connection):
+def install_shared_sources(connection, *, soul_build_records=False):
     schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_peer_metadata_allowed(target text, allow_pending boolean DEFAULT false) RETURNS boolean
@@ -33,7 +33,11 @@ def install_shared_sources(connection):
         END $body$
     """).format(schema))
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) FROM PUBLIC')
-    connection.execute("""
+    builds = ('(SELECT build_id AS id,user_id,xmin,build_document AS document,'
+              'build_parent_build AS parent_build,build_origin AS origin,build_status AS status '
+              "FROM avatar_user_data WHERE record_kind='soul_builds')"
+              if soul_build_records else 'soul_builds')
+    connection.execute(f"""
         CREATE OR REPLACE VIEW avatar_approved_soul_styles WITH (security_barrier=true) AS
         SELECT b.id,b.user_id,b.xmin::text AS row_version,md5(b.document) AS checksum,
                b.parent_build,b.origin,encode(sha256(convert_to(b.document,'UTF8')),'hex') AS body_hash,
@@ -42,7 +46,7 @@ def install_shared_sources(connection):
                jsonb_build_object('voice',coalesce(b.document::jsonb->'voice','""'::jsonb),'personality',coalesce(b.document::jsonb->'personality','""'::jsonb),
                  'expression',coalesce(b.document::jsonb->'expression','""'::jsonb),'appearance',coalesce(b.document::jsonb->'appearance','""'::jsonb),
                  'boundaries',coalesce(b.document::jsonb->'boundaries','""'::jsonb),'examples',coalesce(b.document::jsonb->'examples','""'::jsonb))::text AS style
-        FROM soul_builds b WHERE b.status='approved' AND avatar_peer_metadata_allowed(b.user_id)
+        FROM {builds} b WHERE b.status='approved' AND avatar_peer_metadata_allowed(b.user_id)
     """)
 
 

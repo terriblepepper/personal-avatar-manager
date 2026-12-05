@@ -13,6 +13,8 @@ from avatar.core.migrations.user_data import (account_records_migrated, install_
                                              migrate_private_records, migrate_user_data, private_records_migrated)
 from avatar.core.migrations.rag_records import install_rag_records, rag_records_migrated
 from avatar.core.migrations.session_skill_records import migrate_session_skills, session_skills_migrated
+from avatar.core.migrations.soul_build_records import migrate_soul_build_records, soul_builds_migrated
+from avatar.core.migrations.submission_records import migrate_submission_records, submission_records_migrated
 from avatar.core.migrations.usage_records import install_usage_records, usage_records_migrated
 from avatar.core.migrations.wire_records import migrate_wire_records, wire_records_migrated
 from avatar.core.dispatch_schema import install_dispatch
@@ -42,8 +44,15 @@ def install_core_schema(connection, *, install_directory=None):
     if not aip_migrated:
         for statement in protocol.AIP_LEGACY:
             connection.execute(statement)
+    submissions_migrated = submission_records_migrated(connection)
+    builds_migrated = soul_builds_migrated(connection)
     for domain in (accounts, assets, chat, protocol, collaboration):
-        for statement in domain.STATEMENTS:
+        statements = domain.STATEMENTS
+        if domain is accounts and not submissions_migrated:
+            statements += accounts.SUBMISSIONS_LEGACY
+        if domain is assets and not builds_migrated:
+            statements += assets.SOUL_BUILDS_LEGACY
+        for statement in statements:
             connection.execute(statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
                                if auth_migrated else statement)
         if domain is accounts and not auth_migrated:
@@ -72,11 +81,11 @@ def install_core_schema(connection, *, install_directory=None):
             statement = statement.replace('REFERENCES avatar_aip_tasks(task_number)',
                                           f'REFERENCES {AIP_REGISTRY}(task_number)')
         connection.execute(statement)
-    install_user_data_parent(connection)
+    install_user_data_parent(connection, soul_builds=builds_migrated)
     install_chat_table_functions(connection, account_relation=IDENTITY_INDEX if auth_migrated else "users")
     install_file_search_key(connection)
     upgrade(connection, private_records=migrated, account_records=accounts_migrated,
-            auth_migrated=auth_migrated, refs_migrated=refs_migrated)
+            auth_migrated=auth_migrated, refs_migrated=refs_migrated, submissions_migrated=submissions_migrated)
     migrate_user_data(connection)
     install_indexes(connection)
     migrate_private_records(connection)
@@ -98,10 +107,16 @@ def install_core_schema(connection, *, install_directory=None):
         migrate_session_skills(connection)
     if session_skills_migrated(connection):
         migrate_loop_records(connection)
+    if loop_records_migrated(connection):
+        migrate_submission_records(connection)
+    if submission_records_migrated(connection):
+        migrate_soul_build_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
-                     identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection))
+                     identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection),
+                     submission_records=submission_records_migrated(connection),
+                     soul_build_records=soul_builds_migrated(connection))
     install_port_lookup(connection)
-    install_shared_sources(connection)
+    install_shared_sources(connection, soul_build_records=soul_builds_migrated(connection))
     if install_directory and identity_records_migrated(connection):
         install_directory(connection)
     if auth_records_migrated(connection):
