@@ -410,6 +410,10 @@ def test_upgrade_preserves_protocol_file_and_checkpoint_keys(postgres_url):
         run_id, = raw.execute("""INSERT INTO agent_loop_runs(owner,scope,scope_id,run_id,writer)
             VALUES('owner','protocol',%s,'run','writer') RETURNING id""",(str(key),)).fetchone()
         raw.execute("INSERT INTO agent_loop_chunks VALUES(%s,'draft',0,true,%s)", (run_id, b'\x00fixture'))
+        raw.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
+            VALUES ('diagram-chat','owner','peer','','owner','web','x','x','x')""")
+        raw.execute("""INSERT INTO conversation_diagrams(id,user_id,conversation_id,cache_key,source,svg,png,height,created_at,updated_at)
+            VALUES('diagram','owner','diagram-chat','cache','source','svg',%s,20,'x','x')""", (b'\x00png',))
         raw.execute("INSERT INTO avatar_aip_task_commands VALUES ('a','b','g','s','t','cmd')")
         raw.execute("""INSERT INTO avatar_direct_receipts(task_number,local_aic,peer_aic,group_id,command_id,fingerprint,document,operation)
             VALUES (%s,'a','b','g','cmd','hash','{}','start')""", (key,))
@@ -418,7 +422,7 @@ def test_upgrade_preserves_protocol_file_and_checkpoint_keys(postgres_url):
     with psycopg.connect(postgres_url) as raw:
         install_schema(raw)
         install_schema(raw)
-        for name in ('agent_loop_runs', 'agent_loop_chunks'):
+        for name in ('agent_loop_runs', 'agent_loop_chunks', 'conversation_diagrams'):
             assert raw.execute("SELECT relkind FROM pg_class WHERE oid=%s::regclass", (name,)).fetchone() == ('v',)
         assert raw.execute("""SELECT t.task_number, t.document::jsonb->>'id',t.document::jsonb->>'file_token',
             t.document::jsonb->>'sentAt' IS NOT NULL FROM avatar_aip_tasks t
@@ -430,6 +434,9 @@ def test_upgrade_preserves_protocol_file_and_checkpoint_keys(postgres_url):
         assert raw.execute("SELECT task_id FROM avatar_aip_task_commands").fetchone() == ('t',)
         assert raw.execute("SELECT task_number FROM avatar_direct_receipts").fetchone() == (key,)
         assert raw.execute("SELECT run,content FROM agent_loop_chunks").fetchone() == (run_id, b'\x00fixture')
+        assert raw.execute("SELECT png,expires_at IS NOT NULL FROM conversation_diagrams").fetchone() == (b'\x00png', True)
+        raw.execute("DELETE FROM chat_conversations WHERE id='diagram-chat'")
+        assert raw.execute("SELECT count(*) FROM conversation_diagrams").fetchone() == (0,)
         raw.execute("DELETE FROM avatar_aip_tasks WHERE task_number=%s", (key,))
         for table in ('avatar_aip_task_commands','avatar_direct_receipts','agent_loop_runs','agent_loop_chunks'):
             assert raw.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier(table))).fetchone() == (0,)

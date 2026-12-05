@@ -1,6 +1,6 @@
 """Independent task workspaces share the task's completion-based deadline."""
 
-def install_task_workspaces(connection, *, account_records):
+def install_task_workspaces(connection, *, account_records, diagrams_migrated=False):
     connection.execute("ALTER TABLE agent_dialogues ADD COLUMN IF NOT EXISTS rejected INTEGER NOT NULL DEFAULT 0 CHECK(rejected IN (0,1))")
     if not account_records:
         connection.execute("""CREATE TABLE IF NOT EXISTS agent_peer_auto_accept (
@@ -28,40 +28,44 @@ def install_task_workspaces(connection, *, account_records):
           RETURN NEW;
         END $body$""")
     connection.execute("ALTER TABLE agent_task_members ADD COLUMN IF NOT EXISTS expired_files TEXT NOT NULL DEFAULT '[]'")
-    connection.execute("""CREATE OR REPLACE FUNCTION avatar_task_workspace_expiry() RETURNS trigger
-        LANGUAGE plpgsql AS $body$
+    connection.execute("""CREATE OR REPLACE FUNCTION avatar_workspace_expiry(
+        conversation text, owner_id text, supplied_deadline text, is_insert boolean
+    ) RETURNS text LANGUAGE plpgsql AS $body$
         DECLARE
-            supplied_deadline text := NEW.expires_at;
+            deadline text;
             shared_scope text;
         BEGIN
-            SELECT w.scope,d.expires_at INTO shared_scope,NEW.expires_at
+            SELECT w.scope,d.expires_at INTO shared_scope,deadline
             FROM agent_shared_workspaces w
             LEFT JOIN agent_dialogues d ON w.scope='task' AND d.id=w.scope_id
-            WHERE w.conversation_id=NEW.conversation_id;
+            WHERE w.conversation_id=conversation;
             IF shared_scope = 'session' THEN
-                NEW.expires_at := coalesce(supplied_deadline,datetime('now','+7 days'));
-                RETURN NEW;
+                RETURN coalesce(supplied_deadline,datetime('now','+7 days'));
             END IF;
-            IF shared_scope = 'task' THEN RETURN NEW; END IF;
-            SELECT d.expires_at INTO NEW.expires_at
+            IF shared_scope = 'task' THEN RETURN deadline; END IF;
+            SELECT d.expires_at INTO deadline
             FROM agent_task_members m JOIN agent_dialogues d ON d.id=m.task_id
             JOIN chat_conversations c ON c.id=m.resource_conversation_id AND c.user_id=m.user_id AND c.channel='peer'
-            WHERE m.resource_conversation_id=NEW.conversation_id AND m.user_id=NEW.user_id
+            WHERE m.resource_conversation_id=conversation AND m.user_id=owner_id
                 AND d.delivery_mode<>'message' AND m.hidden=0
                 AND NOT EXISTS(SELECT 1 FROM agent_session_members s WHERE s.resource_conversation_id=c.id)
             ORDER BY d.expires_at DESC NULLS FIRST LIMIT 1;
-            IF NOT FOUND THEN
-                NEW.expires_at := supplied_deadline;
-                IF TG_OP='INSERT' AND EXISTS(
-                    SELECT 1 FROM chat_conversations WHERE id=NEW.conversation_id AND channel='peer'
-                ) THEN
-                    NEW.expires_at := to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days',
-                                              'YYYY-MM-DD HH24:MI:SS');
-                END IF;
+            IF FOUND THEN RETURN deadline; END IF;
+            IF is_insert AND EXISTS(SELECT 1 FROM chat_conversations WHERE id=conversation AND channel='peer') THEN
+                RETURN to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days', 'YYYY-MM-DD HH24:MI:SS');
             END IF;
+            RETURN supplied_deadline;
+        END $body$""")
+    connection.execute("""CREATE OR REPLACE FUNCTION avatar_task_workspace_expiry() RETURNS trigger
+        LANGUAGE plpgsql AS $body$
+        BEGIN
+            NEW.expires_at := avatar_workspace_expiry(NEW.conversation_id,NEW.user_id,NEW.expires_at,TG_OP='INSERT');
             RETURN NEW;
         END $body$""")
-    for table, trigger in (('chat_files','peer_file_expiry'),('conversation_diagrams','peer_diagram_expiry')):
+    triggers = [('chat_files','peer_file_expiry')]
+    if not diagrams_migrated:
+        triggers.append(('conversation_diagrams','peer_diagram_expiry'))
+    for table, trigger in triggers:
         connection.execute(f"DROP TRIGGER IF EXISTS {trigger} ON {table}")
         connection.execute(f"""CREATE TRIGGER {trigger} BEFORE INSERT OR UPDATE OF expires_at ON {table}
             FOR EACH ROW EXECUTE FUNCTION avatar_task_workspace_expiry()""")
