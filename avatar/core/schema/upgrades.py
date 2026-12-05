@@ -6,7 +6,7 @@ from avatar.core.migrations.task_workspaces import install_task_workspaces
 from avatar.core.migrations.user_chat_messages import migrate_user_chat_messages
 
 
-def upgrade(connection, *, private_records, account_records, auth_migrated=False, refs_migrated=False, submissions_migrated=False):
+def upgrade(connection, *, private_records, account_records, auth_migrated=False, refs_migrated=False, submissions_migrated=False, diagrams_migrated=False):
     if not auth_migrated:
         connection.execute("""ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_stage
         TEXT NOT NULL DEFAULT 'done' CHECK (onboarding_stage IN ('welcome','tour','done'))""")
@@ -101,7 +101,7 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
             ADD CONSTRAINT chat_generation_jobs_state_check CHECK
             (state IN ('queued','running','succeeded','failed','cancelled','indeterminate','awaiting_input'))""")
 
-    install_task_workspaces(connection, account_records=account_records)
+    install_task_workspaces(connection, account_records=account_records, diagrams_migrated=diagrams_migrated)
     migrate_peer_states(connection)
     if first_migration(connection, 'personal-task-message-ids-v1'):
         connection.execute("""UPDATE avatar_aip_tasks SET document=(document::jsonb ||

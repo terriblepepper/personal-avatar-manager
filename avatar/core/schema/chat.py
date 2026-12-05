@@ -25,14 +25,6 @@ STATEMENTS = (
       user_id TEXT PRIMARY KEY REFERENCES users(id),
       table_name TEXT NOT NULL UNIQUE CHECK(table_name ~ '^chat_messages_u_[0-9a-f]{24}$'),
       created_at TEXT NOT NULL)""",
-    """CREATE TABLE IF NOT EXISTS conversation_diagrams (
-      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
-      conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
-      cache_key TEXT NOT NULL, source TEXT NOT NULL, svg TEXT NOT NULL, png BYTEA NOT NULL,
-      blocked BIGINT NOT NULL DEFAULT 0, height BIGINT NOT NULL,
-      created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-      promoted_id TEXT REFERENCES attachments(id) ON DELETE SET NULL, expires_at TEXT,
-      UNIQUE(user_id,conversation_id,cache_key))""",
     """CREATE TABLE IF NOT EXISTS chat_files (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
       conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
@@ -46,7 +38,6 @@ STATEMENTS = (
     """CREATE INDEX IF NOT EXISTS chat_conversations_parent ON chat_conversations(parent_id)""",
     """CREATE INDEX IF NOT EXISTS chat_files_user ON chat_files(user_id)""",
     """CREATE INDEX IF NOT EXISTS chat_files_conversation ON chat_files(conversation_id,created_at)""",
-    """CREATE INDEX IF NOT EXISTS diagram_conversation ON conversation_diagrams(conversation_id)""",
     """CREATE INDEX IF NOT EXISTS chat_files_output_message ON chat_files(generated_message_id)""",
     """CREATE INDEX IF NOT EXISTS chat_file_content ON chat_files(conversation_id,sha256,md5)""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_chat_generation_forget() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
@@ -118,6 +109,7 @@ END $avatar$""",
 ON chat_conversations FOR EACH ROW EXECUTE FUNCTION avatar_trigger_conversation_delete_check_messages()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_user_chat_message_delete() RETURNS trigger
 LANGUAGE plpgsql AS $avatar$ BEGIN
+    IF OLD.id<=0 THEN RETURN OLD; END IF;
     DELETE FROM chat_file_usages WHERE message_id=OLD.id;
     DELETE FROM chat_message_materials WHERE message_id=OLD.id;
     UPDATE chat_files SET generated_message_id=NULL WHERE user_id=OLD.user_id AND generated_message_id=OLD.id;
@@ -141,19 +133,6 @@ RETURN NEW; END $avatar$""",
 RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'chat file owner is immutable';
 RETURN NEW; END $avatar$""",
     """CREATE OR REPLACE TRIGGER chat_file_owner_update BEFORE UPDATE OF user_id,conversation_id ON chat_files FOR EACH ROW EXECUTE FUNCTION avatar_trigger_chat_file_owner_update()""",
-    """CREATE OR REPLACE FUNCTION avatar_trigger_diagram_owner_insert() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
-IF NOT EXISTS (SELECT 1 FROM chat_conversations WHERE id=NEW.conversation_id AND user_id=NEW.user_id AND platform='web' AND parent_id IS NULL) THEN
-RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'diagram owner mismatch';
-END IF;
-RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER diagram_owner_insert BEFORE INSERT ON conversation_diagrams FOR EACH ROW EXECUTE FUNCTION avatar_trigger_diagram_owner_insert()""",
-    """CREATE OR REPLACE FUNCTION avatar_trigger_diagram_owner_update() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
-IF NEW.user_id!=OLD.user_id OR NEW.conversation_id!=OLD.conversation_id
-        OR (NEW.promoted_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM attachments WHERE id=NEW.promoted_id AND user_id=NEW.user_id)) THEN
-RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'diagram owner mismatch';
-END IF;
-RETURN NEW; END $avatar$""",
-    """CREATE OR REPLACE TRIGGER diagram_owner_update BEFORE UPDATE ON conversation_diagrams FOR EACH ROW EXECUTE FUNCTION avatar_trigger_diagram_owner_update()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_chat_output_owner() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
     IF NEW.generated_message_id IS NOT NULL AND NOT avatar_user_chat_file_message_exists(
         NEW.user_id,NEW.generated_message_id,'assistant',NEW.conversation_id) THEN
@@ -189,6 +168,31 @@ UPDATE chat_files SET expires_at=to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') 
 END IF;
 RETURN NEW; END $avatar$""",
     """CREATE OR REPLACE TRIGGER peer_file_expiry AFTER INSERT ON chat_files FOR EACH ROW EXECUTE FUNCTION avatar_trigger_peer_file_expiry()""",
+)
+
+DIAGRAMS_LEGACY = (
+    """CREATE TABLE IF NOT EXISTS conversation_diagrams (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+      conversation_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,
+      cache_key TEXT NOT NULL, source TEXT NOT NULL, svg TEXT NOT NULL, png BYTEA NOT NULL,
+      blocked BIGINT NOT NULL DEFAULT 0, height BIGINT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+      promoted_id TEXT REFERENCES attachments(id) ON DELETE SET NULL, expires_at TEXT,
+      UNIQUE(user_id,conversation_id,cache_key))""",
+    """CREATE INDEX IF NOT EXISTS diagram_conversation ON conversation_diagrams(conversation_id)""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_diagram_owner_insert() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
+IF NOT EXISTS (SELECT 1 FROM chat_conversations WHERE id=NEW.conversation_id AND user_id=NEW.user_id AND platform='web' AND parent_id IS NULL) THEN
+RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'diagram owner mismatch';
+END IF;
+RETURN NEW; END $avatar$""",
+    """CREATE OR REPLACE TRIGGER diagram_owner_insert BEFORE INSERT ON conversation_diagrams FOR EACH ROW EXECUTE FUNCTION avatar_trigger_diagram_owner_insert()""",
+    """CREATE OR REPLACE FUNCTION avatar_trigger_diagram_owner_update() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
+IF NEW.user_id!=OLD.user_id OR NEW.conversation_id!=OLD.conversation_id
+        OR (NEW.promoted_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM attachments WHERE id=NEW.promoted_id AND user_id=NEW.user_id)) THEN
+RAISE EXCEPTION USING ERRCODE = '23514', MESSAGE = 'diagram owner mismatch';
+END IF;
+RETURN NEW; END $avatar$""",
+    """CREATE OR REPLACE TRIGGER diagram_owner_update BEFORE UPDATE ON conversation_diagrams FOR EACH ROW EXECUTE FUNCTION avatar_trigger_diagram_owner_update()""",
     """CREATE OR REPLACE FUNCTION avatar_trigger_peer_diagram_expiry() RETURNS trigger LANGUAGE plpgsql AS $avatar$ BEGIN
 IF EXISTS(SELECT 1 FROM chat_conversations WHERE id=NEW.conversation_id AND channel='peer') THEN
 UPDATE conversation_diagrams SET expires_at=to_char((CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days', 'YYYY-MM-DD HH24:MI:SS') WHERE id=NEW.id;

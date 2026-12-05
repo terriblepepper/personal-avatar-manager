@@ -7,6 +7,8 @@ from avatar.core.migrations.aip_records import aip_records_migrated
 from avatar.core.migrations import auth_record_types as auth
 from avatar.core.migrations import chat_reference_types as refs
 from avatar.core.migrations.chat_references import chat_references_migrated
+from avatar.core.migrations.diagram_record_types import TABLE as DIAGRAMS
+from avatar.core.migrations.diagram_records import diagrams_migrated
 from avatar.core.migrations import everos_record_types as everos
 from avatar.core.migrations.everos_records import everos_records_migrated
 from avatar.core.migrations import rag_record_types as rag
@@ -30,7 +32,7 @@ from avatar.core.migrations.wire_records import wire_records_migrated
 from avatar.core.private_access import IDENTITY, OWNER
 
 PRIVATE = (
-    'chat_generation_jobs', 'conversation_diagrams',
+    'chat_generation_jobs',
     'profile_records', 'agent_notifications', 'agent_intents', 'agent_task_memories',
     'style_learning_runs', 'style_learning_settings', 'login_devices',
     'agent_skills', 'knowledge_assets',
@@ -192,7 +194,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {SUBMISSIONS, SOUL_BUILDS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS}:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {SUBMISSIONS, SOUL_BUILDS, DIAGRAMS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS, account.WRITE_VIEW_PREFIX + DIAGRAMS}:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -433,7 +435,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Profile submission migration is required')
     if not soul_builds_migrated(connection):
         raise ValueError('Soul build record migration is required')
-    expected_views = {SUBMISSIONS, SOUL_BUILDS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not diagrams_migrated(connection):
+        raise ValueError('Conversation diagram migration is required')
+    expected_views = {SUBMISSIONS, SOUL_BUILDS, DIAGRAMS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS, account.WRITE_VIEW_PREFIX + DIAGRAMS} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}

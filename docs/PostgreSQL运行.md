@@ -192,6 +192,10 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 
 `user-data-soul-builds-v15` 将构建、访谈和审核历史按用户迁入分区。保留全局构建 ID、待构建队列、审核人引用和当前生效版本的同账户外键。旧名视图执行调用者 RLS。获授权的分身仍可经受限视图读取已审核的风格字段及实际行版本。
 
+### 会话图表
+
+`user-data-conversation-diagrams-v16` 将图表按会话所属账户迁入分区。保留字节图像、SVG、全局 ID、缓存键、会话删除级联、附件清除及共享工作区有效期。旧接口执行调用者 RLS。
+
 ## 开发与测试隔离
 
 先创建仅供测试的数据库并允许测试角色在其中创建 schema。`TEST_POSTGRES_URL` 须显式指定库名，`test` 必须是由开头、结尾、下划线或连字符分隔的完整词，如 `avatar_test`。

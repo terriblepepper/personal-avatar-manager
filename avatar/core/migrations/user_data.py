@@ -1,6 +1,7 @@
 """Consolidate typed personal records in the existing account message partitions."""
 from psycopg import sql
 
+from avatar.core.migrations import diagram_record_types as diagrams
 from avatar.core.migrations import loop_record_types as loop, submission_record_types as submission, soul_build_types as builds
 from avatar.core.migrations import chat_reference_types as refs, session_skill_types as skills
 from avatar.core.migrations import everos_record_types as everos, rag_record_types as rag, usage_record_types as usage
@@ -89,7 +90,7 @@ def _predicate(name, identifier):
 
 def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False, aip_records=False,
                       everos_records=False, rag_records=False, usage_records=False, chat_references=False, session_skills=False,
-                      loop_records=False, submission_records=False, soul_build_records=False):
+                      loop_records=False, submission_records=False, soul_build_records=False, diagram_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
@@ -137,6 +138,10 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
         layouts = layouts | builds.FIELDS
         records = records | builds.RECORDS
         optional = optional | builds.NULLABLE
+    if diagram_records:
+        layouts = layouts | diagrams.FIELDS
+        records = records | diagrams.RECORDS
+        optional = optional | diagrams.NULLABLE
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -247,6 +252,8 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
         names = submission.COLUMNS
     if table == builds.TABLE:
         names = builds.COLUMNS
+    if table == diagrams.TABLE:
+        names = diagrams.COLUMNS
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())
@@ -278,7 +285,7 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
 
 
 def _install_views(connection, records):
-    split_views = account.RECORDS.keys() | identity.RECORDS.keys() | rag.RECORDS.keys() | refs.RECORDS.keys() | skills.RECORDS.keys() | builds.RECORDS.keys()
+    split_views = account.RECORDS.keys() | identity.RECORDS.keys() | rag.RECORDS.keys() | refs.RECORDS.keys() | skills.RECORDS.keys() | builds.RECORDS.keys() | diagrams.RECORDS.keys()
     for table, (identifier, fields, defaults, _) in records.items():
         owner = 'user_id AS owner_id' if table in ('town_access_limits','town_visitor_requests') else 'user_id'
         names = COLUMN_NAMES
@@ -294,12 +301,14 @@ def _install_views(connection, records):
             names = skills.COLUMN_NAMES
         if table == builds.TABLE:
             names = builds.COLUMNS
+        if table == diagrams.TABLE:
+            names = diagrams.COLUMNS
         projections = [f'{column} AS {names[column]}'
                        if column in names else column for column in fields.split()]
         if table in account.RECORDS:
             projections.insert(account.OWNER_OFFSET.get(table, 0), owner)
         elif table != 'agent_protocol_controls':
-            projections.insert(int(table in CONVERSATION_RECORDS | private.OWNER_SECOND | {builds.TABLE}), owner)
+            projections.insert(int(table in CONVERSATION_RECORDS | private.OWNER_SECOND | {builds.TABLE, diagrams.TABLE}), owner)
         if table == 'model_artifact_cache':
             projections.append('octet_length(value)::bigint AS byte_size')
         # Keep storage defaults available to the updatable view without changing SELECT *.

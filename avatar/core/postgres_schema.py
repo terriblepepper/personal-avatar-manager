@@ -5,6 +5,7 @@ from avatar.core.migrations.auth_record_types import IDENTITY_INDEX
 from avatar.core.migrations.auth_records import auth_records_migrated, finish_account_index, migrate_auth_records
 from avatar.core.chat_messages import install_chat_table_functions
 from avatar.core.migrations.chat_references import chat_references_migrated, migrate_chat_references
+from avatar.core.migrations.diagram_records import diagrams_migrated, migrate_diagrams
 from avatar.core.migrations.everos_records import everos_records_migrated, install_everos_records
 from avatar.core.migrations.identity_records import identity_records_migrated, migrate_identity_records
 from avatar.core.migrations.loop_records import loop_records_migrated, migrate_loop_records
@@ -46,12 +47,15 @@ def install_core_schema(connection, *, install_directory=None):
             connection.execute(statement)
     submissions_migrated = submission_records_migrated(connection)
     builds_migrated = soul_builds_migrated(connection)
+    diagrams_installed = diagrams_migrated(connection)
     for domain in (accounts, assets, chat, protocol, collaboration):
         statements = domain.STATEMENTS
         if domain is accounts and not submissions_migrated:
             statements += accounts.SUBMISSIONS_LEGACY
         if domain is assets and not builds_migrated:
             statements += assets.SOUL_BUILDS_LEGACY
+        if domain is chat and not diagrams_installed:
+            statements += chat.DIAGRAMS_LEGACY
         for statement in statements:
             connection.execute(statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
                                if auth_migrated else statement)
@@ -85,7 +89,8 @@ def install_core_schema(connection, *, install_directory=None):
     install_chat_table_functions(connection, account_relation=IDENTITY_INDEX if auth_migrated else "users")
     install_file_search_key(connection)
     upgrade(connection, private_records=migrated, account_records=accounts_migrated,
-            auth_migrated=auth_migrated, refs_migrated=refs_migrated, submissions_migrated=submissions_migrated)
+            auth_migrated=auth_migrated, refs_migrated=refs_migrated, submissions_migrated=submissions_migrated,
+            diagrams_migrated=diagrams_installed)
     migrate_user_data(connection)
     install_indexes(connection)
     migrate_private_records(connection)
@@ -111,6 +116,8 @@ def install_core_schema(connection, *, install_directory=None):
         migrate_submission_records(connection)
     if submission_records_migrated(connection):
         migrate_soul_build_records(connection)
+    if soul_builds_migrated(connection):
+        migrate_diagrams(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection),
                      submission_records=submission_records_migrated(connection),
