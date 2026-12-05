@@ -26,7 +26,7 @@ def normalize_email(value):
     return value
 
 
-# 职责：规范化登录或找回使用的手机号。
+# 职责：规范化账户资料和登录使用的手机号。
 # 输入：value 去空白、括号和横线；大陆 +86、0086 与本地号码统一。
 # 结果与约束：允许空值用于选填，非空要求 7–15 位数字和可选加号，非法格式抛出 ValueError。
 def normalize_phone(value):
