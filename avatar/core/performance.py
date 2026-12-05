@@ -1,6 +1,7 @@
 """Bounded process-local timings for administrator diagnostics."""
 from collections import deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from math import ceil
 from threading import Lock
 from time import perf_counter
@@ -8,6 +9,27 @@ from time import perf_counter
 _lock = Lock()
 _series = {}
 _WINDOW = 256
+_request_timings = ContextVar('request_timings', default=None)
+REQUEST_STAGES = frozenset((
+    'auth', 'thread_queue', 'handler', 'db_pool_acquire', 'db_write_lock', 'db_sql',
+    'profile_overview', 'profile_audit', 'profile_models', 'profile_attachments',
+    'profile_acs', 'profile_assembly', 'profile_serialize',
+    'inbox_check', 'inbox_project', 'inbox_visible',
+))
+
+
+@contextmanager
+def collect_request_timings():
+    token = _request_timings.set({})
+    try:
+        yield
+    finally:
+        _request_timings.reset(token)
+
+
+def request_timing_snapshot():
+    with _lock:
+        return dict(_request_timings.get() or {})
 
 
 def record_duration(name, seconds):
@@ -18,6 +40,9 @@ def record_duration(name, seconds):
             series = _series[name] = [0, deque(maxlen=_WINDOW)]
         series[0] += 1
         series[1].append(seconds)
+        timings = _request_timings.get()
+        if timings is not None and name in REQUEST_STAGES:
+            timings[name] = timings.get(name, 0.) + seconds
 
 
 @contextmanager
@@ -43,20 +68,3 @@ def snapshot(names=None):
                for p in (50, 95, 99)},
         }
     return result
-
-
-class RouteTimings:
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope['type'] != 'http':
-            return await self.app(scope, receive, send)
-        started = perf_counter()
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            route = scope.get('route')
-            method = scope['method']
-            if method in (getattr(route, 'methods', None) or ()):
-                record_duration(f'{method} {route.path}', perf_counter() - started)

@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     services:
       postgres:
         image: postgres:16
@@ -26,7 +26,11 @@ jobs:
           POSTGRES_USER: avatar_test
           POSTGRES_PASSWORD: avatar_test
           POSTGRES_DB: avatar_test
-          POSTGRES_INITDB_ARGS: --set=max_locks_per_transaction=1024
+          # Each job discards its test cluster.
+          POSTGRES_INITDB_ARGS: >-
+            --set=max_locks_per_transaction=1024
+            --set=fsync=off
+            --set=synchronous_commit=off
         ports:
           - 5432/tcp
         options: >-
@@ -71,7 +75,7 @@ jobs:
             /^tests\/.*\.py::/ && tests++ % count == target { print }
           ' "$collection" > "$shard"
           test -s "$shard"
-          .venv/bin/python scripts/run_tests.py --jobs 4 all "@$shard" -q
+          .venv/bin/python scripts/run_tests.py --jobs 4 all "@$shard" -q --durations=10
 
   checks:
     name: Tests and release package

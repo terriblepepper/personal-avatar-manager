@@ -66,7 +66,8 @@ async def own_avatar(request: Request):
 
 
 def bound_avatar(database,principal):
-    with database.connect() as db:
+    # 已验签的外部主体尚无平台账户上下文，只按 issuer 和 subject 查找其绑定。
+    with service_database_access(), database.connect() as db:
         owners = db.execute('''SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?
           UNION SELECT user_id FROM oidc_identity_links WHERE issuer=? AND subject=?''',
           (principal['issuer'], principal['subject'], principal['issuer'], principal['subject'])).fetchall()

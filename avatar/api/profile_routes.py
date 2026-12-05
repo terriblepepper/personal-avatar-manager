@@ -10,6 +10,7 @@ import avatar.accounts.auth as auth
 from avatar.profiles.schemas import DraftRequest
 from avatar.profiles.schemas import SubmitRequest
 from avatar.contracts.profile_fields import catalog
+from avatar.core.performance import measure
 from fastapi import HTTPException
 
 
@@ -37,7 +38,10 @@ def public_avatar(aic: str, request: Request):
 # 结果与约束：仅查询本人资料、申请、分身与用量，并由服务脱敏配置。
 @router.get("/me")
 def overview(request: Request, user=Depends(auth.current_user)):
-    return JSONResponse(request.app.state.service.overview(user["id"], access_scope=user["access_scope"]))
+    with measure('handler'):
+        overview = request.app.state.service.overview(user["id"], access_scope=user["access_scope"])
+    with measure('profile_serialize'):
+        return JSONResponse(overview)
 
 
 # 职责：保存当前账户的个人资料草稿。

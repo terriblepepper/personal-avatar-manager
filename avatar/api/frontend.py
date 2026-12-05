@@ -39,7 +39,7 @@ def mount_ops(app, dist: Path):
         index = dist / 'index.html'
         if not index.is_file():
             raise HTTPException(503, '缺少运行监控构建产物，请在 frontend 执行 npm run build')
-        return FileResponse(index, headers=PAGE_HEADERS)
+        return FileResponse(index, media_type="text/html", headers=PAGE_HEADERS)
 
 
 def mount_frontend(app, dist: Path):
@@ -61,7 +61,7 @@ def mount_frontend(app, dist: Path):
             file_stat = None
         if file_stat is None or not S_ISREG(file_stat.st_mode):
             raise HTTPException(503, '缺少 Vue 构建产物，请在 frontend 目录执行 npm ci 和 npm run build')
-        return FileResponse(index, stat_result=file_stat, headers={
+        return FileResponse(index, media_type="text/html", stat_result=file_stat, headers={
             'Cache-Control': 'no-cache', 'Referrer-Policy': 'no-referrer',
             'Content-Security-Policy': SHELL_CSP,
         })

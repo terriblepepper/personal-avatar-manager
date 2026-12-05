@@ -23,13 +23,13 @@ router = APIRouter()
 # 输入：user 作为已登录依赖，不需要调用上游。
 # 结果与约束：返回目录默认值与自定义平台选项，不承诺当前账户具有全部模型权限。
 @router.get("/model-providers")
-def model_providers(user=Depends(auth.current_user)):
+async def model_providers(user=Depends(auth.current_user)):
     return catalog()
 
 
 @router.get("/model-providers/effort-levels")
-def model_effort_levels(provider: str, api_format: Literal['openai','anthropic','gemini'],
-                        model: str = Query(max_length=160), user=Depends(auth.current_user)):
+async def model_effort_levels(provider: str, api_format: Literal['openai','anthropic','gemini'],
+                              model: str = Query(max_length=160), user=Depends(auth.current_user)):
     return levels({'provider': provider, 'api_format': api_format, 'model': model})
 
 

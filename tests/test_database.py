@@ -986,6 +986,11 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 admin.execute("""INSERT INTO users(id,username,password,role,created_at)
                                   VALUES ('rls-a','a','fixture','user','x'),('rls-b','b','fixture','user','x'),('rls-c','c','fixture','user','x')""")
                 a = ensure_user_table(admin, 'rls-a')
+                admin.execute("""INSERT INTO oidc_identities(issuer,subject,user_id)
+                    VALUES ('https://town-oidc.example.test','fixture-primary','rls-a'),
+                           ('https://town-oidc.example.test','fixture-no-avatar','rls-c')""")
+                admin.execute("""INSERT INTO oidc_identity_links(issuer,subject,user_id,evidence)
+                    VALUES ('https://town-oidc.example.test','fixture-linked','rls-a','{}')""")
                 admin.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
                     VALUES ('rls-a','formal-fixture','private certificate',
                     '{"name":"Public Name","email":"private email","bio":"unset bio","visibility":{"name":"private","email":"private","bio":null}}','x','x','x','retired')""")
@@ -1046,6 +1051,108 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
             with closing(PostgresDatabase(make_conninfo(**{**options, 'user': runtime, 'password': password}),
                          service_url=make_conninfo(**{**options, 'user': worker, 'password': password}))) as database:
                 database.initialize()
+                from time import time
+                import jwt
+                from cryptography.hazmat.primitives.asymmetric import rsa
+                from fastapi import FastAPI
+                from fastapi.testclient import TestClient
+                from avatar.api.town_routes import router as town_router
+                from avatar.core.config import Settings
+                from avatar.protocols.tasks.town_public import TownPublicAuthorization
+
+                from hashlib import sha256
+                from avatar.api.admin_routes import router as records_router
+
+                records_app = FastAPI()
+                records_app.include_router(records_router, prefix='/api')
+                records_app.state.database = database
+                records_app.state.settings = Settings()
+                records_app.state.service = SimpleNamespace(database=database)
+                admin_token, user_token = 'record-admin-fixture', 'record-user-fixture'
+                tokens = [(sha256(token.encode()).hexdigest(), account, 'csrf', time()+300)
+                          for token, account in ((admin_token, 'rls-c'), (user_token, 'rls-a'))]
+                with admin.transaction():
+                    stored = admin.execute("""SELECT role,person_type,teacher_id,account_reason
+                                              FROM users WHERE id='rls-c'""").fetchone()
+                    admin.execute("""UPDATE users SET role='admin',person_type='teacher',
+                                     teacher_id='RECORD-TEACHER',account_reason='record-reason' WHERE id='rls-c'""")
+                    with admin.cursor() as cursor:
+                        cursor.executemany('INSERT INTO sessions(token,user_id,csrf,expires) VALUES (%s,%s,%s,%s)',
+                                           tokens)
+                try:
+                    with closing(TestClient(records_app)) as records_client:
+                        path = '/api/records/registrations'
+                        args = {'scope': 'admin', 'search': 'RECORD-TEACHER'}
+                        result = records_client.get(path, params=args, headers={'Cookie': f'avatar_session={admin_token}'})
+                        assert result.status_code == 200
+                        registrations = result.json()['items']
+                        assert [row['teacher_id'] for row in registrations] == ['RECORD-TEACHER']
+                        assert registrations[0]['account_reason'] == 'record-reason'
+                        denied = records_client.get(path, params=args, headers={'Cookie': f'avatar_session={user_token}'})
+                        assert denied.status_code == 403
+                    with account_database_access('rls-c'), database.connect() as conn:
+                        assert conn.execute('SELECT session_user').fetchone()[0] == runtime
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                            conn.execute("SELECT teacher_id FROM users WHERE id='rls-c'")
+                finally:
+                    with admin.transaction():
+                        admin.execute("""UPDATE users SET role=%s,person_type=%s,teacher_id=%s,account_reason=%s
+                                         WHERE id='rls-c'""", stored)
+                        admin.execute('DELETE FROM sessions WHERE token=ANY(%s)', ([row[0] for row in tokens],))
+
+                issuer = 'https://town-oidc.example.test'
+                town = TownPublicAuthorization(database, Settings(
+                    town_public_enabled=True, town_oidc_issuer=issuer, town_oidc_client_id='town-fixture',
+                    town_oidc_audiences=('town-api',),
+                ))
+                key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+                jwk = {**jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True), 'kid': 'fixture'}
+                subjects = {}
+                def headers(subject):
+                    issued = int(time())
+                    token = jwt.encode({
+                        'iss': issuer, 'sub': subject, 'aud': 'town-api', 'iat': issued,
+                        'exp': issued + 300, 'azp': 'town-fixture', 'scope': 'openid',
+                    }, key, algorithm='RS256', headers={'kid': 'fixture'})
+                    value = 'Bearer ' + token
+                    subjects[value] = subject
+                    return {'Authorization': value}
+                async def discovery():
+                    return {'jwks_uri': issuer + '/keys', 'userinfo_endpoint': issuer + '/userinfo'}
+                async def provider(method, url, **kwargs):
+                    assert method == 'GET'
+                    if url == issuer + '/keys':
+                        return {'keys': [jwk]}
+                    assert url == issuer + '/userinfo' and kwargs['authentication']
+                    return {'sub': subjects[kwargs['headers']['Authorization']]}
+                monkeypatch.setattr(town.oidc, 'discovery', discovery)
+                monkeypatch.setattr(town.oidc, 'request_json', provider)
+                app = FastAPI()
+                app.include_router(town_router)
+                app.state.database = database
+                app.state.personal_aip = SimpleNamespace(tasks=SimpleNamespace(public_authorization=town))
+                with database.connect() as conn:
+                    assert conn.execute("SELECT session_user").fetchone()[0] == runtime
+                    assert conn.execute("SELECT count(*) FROM oidc_identities").fetchone()[0] == 0
+                    assert conn.execute("SELECT count(*) FROM oidc_identity_links").fetchone()[0] == 0
+                with closing(TestClient(app)) as client:
+                    endpoint = '/api/town/me/avatar'
+                    with monkeypatch.context() as reject:
+                        def forbid_database(*args, **kwargs):
+                            pytest.fail('未验签请求不能进入绑定查询')
+                        reject.setattr(database, 'connect', forbid_database)
+                        assert client.get(endpoint).status_code == 401
+                        assert client.get(endpoint, headers={'Authorization': 'Bearer malformed-fixture'}).status_code == 401
+                    for subject in ('fixture-primary', 'fixture-linked'):
+                        response = client.get(endpoint, headers=headers(subject))
+                        assert response.status_code == 200
+                        assert response.json() == {'avatar_user_id':'rls-a', 'avatar_aic':'formal-fixture',
+                                                   'identity_status':'retired'}
+                    for subject in ('fixture-no-avatar', 'fixture-unbound'):
+                        response = client.get(endpoint, headers=headers(subject))
+                        assert response.status_code == 404
+                        assert 'formal-fixture' not in response.text
+
                 def paths(table):
                     return sql.SQL('SELECT content FROM {} WHERE id>0').format(table_identifier(table))
                 def insert(conn, table, uid):
@@ -1281,6 +1388,37 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
                     assert conn.execute("SELECT user_id FROM model_calls WHERE id=?", (call_id,)).fetchone()[0] is None
                     assert conn.execute("SELECT user_id FROM audit_events WHERE action='private system event'").fetchone()[0] is None
+
+                from avatar.conversation.collaboration.inbox import AgentInbox
+                from avatar.core.migrations.activity_records import install_activity_access
+
+                with admin.transaction():
+                    admin.execute("UPDATE users SET role='admin' WHERE id='rls-c'")
+                    admin.execute("""
+                        INSERT INTO audit_events(user_id,actor,action,detail,created_at,actor_id)
+                        VALUES ('rls-a','a','提交创建审核','资料修改于 x','2026-01-01','rls-a'),
+                               ('rls-a','a','private applicant event','private applicant event','2026-01-01','rls-a')
+                    """)
+                with admin.transaction():
+                    admin.execute("""
+                        INSERT INTO agent_activity_cursors(user_id,admin,activity_snapshot)
+                        VALUES ('rls-c',1,pg_current_snapshot())
+                    """)
+                    admin.execute("DELETE FROM data_migrations WHERE name='audit-pending-review-visibility-v1'")
+                    install_activity_access(admin)
+                inbox = AgentInbox(database)
+                with account_database_access('rls-c'):
+                    pending = inbox.list('rls-c', category='request')['items']
+                    assert [item['title'] for item in pending] == ['提交创建审核']
+                    assert inbox.list('rls-c', search='private applicant event')['total'] == 0
+                with account_database_access('rls-b'):
+                    assert inbox.list('rls-b', category='request')['total'] == 0
+                    with database.connect() as conn:
+                        assert conn.execute("SELECT avatar_review_request_visible('rls-a','提交创建审核','资料修改于 x')").fetchone()[0] is False
+                admin.execute("UPDATE profile_submissions SET status='approved' WHERE id='review-a'")
+                with account_database_access('rls-c'):
+                    assert inbox.list('rls-c', category='request')['total'] == 0
+
             with admin.transaction():
                 remove_row_security(admin, runtime, worker)
                 assert admin.execute("SELECT to_regprocedure('avatar_visible_rag_records()') IS NULL").fetchone() == (True,)

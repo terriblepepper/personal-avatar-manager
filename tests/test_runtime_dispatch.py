@@ -60,6 +60,10 @@ def test_dispatch_listens_for_commit_and_drains_preexisting_work(pg_database, mo
                     db.execute("SELECT avatar_emit('reviews')")
                 await asyncio.wait_for(event.wait(), 1)
                 assert event.take() == {'reviews'} and invalidated.is_set()
+            # A local update arrives before the relay acknowledges its durable outbox record.
+            async with asyncio.timeout(2):
+                while await asyncio.to_thread(pending):
+                    await asyncio.sleep(.01)
         finally:
             listener.cancel()
             await asyncio.wait_for(asyncio.gather(listener, return_exceptions=True), 2)
@@ -91,6 +95,78 @@ def test_dispatch_listens_for_commit_and_drains_preexisting_work(pg_database, mo
 
     with unavailable:
         asyncio.run(check())
+
+
+def test_updates_reauthenticates_and_stops_before_emitting_if_access_changes(monkeypatch):
+    from contextlib import aclosing, contextmanager
+
+    import pytest
+    from fastapi import Request
+
+    from avatar.accounts.auth import current_user
+    from avatar.api import update_routes
+    from avatar.core.database_access import database_access
+
+    initial_actor = dict(id='owner', role='admin', subject=None, verified_at=None,
+                         identity_name=None, draft=None, is_root=0, auth_method='local',
+                         access_scope='full')
+    actor = initial_actor
+    scopes = []
+    now = 0.
+
+    @contextmanager
+    def connect():
+        scopes.append(database_access())
+        yield SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: actor))
+
+    async def wait_for_event_or_timeout(event, timeout):
+        nonlocal now
+        if not event.is_set():
+            assert timeout == 25.
+            now += timeout
+
+    loop = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(update_routes, 'asyncio',
+                        SimpleNamespace(get_running_loop=lambda: loop, to_thread=asyncio.to_thread))
+    monkeypatch.setattr(update_routes, 'wait_change', wait_for_event_or_timeout)
+    changes = Changes(None, '', '', lambda: None)
+    changes.set_ready('postgres', True)
+    app = SimpleNamespace(state=SimpleNamespace(
+        changes=changes, database=SimpleNamespace(connect=connect),
+        settings=SimpleNamespace(oidc_enabled=False, oidc_issuer=''),
+    ))
+    request = Request({'type': 'http', 'method': 'GET', 'path': '/api/updates', 'app': app,
+                       'headers': [(b'cookie', b'avatar_session=fixture')]})
+
+    async def check():
+        nonlocal actor
+        for change in (None, {'role': 'user'}, {'access_scope': 'profile'}, {'id': 'other'}):
+            actor = initial_actor
+            scopes.clear()
+            async with aclosing(current_user(request)) as dependency:
+                user = await anext(dependency)
+                response = await update_routes.updates(request, user)
+                assert response.media_type == 'text/event-stream'
+                async with aclosing(response.body_iterator) as stream:
+                    assert await anext(stream) == 'event: ready\ndata: {}\n\n'
+                    assert await anext(stream) == ': keep-alive\n\n'
+                    changes.mark(('inbox', 'owner'))
+                    assert await anext(stream) == 'event: change\ndata: ["inbox"]\n\n'
+                    assert database_access() == ('owner', False)
+                    assert scopes == [(None, True), ('owner', True)]
+                    changes.mark(('reviews',))
+                    assert await anext(stream) == 'event: change\ndata: ["reviews"]\n\n'
+
+                    actor = None if change is None else {**initial_actor, **change}
+                    if change is not None:
+                        changes.mark(('reviews',))
+                    with pytest.raises(StopAsyncIteration):
+                        await anext(stream)
+                    assert scopes == [(None, True)] + [('owner', True)] * 3
+                assert not changes.watchers
+            assert database_access() == (None, False)
+
+    asyncio.run(check())
 
 
 def test_pure_postgres_http_lifespan_delivers_commits_and_stops(tmp_path, postgres_url, pg_database):
@@ -191,9 +267,24 @@ def test_monitor_restored_minute_is_counted_once(pg_database, monkeypatch):
     old = Minute()
     monitor._rollup([(99, old.totals())], 100, False)
     monitor.pending_until = 98
-    monitor.http.at(99).counts['requests'] = 3
+    sample = monitor.http.at(99)
+    sample.counts['requests'] = 3
+    route = sample.route('GET /api/me')
+    route.requests = 3
+    route.status_codes['200'] = 3
+    for elapsed in (.01, .02, .13):
+        route.record('latency', elapsed)
     asyncio.run(monitor.persist_completed())
     assert [(key, value['requests']) for key, value in monitor.history] == [(99, 3)]
+
+    restarted = PlatformMonitor(pg_database, None, None)
+    asyncio.run(restarted.persist_completed())
+    assert [(key, value['requests']) for key, value in restarted.history] == [(99, 3)]
+    rows = asyncio.run(restarted.read_routes(99, 1, 'GET /api/me'))
+    row, = rows
+    assert row['route'] == 'GET /api/me'
+    assert row['sample_count'] == 3 and row['p99_ms'] == row['max_ms'] == 130
+    assert row['status_codes'] == {'200': 3}
 
 
 def test_empty_provision_claim_runs_off_loop(pg_database, monkeypatch):

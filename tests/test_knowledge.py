@@ -1102,6 +1102,14 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
             implicit_traits=[{'traits':{'tones':['direct']},'description':'表达直接'}])
         asyncio.run(ProfileWriter(memory).write(owner,frontmatter=profile,body=profile.summary,app_id='avatar-soul',project_id=project))
 
+        trees = '/api/me/knowledge'
+        tree = source.get(trees + '/memory-tree').raise_for_status().json()
+        assert tree['build_id'] == tree['active_build_id'] == 'source-build'
+        assert [node['title'] for node in tree['nodes']] == ['沟通习惯']
+        revision_tree = trees + '/builds/source-build/memory-tree'
+        assert source.get(revision_tree).raise_for_status().json() == tree
+        assert target.get(revision_tree).status_code == 404
+
         exported = source.get('/api/me/knowledge/export').raise_for_status()
         assert exported.headers['cache-control']=='no-store'
         with ZipFile(io.BytesIO(exported.content)) as bundle:
@@ -1161,6 +1169,9 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         assert revision['document']==doc and len(revision['asset_ids'])==3 and target_asset['id'] in revision['asset_ids']
         details = admin.get('/api/admin/review-queue/soul/'+build_id).raise_for_status().json()
         assert details['origin']=='import' and any(item['caption']=='素材说明' for item in details['assets'])
+        review_asset = f'/api/admin/review-queue/soul/{build_id}/assets/{word_id}'
+        assert admin.get(review_asset).raise_for_status().content == word
+        assert target.get(review_asset).status_code == 403
         target_owner,_ = state.knowledge.memory.scope(target_id)
         with state.database.connect() as db:
             assert not db.execute('SELECT 1 FROM active_souls WHERE user_id=?',(target_id,)).fetchone()
@@ -1179,6 +1190,9 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
             'revision':approved['updated_at'],'document':{**doc,'voice':'先说明结论'},'asset_ids':revision['asset_ids']
         }).raise_for_status().json()
         assert refined['status']=='ready'
+        submit_path = f"/api/me/knowledge/builds/{refined['id']}/submit"
+        assert source.post(submit_path).status_code == 404
+        assert target.post(submit_path).raise_for_status().json() == {'id': refined['id'], 'status': 'pending'}
         target.post('/api/me/knowledge/builds/'+refined['id']+'/cancel').raise_for_status()
         rebuild = target.post('/api/me/knowledge/rebuild').raise_for_status().json()['id']
         assert asyncio.run(state.soul_builds.once(rebuild,user_id=target_id))
@@ -1210,7 +1224,7 @@ def test_explicit_asset_selection_and_long_owned_style_samples(context):
     from avatar.core.db import dump, now
     from avatar.knowledge.soul_document import FIELDS
 
-    app, user, _ = context
+    app, user, admin = context
     actor = user.get('/api/auth/me').json()['user']
     uid = actor['id']
     stamp = now()
@@ -1254,6 +1268,114 @@ def test_explicit_asset_selection_and_long_owned_style_samples(context):
         assert len(samples)==1 and samples[0]['conversation_id']=='root' and len(samples[0]['text'])==40000
         assert db.execute('SELECT count(*) FROM style_learning_settings WHERE user_id=?',(uid,)).fetchone()[0]==2
 
+    with app.state.database.connect(write=True, account_scope=uid) as db:
+        db.execute("UPDATE soul_builds SET status='failed' WHERE id=? AND user_id=?", (queued['id'], uid))
+    base = '/api/me/knowledge'
+    assert admin.post(base + '/learning/retry').status_code == 409
+    retry = user.post(base + '/learning/retry')
+    assert retry.status_code == 202
+    assert retry.json()['queued'] and retry.json()['id'] != queued['id']
+    retry_id = retry.json()['id']
+    assert user.post(f'{base}/builds/{retry_id}/cancel').raise_for_status().json()['status'] == 'canceled'
+
+    learning = '/api/conversations/root/style-learning'
+    assert admin.post(learning + '/learn').status_code == 404
+    assert user.patch(learning, json={'enabled': True}).raise_for_status().json()['enabled']
+    assert user.get(learning).raise_for_status().json()['can_enable']
+    next_run = user.post(learning + '/learn').raise_for_status().json()
+    assert next_run['queued'] and next_run['id'] != retry_id
+    user.post(f"{base}/builds/{next_run['id']}/cancel").raise_for_status()
+
+    assert user.delete(base + '/active').raise_for_status().json() == {'active_build_id': None}
+    assert user.post(base + '/builds/delete-all').raise_for_status().json() == {'deleted': 3}
+    assert user.get(base + '/builds/original').status_code == 404
+
+
+
+def test_knowledge_asset_and_folder_http_ownership(context):
+    _, user, other = context
+    folders = '/api/me/knowledge/folders'
+    assets = '/api/me/knowledge/assets'
+    assert user.post(folders, json={'path': 'notes', 'caption': '项目记录'}).status_code == 201
+    uploaded = user.post(assets, files={'file': ('draft.txt', b'private material', 'text/plain')},
+                         data={'relative_path': 'notes/draft.txt'}).raise_for_status().json()
+    asset = f"{assets}/{uploaded['id']}"
+    assert user.patch(asset, json={'caption': '私人草稿'}).raise_for_status().json()['caption'] == '私人草稿'
+    assert other.patch(asset, json={'caption': '越权修改'}).status_code == 404
+    assert other.patch(asset + '/name', json={'new_name': 'stolen.txt'}).status_code == 404
+    assert other.get(asset).status_code == 404
+    assert other.delete(asset).status_code == 404
+    assert other.patch(folders, json={'path': 'notes', 'new_name': 'stolen'}).status_code == 404
+    assert other.get(assets).raise_for_status().json() == []
+    assert 'notes' not in other.get(folders).raise_for_status().json()['items']
+
+    renamed = user.patch(asset + '/name', json={'new_name': 'edited.txt'}).raise_for_status().json()
+    assert renamed['files'][0]['relative_path'] == 'notes/edited.txt'
+    assert user.patch(folders, json={'path': 'notes', 'new_name': 'archive'}).raise_for_status().json()['path'] == 'archive'
+    assert user.get(folders).raise_for_status().json()['captions'] == {'archive': '项目记录'}
+    listed = user.get(assets).raise_for_status().json()
+    assert (listed[0]['id'], listed[0]['relative_path'], listed[0]['caption']) == (
+        uploaded['id'], 'archive/edited.txt', '私人草稿')
+    assert user.get(asset).raise_for_status().content == b'private material'
+    assert user.delete(asset).raise_for_status().json()['changed_count'] == 1
+    assert user.request('DELETE', folders, json={'path': 'archive'}).raise_for_status().json()['items'] == []
+
+
+def test_soul_question_bank_and_interview_through_http(provisioned_context, monkeypatch):
+    app, user, admin = provisioned_context
+    bank = '/api/admin/soul-question-bank'
+    category = {'id': 'tone', 'name': '沟通语气'}
+    question = {'id': 'tone-one', 'category': 'tone', 'prompt': '在回答熟悉同事的问题时，我会先直接给出结论。'}
+    assert user.get(bank).status_code == 403
+    assert user.post(bank + '/categories', json=category).status_code == 403
+    assert admin.post(bank + '/categories', json=category).status_code == 201
+    assert admin.post(bank + '/questions', json=question).status_code == 201
+    edited = {**question, 'prompt': '在回应熟悉同事的提问时，我倾向先明确表达观点。'}
+    assert admin.put(bank + '/questions/tone-one', json=edited).raise_for_status().json() == {'saved': True}
+    topics = ('陌生客户', '急需帮助的同事', '合作伙伴', '长期朋友')
+    package = {'name': '语气素材', 'categories': [category], 'questions': [
+        {'id': f'tone-import-{i}', 'category': 'tone', 'prompt': f'和{topic}讨论新想法时，我喜欢先了解对方的期待。'}
+        for i, topic in enumerate(topics, 1)
+    ]}
+    assert admin.post(bank + '/import', json=package).raise_for_status().json() == {'added': 4, 'skipped': 0}
+    assert admin.put(bank + '/categories/tone', json={**category, 'active': True}).raise_for_status().json() == {'saved': True}
+    page = admin.get(bank, params={'category': 'tone', 'status': 'active'}).raise_for_status().json()
+    assert page['total'] == 5
+    assert next(item for item in page['items'] if item['id'] == edited['id'])['prompt'] == edited['prompt']
+
+    async def followup(_row, _config, _key, system, _message, **_inputs):
+        if '只输出 JSON 对象' in system:
+            return json.dumps({'question': '如果同事没听懂，你会怎样重新表达？'})
+        assert '风格分析器' in system
+        return '用具体例子解释'
+
+    monkeypatch.setattr(app.state.soul_builds, 'generate', followup)
+    base = '/api/me/knowledge/builds'
+    build = user.post(base, json={'prompt': '简明地提供帮助', 'asset_ids': [], 'interview_rounds': 3})
+    assert build.status_code == 202
+    identifier = build.json()['id']
+    detail_url = f'{base}/{identifier}'
+    uid = current_user_id(user)
+    assert asyncio.run(app.state.soul_builds.once(identifier, user_id=uid))
+    detail = user.get(detail_url).raise_for_status().json()
+    assert (detail['status'], detail['phase']) == ('waiting_user', 'questionnaire')
+    assert len(detail['question_plan']) == 3
+    answers = [{'id': row['id'], 'choice': 'B'} for row in detail['question_plan']]
+    response_data = {'revision': detail['updated_at'], 'answers': answers, 'submit': True}
+    assert admin.post(detail_url + '/questionnaire', json=response_data).status_code == 404
+    result = user.post(detail_url + '/questionnaire', json=response_data).raise_for_status().json()
+    assert (result['id'], result['status']) == (identifier, 'queued')
+
+    assert asyncio.run(app.state.soul_builds.once(identifier, user_id=uid))
+    detail = user.get(detail_url).raise_for_status().json()
+    assert (detail['status'], detail['phase']) == ('waiting_user', 'followup')
+    assert detail['interview'][-1]['question'] == '如果同事没听懂，你会怎样重新表达？'
+    followup_data = {'revision': detail['updated_at'], 'answer': '我会用身边的实际例子。'}
+    assert admin.post(detail_url + '/answer', json=followup_data).status_code == 404
+    submitted = user.post(detail_url + '/answer', json=followup_data)
+    assert submitted.status_code == 202
+    assert submitted.json() == {'id': identifier, 'status': 'queued'}
+    assert user.get(detail_url).raise_for_status().json()['interview'][-1]['answer'] == followup_data['answer']
 
 
 def test_soul_export_preserves_full_questionnaire_and_old_markdown(context):

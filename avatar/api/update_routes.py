@@ -5,7 +5,7 @@ import json
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from avatar.accounts.auth import current_user
+from avatar.accounts.auth import authenticate_request, current_user
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.dispatch import wait_change
 
@@ -33,7 +33,7 @@ async def updates(request: Request, user=Depends(current_user)):
                 changed = event.take()
                 if 'reviews' in changed or asyncio.get_running_loop().time() >= auth_check:
                     try:
-                        actor = await asyncio.to_thread(current_user, request)
+                        actor = await authenticate_request(request)
                     except HTTPException:
                         return
                     if actor['id'] != uid or actor['role'] != user['role']:

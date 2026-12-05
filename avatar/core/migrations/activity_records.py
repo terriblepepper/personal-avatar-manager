@@ -86,6 +86,8 @@ def install_activity_access(connection):
         LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
         DECLARE owner_access boolean := pg_has_role(session_user,current_user,'USAGE');
                 actor_access boolean := include_actor AND avatar_account_is_admin();
+                pending_owner text;
+                owner_table regclass;
         BEGIN
             IF NOT owner_access AND to_regclass('avatar_rls_configuration') IS NOT NULL THEN
                 SELECT EXISTS(SELECT FROM avatar_rls_configuration WHERE service_role=session_user) INTO owner_access;
@@ -98,6 +100,27 @@ def install_activity_access(connection):
               AND (k.user_id=account OR (actor_access AND k.audit_actor=account) OR (owner_access AND include_actor))
               AND (previous IS NULL OR (k.audit_xid>=pg_snapshot_xmin(previous)
                    AND NOT pg_visible_in_snapshot(k.audit_xid,previous)));
+
+            IF actor_access AND NOT owner_access THEN
+                FOR pending_owner IN
+                    SELECT user_id FROM profile_submissions WHERE status='pending'
+                    UNION SELECT user_id FROM soul_builds WHERE status='pending'
+                LOOP
+                    owner_table := avatar_storage_partition(pending_owner);
+                    IF owner_table IS NOT NULL AND pending_owner<>account THEN
+                        RETURN QUERY EXECUTE format($pending$
+                            SELECT k.user_id,k.storage_id FROM %s e
+                            JOIN avatar_user_record_keys k ON (k.user_id,k.storage_id)=(e.user_id,e.id)
+                            WHERE e.user_id=$1 AND e.record_kind='audit_events' AND k.record_kind='audit_events'
+                              AND k.audit_actor IS DISTINCT FROM $2
+                              AND e.action IN ('提交创建审核','提交更新审核','soul 构建完成，等待审核')
+                              AND ($3 IS NULL OR (k.audit_xid>=pg_snapshot_xmin($3)
+                                   AND NOT pg_visible_in_snapshot(k.audit_xid,$3)))
+                              AND avatar_review_request_visible(e.user_id,e.action,e.audit_detail)
+                        $pending$, owner_table) USING pending_owner,account,previous;
+                    END IF;
+                END LOOP;
+            END IF;
         END $body$
     """).format(schema,schema))
     connection.execute(sql.SQL("""
@@ -132,8 +155,13 @@ def install_activity_access(connection):
                    OR pg_has_role(session_user,current_user,'USAGE'))
         $body$;
         CREATE OR REPLACE FUNCTION avatar_review_request_visible(owner text, event_action text, detail text)
-        RETURNS boolean LANGUAGE plpgsql STABLE SET search_path TO {}, pg_temp AS $body$
+        RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
         BEGIN
+            IF owner IS DISTINCT FROM nullif(current_setting('avatar.user_id',true),'')
+               AND NOT avatar_account_is_admin() AND NOT avatar_wire_service_access()
+               AND NOT pg_has_role(session_user,current_user,'USAGE') THEN
+                RETURN false;
+            END IF;
             IF event_action='soul 构建完成，等待审核' THEN
                 RETURN EXISTS(SELECT FROM soul_builds b WHERE b.user_id=owner AND b.id=detail AND b.status='pending');
             ELSIF event_action IN ('提交创建审核','提交更新审核') THEN
@@ -194,3 +222,5 @@ def install_activity_access(connection):
     """).format(schema,schema))
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_track_audit_transaction(), '
                        + ', '.join(INBOX_FUNCTIONS) + ' FROM PUBLIC')
+    if first_migration(connection, 'audit-pending-review-visibility-v1'):
+        connection.execute("UPDATE agent_activity_cursors SET activity_snapshot=NULL WHERE admin=1 AND activity_snapshot IS NOT NULL")

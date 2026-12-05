@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from fastapi import HTTPException
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.db import now
+from avatar.core.performance import measure
 from avatar.core.activity_visibility import event_scope, notification_scope, REVIEW_REQUEST
 
 
@@ -130,17 +131,21 @@ class AgentInbox:
         with self.database.connect() as db:
             # 角色、动态游标和可见消息必须来自同一快照。
             db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-            admin = sync_activity(db, user_id, check_only=True)
+            with measure('inbox_check'):
+                admin = sync_activity(db, user_id, check_only=True)
             if admin is not None:
                 yield db, admin
                 return
         # A concurrent reader of this inbox must not overwrite a newer projection.
         with self.database.connect(write=True, account_scope=user_id) as db:
-            yield db, sync_activity(db, user_id)
+            with measure('inbox_project'):
+                admin = sync_activity(db, user_id)
+            yield db, admin
 
     def unread_count(self, user_id):
         with self._synced_inbox(user_id) as (db, admin):
-            return count_unread(db, *visible_notifications(user_id, admin))
+            with measure('inbox_visible'):
+                return count_unread(db, *visible_notifications(user_id, admin))
 
     def list(self,user_id,offset=0,unread=False,status='all',category='all',search=''):
         if not 0<=offset<=2**63-1:raise HTTPException(422,'分页偏移无效')
@@ -159,27 +164,28 @@ class AgentInbox:
             if search:
                 filters.append("strpos(lower(title||' '||content),lower(?))>0")
                 values.append(search)
-            result = db.execute("""
-                WITH visible AS MATERIALIZED (
-                    SELECT id,kind,category,target_page,admin_only,session_id,task_id,title,content,created_at,read_at,
-                           user_id, """ + (' AND '.join(filters) or 'true') + """ AS matched
-                    FROM agent_notifications WHERE """ + base + """
-                ), counts AS (
-                    SELECT count(*) FILTER (WHERE matched) AS total,count(*) FILTER (WHERE read_at IS NULL) AS unread
-                    FROM visible
-                ), page AS (
-                    SELECT total,unread,least(?,(greatest(total,1)-1)/10*10) AS page_offset FROM counts
-                )
-                SELECT total,unread,page_offset,coalesce((
-                    SELECT jsonb_agg(to_jsonb(item) ORDER BY avatar_utc_time(item.created_at) DESC,item.id DESC)
-                    FROM (
+            with measure('inbox_visible'):
+                result = db.execute("""
+                    WITH visible AS MATERIALIZED (
                         SELECT id,kind,category,target_page,admin_only,session_id,task_id,title,content,created_at,read_at,
-                               CASE WHEN kind='request' THEN avatar_inbox_task_state(task_id,user_id) END AS task_request_state
-                        FROM visible WHERE matched ORDER BY avatar_utc_time(created_at) DESC,id DESC
-                        LIMIT 10 OFFSET (SELECT page_offset FROM page)
-                    ) item
-                ),'[]'::jsonb) AS items FROM page
-            """, (*values, *base_values, offset)).fetchone()
+                               user_id, """ + (' AND '.join(filters) or 'true') + """ AS matched
+                        FROM agent_notifications WHERE """ + base + """
+                    ), counts AS (
+                        SELECT count(*) FILTER (WHERE matched) AS total,count(*) FILTER (WHERE read_at IS NULL) AS unread
+                        FROM visible
+                    ), page AS (
+                        SELECT total,unread,least(?,(greatest(total,1)-1)/10*10) AS page_offset FROM counts
+                    )
+                    SELECT total,unread,page_offset,coalesce((
+                        SELECT jsonb_agg(to_jsonb(item) ORDER BY avatar_utc_time(item.created_at) DESC,item.id DESC)
+                        FROM (
+                            SELECT id,kind,category,target_page,admin_only,session_id,task_id,title,content,created_at,read_at,
+                                   CASE WHEN kind='request' THEN avatar_inbox_task_state(task_id,user_id) END AS task_request_state
+                            FROM visible WHERE matched ORDER BY avatar_utc_time(created_at) DESC,id DESC
+                            LIMIT 10 OFFSET (SELECT page_offset FROM page)
+                        ) item
+                    ),'[]'::jsonb) AS items FROM page
+                """, (*values, *base_values, offset)).fetchone()
         return {'items':result['items'],'total':result['total'],'unread':result['unread'],'offset':result['page_offset'],'limit':10}
 
     def change(self,user_id,identifier,action):

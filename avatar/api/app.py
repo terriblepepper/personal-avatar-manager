@@ -9,7 +9,6 @@ from avatar.bootstrap.container import configure
 from avatar.bootstrap.lifespan import lifespan
 from avatar.core.config import ROOT, Settings, application_version
 from avatar.core.http_metrics import ObserveHTTP
-from avatar.core.performance import RouteTimings
 
 
 # 职责：组装 FastAPI Web 边界和 wit 3.0 智能体运行时。
@@ -31,6 +30,5 @@ def create_app(settings=None, provider=None, run_worker=True, model_client=None)
     app.include_router(router)
     mount_ops(app, ROOT / 'admin-frontend' / 'dist')
     mount_frontend(app, ROOT / 'frontend' / 'dist')
-    app.add_middleware(RouteTimings)
     app.add_middleware(ObserveHTTP, metrics=app.state.monitor.http)
     return app

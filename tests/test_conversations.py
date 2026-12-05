@@ -557,6 +557,146 @@ def test_chat_generation_survives_refresh_and_bounded_queue(context, disconnect,
     asyncio.run(check())
 
 
+def test_delete_conversation_and_paused_skill_http(context, jobs, previously_installed_skill):
+    from avatar.core.db import now
+    from avatar.skills.policy import PAUSE_NOTICE
+
+    app, owner, other = context
+    _, user, _, cid = jobs
+    with app.state.database.connect(write=True) as db:
+        insert_message(db, user['id'], conversation_id=cid, channel='assistant',
+                       role='user', content='retained until deletion', created_at=now())
+        db.execute('INSERT INTO chat_session_skills(conversation_id,skill_id,authorized) VALUES(?,?,1)',
+                   (cid, previously_installed_skill))
+    path = f'/api/conversations/{cid}'
+    denied = owner.patch(f'{path}/skills/{previously_installed_skill}', json={'enabled': False})
+    assert denied.status_code == 403 and denied.json()['detail'] == PAUSE_NOTICE, denied.text
+    with app.state.database.connect() as db:
+        assert db.execute('SELECT authorized FROM chat_session_skills WHERE conversation_id=? AND skill_id=?',
+                          (cid, previously_installed_skill)).fetchone()[0] == 1
+    scope = {'channel': 'assistant', 'personal': 'true'}
+    assert other.delete(path, params=scope).status_code == 404
+    deleted = owner.delete(path, params=scope)
+    assert deleted.status_code == 200 and deleted.json() == {'message': '会话及记忆已删除'}, deleted.text
+    with app.state.database.connect() as db:
+        assert db.execute('SELECT 1 FROM chat_conversations WHERE id=?', (cid,)).fetchone() is None
+        table = existing_user_table(db, user['id'])
+        assert message_query(db, table, 'SELECT 1 FROM {messages} WHERE conversation_id=?', (cid,)).fetchone() is None
+
+
+def test_chat_stream_compact_and_stop_active_job_http(provisioned_context, monkeypatch):
+    import httpx
+
+    from avatar.core.db import now
+    from tests.support import MODEL
+
+    app, owner, other = provisioned_context
+    created = owner.post('/api/conversations', json={'channel': 'assistant', 'title': 'route stream'})
+    assert created.status_code == 201, created.text
+    cid = created.json()['id']
+    owner_id = current_user_id(owner)
+    answer = '测试模型流式回答。'
+    summary = '保留原始问题及流式回答。'
+    body = {'channel': 'assistant', 'personal': True, 'conversation_id': cid,
+            'message': '保存这条问题', 'request_id': 'route-stream'}
+
+    async def exercise():
+        entered_model = asyncio.Event()
+        cancelled_model = asyncio.Event()
+        hold_model = asyncio.Event()
+        blocking = False
+
+        async def provider(request):
+            payload = json.loads(request.content)
+            text = summary if any('你是会话记忆整理器' in item['content'] for item in payload['messages']) else answer
+            usage = {'prompt_tokens': 20, 'completion_tokens': 10, 'total_tokens': 30}
+            if not payload.get('stream'):
+                return httpx.Response(200, json={
+                    'choices': [{'message': {'content': text}, 'finish_reason': 'stop'}],
+                    'usage': usage,
+                })
+            if blocking:
+                entered_model.set()
+                try:
+                    await hold_model.wait()
+                except asyncio.CancelledError:
+                    cancelled_model.set()
+                    raise
+            frames = [
+                {'choices': [{'index': 0, 'delta': {'content': text}, 'finish_reason': None}]},
+                {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}], 'usage': usage},
+            ]
+            return httpx.Response(200, headers={'content-type': 'text/event-stream'},
+                                  text=''.join('data: ' + json.dumps(frame) + '\n\n' for frame in frames) + 'data: [DONE]\n\n')
+
+        def client(session):
+            return httpx.AsyncClient(
+                transport=httpx.ASGITransport(app), base_url=str(session.base_url),
+                cookies=dict(session.cookies.items()), headers={'X-CSRF-Token': session.headers['X-CSRF-Token']},
+            )
+
+        monkeypatch.setattr(app.state.chat.model_client, 'transport', httpx.MockTransport(provider))
+        worker = asyncio.create_task(app.state.generations.run())
+        try:
+            async with client(owner) as actor, client(other) as stranger, asyncio.timeout(45):
+                streamed = await actor.post('/api/chat/stream', json=body)
+                assert streamed.status_code == 200, streamed.text
+                assert streamed.headers['content-type'].startswith('text/event-stream')
+                events = [json.loads(line[6:]) for line in streamed.text.splitlines() if line.startswith('data: ')]
+                assert events[0]['type'] == 'snapshot' and events[0]['snapshot']['request_id'] == body['request_id']
+                assert events[-1]['type'] == 'done' and events[-1]['reply'] == answer, events
+                assert (await actor.get('/api/chat/generations/route-stream')).json()['state'] == 'succeeded'
+
+                model = {'model_config_input': {**MODEL, 'context_tokens': 8192, 'max_tokens': 1024}}
+                configured = await actor.put('/api/me/model-settings', json=model)
+                assert configured.status_code == 200, configured.text
+                # A recent complete turn fills the retained window so an older pair can be summarized.
+                recent = '当前完整上下文。' * 430
+                with app.state.database.connect(write=True) as db:
+                    table = existing_user_table(db, owner_id)
+                    stamp = message_query(db, table, 'SELECT profile_modified_at FROM {messages} WHERE conversation_id=? ORDER BY id DESC LIMIT 1', (cid,)).fetchone()[0]
+                    for role, message in (('user', recent), ('assistant', '保留近期回答。')):
+                        insert_message(db, owner_id, conversation_id=cid, channel='assistant', role=role,
+                                       content=message, profile_modified_at=stamp, created_at=now())
+
+                compact = f'/api/conversations/{cid}/compact'
+                assert (await stranger.get(compact)).status_code == 404
+                assert (await stranger.post(compact, json={'focus': '原始问题'})).status_code == 404
+                usage = await actor.get(compact)
+                assert usage.status_code == 200 and usage.json()['used_tokens'] > 0, usage.text
+                compressed = await actor.post(compact, json={'focus': '原始问题'})
+                assert compressed.status_code == 200 and compressed.json()['compressed'] is True, compressed.text
+                with app.state.database.connect() as db:
+                    assert db.execute('SELECT summary FROM chat_conversations WHERE id=?', (cid,)).fetchone()[0] == summary
+                    table = existing_user_table(db, owner_id)
+                    assert [row[0] for row in message_query(
+                        db, table, 'SELECT content FROM {messages} WHERE conversation_id=? ORDER BY id', (cid,),
+                    )] == [body['message'], answer, recent, '保留近期回答。']
+
+                blocking = True
+                new = await actor.post('/api/conversations', json={'channel': 'assistant', 'title': 'route stop'})
+                assert new.status_code == 201, new.text
+                stopped_body = {**body, 'conversation_id': new.json()['id'], 'message': '等待由用户暂停',
+                                'request_id': 'route-stop'}
+                pending = await actor.post('/api/chat/generations', json=stopped_body)
+                assert pending.status_code == 202, pending.text
+                await entered_model.wait()
+                endpoint = '/api/chat/generations/route-stop'
+                assert (await actor.get(endpoint)).json()['state'] == 'running'
+                assert (await stranger.post(endpoint + '/stop')).status_code == 404
+                stopped = await actor.post(endpoint + '/stop')
+                assert stopped.status_code == 200 and stopped.json()['state'] == 'awaiting_input', stopped.text
+                assert cancelled_model.is_set()
+                assert stopped.json()['result']['agent_pause_id']
+                assert (await actor.get(endpoint)).json()['state'] == 'awaiting_input'
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+
 def test_unified_html_and_animation_setting(context):
     app,user,_=context
     created=user.post('/api/conversations',json={'channel':'assistant','title':'drawing-default'})

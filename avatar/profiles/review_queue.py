@@ -22,6 +22,11 @@ SOURCE="""SELECT 'profile' AS kind,s.id,s.user_id,u.username,
  COALESCE((b.profile_snapshot::jsonb->>'name'),''),COALESCE((b.profile_snapshot::jsonb->>'avatar_name'),''),
  b.created_at,b.status,b.reason,b.reviewed_at,'soul',b.profile_revision
  FROM soul_builds b JOIN users u ON u.id=b.user_id WHERE b.status IN ('pending','approved','rejected') AND b.origin NOT IN ('learning','model_refresh')"""
+DISMISSED = """EXISTS (
+    SELECT 1 FROM record_dismissals hidden
+    WHERE hidden.user_id=? AND hidden.collection='review_queue'
+      AND hidden.record_id=item.kind||':'||item.id
+)"""
 
 
 # 所有审核查询及变更均再次核验管理员；整批任一失败则回滚审核、任务和审计。
@@ -31,16 +36,17 @@ class ReviewQueue:
     def page(self,user,category='all',status='pending',search='',offset=0):
         require_admin(user)
         if category not in ('all','teacher','create','update','soul') or status not in ('all','pending','approved','rejected') or len(search)>100 or not 0<=offset<=2147483647:raise HTTPException(422,'审核筛选无效')
-        where=["NOT EXISTS(SELECT 1 FROM record_dismissals hidden WHERE hidden.user_id=? AND hidden.collection='review_queue' AND hidden.record_id=(kind||':'||id))"];values=[user['id']]
+        where = ['NOT ' + DISMISSED]
+        values = [user['id']]
         for field,value in [('category',category),('status',status)]:
             if value!='all':where.append(field+'=?');values.append(value)
         if search:where.append("strpos(lower(username||' '||name||' '||avatar_name||' '||reason),lower(?))>0");values.append(search)
         clause=' WHERE '+' AND '.join(where)
         with self.database.connect() as db:
             db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-            total=db.execute('SELECT COUNT(*) FROM ('+SOURCE+')'+clause,values).fetchone()[0]
+            total=db.execute('SELECT COUNT(*) FROM ('+SOURCE+') item'+clause,values).fetchone()[0]
             offset=min(offset,((max(total,1)-1)//10)*10)
-            rows=db.execute('SELECT * FROM ('+SOURCE+')'+clause+' ORDER BY created_at DESC,kind,id LIMIT 10 OFFSET ?',(*values,offset)).fetchall()
+            rows=db.execute('SELECT * FROM ('+SOURCE+') item'+clause+' ORDER BY created_at DESC,kind,id LIMIT 10 OFFSET ?',(*values,offset)).fetchall()
         return {'items':[dict(r) for r in rows],'total':total,'offset':offset,'limit':10}
 
     def detail(self,user,kind,identifier):
@@ -103,5 +109,10 @@ class ReviewQueue:
         with self.database.connect(write=True, account_scope=user['id']) as db:
             current=db.execute('SELECT role FROM users WHERE id=?',(user['id'],)).fetchone()
             require_admin(current if current else {'role':'user'})
-            count=db.execute("INSERT INTO record_dismissals(user_id,collection,record_id,created_at) SELECT ?,'review_queue',kind||':'||id,? FROM ("+SOURCE+") WHERE status IN ('approved','rejected') AND NOT EXISTS(SELECT 1 FROM record_dismissals h WHERE h.user_id=? AND h.collection='review_queue' AND h.record_id=kind||':'||id)",(user['id'],now(),user['id'])).rowcount
+            count = db.execute("""
+                INSERT INTO record_dismissals(user_id,collection,record_id,created_at)
+                SELECT ?,'review_queue',item.kind||':'||item.id,?
+                FROM (""" + SOURCE + """) item
+                WHERE item.status IN ('approved','rejected') AND NOT
+            """ + DISMISSED, (user['id'], now(), user['id'])).rowcount
         return {'deleted':count}

@@ -13,6 +13,7 @@ from avatar.core.chat_messages import ensure_user_table
 from avatar.core.database_access import account_database_access, service_database_access
 from avatar.core.db import event, now, dump
 from avatar.core.execution import run_blocking
+from avatar.core.performance import measure
 from avatar.accounts.schemas import normalize_email, normalize_phone
 from avatar.accounts.platform_binding import PlatformBindingService
 
@@ -174,17 +175,23 @@ def login(database, credentials, ip, root_only=False, *, ops_only=False):
     raise HTTPException(401, "登录账号或密码不正确")
 
 
+async def authenticate_request(request: Request, *, include_profile=False):
+    """Validate the request session for the caller's authorization checks."""
+    with measure('auth'):
+        return await run_blocking(_authenticated_user, request, include_profile=include_profile)
+
+
 # 职责：解析请求 Cookie 并检查登录、CSRF 和临时会话范围。
 # 输入：request 提供 Cookie、请求方法、路径和 x-csrf-token；账户角色每次从数据库读取。
 # 结果与约束：返回当前用户字典；未登录 401、校验失败 403；profile 会话只能访问白名单资料接口且不携带管理权限。
 async def current_user(request: Request):
-    user = await run_blocking(_authenticated_user, request)
+    user = await authenticate_request(request)
     with account_database_access(user['id']):
         yield user
 
 
 async def current_profile_user(request: Request):
-    return await run_blocking(_authenticated_user, request, include_profile=True)
+    return await authenticate_request(request, include_profile=True)
 
 
 @service_database_access()

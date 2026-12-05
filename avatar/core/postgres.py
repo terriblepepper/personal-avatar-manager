@@ -164,18 +164,21 @@ class Connection:
             return self.compile_static(sql), True
         return _compile_sql(self.metadata, sql), static
 
-    def _execute(self, plan, params, static):
+    def _execute(self, plan, params, static, *, prepare=None):
         translated, identity, _ = plan
-        cur = self.raw.execute(translated, _params(params), prepare=None if static else False)
+        if prepare is None and not static:
+            prepare = False
+        with measure('db_sql'):
+            cur = self.raw.execute(translated, _params(params), prepare=prepare)
         lastrowid = None
         if identity:
             returned = cur.fetchone()
             lastrowid = returned[0] if returned else None
         return Cursor(cur, lastrowid)
 
-    def execute(self, sql, params=()):
+    def execute(self, sql, params=(), *, prepare=None):
         plan, static = self._plan(sql, sys._getframe(1).f_code.co_consts)
-        return self._execute(plan, params, static)
+        return self._execute(plan, params, static, prepare=prepare)
 
     def executemany(self, sql, params):
         rows = iter(params)
@@ -196,7 +199,7 @@ class Connection:
                 yield _params(previous)
 
         # The caller sees the final statement's cursor and rowcount, not the batch total.
-        with self.raw.cursor() as cursor:
+        with measure('db_sql'), self.raw.cursor() as cursor:
             cursor.executemany(plan[0], before_last())
         return self._execute(plan, last, static)
 
