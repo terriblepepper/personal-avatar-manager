@@ -1388,6 +1388,37 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
                     assert conn.execute("SELECT user_id FROM model_calls WHERE id=?", (call_id,)).fetchone()[0] is None
                     assert conn.execute("SELECT user_id FROM audit_events WHERE action='private system event'").fetchone()[0] is None
+
+                from avatar.conversation.collaboration.inbox import AgentInbox
+                from avatar.core.migrations.activity_records import install_activity_access
+
+                with admin.transaction():
+                    admin.execute("UPDATE users SET role='admin' WHERE id='rls-c'")
+                    admin.execute("""
+                        INSERT INTO audit_events(user_id,actor,action,detail,created_at,actor_id)
+                        VALUES ('rls-a','a','提交创建审核','资料修改于 x','2026-01-01','rls-a'),
+                               ('rls-a','a','private applicant event','private applicant event','2026-01-01','rls-a')
+                    """)
+                with admin.transaction():
+                    admin.execute("""
+                        INSERT INTO agent_activity_cursors(user_id,admin,activity_snapshot)
+                        VALUES ('rls-c',1,pg_current_snapshot())
+                    """)
+                    admin.execute("DELETE FROM data_migrations WHERE name='audit-pending-review-visibility-v1'")
+                    install_activity_access(admin)
+                inbox = AgentInbox(database)
+                with account_database_access('rls-c'):
+                    pending = inbox.list('rls-c', category='request')['items']
+                    assert [item['title'] for item in pending] == ['提交创建审核']
+                    assert inbox.list('rls-c', search='private applicant event')['total'] == 0
+                with account_database_access('rls-b'):
+                    assert inbox.list('rls-b', category='request')['total'] == 0
+                    with database.connect() as conn:
+                        assert conn.execute("SELECT avatar_review_request_visible('rls-a','提交创建审核','资料修改于 x')").fetchone()[0] is False
+                admin.execute("UPDATE profile_submissions SET status='approved' WHERE id='review-a'")
+                with account_database_access('rls-c'):
+                    assert inbox.list('rls-c', category='request')['total'] == 0
+
             with admin.transaction():
                 remove_row_security(admin, runtime, worker)
                 assert admin.execute("SELECT to_regprocedure('avatar_visible_rag_records()') IS NULL").fetchone() == (True,)
