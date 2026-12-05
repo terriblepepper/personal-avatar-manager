@@ -139,16 +139,17 @@ class IdentityMigrationService:
             ('avatar_system_records','audit_actor_id'), ('identity_migration_previews','user_id'),
             ('chat_message_tables','user_id'),
         }
+        # 受保护的任务键和记录键已随所属分区的正文一并检查。
         checks = []
         for ref in db.execute("""SELECT t.relname AS tab,a.attname AS col,
                     format('SELECT 1 FROM %I.%I WHERE %I=', n.nspname,t.relname,a.attname) AS query
                 FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace
                 JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum>0 AND NOT a.attisdropped
                 WHERE t.relkind IN ('r','p') AND n.nspname=current_schema()
-                    AND t.relname NOT IN ('avatar_user_data','avatar_user_record_keys') AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
+                    AND t.relname NOT IN ('avatar_user_data','avatar_user_record_keys','avatar_aip_task_keys') AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
                     a.attname IN ('user_id','owner_id') OR EXISTS (
                         SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND c.contype='f'
-                        AND c.confrelid='users'::regclass AND a.attnum=ANY(c.conkey)))"""):
+                        AND c.confrelid='avatar_account_ids'::regclass AND a.attnum=ANY(c.conkey)))"""):
             if (ref['tab'], ref['col']) not in transferable:
                 checks.append('EXISTS (' + ref['query'] + '?)')
         if checks and db.execute('SELECT ' + ' OR '.join(checks), [user_id] * len(checks)).fetchone()[0]:
