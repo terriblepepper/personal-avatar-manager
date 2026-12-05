@@ -349,7 +349,7 @@ class PeerResources:
                 {shared}
                 WHERE a.task_id=ANY(?::text[]) AND ((w.conversation_id IS NULL AND f.user_id=?) OR f.conversation_id=w.conversation_id)
                   AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)
-                ORDER BY f.created_at,f.id""", (user_id,live,user_id))
+                ORDER BY f.created_at,f.id""", (user_id,live,user_id), prepare=True)
             for row in rows:
                 if self.files.directory.available_in(row['user_id'],row['conversation_id'],row['id'],row['size']):
                     promoted=row['promoted_id']

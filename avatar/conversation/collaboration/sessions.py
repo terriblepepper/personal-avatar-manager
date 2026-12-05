@@ -86,7 +86,7 @@ class PeerSessions:
                    AND i.document::jsonb->>'retry_of'=d.id) AS retried
             FROM agent_dialogues d LEFT JOIN agent_protocol_controls c ON c.task_id=d.id
             LEFT JOIN agent_task_memories m ON m.task_id=d.id AND m.user_id=?
-            WHERE d.id=ANY(?::text[])""",(user['id'],user['id'],ids))}
+            WHERE d.id=ANY(?::text[])""", (user['id'], user['id'], ids), prepare=True)}
         cards = self.resources.metadata_many(db, rows, user['id'])
         return [self.task_view(dict(row),user,details.get(row['id']),cards[row['id']]) for row in rows]
 

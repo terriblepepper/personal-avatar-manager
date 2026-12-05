@@ -10,12 +10,47 @@ from avatar.core.database_access import service_database_access
 from avatar.profiles.admin_reads import agent_details
 
 
+def dialogue_records(state, user, offset, search):
+    with state.service.database.connect() as db:
+        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+        # Membership and pagination use the same snapshot. The prepared query reuses its partition plan.
+        db.execute('SET LOCAL plan_cache_mode = force_generic_plan')
+        total, offset, rows = db.execute("""
+            WITH membership AS MATERIALIZED (
+                SELECT session_id,cleared_through FROM agent_session_members
+                WHERE user_id=? AND hidden=0
+            ), visible AS MATERIALIZED (
+                SELECT d.* FROM membership JOIN LATERAL (
+                    SELECT d.* FROM agent_dialogues d
+                    WHERE d.session_id=membership.session_id
+                      AND (d.status!='ended' OR EXISTS (
+                          SELECT FROM agent_dialogue_messages
+                          WHERE dialogue_id=d.id AND id>membership.cleared_through))
+                      AND (?='' OR strpos(lower(d.objective||' '||d.status||' '||d.created_at),lower(?))>0)
+                    OFFSET 0
+                ) d ON true
+            ), bounds AS (
+                SELECT count(*) AS total,least(?,(greatest(count(*),1)-1)/10*10) AS page_offset
+                FROM visible
+            )
+            SELECT total,page_offset,coalesce((
+                SELECT jsonb_agg(to_jsonb(d) ORDER BY d.created_at DESC,d.id DESC)
+                FROM (SELECT * FROM visible ORDER BY created_at DESC,id DESC
+                      LIMIT 10 OFFSET (SELECT page_offset FROM bounds)) d
+            ),'[]') FROM bounds
+        """, (user['id'], search, search, offset), prepare=True).fetchone()
+        items = state.dialogues.session_store.views(db, rows, user)
+    return {'items': items, 'total': total, 'offset': offset, 'limit': 10}
+
+
 # 职责：读取一页历史、日志、调用、审核、任务或协商记录。
 # 输入：state 为应用依赖，user 为当前会话，collection/scope/filter 由接口校验，offset 为非负偏移。
 # 结果与约束：固定十条，统计与读取在同一事务；SQL 结构来自白名单，参数不能指定其他账户。
 def record_page(state,user,collection,scope='user',offset=0,search='',status='all'):
     service=state.service;admin=scope=='admin'
     if admin:require_admin(user)
+    if collection == 'dialogues' and not admin:
+        return dialogue_records(state, user, offset, search)
     values=[];where=[];decode=dict
     if collection in ('history','submissions'):
         if collection=='submissions' and not admin:raise HTTPException(403,'仅管理员可读取审核记录')
@@ -42,9 +77,6 @@ def record_page(state,user,collection,scope='user',offset=0,search='',status='al
         source='model_calls c';fields='c.id,c.provider,c.model,c.usage,c.created_at,c.purpose';order='c.id DESC'
         where.append('c.user_id=?');values.append(user['id'])
         decode=lambda row:{**dict(row),'usage':json.loads(row['usage'])}
-    elif collection=='dialogues' and not admin:
-        source='agent_dialogues d JOIN agent_session_members visible ON visible.session_id=d.session_id';fields='d.*';order='d.created_at DESC,d.id DESC'
-        where.append("visible.user_id=? AND visible.hidden=0 AND (d.status!='ended' OR EXISTS(SELECT 1 FROM agent_dialogue_messages WHERE dialogue_id=d.id AND id>visible.cleared_through))");values.append(user['id'])
     elif admin:
         definitions={
             'agents':('avatar_records a JOIN users u ON u.id=a.user_id','a.*,u.username','a.updated_at DESC,a.user_id'),
@@ -62,7 +94,6 @@ def record_page(state,user,collection,scope='user',offset=0,search='',status='al
         fields_by_collection={
             'events':"e.actor||' '||e.action||' '||e.detail||' '||e.created_at",
             'model_calls':"c.provider||' '||c.model||' '||c.purpose||' '||c.created_at",
-            'dialogues':"d.objective||' '||d.status||' '||d.created_at",
             'agents':"u.username||' '||a.aic||' '||a.profile",
             'jobs':"COALESCE(NULLIF(trim(i.username),''),u.username)||' '||j.id||' '||j.status||' '||j.error",
             'identity_jobs':"u.username||' '||j.status||' '||j.action",
@@ -105,8 +136,6 @@ def record_page(state,user,collection,scope='user',offset=0,search='',status='al
             items = service.submission_page(db, rows, admin)
         elif collection == 'agents':
             items = agent_details(state, db, rows)
-        elif collection == 'dialogues':
-            items = state.dialogues.session_store.views(db, rows, user)
         else:
             items = None
     return {'items':items if items is not None else [decode(row) for row in rows],'total':total,'offset':offset,'limit':10}

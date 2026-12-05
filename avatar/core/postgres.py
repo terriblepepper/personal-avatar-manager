@@ -164,19 +164,21 @@ class Connection:
             return self.compile_static(sql), True
         return _compile_sql(self.metadata, sql), static
 
-    def _execute(self, plan, params, static):
+    def _execute(self, plan, params, static, *, prepare=None):
         translated, identity, _ = plan
+        if prepare is None and not static:
+            prepare = False
         with measure('db_sql'):
-            cur = self.raw.execute(translated, _params(params), prepare=None if static else False)
+            cur = self.raw.execute(translated, _params(params), prepare=prepare)
         lastrowid = None
         if identity:
             returned = cur.fetchone()
             lastrowid = returned[0] if returned else None
         return Cursor(cur, lastrowid)
 
-    def execute(self, sql, params=()):
+    def execute(self, sql, params=(), *, prepare=None):
         plan, static = self._plan(sql, sys._getframe(1).f_code.co_consts)
-        return self._execute(plan, params, static)
+        return self._execute(plan, params, static, prepare=prepare)
 
     def executemany(self, sql, params):
         rows = iter(params)

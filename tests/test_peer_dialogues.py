@@ -728,6 +728,13 @@ def test_peer_session_history_http(peers, unrelated_peer):
             (dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
             VALUES(?,1,'tester','tester','preserve original','null',?)""", (task_id, now()))
 
+    records = '/api/records/dialogues'
+    for member in (actor, peer):
+        response = member.get(records, params={'search': 'session history', 'offset': 99})
+        assert response.status_code == 200 and response.json()['offset'] == 0
+        assert [row['id'] for row in response.json()['items']] == [task_id]
+    assert unrelated_peer.get(records).json()['items'] == []
+
     params = {'task_id': task_id}
     assert unrelated_peer.get(path + '/compact', params=params).status_code == 404
     assert unrelated_peer.post(path + '/compact', params=params, json={'focus': 'original'}).status_code == 404
@@ -745,6 +752,8 @@ def test_peer_session_history_http(peers, unrelated_peer):
     assert actor.post(path + '/clear').json() == {'cleared': True}
 
     assert actor.post(f'/api/agent-dialogues/{task_id}/end').status_code == 200
+    assert actor.get(records).json()['items'] == []
+    assert [row['id'] for row in peer.get(records).json()['items']] == [task_id]
     deleted = actor.post(path + '/tasks/delete-all')
     assert deleted.status_code == 200 and deleted.json() == {'deleted': 1, 'sessions': 0}, deleted.text
     assert actor.get(f'/api/agent-dialogues/{task_id}').status_code == 404
