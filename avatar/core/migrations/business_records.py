@@ -398,3 +398,5 @@ def migrate_business_records(connection):
         name = sql.Identifier(f'business_fk_{field}')
         col = sql.Identifier(field)
         connection.execute(sql.SQL(f'CREATE INDEX {{}} ON {PARENT}({{}}) WHERE {{}} IS NOT NULL').format(name,col,col))
+    connection.execute(f'ANALYZE {PARENT}')
+    connection.execute(f'ANALYZE {KEY_TABLE}')
