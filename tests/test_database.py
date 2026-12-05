@@ -266,7 +266,10 @@ def test_personal_records_share_the_message_partition(postgres_url):
         conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('a',22100)")
         conn.execute("INSERT INTO avatar_identity_changes VALUES ('old','new','a','x')")
         conn.execute("INSERT INTO material_folders(user_id,path,visibility) VALUES ('a','docs','public')")
-        install_schema(conn)
+        # Rebuild the legacy tables before extending the cursor view and consolidating account keys.
+        with (patch('avatar.core.postgres_schema.install_activity_locations'),
+              patch('avatar.runtime.schema.migrate_key_directory')):
+            install_schema(conn)
         assert conn.execute("""SELECT record_kind FROM avatar_user_data WHERE user_id='a'
             AND record_kind IN ('avatar_entity_ports','avatar_identity_changes','material_folders')
             ORDER BY record_kind""").fetchall() == [
@@ -323,8 +326,8 @@ def test_personal_records_share_the_message_partition(postgres_url):
 @pytest.mark.quick
 def test_postgres_transactions_and_rows(pg_database):
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ('runtime_test', 'first'))
-        db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ('runtime_test', 'second'))
+        db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('runtime_test', 'first'))
+        db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('runtime_test', 'second'))
         row = db.execute("SELECT key,value FROM settings WHERE key=?", ('runtime_test',)).fetchone()
         assert row[0] == row['key'] == 'runtime_test'
         assert dict(row)['value'] == 'second'
@@ -996,10 +999,18 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     ('historic-fixture','other-fixture','reverse','private-a','private document'),
                     ('other-fixture','historic-fixture','command','legacy fingerprint','other document')""")
                 assert admin.execute("SELECT relkind FROM pg_class WHERE oid='users'::regclass").fetchone() == ('v',)
+                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='chat_message_tables'::regclass").fetchone() == ('v',)
+                assert admin.execute("SELECT count(*) FROM chat_message_tables").fetchone() == (3,)
+                for name in ('login_limits','recovery_limits','oidc_login_states','avatar_account_ids',
+                             'avatar_aip_task_keys','avatar_dispatch_events','system_management_tasks',
+                             'system_management_receipts','system_management_continuations','ops_metric_minutes',
+                             'protocol_message_versions','settings','platform_model_defaults','soul_question_categories',
+                             'soul_questions','avatar_schema_version','data_migrations','avatar_account_key_seed'):
+                    assert admin.execute("SELECT relkind FROM pg_class WHERE oid=%s::regclass", (name,)).fetchone() == ('v',)
                 assert admin.execute("SELECT relkind FROM pg_class WHERE oid='model_calls'::regclass").fetchone() == ('v',)
                 assert admin.execute("SELECT relkind FROM pg_class WHERE oid='chat_session_skills'::regclass").fetchone() == ('v',)
                 assert admin.execute("""SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
-                    WHERE attrelid='avatar_account_ids'::regclass AND attnum>0 AND NOT attisdropped""").fetchone() == (['id'],)
+                    WHERE attrelid='avatar_account_ids'::regclass AND attnum>0 AND NOT attisdropped""").fetchone() == (['id','chat_table_name','chat_table_created_at'],)
                 admin.execute("""INSERT INTO sessions(token,user_id,csrf,expires)
                     VALUES ('a-session','rls-a','a-csrf',99999999),('b-session','rls-b','b-csrf',99999999)""")
                 admin.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
@@ -1012,7 +1023,8 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 call_id, = admin.execute("""INSERT INTO model_calls(user_id,provider,model,usage,created_at)
                     VALUES(NULL,'system','fixture','{}','x') RETURNING id""").fetchone()
                 install_row_security(admin, runtime, worker)
-                for table in ('settings','platform_model_defaults','avatar_dispatch_events',
+                for table in ('settings','platform_model_defaults','soul_question_categories','soul_questions',
+                              'avatar_dispatch_events',
                               'system_management_tasks','system_management_receipts','system_management_continuations',
                               'ops_metric_minutes','protocol_message_versions'):
                     assert admin.execute("SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
@@ -1021,6 +1033,14 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                                          (worker, table)).fetchone() == (True,)
                 assert admin.execute("SELECT has_function_privilege(%s,'avatar_emit(text[])','EXECUTE')",
                                      (runtime,)).fetchone() == (False,)
+                for role, allowed in ((runtime, False), (worker, True)):
+                    assert admin.execute(
+                        "SELECT has_function_privilege(%s,'avatar_read_session(text,double precision,text,integer)','EXECUTE')",
+                        (role,),
+                    ).fetchone() == (allowed,)
+                assert admin.execute("SELECT id FROM avatar_read_session('a-session',0,'',0)").fetchone()[0] == 'rls-a'
+                assert admin.execute("SELECT id FROM avatar_read_session('missing-token',0,'',0)").fetchone() is None
+
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
             with closing(PostgresDatabase(make_conninfo(**{**options, 'user': runtime, 'password': password}),
@@ -1072,6 +1092,12 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
                         conn.execute("INSERT INTO sessions(token,user_id,csrf,expires) VALUES ('forged','rls-a','x',99)")
                     assert conn.execute("SELECT certificate FROM avatar_records").fetchone()[0]=='private certificate'
+                    assert conn.execute("SELECT agent->>'certificate' FROM avatar_own_profile_overview('rls-a')").fetchone()[0] == 'private certificate'
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("SELECT * FROM avatar_own_profile_overview('rls-b')")
+                    assert tuple(conn.execute("SELECT * FROM avatar_activity_cursor('rls-a')").fetchone()) == (False, None, None)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("SELECT * FROM avatar_activity_cursor('rls-b')")
                     conn.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES ('rls-a','a','private owned event','','x')")
                     assert conn.execute("SELECT action FROM audit_events").fetchone()[0]=='private owned event'
                     for visibility in ('private', 'public'):

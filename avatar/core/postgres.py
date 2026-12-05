@@ -11,6 +11,7 @@ from psycopg import sql as psql
 from psycopg_pool import ConnectionPool
 
 from avatar.core.database_access import database_access
+from avatar.core.migrations.key_directory import MIGRATION as SYSTEM_STORAGE_MIGRATION
 from avatar.core.performance import measure, record_duration
 from avatar.core.postgres_schema import install_core_schema
 from avatar.core.row_security import verify_row_security
@@ -247,6 +248,10 @@ class PostgresDatabase:
                     service_role, *service_location = service.execute(identity_query).fetchone()
                     if (role, service_role) != roles or location != service_location:
                         raise ValueError('Unexpected RLS database role or schema')
+                    if not service.execute(
+                        'SELECT 1 FROM data_migrations WHERE name=%s', (SYSTEM_STORAGE_MIGRATION,),
+                    ).fetchone():
+                        raise ValueError('Run the system record and key directory migrations before starting the application')
                     verify_row_security(service, *roles)
             else:
                 self.install_schema(raw)

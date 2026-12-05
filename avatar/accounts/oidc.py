@@ -115,7 +115,9 @@ class OidcService:
                     raise HTTPException(429, '统一认证请求过多，请稍后重试')
                 attempts = limit['attempts'] + 1 if limit and limit['reset_at'] > current else 1
                 reset = limit['reset_at'] if limit and limit['reset_at'] > current else current + 300
-                db.execute('INSERT OR REPLACE INTO login_limits VALUES(?,?,?)', (key, attempts, reset))
+                db.execute('''INSERT INTO login_limits(key,attempts,reset_at) VALUES(?,?,?)
+                    ON CONFLICT(key) DO UPDATE SET attempts=excluded.attempts,reset_at=excluded.reset_at''',
+                           (key, attempts, reset))
         await asyncio.to_thread(admit)
         configuration = await self.discovery()
         if platform_token:

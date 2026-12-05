@@ -1,12 +1,15 @@
 """Install the PostgreSQL domains and upgrade existing data in one locked transaction."""
+from avatar.core.migrations.activity_records import install_activity_locations
 from avatar.core.migrations.aip_record_types import REGISTRY as AIP_REGISTRY
 from avatar.core.migrations.aip_records import aip_records_migrated, migrate_aip_records
 from avatar.core.migrations.auth_record_types import IDENTITY_INDEX
-from avatar.core.migrations.auth_records import auth_records_migrated, finish_account_index, migrate_auth_records
+from avatar.core.migrations.auth_records import (auth_records_migrated, finish_account_index,
+                                                 install_session_lookup, migrate_auth_records)
 from avatar.core.chat_messages import install_chat_table_functions
 from avatar.core.migrations.business_record_types import legacy_ddl
 from avatar.core.migrations.business_records import business_records_migrated, migrate_business_records
 from avatar.core.migrations.chat_references import chat_references_migrated, migrate_chat_references
+from avatar.core.migrations.chat_registry import migrate_chat_registry
 from avatar.core.migrations.diagram_records import diagrams_migrated, migrate_diagrams
 from avatar.core.migrations.everos_records import everos_records_migrated, install_everos_records
 from avatar.core.migrations.identity_records import identity_records_migrated, migrate_identity_records
@@ -14,14 +17,17 @@ from avatar.core.migrations.loop_records import loop_records_migrated, migrate_l
 from avatar.core.migrations.user_data import (account_records_migrated, install_port_lookup,
                                              install_user_data_parent, migrate_account_records,
                                              migrate_private_records, migrate_user_data, private_records_migrated)
+from avatar.core.migrations.prelogin_records import migrate_prelogin_records
 from avatar.core.migrations.rag_records import install_rag_records, rag_records_migrated
+from avatar.core.migrations.system_records import PUBLIC as SYSTEM_CONFIGURATION, system_relation_ddl
 from avatar.core.migrations.session_skill_records import migrate_session_skills, session_skills_migrated
 from avatar.core.migrations.soul_build_records import migrate_soul_build_records, soul_builds_migrated
 from avatar.core.migrations.submission_records import migrate_submission_records, submission_records_migrated
 from avatar.core.migrations.usage_records import install_usage_records, usage_records_migrated
 from avatar.core.migrations.wire_records import migrate_wire_records, wire_records_migrated
 from avatar.core.dispatch_schema import install_dispatch
-from avatar.core.postgres_helpers import STATEMENTS as HELPERS, install_file_search_key
+from avatar.core.postgres_helpers import (STATEMENTS as HELPERS, install_embedding_status,
+                                         install_file_search_key, install_profile_overview)
 from avatar.core.private_access import install_shared_sources
 from avatar.core.postgres_schema_runs import STATEMENTS as RUNS
 from avatar.core.row_security import install_row_security
@@ -51,6 +57,9 @@ def install_core_schema(connection, *, install_directory=None):
     builds_migrated = soul_builds_migrated(connection)
     diagrams_installed = diagrams_migrated(connection)
     business_installed = business_records_migrated(connection)
+    system_configuration = connection.execute(
+        "SELECT to_regclass('avatar_system_write_platform_model_defaults') IS NOT NULL"
+    ).fetchone()[0]
     for domain in (accounts, assets, chat, protocol, collaboration):
         statements = domain.STATEMENTS
         if domain is accounts and not submissions_migrated:
@@ -60,7 +69,8 @@ def install_core_schema(connection, *, install_directory=None):
         if domain is chat and not diagrams_installed:
             statements += chat.DIAGRAMS_LEGACY
         for statement in statements:
-            if business_installed and legacy_ddl(statement):
+            if ((business_installed and legacy_ddl(statement))
+                    or (system_configuration and system_relation_ddl(statement,SYSTEM_CONFIGURATION))):
                 continue
             connection.execute(statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
                                if auth_migrated else statement)
@@ -125,6 +135,13 @@ def install_core_schema(connection, *, install_directory=None):
         migrate_diagrams(connection)
     if diagrams_migrated(connection):
         migrate_business_records(connection)
+    if business_records_migrated(connection):
+        install_session_lookup(connection)
+        install_activity_locations(connection)
+        migrate_chat_registry(connection)
+        migrate_prelogin_records(connection)
+        install_embedding_status(connection)
+        install_profile_overview(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection),
                      submission_records=submission_records_migrated(connection),

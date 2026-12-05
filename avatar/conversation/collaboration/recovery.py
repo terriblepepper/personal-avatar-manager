@@ -205,8 +205,7 @@ class PeerRecovery:
     def recover(self):
         with self.database.connect(write=True) as db:
             # 结构化升级后的未结任务沿用正式收尾流程，包括工作区、回执和双方通知。
-            changed = db.execute("""INSERT INTO data_migrations(name,applied_at)
-                VALUES ('peer-structured-terminal-recovery-v1',?) ON CONFLICT DO NOTHING RETURNING name""",(now(),)).fetchone()
+            changed = db.execute('SELECT avatar_mark_peer_recovery(?)', (now(),)).fetchone()[0]
             if changed:
                 stale = db.execute("""SELECT d.id,m.state_detail FROM agent_dialogues d
                     JOIN agent_dialogue_messages m ON m.id=(SELECT max(id) FROM agent_dialogue_messages WHERE dialogue_id=d.id)

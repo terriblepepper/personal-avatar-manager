@@ -149,7 +149,13 @@ class IdentityMigrationService:
                     AND t.relname NOT IN ('avatar_user_data','avatar_user_record_keys','avatar_aip_task_keys') AND t.relname !~ '^chat_messages_u_[0-9a-f]{24}$' AND (
                     a.attname IN ('user_id','owner_id') OR EXISTS (
                         SELECT 1 FROM pg_constraint c WHERE c.conrelid=t.oid AND c.contype='f'
-                        AND c.confrelid='avatar_account_ids'::regclass AND a.attnum=ANY(c.conkey)))"""):
+                        AND a.attnum=ANY(c.conkey) AND (
+                            c.confrelid='avatar_account_ids'::regclass OR
+                            (c.confrelid='avatar_user_record_keys'::regclass AND EXISTS (
+                                SELECT FROM pg_attribute k WHERE k.attrelid=c.confrelid
+                                  AND k.attname='account_id' AND k.attnum=ANY(c.confkey)
+                            ))
+                        )))"""):
             if (ref['tab'], ref['col']) not in transferable:
                 checks.append('EXISTS (' + ref['query'] + '?)')
         if checks and db.execute('SELECT ' + ' OR '.join(checks), [user_id] * len(checks)).fetchone()[0]:

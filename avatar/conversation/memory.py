@@ -4,7 +4,7 @@ from collections import deque
 import logging
 import asyncio
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from avatar.core.chat_messages import existing_user_table, message_query
 from avatar.core.execution import run_blocking, check_execution_async, check_execution
 from avatar.core.tokens import estimate
@@ -44,6 +44,10 @@ class ConversationMemory:
         self.database = database
         self.policy = policy or MemoryPolicy()
 
+    @staticmethod
+    def default_id(user_id, channel, target_aic, caller_id, platform):
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, 'avatar-default:'+dump([platform,user_id,channel,target_aic,caller_id])))
+
     # 职责：验证或创建指定身份范围内的会话。
     # 输入：user_id、channel、target_aic、caller_id、platform 定义作用域；conversation_id 指定已有会话，create 控制新建。
     # 结果与约束：返回会话字典；范围不符统一 404，默认会话 ID 稳定，限制每账户 200 个会话；未来协议调用者必须已认证。
@@ -53,18 +57,18 @@ class ConversationMemory:
         # 不能直接信任未经核验 HTTP 请求中的 caller_id 或 platform。
         caller_id = caller_id or user_id
         default = conversation_id is None and not create
-        conversation_id = conversation_id or (str(uuid.uuid5(uuid.NAMESPACE_URL,
-            'avatar-default:'+dump([platform,user_id,channel,target_aic,caller_id]))) if default else str(uuid.uuid4()))
+        conversation_id = conversation_id or (self.default_id(user_id,channel,target_aic,caller_id,platform)
+                                               if default else str(uuid.uuid4()))
         def lookup(db):
-            row = db.execute('SELECT * FROM chat_conversations WHERE id=?', (conversation_id,)).fetchone()
+            row = db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?', (conversation_id,user_id)).fetchone()
             if not row and default:
                 # 多次正式重注册仍沿迁移链寻找原默认会话；UNION 去重也避免异常循环。
                 for previous in db.execute('''WITH RECURSIVE previous(old_aic) AS (
                     SELECT old_aic FROM avatar_identity_changes WHERE user_id=? AND new_aic=?
                     UNION SELECT c.old_aic FROM avatar_identity_changes c JOIN previous p ON c.new_aic=p.old_aic
                     WHERE c.user_id=?) SELECT old_aic FROM previous''', (user_id,target_aic,user_id)):
-                    previous_id = str(uuid.uuid5(uuid.NAMESPACE_URL, 'avatar-default:'+dump([platform,user_id,channel,previous['old_aic'],caller_id])))
-                    row = db.execute('SELECT * FROM chat_conversations WHERE id=?', (previous_id,)).fetchone()
+                    previous_id = self.default_id(user_id,channel,previous['old_aic'],caller_id,platform)
+                    row = db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?', (previous_id,user_id)).fetchone()
                     if row:
                         break
             if row:
@@ -91,7 +95,7 @@ class ConversationMemory:
                 if table is not None:
                     message_query(db, table, 'UPDATE {messages} SET conversation_id=? WHERE channel=? AND conversation_id IS NULL',
                                   (conversation_id,channel))
-            row = db.execute('SELECT * FROM chat_conversations WHERE id=?', (conversation_id,)).fetchone()
+            row = db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?', (conversation_id,user_id)).fetchone()
             if platform=='web' and row['parent_id'] is None:
                 ConversationBlobs(self.database).workspace(user_id,conversation_id,create=True)
         return dict(row)
@@ -99,19 +103,30 @@ class ConversationMemory:
     # 职责：列出本人 Web 频道会话及消息数量。
     # 输入：user_id 为当前账户，channel 为已确定的对话频道。
     # 结果与约束：按更新时间返回会话元数据及父子消息总数，排除摘要正文与租约；内部平台子会话不列为公共会话。
-    def list(self, user_id, channel):
-        with self.database.connect() as db:
+    def list(self, user_id, channel, *, db=None):
+        with (nullcontext(db) if db is not None else self.database.connect()) as db:
             table = existing_user_table(db, user_id)
             if table is None:
                 rows = db.execute("""SELECT c.*,0 AS message_count FROM chat_conversations c
                     WHERE user_id=? AND channel=? AND platform='web' AND caller_id=? ORDER BY updated_at DESC""",
                     (user_id,channel,user_id)).fetchall()
             else:
-                rows = message_query(db, table, """SELECT c.*, (SELECT COUNT(*) FROM {messages} m
-                    WHERE m.conversation_id=ANY(ARRAY(SELECT c.id UNION ALL SELECT id FROM chat_conversations WHERE parent_id=c.id))
-                    AND (m.task_event::jsonb->>'kind') IS DISTINCT FROM 'superseded') message_count
-                    FROM chat_conversations c WHERE user_id=? AND channel=? AND platform='web' AND caller_id=?
-                    ORDER BY updated_at DESC""", (user_id,channel,user_id)).fetchall()
+                rows = message_query(db, table, """
+                    WITH conversations AS MATERIALIZED (
+                        SELECT * FROM chat_conversations
+                        WHERE user_id=? AND channel=? AND platform='web' AND caller_id=?
+                    ), sources AS (
+                        SELECT id AS parent,id AS child FROM conversations
+                        UNION ALL
+                        SELECT c.id,s.id FROM conversations c JOIN chat_conversations s ON s.parent_id=c.id
+                        WHERE s.user_id=?
+                    ), counts AS (
+                        SELECT s.parent, count(*) AS messages FROM sources s JOIN {messages} m ON m.conversation_id=s.child
+                        WHERE (m.task_event::jsonb->>'kind') IS DISTINCT FROM 'superseded' GROUP BY s.parent
+                    )
+                    SELECT c.*,coalesce(n.messages,0) AS message_count
+                    FROM conversations c LEFT JOIN counts n ON n.parent=c.id ORDER BY c.updated_at DESC
+                """, (user_id,channel,user_id,user_id)).fetchall()
         return [{k:v for k,v in dict(row).items() if k not in ('summary','lease_until')} for row in rows]
 
     # 职责：原子获取会话处理租约以阻止重叠回答。

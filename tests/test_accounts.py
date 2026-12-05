@@ -538,7 +538,7 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     database = app.state.database
     with database.connect(write=True) as db:
         seed_agents(db)
-        db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('unrelated','123')")
+        db.execute("INSERT INTO settings(key,value) VALUES('unrelated','123') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     sql = []
     connect = database.connect
 
@@ -748,6 +748,23 @@ def test_unread_count_projects_visible_events_and_follows_read_state(context):
     with app.state.database.connect(write=True) as db:
         token, *_ = issue_session(db, account, access_scope='profile')
     assert user.get(path, headers={'cookie': 'avatar_session=' + token}).status_code == 403
+
+    # Lower sequence IDs can commit after higher IDs in different transactions.
+    with app.state.database.connect() as earlier:
+        earlier.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(?,'system','较早事件','',?)",
+                        (account, now()))
+        with app.state.database.connect() as later:
+            later.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(?,'system','较晚事件','',?)",
+                          (account, now()))
+        assert '较晚事件' in {row['title'] for row in check(user)}
+        assert '较早事件' not in {row['title'] for row in check(user)}
+    early = next(row for row in check(user) if row['title']=='较早事件')
+    assert user.post(f"/api/notifications/{early['id']}/read").status_code == 200
+    with app.state.database.connect(write=True, account_scope=account) as db:
+        db.execute('UPDATE agent_activity_cursors SET activity_snapshot=NULL WHERE user_id=?', (account,))
+    assert '较早事件' not in {row['title'] for row in check(user)}
+    replayed = [row for row in user.get('/api/notifications').json()['items'] if row['title']=='较早事件']
+    assert len(replayed)==1 and replayed[0]['id']==early['id'] and replayed[0]['read_at']
 
     submission = submit(user)
     rows = check(admin)

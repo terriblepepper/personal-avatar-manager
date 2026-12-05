@@ -4,11 +4,13 @@ from contextlib import contextmanager
 from fastapi import HTTPException
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.db import now
-from avatar.core.activity_visibility import event_scope,notification_scope,REVIEW_REQUEST
+from avatar.core.activity_visibility import event_scope, notification_scope, REVIEW_REQUEST
 
 
 # 旧版逐条发言/暂停提醒也从收件箱隐藏；保留会话原文与单独发送消息的收件提醒。
-PEER_NOTIFICATION_VISIBILITY="NOT (kind IN ('message','paused') AND EXISTS (SELECT 1 FROM agent_dialogues d WHERE d.id=agent_notifications.task_id AND d.delivery_mode!='message'))"
+PEER_NOTIFICATION_VISIBILITY = (
+    "NOT (kind IN ('message','paused') AND COALESCE(task_id IN (SELECT avatar_inbox_hidden_tasks(?)),false))"
+)
 
 
 SOUL_COMPLETIONS=('soul 构建完成','soul 草案等待本人确认','soul 构建完成，等待审核')
@@ -32,18 +34,35 @@ def notify(db,user_id,kind,session_id,task_id,title,content,key):
 # 从审计增量生成个人动态；角色变化时重新投影，幂等键保留已读/删除状态，降权立即隐藏管理动态。
 def sync_activity(db,user_id,*,check_only=False):
     state = db.execute("""
-        SELECT COALESCE((SELECT role IN (?,?) FROM users WHERE id=?),false) AS is_admin,
-               c.admin AS cursor_admin,c.last_event,h.upper_event
-        FROM (SELECT COALESCE(MAX(id),0) AS upper_event FROM audit_events) h
-        LEFT JOIN agent_activity_cursors c ON c.user_id=?
-    """, (*ADMIN_ROLES, user_id, user_id)).fetchone()
-    admin, upper = state['is_admin'], state['upper_event']
-    same_role = state['cursor_admin'] is not None and bool(state['cursor_admin']) == admin
-    last = state['last_event'] if same_role else 0
-    if same_role and upper == last:return admin
-    if check_only:return None
-    scope,values=event_scope(user_id,admin)
-    rows=db.execute('SELECT e.*,'+REVIEW_REQUEST+' AS processing_request FROM audit_events e WHERE e.id>? AND e.id<=? AND '+scope+' ORDER BY e.id',(last,upper,*values)).fetchall()
+        WITH cursor_state AS MATERIALIZED (
+            SELECT *,pg_current_snapshot()::text AS current FROM avatar_activity_cursor(?)
+        )
+        SELECT is_admin,current,CASE WHEN is_admin=(cursor_admin<>0) THEN activity_snapshot::text END AS previous,
+               CASE WHEN is_admin=(cursor_admin<>0) AND activity_snapshot IS NOT NULL THEN NOT EXISTS(
+                   SELECT FROM avatar_audit_locations(?,is_admin,activity_snapshot)
+               ) ELSE false END AS unchanged
+        FROM cursor_state
+    """, (user_id,user_id)).fetchone()
+    admin, previous = state['is_admin'], state['previous']
+    if state['unchanged']:
+        return admin
+    if check_only:
+        return None
+    scope, values = event_scope(user_id, admin)
+    rows = db.execute(
+        'SELECT e.*,' + (REVIEW_REQUEST if admin else 'false') + ' AS processing_request '
+        'FROM avatar_audit_event_rows(?,?<>0,?::pg_snapshot) e '
+        'WHERE ' + scope + " AND NOT EXISTS (SELECT FROM agent_notifications n "
+        "WHERE n.user_id=? AND n.dedupe_key='event:'||e.id) ORDER BY e.id",
+        (user_id, admin, previous, *values, user_id),
+    ).fetchall()
+    projected, soul_results = [], set()
+    if any(row['action'] in SOUL_COMPLETIONS for row in rows):
+        soul_results.update(tuple(row) for row in db.execute("""
+            SELECT DISTINCT e.user_id,e.detail FROM avatar_audit_event_rows(?,?<>0,NULL::pg_snapshot) e
+            JOIN agent_notifications n ON n.user_id=? AND n.dedupe_key='event:'||e.id
+            WHERE e.user_id IS NOT NULL AND e.action IN (?,?,?)
+        """, (user_id, admin, user_id, *SOUL_COMPLETIONS)))
     for row in rows:
         action=row['action'];management=row['user_id']!=user_id
         if action in ('上传资料附件','上传知识库素材'):
@@ -55,7 +74,10 @@ def sync_activity(db,user_id,*,check_only=False):
             if admin and management and row['processing_request']:pass
             elif action in ('开始构建 soul','提交 soul 构建'):title='开始构建 soul'
             elif action in SOUL_COMPLETIONS:
-                if db.execute("SELECT 1 FROM agent_notifications n JOIN audit_events e ON n.dedupe_key='event:'||e.id WHERE n.user_id=? AND e.user_id=? AND e.detail=? AND e.action IN (?,?,?)",(user_id,row['user_id'],row['detail'],*SOUL_COMPLETIONS)).fetchone():continue
+                key = (row['user_id'], row['detail'])
+                if key in soul_results:
+                    continue
+                soul_results.add(key)
                 title='soul 构建完成'
             else:continue
         category='notification' if any(word in action for word in ('通知','审核','失败','权限','维护','登录')) else 'activity'
@@ -68,11 +90,20 @@ def sync_activity(db,user_id,*,check_only=False):
                 if isinstance(device,dict) and all(key in device for key in ('os','webview','ip')):
                     content='新设备登录提醒\nOS：'+str(device['os'])+'\n浏览器：'+str(device.get('browser','未知'))+'\nWebView / 引擎：'+str(device['webview'])+'\nIP：'+str(device['ip'])
             except (ValueError,TypeError):pass
-        db.execute('''INSERT OR IGNORE INTO agent_notifications
-          (user_id,kind,title,content,created_at,dedupe_key,category,target_page,admin_only)
-          VALUES(?,'activity',?,?,?,?,?,?,?)''',
-          (user_id,title,content,row['created_at'],'event:'+str(row['id']),category,page,int(management)))
-    db.execute('INSERT INTO agent_activity_cursors VALUES(?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET last_event=excluded.last_event,admin=excluded.admin',(user_id,upper,int(admin)))
+        projected.append((user_id,title,content,row['created_at'],'event:'+str(row['id']),category,page,int(management)))
+    if projected:
+        db.execute("""
+            INSERT INTO agent_notifications(user_id,kind,title,content,created_at,dedupe_key,category,target_page,admin_only)
+            SELECT user_id,'activity',title,content,created_at,dedupe_key,category,target_page,admin_only
+            FROM unnest(?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::bigint[])
+                 WITH ORDINALITY AS item(user_id,title,content,created_at,dedupe_key,category,target_page,admin_only,ordinal)
+            ORDER BY ordinal ON CONFLICT DO NOTHING
+        """, tuple(list(column) for column in zip(*projected)))
+    db.execute("""
+        INSERT INTO agent_activity_cursors(user_id,admin,activity_snapshot)
+        VALUES(?,?,?::pg_snapshot)
+        ON CONFLICT(user_id,id) DO UPDATE SET admin=excluded.admin,activity_snapshot=excluded.activity_snapshot
+    """, (user_id, int(admin), state['current']))
     return admin
 
 
@@ -82,7 +113,7 @@ def visible_notifications(user_id, admin):
                  + ' AND ' + SOUL_NOTIFICATION_VISIBILITY + ' AND ' + activity)
     if not admin:
         condition += ' AND admin_only=0'
-    return condition, (user_id, *values)
+    return condition, (user_id, user_id, *values)
 
 
 def count_unread(db, condition, values):
@@ -103,8 +134,8 @@ class AgentInbox:
             if admin is not None:
                 yield db, admin
                 return
-        # The shared audit cursor must not pass an earlier, uncommitted event from another account.
-        with self.database.connect(write=True) as db:
+        # A concurrent reader of this inbox must not overwrite a newer projection.
+        with self.database.connect(write=True, account_scope=user_id) as db:
             yield db, sync_activity(db, user_id)
 
     def unread_count(self, user_id):
@@ -117,27 +148,39 @@ class AgentInbox:
         if category not in ('all','chat','request','notification','activity') or len(search)>200:raise HTTPException(422,'消息分类或搜索无效')
         with self._synced_inbox(user_id) as (db, admin):
             base,base_values=visible_notifications(user_id,admin)
-            condition=' AND read_at IS NULL' if unread or status=='unread' else ' AND read_at IS NOT NULL' if status=='read' else ''
-            values=list(base_values)
-            if category!='all':condition+=' AND category=?';values.append(category)
-            if search:condition+=" AND strpos(lower(title||' '||content),lower(?))>0";values.append(search)
-            if condition:
-                count=count_unread(db,base,base_values)
-                total=count if condition==' AND read_at IS NULL' else db.execute('SELECT COUNT(*) FROM agent_notifications WHERE '+base+condition,values).fetchone()[0]
-            else:
-                total,count=db.execute('SELECT COUNT(*),COUNT(*) FILTER (WHERE read_at IS NULL) FROM agent_notifications WHERE '+base,base_values).fetchone()
-            offset=min(offset,((max(total,1)-1)//10)*10)
-            rows=db.execute("""SELECT id,kind,category,target_page,admin_only,session_id,task_id,title,content,created_at,read_at,
-                CASE WHEN kind='request' THEN (
-                    SELECT CASE WHEN d.rejected=1 THEN 'rejected' WHEN d.accepted=1 THEN 'accepted'
-                        WHEN d.status='awaiting_acceptance' THEN 'pending' END
-                    FROM agent_dialogues d JOIN agent_task_members m ON m.task_id=d.id AND m.user_id=d.target_user_id
-                    WHERE d.id=agent_notifications.task_id AND d.target_user_id=agent_notifications.user_id
-                      AND d.delivery_mode<>'message' AND m.hidden=0
-                ) END AS task_request_state
-                FROM agent_notifications WHERE """+base+condition+
-                ' ORDER BY avatar_utc_time(created_at) DESC,id DESC LIMIT 10 OFFSET ?',(*values,offset)).fetchall()
-        return {'items':[dict(r) for r in rows],'total':total,'unread':count,'offset':offset,'limit':10}
+            filters, values = [], []
+            if unread or status=='unread':
+                filters.append('read_at IS NULL')
+            elif status=='read':
+                filters.append('read_at IS NOT NULL')
+            if category!='all':
+                filters.append('category=?')
+                values.append(category)
+            if search:
+                filters.append("strpos(lower(title||' '||content),lower(?))>0")
+                values.append(search)
+            result = db.execute("""
+                WITH visible AS MATERIALIZED (
+                    SELECT id,kind,category,target_page,admin_only,session_id,task_id,title,content,created_at,read_at,
+                           user_id, """ + (' AND '.join(filters) or 'true') + """ AS matched
+                    FROM agent_notifications WHERE """ + base + """
+                ), counts AS (
+                    SELECT count(*) FILTER (WHERE matched) AS total,count(*) FILTER (WHERE read_at IS NULL) AS unread
+                    FROM visible
+                ), page AS (
+                    SELECT total,unread,least(?,(greatest(total,1)-1)/10*10) AS page_offset FROM counts
+                )
+                SELECT total,unread,page_offset,coalesce((
+                    SELECT jsonb_agg(to_jsonb(item) ORDER BY avatar_utc_time(item.created_at) DESC,item.id DESC)
+                    FROM (
+                        SELECT id,kind,category,target_page,admin_only,session_id,task_id,title,content,created_at,read_at,
+                               CASE WHEN kind='request' THEN avatar_inbox_task_state(task_id,user_id) END AS task_request_state
+                        FROM visible WHERE matched ORDER BY avatar_utc_time(created_at) DESC,id DESC
+                        LIMIT 10 OFFSET (SELECT page_offset FROM page)
+                    ) item
+                ),'[]'::jsonb) AS items FROM page
+            """, (*values, *base_values, offset)).fetchone()
+        return {'items':result['items'],'total':result['total'],'unread':result['unread'],'offset':result['page_offset'],'limit':10}
 
     def change(self,user_id,identifier,action):
         self.change_many(user_id,[identifier],action)
@@ -159,7 +202,7 @@ class AgentInbox:
 
 
     def delete_all(self,user_id):
-        with self.database.connect(write=True) as db:
+        with self.database.connect(write=True, account_scope=user_id) as db:
             admin=sync_activity(db,user_id)
             visible,values=visible_notifications(user_id,admin)
             count=db.execute('UPDATE agent_notifications SET deleted_at=? WHERE '+visible,(now(),*values)).rowcount

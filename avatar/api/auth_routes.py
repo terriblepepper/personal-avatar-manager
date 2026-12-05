@@ -1,5 +1,4 @@
 import hashlib
-import json
 import asyncio
 from avatar.api.middleware import client_address
 from fastapi import APIRouter
@@ -93,11 +92,8 @@ def login(body: LoginRequest, request: Request, response: Response):
 # 输入：user 来自 current_user 权限依赖。
 # 结果与约束：账户字典剔除内部 csrf 字段后单独返回 csrf；profile 会话使用受限角色呈现。
 @router.get("/auth/me")
-def me(request: Request, user=Depends(auth.current_user)):
-    with request.app.state.database.connect() as db:
-        row = db.execute("SELECT draft FROM profile_records WHERE user_id=?", (user["id"],)).fetchone()
+async def me(user=Depends(auth.current_profile_user)):
     public = {k: v for k, v in user.items() if k != "csrf"}
-    public["profile_name"] = json.loads(row[0]).get("name", "") if row else ""
     return {"user": public, "csrf": user["csrf"]}
 
 

@@ -30,19 +30,21 @@ class ManagementTaskError(ValueError):
 
 
 def initialize_system_tasks(db):
-    db.execute("""CREATE TABLE IF NOT EXISTS system_management_tasks(
-        local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
-        session_key TEXT NOT NULL, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
-        command_id TEXT NOT NULL, document TEXT NOT NULL, deadline DOUBLE PRECISION,
-        PRIMARY KEY(local_aic,peer_aic,group_id,session_key,task_id),
-        UNIQUE(local_aic,peer_aic,group_id,session_key,command_id))""")
-    db.execute("""CREATE TABLE IF NOT EXISTS system_management_continuations(
-        local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
-        session_key TEXT NOT NULL, task_id TEXT NOT NULL, command_id TEXT NOT NULL,
-        PRIMARY KEY(local_aic,peer_aic,group_id,session_key,command_id),
-        FOREIGN KEY(local_aic,peer_aic,group_id,session_key,task_id)
-            REFERENCES system_management_tasks ON DELETE CASCADE)""")
-    db.execute("ALTER TABLE system_management_tasks ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ")
+    migrated = db.execute("SELECT to_regclass('avatar_system_write_system_management_tasks') IS NOT NULL").fetchone()[0]
+    if not migrated:
+        db.execute("""CREATE TABLE IF NOT EXISTS system_management_tasks(
+            local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
+            session_key TEXT NOT NULL, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
+            command_id TEXT NOT NULL, document TEXT NOT NULL, deadline DOUBLE PRECISION,
+            PRIMARY KEY(local_aic,peer_aic,group_id,session_key,task_id),
+            UNIQUE(local_aic,peer_aic,group_id,session_key,command_id))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS system_management_continuations(
+            local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
+            session_key TEXT NOT NULL, task_id TEXT NOT NULL, command_id TEXT NOT NULL,
+            PRIMARY KEY(local_aic,peer_aic,group_id,session_key,command_id),
+            FOREIGN KEY(local_aic,peer_aic,group_id,session_key,task_id)
+                REFERENCES system_management_tasks ON DELETE CASCADE)""")
+        db.execute("ALTER TABLE system_management_tasks ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ")
     # Older WIT imports kept the original command history but omitted its skill lock.
     db.execute("""UPDATE system_management_tasks SET document=jsonb_set(document::jsonb, '{_skill}',
         document::jsonb#>'{commandHistory,0,commandParams,skillId}')::text
@@ -51,6 +53,8 @@ def initialize_system_tasks(db):
     db.execute("""UPDATE system_management_tasks
         SET finished_at=COALESCE((document::jsonb->'status'->>'stateChangedAt')::timestamptz,CURRENT_TIMESTAMP)
         WHERE finished_at IS NULL AND document::jsonb->'status'->>'state' IN ('completed','canceled','failed','rejected')""")
+    if migrated:
+        return
     db.execute("""CREATE INDEX IF NOT EXISTS system_management_expiry ON system_management_tasks(local_aic,finished_at)
         WHERE finished_at IS NOT NULL""")
     db.execute("""CREATE TABLE IF NOT EXISTS system_management_receipts(

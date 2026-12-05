@@ -79,9 +79,9 @@ class MaterialFolders:
         with self.database.connect() as db:
             rows=db.execute('SELECT path,caption,visibility FROM material_folders WHERE user_id=? ORDER BY path',(user_id,)).fetchall()
             settings={r['path']:r['visibility'] for r in rows}
-            return {'quota':self.files.quota(db,user_id), 'items':[r['path'] for r in rows], 'captions':{r['path']:r['caption'] for r in rows},
-                    'visibility':{p:folder_visibility(settings,p) for p in settings},
-                    'updated_at':self.files.collection_date(user_id,db)}
+            return {**self.files.collection_stats(db,user_id),
+                    'items':[r['path'] for r in rows], 'captions':{r['path']:r['caption'] for r in rows},
+                    'visibility':{p:folder_visibility(settings,p) for p in settings}}
 
     def create(self,user,body):
         path=validate_path(body.path)
