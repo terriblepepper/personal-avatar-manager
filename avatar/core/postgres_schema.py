@@ -7,6 +7,7 @@ from avatar.core.chat_messages import install_chat_table_functions
 from avatar.core.migrations.chat_references import chat_references_migrated, migrate_chat_references
 from avatar.core.migrations.everos_records import everos_records_migrated, install_everos_records
 from avatar.core.migrations.identity_records import identity_records_migrated, migrate_identity_records
+from avatar.core.migrations.loop_records import loop_records_migrated, migrate_loop_records
 from avatar.core.migrations.user_data import (account_records_migrated, install_port_lookup,
                                              install_user_data_parent, migrate_account_records,
                                              migrate_private_records, migrate_user_data, private_records_migrated)
@@ -63,7 +64,8 @@ def install_core_schema(connection, *, install_directory=None):
     if not session_skills_migrated(connection):
         for statement in chat.CHAT_SESSION_SKILLS_LEGACY:
             connection.execute(statement)
-    for statement in (*HELPERS, *RUNS):
+    legacy_runs = () if loop_records_migrated(connection) else RUNS
+    for statement in (*HELPERS, *legacy_runs):
         if auth_migrated:
             statement = statement.replace('REFERENCES users(id)', f'REFERENCES {IDENTITY_INDEX}(id)')
         if aip_migrated:
@@ -94,6 +96,8 @@ def install_core_schema(connection, *, install_directory=None):
         migrate_chat_references(connection)
     if chat_references_migrated(connection):
         migrate_session_skills(connection)
+    if session_skills_migrated(connection):
+        migrate_loop_records(connection)
     install_dispatch(connection, account_records=account_records_migrated(connection),
                      identity_records=identity_records_migrated(connection), auth_records=auth_records_migrated(connection))
     install_port_lookup(connection)
