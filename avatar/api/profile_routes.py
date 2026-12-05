@@ -4,6 +4,7 @@ from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import Request
 from fastapi import Response
+from fastapi.responses import JSONResponse
 from typing import Literal
 import avatar.accounts.auth as auth
 from avatar.profiles.schemas import DraftRequest
@@ -19,7 +20,7 @@ router = APIRouter()
 # 输入：user 仅用于保证已登录及临时会话范围允许。
 # 结果与约束：返回字段名称、控件、身份范围和默认隐私定义，不返回个人数据。
 @router.get("/profile-fields")
-def profile_fields(user=Depends(auth.current_user)):
+async def profile_fields(user=Depends(auth.current_user)):
     return catalog()
 
 
@@ -36,7 +37,7 @@ def public_avatar(aic: str, request: Request):
 # 结果与约束：仅查询本人资料、申请、分身与用量，并由服务脱敏配置。
 @router.get("/me")
 def overview(request: Request, user=Depends(auth.current_user)):
-    return request.app.state.service.overview(user["id"], access_scope=user["access_scope"])
+    return JSONResponse(request.app.state.service.overview(user["id"], access_scope=user["access_scope"]))
 
 
 # 职责：保存当前账户的个人资料草稿。

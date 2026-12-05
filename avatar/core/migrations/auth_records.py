@@ -57,15 +57,112 @@ def _install_keys(connection, schema, kinds):
             ORDER BY priority,k.user_id LIMIT 1
         $body$
     """).format(schema))
-    connection.execute(sql.SQL(f"""
-        CREATE FUNCTION avatar_account_is_admin() RETURNS boolean
-        LANGUAGE sql STABLE SECURITY DEFINER SET search_path TO {{}}, pg_temp AS $body$
-            SELECT EXISTS (SELECT FROM {PARENT} WHERE record_kind='users' AND id=-17
-               AND user_id=nullif(current_setting('avatar.user_id',true),'') AND auth_role IN ('admin','super_admin'))
-        $body$
-    """).format(schema))
+    install_admin_check(connection, schema)
     connection.execute("""REVOKE EXECUTE ON FUNCTION avatar_auth_digest(text,text), avatar_register_auth_keys(),
         avatar_find_login_account(text,text), avatar_account_is_admin() FROM PUBLIC""")
+
+
+def install_admin_check(connection, schema):
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE FUNCTION avatar_account_is_admin() RETURNS boolean
+        LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
+        DECLARE
+            account text := nullif(current_setting('avatar.user_id',true),'');
+            owner_table regclass := avatar_storage_partition(account);
+            administrator boolean;
+        BEGIN
+            IF owner_table IS NULL THEN RETURN false; END IF;
+            EXECUTE format($read$
+                SELECT EXISTS(SELECT FROM %s WHERE record_kind='users' AND id=-17
+                      AND user_id=$1 AND auth_role IN ('admin','super_admin'))
+            $read$, owner_table) INTO administrator USING account;
+            RETURN administrator;
+        END $body$
+    """).format(schema))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_account_is_admin() FROM PUBLIC')
+
+
+def install_session_lookup(connection):
+    if first_migration(connection, 'account-session-lookup-v1') and connection.execute("""
+        SELECT EXISTS(SELECT FROM avatar_user_data s WHERE s.record_kind='sessions'
+          AND NOT EXISTS(SELECT FROM avatar_user_record_keys k WHERE k.record_kind='auth:session-token'
+              AND k.business_key=avatar_auth_digest('session-token',s.auth_token)
+              AND (k.user_id,k.storage_id)=(s.user_id,s.id)))
+    """).fetchone()[0]:
+        raise RuntimeError('Existing sessions do not match the restricted token directory')
+    install_session_reader(connection)
+
+
+def install_session_reader(connection):
+    schema = sql.Identifier(connection.execute('SELECT current_schema()').fetchone()[0])
+    install_admin_check(connection, schema)
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE FUNCTION avatar_read_session(token_hash text, current_time_epoch double precision, issuer text, include_profile integer)
+        RETURNS TABLE(id text,username text,role text,is_root bigint,person_type text,student_id text,teacher_id text,
+                      account_status text,account_reason text,email text,phone text,onboarding_stage text,
+                      csrf text,access_scope text,auth_method text,subject text,identity_name text,verified_at text,draft text)
+        LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
+        DECLARE owner text;
+                session_id bigint;
+                source_table text;
+        BEGIN
+            SELECT k.user_id,k.storage_id INTO owner,session_id
+            FROM avatar_user_record_keys k
+            WHERE k.record_kind='auth:session-token'
+              AND k.business_key=avatar_auth_digest('session-token',token_hash);
+            IF NOT FOUND THEN RETURN; END IF;
+            SELECT registered.table_name INTO source_table
+            FROM chat_message_tables registered WHERE registered.user_id=owner;
+            IF NOT FOUND THEN RETURN; END IF;
+            -- Session lookup resolves one owner before opening its physical partition.
+            RETURN QUERY EXECUTE format($read$
+                SELECT u.user_id,u.auth_username,u.auth_role,u.auth_is_root,u.auth_person_type,
+                       u.auth_student_id,u.auth_teacher_id,u.auth_account_status,u.auth_account_reason,u.auth_email,
+                       u.auth_phone,u.auth_onboarding_stage,s.auth_csrf,s.auth_access_scope,s.auth_auth_method,
+                       i.auth_subject,i.auth_username,i.auth_verified_at,
+                       CASE WHEN $4<>0 THEN (
+                           SELECT p.profile_draft FROM %1$I.%2$I p
+                           WHERE p.user_id=$5 AND p.record_kind='profile_records'
+                       ) END
+                FROM %1$I.%2$I s JOIN %1$I.%2$I u
+                  ON u.user_id=$5 AND u.id=-17 AND u.record_kind='users'
+                LEFT JOIN LATERAL (
+                    SELECT o.auth_subject,o.auth_username,o.auth_verified_at FROM %1$I.%2$I o
+                    WHERE o.user_id=$5 AND u.auth_is_root=0
+                      AND (o.record_kind='oidc_identities' OR (o.record_kind='oidc_identity_links' AND o.auth_issuer=$3))
+                    ORDER BY (o.record_kind='oidc_identity_links') DESC LIMIT 1
+                ) i ON true
+                WHERE s.user_id=$5 AND s.id=$6 AND s.record_kind='sessions'
+                  AND s.auth_token=$1 AND s.auth_expires>$2
+            $read$, current_schema(), source_table)
+            USING token_hash,current_time_epoch,issuer,include_profile,owner,session_id;
+        END $body$
+    """).format(schema))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_read_session(text,double precision,text,integer) FROM PUBLIC')
+
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE FUNCTION avatar_usernames(accounts text[]) RETURNS TABLE(id text,username text)
+        LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
+        DECLARE
+            account text;
+            owner_table regclass;
+        BEGIN
+            IF nullif(current_setting('avatar.user_id',true),'') IS NULL
+                AND NOT avatar_wire_service_access() THEN RETURN; END IF;
+            FOR account IN SELECT DISTINCT unnest(accounts)
+            LOOP
+                IF account IS NULL OR account='' THEN CONTINUE; END IF;
+                owner_table := avatar_storage_partition(account);
+                IF owner_table IS NOT NULL THEN
+                    RETURN QUERY EXECUTE format($read$
+                        SELECT user_id,auth_username FROM %s WHERE user_id=$1 AND id=-17 AND record_kind='users'
+                    $read$, owner_table) USING account;
+                END IF;
+            END LOOP;
+        END
+        $body$
+    """).format(schema))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_usernames(text[]) FROM PUBLIC')
 
 
 def _copy_records(connection, table, fields, source, identifier):

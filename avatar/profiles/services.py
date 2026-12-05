@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from fastapi import HTTPException
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.db import dump, event, now
-from avatar.core.activity_visibility import event_scope
+from avatar.core.activity_visibility import event_scope, event_source
 from avatar.profiles.schemas import Profile
 from avatar.protocols.identity.acs import resolve_input, build_acs, public_base_url
 from avatar.protocols.errors import RegistrationFailure
@@ -14,7 +14,6 @@ from avatar.contracts.profile_fields import public_profile, FIXED_PUBLIC_FIELDS
 from avatar.core.revisions import next_modified_at
 from avatar.models.model_settings import ModelSettingsService
 from avatar.profiles.identity import save_identity
-from avatar.models.embedding import EmbeddingSettings
 from avatar.protocols.identity.ontology import avatar_ontology_paths
 from avatar.protocols.registration.direct import personal_input, signed_input, active_input, require_profile
 from avatar.protocols.transport.endpoints import entity_endpoint
@@ -88,21 +87,27 @@ class AvatarService:
     # 结果与约束：返回前端个人中心数据，隐藏 Key；上次修改时间直接读取资料日期，不受审核状态改变影响。
     def overview(self, user_id, *, access_scope="full", db=None):
         with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            p = db.execute("SELECT * FROM profile_records WHERE user_id=?", (user_id,)).fetchone()
-            agent = db.execute("SELECT * FROM avatar_records WHERE user_id=?", (user_id,)).fetchone()
-            history = db.execute("SELECT s.*,u.username AS reviewer_name FROM profile_submissions s LEFT JOIN users u ON u.id=s.reviewer WHERE s.user_id=? ORDER BY submitted_at DESC", (user_id,)).fetchall()
-            admin = access_scope == 'full' and bool(db.execute("SELECT role IN (?,?) FROM users WHERE id=?", (*ADMIN_ROLES, user_id)).fetchone()[0])
-            scope,values=event_scope(user_id,admin)
-            events = db.execute("SELECT e.* FROM audit_events e WHERE "+scope+" ORDER BY e.id DESC LIMIT 50",values).fetchall()
-            calls = db.execute("SELECT provider,model,usage,created_at,purpose FROM model_calls WHERE user_id=? ORDER BY id DESC LIMIT 20", (user_id,)).fetchall()
-            bindings=db.execute('SELECT platform,account_id,created_at FROM platform_bindings WHERE user_id=?',(user_id,)).fetchall()
-            embedding_configured=EmbeddingSettings.configured(db,user_id)
+            base = db.execute('SELECT * FROM avatar_own_profile_overview(?)', (user_id,)).fetchone()
+            p, agent, history = base['profile'], base['agent'], base['history']
+            reviewers = list({row['reviewer'] for row in history if row['reviewer']})
+            names = ({row[0]:row[1] for row in db.execute(
+                'SELECT id,username FROM avatar_usernames(?::text[])', (reviewers,),
+            )} if reviewers else {})
+            for row in history:
+                row['reviewer_name'] = names.get(row['reviewer'])
+            admin = access_scope == 'full' and bool(base['is_admin'])
+            scope, values = event_scope(user_id, admin)
+            source, parameters = event_source(user_id, admin)
+            events = db.execute('SELECT e.* FROM ' + source + ' WHERE ' + scope + ' ORDER BY e.id DESC LIMIT 50',
+                                (*parameters, *values)).fetchall()
+            calls, bindings = base['calls'], base['bindings']
+            embedding_configured = base['embedding_configured']
             model_settings = self.models.get(user_id, db)
             files = self.attachments.inventory(user_id, db=db)
             by_id = {item['id']: item for item in files}
-            files_modified_at = self.attachments.collection_date(user_id, db)
+            files_modified_at = base['files_modified_at']
             draft,content,document,validation=self._draft_acs(db,user_id,p,agent)
-            job=db.execute('SELECT j.registration_phase,j.error,j.status FROM provision_jobs j JOIN profile_submissions s ON s.id=j.submission_id WHERE s.user_id=? ORDER BY j.updated_at DESC LIMIT 1',(user_id,)).fetchone()
+            job = base['registration']
         profile = dict(p) if p else {"draft": "{}", "last_modified_at": "", "status": "draft", "reason": ""}
         profile['registration'] = dict(job) if job else None
         profile["draft"] = draft
@@ -349,7 +354,8 @@ class AvatarService:
     def save_settings(self, user, settings):
         with self.database.connect(write=True) as db:
             for key, value in settings.model_dump().items():
-                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (key, dump(value)))
+                db.execute("""INSERT INTO settings(key,value) VALUES(?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (key, dump(value)))
             event(db, user["id"], user["username"], "更新平台 URL 配置", actor_id=user['id'])
         return settings.model_dump()
 

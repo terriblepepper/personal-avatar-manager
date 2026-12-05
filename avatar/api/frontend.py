@@ -1,5 +1,6 @@
 """Serve the built Vue app without turning API or asset errors into HTML."""
 from pathlib import Path
+from stat import S_ISREG
 from avatar.api.middleware import SHELL_CSP
 import re
 from fastapi import HTTPException
@@ -54,9 +55,13 @@ def mount_frontend(app, dist: Path):
         if page not in PAGES and not re.fullmatch(r'admin/[\w-]+', page):
             raise HTTPException(404, '页面不存在')
         index = dist / 'index.html'
-        if not index.is_file():
+        try:
+            file_stat = index.stat()
+        except OSError:
+            file_stat = None
+        if file_stat is None or not S_ISREG(file_stat.st_mode):
             raise HTTPException(503, '缺少 Vue 构建产物，请在 frontend 目录执行 npm ci 和 npm run build')
-        return FileResponse(index, headers={
+        return FileResponse(index, stat_result=file_stat, headers={
             'Cache-Control': 'no-cache', 'Referrer-Policy': 'no-referrer',
             'Content-Security-Policy': SHELL_CSP,
         })

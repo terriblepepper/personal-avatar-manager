@@ -1,11 +1,6 @@
 """个人动态按稳定操作者隔离；管理员另接收仍待处理的新申请。"""
 
-REVIEW_REQUEST = """(
- (e.action='soul 构建完成，等待审核' AND EXISTS (SELECT 1 FROM soul_builds b WHERE b.id=e.detail AND b.user_id=e.user_id AND b.status='pending')) OR
- (e.action IN ('提交创建审核','提交更新审核') AND EXISTS (
-   SELECT 1 FROM profile_submissions s WHERE s.user_id=e.user_id AND s.status='pending'
-   AND e.detail='资料修改于 '||s.last_modified_at))
-)"""
+REVIEW_REQUEST = 'avatar_review_request_visible(e.user_id,e.action,e.detail)'
 
 
 def event_scope(user_id, admin):
@@ -14,6 +9,19 @@ def event_scope(user_id, admin):
 
 
 
+def event_source(user_id, admin):
+    if not admin:
+        return 'audit_events e', ()
+    return 'avatar_audit_event_rows(?,true,NULL::pg_snapshot) e', (user_id,)
+
+
 def notification_scope(user_id, admin):
+    if not admin:
+        return "(kind!='activity' OR dedupe_key IN (SELECT avatar_own_event_keys(?)))", (user_id,)
     scope, values=event_scope(user_id,admin)
-    return "(kind!='activity' OR EXISTS (SELECT 1 FROM audit_events e WHERE dedupe_key='event:'||e.id AND "+scope+'))', values
+    return (
+        "(kind!='activity' OR dedupe_key IN ("
+        "SELECT 'event:'||e.id FROM avatar_audit_event_rows(?,?<>0,NULL::pg_snapshot) e WHERE "
+        + scope + '))',
+        (user_id, admin, *values),
+    )

@@ -25,7 +25,7 @@ PageSearch = Annotated[str, Query(max_length=200)]
 ShortPageSearch = Annotated[str, Query(max_length=100)]
 
 
-def owner(user=Depends(auth.current_user)):
+async def owner(user=Depends(auth.current_user)):
     if user.get('access_scope', 'full') != 'full':
         raise HTTPException(403, '知识库仅允许本人完整会话访问')
     return user

@@ -12,7 +12,6 @@ from avatar.conversation.schemas import ConversationTitleRequest
 from pydantic import StrictBool
 from avatar.api.streaming import chat_response, submit_generation
 from avatar.conversation.jobs.store import GenerationStore
-from avatar.models.embedding import EmbeddingSettings
 from avatar.skills.policy import require_skills_enabled
 
 
@@ -33,21 +32,39 @@ def messages(request: Request, channel: str = "assistant", conversation_id: str 
 @router.get('/conversations')
 def conversations(request: Request, channel: str = 'avatar', personal: bool=False, user=Depends(auth.current_user)):
     chat = request.app.state.chat
-    default = chat.session(user['id'],channel)
-    rows = chat.memory.list(user['id'],channel)
-    if personal:
-        other='assistant' if channel=='avatar' else 'avatar'
-        rows+=chat.memory.list(user['id'],other)
-        rows.sort(key=lambda row:row['updated_at'],reverse=True)
+    account = user['id']
+
+    def listed(db=None):
+        rows = chat.memory.list(account, channel, db=db)
+        if personal:
+            other = 'assistant' if channel=='avatar' else 'avatar'
+            rows += chat.memory.list(account, other, db=db)
+            rows.sort(key=lambda row:row['updated_at'], reverse=True)
+        return rows
+
+    with chat.service.database.connect() as db:
+        status = db.execute("""
+            WITH own_avatar AS (SELECT aic,last_modified_at FROM avatar_records WHERE user_id=?)
+            SELECT avatar_embedding_configured(?) AS embedding_configured,
+                (SELECT aic FROM own_avatar) AS aic,
+                (SELECT greatest(a.last_modified_at,
+                    (SELECT updated_at FROM attachment_collections WHERE user_id=?),
+                    (SELECT updated_at FROM agent_skill_collections WHERE user_id=?)
+                 ) FROM own_avatar a) AS revision
+        """, (account,account,account,account)).fetchone()
+        rows = listed(db)
+    embedding_configured, revision = status['embedding_configured'], status['revision']
+    target = status['aic'] if channel=='avatar' else 'onboarding' if channel=='assistant' else None
+    default_id = chat.memory.default_id(account,channel,target,account,'web') if target is not None else None
+    if not any(row['id']==default_id and row['channel']==channel and row['target_aic']==target for row in rows):
+        default_id = chat.session(account,channel)['id']
+        if not any(row['id']==default_id for row in rows):
+            rows = listed()
     children = {}
     selected = any(row.get('selected_aic') for row in rows) and channel == 'assistant' and not personal
     targets = {t['aic']: t for t in chat.assistant_router.catalog()} if selected else {}
-    with chat.service.database.connect() as db:
-        embedding_configured = EmbeddingSettings.configured(db, user['id'])
-        revision = db.execute("""SELECT greatest(a.last_modified_at, f.updated_at, s.updated_at)
-            FROM avatar_records a LEFT JOIN attachment_collections f ON f.user_id=a.user_id
-            LEFT JOIN agent_skill_collections s ON s.user_id=a.user_id WHERE a.user_id=?""", (user['id'],)).fetchone()
-        if targets:
+    if targets:
+        with chat.service.database.connect() as db:
             children = {(c['parent_id'],c['target_aic']): c for c in db.execute("""
                 SELECT c.parent_id,c.target_aic,c.summary_through,c.summary_profile_modified_at,c.compression_count,
                     greatest(a.last_modified_at, f.updated_at, s.updated_at) AS revision
@@ -57,7 +74,7 @@ def conversations(request: Request, channel: str = 'avatar', personal: bool=Fals
                 WHERE c.platform='dingdang' AND c.parent_id=ANY(?::text[])""", ([r['id'] for r in rows],))}
     for row in rows:
         row['memory_active'] = bool((channel == 'avatar' or personal) and row['summary_through'] and revision
-                                    and row['summary_profile_modified_at'].split('|',1)[0] == revision[0])
+                                    and row['summary_profile_modified_at'].split('|',1)[0] == revision)
         row['selected_target'] = None
         target = targets.get(row.get('selected_aic'))
         if target:
@@ -65,7 +82,8 @@ def conversations(request: Request, channel: str = 'avatar', personal: bool=Fals
             child = children.get((row['id'], target['aic']))
             row['memory_active'] = bool(child and child['summary_through'] and child['summary_profile_modified_at'] == child['revision'])
             row['compression_count'] = child['compression_count'] if child else 0
-    default_id=next((row['id'] for row in rows if row['message_count']),default['id']) if personal else default['id']
+    if personal:
+        default_id = next((row['id'] for row in rows if row['message_count']), default_id)
     return {'default_id':default_id,'items':rows,'embedding_configured':embedding_configured}
 
 

@@ -1,6 +1,7 @@
 # 模块说明：认证服务：密码哈希、注册、会话、CSRF及联系方式；平台核验由独立适配器负责。
 import hashlib
 import hmac
+import json
 import secrets
 from psycopg import IntegrityError
 import time
@@ -99,7 +100,9 @@ def _rate_limit(db, table, key, current, owner=None):
 
 def _save_rate_limit(db, table, key, attempts, reset, owner=None):
     if not owner:
-        db.execute(f"INSERT OR REPLACE INTO {table} VALUES(?,?,?)", (key, attempts, reset))
+        db.execute(f"""INSERT INTO {table}(key,attempts,reset_at) VALUES(?,?,?)
+            ON CONFLICT(key) DO UPDATE SET attempts=excluded.attempts,reset_at=excluded.reset_at""",
+                   (key, attempts, reset))
         return
     db.execute(f"DELETE FROM {table} WHERE key=?", (key,))
     db.execute("""INSERT INTO avatar_user_data(id,user_id,record_kind,auth_limit_kind,auth_limit_key,auth_attempts,auth_expires)
@@ -182,22 +185,31 @@ async def current_user(request: Request):
 
 @service_database_access()
 def _authenticated_user(request: Request):
-    token = request.cookies.get("avatar_session", "")
+    token = request.cookies.get("avatar_session")
+    if not token:
+        raise HTTPException(401, "请先登录")
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    route = request.scope.get('route')
+    include_profile = getattr(route, 'path', request.url.path) == '/api/auth/me'
     with request.app.state.database.connect() as db:
-        row = db.execute("SELECT u.id,u.username,u.role,u.is_root,u.person_type,u.student_id,u.teacher_id,u.account_status,u.account_reason,u.email,u.phone,u.onboarding_stage,s.csrf,s.access_scope,s.auth_method FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires>?",
-                         (hashlib.sha256(token.encode()).hexdigest(), time.time())).fetchone()
+        row = db.execute("SELECT * FROM avatar_read_session(?,?,?,?)", (
+            token_hash, time.time(), request.app.state.settings.oidc_issuer.rstrip('/'), int(include_profile),
+        )).fetchone()
         if not row:
             raise HTTPException(401, "请先登录")
         if request.method not in ("GET", "HEAD", "OPTIONS"):
             if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), row["csrf"]):
                 raise HTTPException(403, "会话校验失败，请刷新页面")
-        user=dict(row)
-        if user['role'] in ADMIN_ROLES:
-            user['onboarding_stage'] = 'done'
-        identity=db.execute('SELECT subject,username,verified_at FROM oidc_identity_links WHERE user_id=? AND issuer=?',
-                            (user['id'], request.app.state.settings.oidc_issuer.rstrip('/'))).fetchone()
-        if not identity:
-            identity=db.execute('SELECT subject,username,verified_at FROM oidc_identities WHERE user_id=?',(user['id'],)).fetchone()
+    user = dict(row)
+    if user['role'] in ADMIN_ROLES:
+        user['onboarding_stage'] = 'done'
+    subject = user.pop('subject')
+    verified_at = user.pop('verified_at')
+    identity_username = user.pop('identity_name')
+    draft = user.pop('draft')
+    if include_profile:
+        user['profile_name'] = json.loads(draft).get('name', '') if draft else ''
+    identity = {'subject': subject, 'verified_at': verified_at, 'username': identity_username} if subject is not None else None
     user['oidc_linked']=bool(identity and not user['is_root'])
     user.update(auth_source='oidc' if user['auth_method']=='oidc' and not user['is_root'] else 'local',identity_verified=bool(identity and identity['verified_at'] and not user['is_root']),
                 oidc_subject=identity['subject'] if identity and not user['is_root'] else None,

@@ -95,6 +95,14 @@ class AttachmentService:
         total = db.execute('SELECT coalesce(sum(size),0) FROM attachments WHERE user_id=?',(user_id,)).fetchone()[0]
         return {'used_bytes': total, 'limit_bytes': MAX_STORED_SIZE}
 
+    @staticmethod
+    def collection_stats(db, user_id):
+        row = db.execute("""
+            SELECT (SELECT coalesce(sum(size),0) FROM attachments WHERE user_id=?) AS used_bytes,
+                   coalesce((SELECT updated_at FROM attachment_collections WHERE user_id=?),'') AS updated_at
+        """, (user_id,user_id)).fetchone()
+        return {'quota': {'used_bytes':row['used_bytes'],'limit_bytes':MAX_STORED_SIZE}, 'updated_at':row['updated_at']}
+
     # 职责：接收有界原件并在隔离线程中解析入库。
     # 输入：user 为已认证账户，last_modified_at 可选核对文件集合日期，filename 与 data 为限长文件，caption 可留空后续填写。
     # 结果与约束：上传说明最多 2000 字符但允许空；说明选填，不影响索引或引用，每进程最多两个解析任务，未保存文件可立即删除。

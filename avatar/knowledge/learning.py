@@ -55,12 +55,22 @@ class StyleLearning:
 
     def status(self,user,identifier):
         with self.database.connect() as db:
-            self.conversation(db,user['id'],identifier)
-            can_enable=self.active_build(db,user['id']) is not None
-            setting=db.execute('SELECT * FROM style_learning_settings WHERE conversation_id=? AND user_id=?',(identifier,user['id'])).fetchone()
-            last=db.execute("SELECT b.id,b.status,b.stage,b.error,b.updated_at FROM style_learning_runs r JOIN soul_builds b ON b.id=r.build_id,json_each(r.sources) s WHERE r.user_id=? AND (s.value::jsonb->>'conversation_id')=? ORDER BY r.created_at DESC LIMIT 1",(user['id'],identifier)).fetchone()
-            memory=db.execute('SELECT updated_at FROM style_learning_memory WHERE user_id=?',(user['id'],)).fetchone()
-        return {'enabled':can_enable and bool(setting and setting['enabled']),'can_enable':can_enable,'last':dict(last) if last else None,'learned_at':memory[0] if memory else None}
+            owner = user['id']
+            self.conversation(db,owner,identifier)
+            can_enable = self.active_build(db,owner) is not None
+            state = db.execute("""
+                SELECT (SELECT enabled FROM style_learning_settings WHERE conversation_id=? AND user_id=?) AS enabled,
+                       (SELECT updated_at FROM style_learning_memory WHERE user_id=?) AS learned_at,
+                       (SELECT to_jsonb(last) FROM (
+                            SELECT b.id,b.status,b.stage,b.error,b.updated_at
+                            FROM style_learning_runs r JOIN soul_builds b ON b.id=r.build_id
+                            WHERE r.user_id=? AND b.user_id=?
+                              AND EXISTS (SELECT FROM json_each(r.sources) s WHERE s.value::jsonb->>'conversation_id'=?)
+                            ORDER BY r.created_at DESC LIMIT 1
+                       ) last) AS last
+            """, (identifier, owner, owner, owner, owner, identifier)).fetchone()
+        return {'enabled':can_enable and bool(state['enabled']),'can_enable':can_enable,
+                'last':state['last'],'learned_at':state['learned_at']}
 
     def configure(self,user,identifier,enabled):
         with self.database.connect(write=True,account_scope=user['id']) as db:

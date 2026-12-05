@@ -3,7 +3,7 @@ import json
 from fastapi import HTTPException
 from avatar.accounts.auth import require_admin
 from avatar.accounts.roles import ADMIN_ROLES
-from avatar.core.activity_visibility import event_scope
+from avatar.core.activity_visibility import event_scope, event_source
 from avatar.core.db import now
 from avatar.profiles.admin_reads import agent_details
 
@@ -19,15 +19,23 @@ def record_page(state,user,collection,scope='user',offset=0,search='',status='al
         if collection=='submissions' and not admin:raise HTTPException(403,'仅管理员可读取审核记录')
         source='profile_submissions s JOIN users u ON u.id=s.user_id LEFT JOIN users r ON r.id=s.reviewer'
         fields='s.*,u.username,r.username AS reviewer_name';order='s.submitted_at DESC,s.id DESC'
-        if not admin:where.append('s.user_id=?');values.append(user['id'])
+        if not admin:
+            source = 'profile_submissions s'
+            fields = 's.*'
+            where.append('s.user_id=?');values.append(user['id'])
         if status=='reviewed':where.append("s.status!='pending'")
         elif status!='all':where.append('s.status=?');values.append(status)
-        if search:where.append("strpos(lower(u.username||' '||COALESCE((s.snapshot::jsonb->>'name'),'')||' '||COALESCE((s.snapshot::jsonb->>'avatar_name'),'')),lower(?))>0");values.append(search)
+        if search:
+            username = 'u.username' if admin else '(SELECT username FROM users WHERE id=s.user_id)'
+            where.append("strpos(lower(" + username + "||' '||COALESCE((s.snapshot::jsonb->>'name'),'')||' '||"
+                         "COALESCE((s.snapshot::jsonb->>'avatar_name'),'')),lower(?))>0")
+            values.append(search)
     elif collection=='events':
-        source='audit_events e';fields='e.*';order='e.id DESC'
+        fields='e.*';order='e.id DESC'
         current_admin=user['role'] in ADMIN_ROLES
+        source, parameters = event_source(user['id'], current_admin)
         condition,args=event_scope(user['id'],current_admin)
-        where.append(condition);values.extend(args)
+        where.append(condition);values.extend((*parameters, *args))
     elif collection=='model_calls' and not admin:
         source='model_calls c';fields='c.id,c.provider,c.model,c.usage,c.created_at,c.purpose';order='c.id DESC'
         where.append('c.user_id=?');values.append(user['id'])
@@ -65,10 +73,32 @@ def record_page(state,user,collection,scope='user',offset=0,search='',status='al
     clause=' WHERE '+' AND '.join(where) if where else ''
     with service.database.connect() as db:
         db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-        total=db.execute('SELECT COUNT(*) FROM '+source+clause,values).fetchone()[0]
-        offset=min(offset,((max(total,1)-1)//10)*10)
-        rows=db.execute('SELECT '+fields+' FROM '+source+clause+' ORDER BY '+order+' LIMIT 10 OFFSET ?',[*values,offset]).fetchall()
+        if collection in ('events','history'):
+            page_order = 'id DESC' if collection=='events' else 'submitted_at DESC,id DESC'
+            page = db.execute("""
+                WITH visible AS MATERIALIZED (SELECT """ + fields + ' FROM ' + source + clause + """),
+                bounds AS (
+                    SELECT count(*) AS total,least(?,(greatest(count(*),1)-1)/10*10) AS page_offset FROM visible
+                )
+                SELECT total,page_offset,coalesce((
+                    SELECT jsonb_agg(to_jsonb(item) ORDER BY """ + page_order + """)
+                    FROM (SELECT * FROM visible ORDER BY """ + page_order + """
+                          LIMIT 10 OFFSET (SELECT page_offset FROM bounds)) item
+                ),'[]'::jsonb) AS items FROM bounds
+            """, (*values,offset)).fetchone()
+            rows,total,offset = page['items'],page['total'],page['page_offset']
+        else:
+            total=db.execute('SELECT COUNT(*) FROM '+source+clause,values).fetchone()[0]
+            offset=min(offset,((max(total,1)-1)//10)*10)
+            rows=db.execute('SELECT '+fields+' FROM '+source+clause+' ORDER BY '+order+' LIMIT 10 OFFSET ?',[*values,offset]).fetchall()
         if collection in ('history','submissions'):
+            if not admin and rows:
+                reviewers = {row['reviewer'] for row in rows if row['reviewer']}
+                identities = db.execute('SELECT id,username FROM avatar_usernames(?::text[])',
+                                        ([user['id'], *reviewers],)).fetchall()
+                names = {identity['id']:identity['username'] for identity in identities}
+                for row in rows:
+                    row.update(username=names.get(row['user_id']),reviewer_name=names.get(row['reviewer']))
             items = service.submission_page(db, rows, admin)
         elif collection == 'agents':
             items = agent_details(state, db, rows)

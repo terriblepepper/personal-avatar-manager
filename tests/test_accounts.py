@@ -749,6 +749,17 @@ def test_unread_count_projects_visible_events_and_follows_read_state(context):
         token, *_ = issue_session(db, account, access_scope='profile')
     assert user.get(path, headers={'cookie': 'avatar_session=' + token}).status_code == 403
 
+    # Lower sequence IDs can commit after higher IDs in different transactions.
+    with app.state.database.connect() as earlier:
+        earlier.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(?,'system','较早事件','',?)",
+                        (account, now()))
+        with app.state.database.connect() as later:
+            later.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(?,'system','较晚事件','',?)",
+                          (account, now()))
+        assert '较晚事件' in {row['title'] for row in check(user)}
+        assert '较早事件' not in {row['title'] for row in check(user)}
+    assert '较早事件' in {row['title'] for row in check(user)}
+
     submission = submit(user)
     rows = check(admin)
     request_item = next(item for item in rows if item['category'] == 'request')

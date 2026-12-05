@@ -51,7 +51,7 @@ class QuestionBank:
     def categories(db):
         return [dict(r) for r in db.execute('''SELECT c.*,COUNT(q.id) AS total,
           COALESCE(SUM(q.active),0) AS available FROM soul_question_categories c
-          LEFT JOIN soul_questions q ON q.category_id=c.id GROUP BY c.id ORDER BY c.name,c.id''')]
+          LEFT JOIN soul_questions q ON q.category_id=c.id GROUP BY c.id,c.name,c.active,c.created_at,c.updated_at ORDER BY c.name,c.id''')]
 
     @staticmethod
     def validate_active(db):

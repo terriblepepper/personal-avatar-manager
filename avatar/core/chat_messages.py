@@ -93,6 +93,17 @@ def install_chat_table_functions(connection, *, account_relation="users"):
                 namespace,'message_view_'||table_id,namespace,table_id);
         END $body$
     """).format(schema=schema, account_relation=sql.Identifier(account_relation)))
+    connection.execute(sql.SQL("""
+        CREATE OR REPLACE FUNCTION avatar_storage_partition(account text) RETURNS regclass
+        LANGUAGE sql STABLE STRICT SET search_path TO {}, pg_temp AS $body$
+            SELECT inhrelid::regclass FROM pg_inherits
+            WHERE inhparent='avatar_user_data'::regclass
+              AND inhrelid=to_regclass(format('%I.%I', current_schema(), CASE WHEN account='' THEN
+                'avatar_system_records' ELSE 'chat_messages_u_'||
+                left(encode(sha256(convert_to(account,'UTF8')),'hex'),24) END))
+        $body$
+    """).format(schema))
+    connection.execute('REVOKE EXECUTE ON FUNCTION avatar_storage_partition(text) FROM PUBLIC')
     connection.execute('REVOKE EXECUTE ON FUNCTION avatar_create_message_view(text,text) FROM PUBLIC')
     connection.execute(sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_ensure_user_chat_table(owner_id text) RETURNS text

@@ -56,8 +56,7 @@ class EmbeddingSettings:
 
     @staticmethod
     def configured(db,user_id):
-        row = db.execute('SELECT embedding_configured FROM avatar_model_sources WHERE user_id=?', (user_id,)).fetchone()
-        return bool(row and row[0])
+        return bool(db.execute('SELECT avatar_embedding_configured(?)', (user_id,)).fetchone()[0])
 
     def get(self, user_id, db=None):
         if db is None:
