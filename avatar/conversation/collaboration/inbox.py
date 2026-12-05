@@ -52,10 +52,17 @@ def sync_activity(db,user_id,*,check_only=False):
     rows = db.execute(
         'SELECT e.*,' + (REVIEW_REQUEST if admin else 'false') + ' AS processing_request '
         'FROM avatar_audit_event_rows(?,?<>0,?::pg_snapshot) e '
-        'WHERE ' + scope + ' ORDER BY e.id',
-        (user_id, admin, previous, *values),
+        'WHERE ' + scope + " AND NOT EXISTS (SELECT FROM agent_notifications n "
+        "WHERE n.user_id=? AND n.dedupe_key='event:'||e.id) ORDER BY e.id",
+        (user_id, admin, previous, *values, user_id),
     ).fetchall()
     projected, soul_results = [], set()
+    if any(row['action'] in SOUL_COMPLETIONS for row in rows):
+        soul_results.update(tuple(row) for row in db.execute("""
+            SELECT DISTINCT e.user_id,e.detail FROM avatar_audit_event_rows(?,?<>0,NULL::pg_snapshot) e
+            JOIN agent_notifications n ON n.user_id=? AND n.dedupe_key='event:'||e.id
+            WHERE e.user_id IS NOT NULL AND e.action IN (?,?,?)
+        """, (user_id, admin, user_id, *SOUL_COMPLETIONS)))
     for row in rows:
         action=row['action'];management=row['user_id']!=user_id
         if action in ('上传资料附件','上传知识库素材'):
@@ -68,11 +75,7 @@ def sync_activity(db,user_id,*,check_only=False):
             elif action in ('开始构建 soul','提交 soul 构建'):title='开始构建 soul'
             elif action in SOUL_COMPLETIONS:
                 key = (row['user_id'], row['detail'])
-                if key in soul_results or db.execute(
-                    "SELECT 1 FROM agent_notifications n JOIN audit_events e ON n.dedupe_key='event:'||e.id "
-                    "WHERE n.user_id=? AND e.user_id=? AND e.detail=? AND e.action IN (?,?,?)",
-                    (user_id, *key, *SOUL_COMPLETIONS),
-                ).fetchone():
+                if key in soul_results:
                     continue
                 soul_results.add(key)
                 title='soul 构建完成'
@@ -88,9 +91,14 @@ def sync_activity(db,user_id,*,check_only=False):
                     content='新设备登录提醒\nOS：'+str(device['os'])+'\n浏览器：'+str(device.get('browser','未知'))+'\nWebView / 引擎：'+str(device['webview'])+'\nIP：'+str(device['ip'])
             except (ValueError,TypeError):pass
         projected.append((user_id,title,content,row['created_at'],'event:'+str(row['id']),category,page,int(management)))
-    db.executemany('''INSERT OR IGNORE INTO agent_notifications
-        (user_id,kind,title,content,created_at,dedupe_key,category,target_page,admin_only)
-        VALUES(?,'activity',?,?,?,?,?,?,?)''', projected)
+    if projected:
+        db.execute("""
+            INSERT INTO agent_notifications(user_id,kind,title,content,created_at,dedupe_key,category,target_page,admin_only)
+            SELECT user_id,'activity',title,content,created_at,dedupe_key,category,target_page,admin_only
+            FROM unnest(?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::text[],?::bigint[])
+                 WITH ORDINALITY AS item(user_id,title,content,created_at,dedupe_key,category,target_page,admin_only,ordinal)
+            ORDER BY ordinal ON CONFLICT DO NOTHING
+        """, tuple(list(column) for column in zip(*projected)))
     db.execute("""
         INSERT INTO agent_activity_cursors(user_id,admin,activity_snapshot)
         VALUES(?,?,?::pg_snapshot)

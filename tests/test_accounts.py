@@ -758,7 +758,13 @@ def test_unread_count_projects_visible_events_and_follows_read_state(context):
                           (account, now()))
         assert '较晚事件' in {row['title'] for row in check(user)}
         assert '较早事件' not in {row['title'] for row in check(user)}
-    assert '较早事件' in {row['title'] for row in check(user)}
+    early = next(row for row in check(user) if row['title']=='较早事件')
+    assert user.post(f"/api/notifications/{early['id']}/read").status_code == 200
+    with app.state.database.connect(write=True, account_scope=account) as db:
+        db.execute('UPDATE agent_activity_cursors SET activity_snapshot=NULL WHERE user_id=?', (account,))
+    assert '较早事件' not in {row['title'] for row in check(user)}
+    replayed = [row for row in user.get('/api/notifications').json()['items'] if row['title']=='较早事件']
+    assert len(replayed)==1 and replayed[0]['id']==early['id'] and replayed[0]['read_at']
 
     submission = submit(user)
     rows = check(admin)
