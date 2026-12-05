@@ -235,6 +235,6 @@ export TEST_POSTGRES_URL='postgresql:///avatar_test'
 (cd frontend && npm run test:browser)
 ```
 
-并行创建和回收多套用户分区时，测试库的锁表需求会增加。CI 在初始化专用实例时设置 `max_locks_per_transaction=256`。生产升级在停写窗口执行，并按账户分区数量和并发事务评估锁表容量。
+并行创建和回收多套用户分区时，测试库的锁表需求会增加。CI 初始化专用实例时设置 `max_locks_per_transaction=1024`，以容纳四个测试进程并发创建和回收分区。生产按账户分区数量和并发事务评估锁表容量，在停写窗口调整并重启 PostgreSQL。
 
 测试后端实例使用独立的 `avatar_test_<uuid>` schema，原件使用 `data/test/run-*` 私有工作区。正常结束时各自清理。异常中断后，下次运行检查所属角色、测试标记、数据库锁及活动连接，再回收已停用的 schema；文件工作区按运行标记清理。Vitest 和前端静态构建可独立运行。

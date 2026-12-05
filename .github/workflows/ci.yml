@@ -22,7 +22,7 @@ jobs:
           POSTGRES_USER: avatar_test
           POSTGRES_PASSWORD: avatar_test
           POSTGRES_DB: avatar_test
-          POSTGRES_INITDB_ARGS: --set=max_locks_per_transaction=256
+          POSTGRES_INITDB_ARGS: --set=max_locks_per_transaction=1024
         ports:
           - 5432/tcp
         options: >-
