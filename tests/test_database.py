@@ -1258,6 +1258,9 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
             with admin.transaction():
                 remove_row_security(admin, runtime, worker)
                 assert admin.execute("SELECT to_regprocedure('avatar_visible_rag_records()') IS NULL").fetchone() == (True,)
+                assert admin.execute('''SELECT COUNT(*) FROM pg_proc p CROSS JOIN unnest(%s::name[]) AS app_role
+                    WHERE p.pronamespace=current_schema()::regnamespace AND p.prosecdef
+                      AND has_function_privilege(app_role,p.oid,'EXECUTE')''', ([runtime, worker],)).fetchone() == (0,)
                 admin.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
                     objective,request_id,created_at,updated_at)
                     VALUES('rollback-task','rls-a','a','rls-b','b','x','x','x','x')""")

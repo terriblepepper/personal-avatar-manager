@@ -439,5 +439,7 @@ def remove_row_security(connection, runtime, service, *, only_collaboration=Fals
     connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION {} FROM {}').format(PORT_LOOKUP, roles))
     connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_find_login_account(text,text),'
                                'avatar_consume_bound_entry(text,text,text), avatar_delete_empty_account(text), avatar_account_is_admin() FROM {}').format(roles))
-    connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_aip_delivery(bigint,text,boolean) FROM {}').format(roles))
+    connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION avatar_aip_delivery(bigint,text,boolean),'
+                               'avatar_peer_metadata_allowed(text,boolean), avatar_wire_insert_owner(text),'
+                               'avatar_wire_reverse_fingerprint(text,text,text), avatar_everos_owner(text) FROM {}').format(roles))
     connection.execute(sql.SQL('REVOKE USAGE ON SCHEMA {} FROM {}').format(ns, roles))
