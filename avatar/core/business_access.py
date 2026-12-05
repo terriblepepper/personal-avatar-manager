@@ -29,11 +29,15 @@ MESSAGE_WRITE = "record_kind='agent_dialogue_messages' AND avatar_business_parti
 
 
 def business_policy(default_write, default_read):
-    def predicate(index, default):
-        branches = ' '.join(f"WHEN '{kind}' THEN ({rules[index] or 'false'})" for kind,rules in SHARED.items())
+    reads = {}
+    for kind, (write, read) in SHARED.items():
+        reads[kind] = f'CASE WHEN {OWNER} THEN true ELSE ({read}) END' if write == OWNER and read else read
+
+    def predicate(rules, default):
+        branches = ' '.join(f"WHEN '{kind}' THEN ({rule or 'false'})" for kind, rule in rules.items())
         return f'CASE record_kind {branches} ELSE ({default}) END'
 
-    return predicate(0,default_write), predicate(1,default_read)
+    return predicate({kind: write for kind, (write, _) in SHARED.items()}, default_write), predicate(reads, default_read)
 
 
 def install_business_access(connection, schema, roles):
@@ -105,11 +109,16 @@ def install_business_access(connection, schema, roles):
                AND (n.user_id,n.rnode_source,n.rnode_file_id)=(f.owner,f.source_kind,f.file_key)
         """),
     )
+    # Cache plans across statements so policy checks do not repeatedly plan wide partitions.
     for definition, body, types in functions:
         name = sql.Identifier(definition.split('(',1)[0])
         connection.execute(sql.SQL("""
-            CREATE OR REPLACE FUNCTION {} RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
-            SET search_path TO {},pg_temp AS $body$ {} $body$
+            CREATE OR REPLACE FUNCTION {} RETURNS boolean LANGUAGE plpgsql STABLE SECURITY DEFINER
+            SET search_path TO {},pg_temp AS $body$
+            BEGIN
+                RETURN ({});
+            END
+            $body$
         """).format(sql.SQL(definition),ns,sql.SQL(body)))
         signature = sql.SQL('{}({})').format(name,sql.SQL(types))
         connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION {} FROM PUBLIC').format(signature))
@@ -118,8 +127,12 @@ def install_business_access(connection, schema, roles):
     for name, fields, body in sets:
         relation = sql.Identifier(name)
         connection.execute(sql.SQL("""
-            CREATE OR REPLACE FUNCTION {}() RETURNS TABLE({}) LANGUAGE sql STABLE SECURITY DEFINER
-            SET search_path TO {},pg_temp AS $body$ {} $body$
+            CREATE OR REPLACE FUNCTION {}() RETURNS TABLE({}) LANGUAGE plpgsql STABLE SECURITY DEFINER
+            SET search_path TO {},pg_temp AS $body$
+            BEGIN
+                RETURN QUERY {};
+            END
+            $body$
         """).format(relation,sql.SQL(fields),ns,sql.SQL(body)))
         connection.execute(sql.SQL('REVOKE EXECUTE ON FUNCTION {}() FROM PUBLIC').format(relation))
         connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {}() TO {}').format(relation,roles))
