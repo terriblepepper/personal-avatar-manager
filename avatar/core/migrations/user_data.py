@@ -1,6 +1,7 @@
 """Consolidate typed personal records in the existing account message partitions."""
 from psycopg import sql
 
+from avatar.core.migrations import loop_record_types as loop
 from avatar.core.migrations import chat_reference_types as refs, session_skill_types as skills
 from avatar.core.migrations import everos_record_types as everos, rag_record_types as rag, usage_record_types as usage
 from avatar.core.migrations import aip_record_types as aip, auth_record_types as auth, wire_record_types as wire
@@ -87,7 +88,8 @@ def _predicate(name, identifier):
 
 
 def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False, aip_records=False,
-                      everos_records=False, rag_records=False, usage_records=False, chat_references=False, session_skills=False):
+                      everos_records=False, rag_records=False, usage_records=False, chat_references=False, session_skills=False,
+                      loop_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
@@ -123,6 +125,10 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
     if session_skills:
         layouts = layouts | skills.FIELDS
         records = records | skills.RECORDS
+    if loop_records:
+        layouts = layouts | loop.FIELDS
+        records = records | loop.RECORDS
+        optional = optional | loop.NULLABLE
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -225,6 +231,8 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
         names = refs.COLUMN_NAMES
     if table in skills.RECORDS:
         names = skills.COLUMN_NAMES
+    if table in loop.RECORDS:
+        names = loop.COLUMN_NAMES
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())

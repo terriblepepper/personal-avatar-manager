@@ -13,6 +13,8 @@ from avatar.core.migrations import rag_record_types as rag
 from avatar.core.migrations.rag_records import rag_records_migrated
 from avatar.core.migrations import session_skill_types as skills
 from avatar.core.migrations.session_skill_records import session_skills_migrated
+from avatar.core.migrations import loop_record_types as loop
+from avatar.core.migrations.loop_records import loop_records_migrated
 from avatar.core.migrations import usage_record_types as usage
 from avatar.core.migrations.usage_records import usage_records_migrated
 from avatar.core.migrations import account_record_types as account, identity_record_types as identity, wire_record_types as wire
@@ -38,12 +40,12 @@ CHAT = ('chat_conversations', 'chat_files')
 COLLABORATION = ('agent_peer_sessions', 'agent_dialogues', 'agent_dialogue_messages',
                  'agent_task_files', 'agent_shared_workspaces')
 POLICY_TABLES = {*(set(PRIVATE) - RECORDS.keys()), *MATERIAL_READ, *RAG, *CHAT, *COLLABORATION,
-                 'chat_message_tables', 'agent_loop_runs', 'agent_loop_chunks',
+                 'chat_message_tables',
                  *auth.PRELOGIN, 'agent_session_members', 'agent_task_members', PARENT, identity.SYSTEM_PARTITION} | ({'town_visitor_requests'} - RECORDS.keys())
 # These domains still rely on application authorization. New tables require an explicit review.
 APPLICATION_AUTHORIZED = frozenset("""
     account_reviews active_souls agent_activity_cursors agent_dialogue_controls agent_dialogue_preferences
-    agent_intents agent_loop_chunks agent_loop_runs agent_notifications agent_peer_auto_accept agent_pending_inputs
+    agent_intents agent_notifications agent_peer_auto_accept agent_pending_inputs
     agent_protocol_controls agent_request_receipts agent_session_members agent_skill_collections agent_skills
     agent_task_members agent_task_memories attachment_collections audit_events avatar_aip_task_commands
     avatar_aip_tasks avatar_direct_receipts avatar_dispatch_events avatar_entity_ports avatar_identity_changes
@@ -186,7 +188,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW}:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | loop.RECORDS.keys() | loop.WRITE_VIEWS:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -281,9 +283,6 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
         policy(connection, (schema, table), runtime, service, rule)
     if 'town_visitor_requests' not in RECORDS:
         policy(connection, (schema, 'town_visitor_requests'), runtime, service, f'owner_id={IDENTITY}')
-    policy(connection, (schema, 'agent_loop_runs'), runtime, service, f'owner={IDENTITY}')
-    policy(connection, (schema, 'agent_loop_chunks'), runtime, service,
-           f'EXISTS (SELECT FROM agent_loop_runs r WHERE r.id=agent_loop_chunks.run AND r.owner={IDENTITY})')
     users = sql.Identifier(schema, 'users')
     role = sql.Identifier(runtime)
     connection.execute(sql.SQL('REVOKE SELECT, INSERT, UPDATE, DELETE ON {} FROM {}').format(users, role))
@@ -424,7 +423,9 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Chat reference migration is required')
     if not session_skills_migrated(connection):
         raise ValueError('Session skill record migration is required')
-    expected_views = {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not loop_records_migrated(connection):
+        raise ValueError('Loop checkpoint migration is required')
+    expected_views = loop.RECORDS.keys() | loop.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}

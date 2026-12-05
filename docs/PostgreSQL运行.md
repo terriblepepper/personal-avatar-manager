@@ -180,6 +180,10 @@ pg_restore --exit-on-error --single-transaction --dbname=avatar_restore /secure/
 
 `user-data-session-skills-v12` 将会话技能授权写入会话所有者分区。保留技能与会话归属校验、授权值、全局技能引用和级联。执行缓存读取实际行版本。旧关系仍暴露相同业务列与调用者权限。
 
+### 执行检查点与草稿分片
+
+`user-data-loop-checkpoints-v13` 将运行检查点和分片按账户归属迁入用户分区。运行 UUID 仍全局唯一。保留聊天、协作及 AIP 引用、运行租约、回执字节偏移、二进制内容与清理级联。旧关系以调用者权限提供相同业务列。领取和写入使用带账户作用域的可更新视图。
+
 ## 开发与测试隔离
 
 先创建仅供测试的数据库并允许测试角色在其中创建 schema。`TEST_POSTGRES_URL` 须显式指定库名，`test` 必须是由开头、结尾、下划线或连字符分隔的完整词，如 `avatar_test`。

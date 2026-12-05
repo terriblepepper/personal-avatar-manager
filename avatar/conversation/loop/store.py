@@ -53,7 +53,7 @@ class RunStore:
     def archive_reader_in(db, owner, scope, scope_id, run_id):
         def read(name):
             return db.execute("""SELECT string_agg(convert_from(c.content, 'UTF8'), '' ORDER BY c.start_byte)
-                FROM agent_loop_runs r JOIN agent_loop_chunks c ON c.run=r.id
+                FROM agent_loop_runs r JOIN account_record_agent_loop_chunks c ON c.user_id=r.owner AND c.run=r.id
                 WHERE r.owner=? AND r.scope=? AND r.scope_id=? AND r.run_id=? AND c.draft=? AND NOT c.is_binary""",
                               (owner, scope, scope_id, run_id, name)).fetchone()[0]
         return read
@@ -73,7 +73,7 @@ class RunStore:
     def mark_usage_recorded_in(self, db):
         self.check_in(db)
         row = db.execute("""UPDATE agent_loop_runs SET state=state-'usage', revision=revision+1, updated_at=now()
-            WHERE id=? AND state->'usage' IS NOT NULL RETURNING revision""", (self._id,)).fetchone()
+            WHERE owner=? AND id=? AND state->'usage' IS NOT NULL RETURNING revision""", (self.owner, self._id,)).fetchone()
         if row:
             # The business transaction owns the commit; accept its old fence if the ledger insert rolls back.
             self._settlement_revision = row[0]
@@ -115,12 +115,12 @@ class RunStore:
                 self._authorize(db)
                 if expected is not _UNSEEN and self.inspect_in(db, *self._key) != expected:
                     raise RunConflict('原任务执行状态已改变')
-                row = db.execute("""INSERT INTO agent_loop_runs(owner,scope,scope_id,run_id,writer,chat_job)
+                row = db.execute("""INSERT INTO account_record_agent_loop_runs AS current_run(owner,scope,scope_id,run_id,writer,chat_job)
                     VALUES(?,?,?,?,?,(SELECT task_id FROM chat_generation_jobs WHERE task_id=? AND user_id=? AND conversation_id=?))
-                    ON CONFLICT(owner,scope,scope_id,run_id) DO UPDATE SET writer=excluded.writer,
-                    revision=agent_loop_runs.revision+1, updated_at=now(),
-                    retired_writers=array_append(agent_loop_runs.retired_writers,agent_loop_runs.writer)
-                    WHERE excluded.writer<>agent_loop_runs.writer AND NOT (excluded.writer=ANY(agent_loop_runs.retired_writers))
+                    ON CONFLICT(owner,scope,scope_id,run_id) WHERE record_kind='agent_loop_runs' DO UPDATE SET writer=excluded.writer,
+                    revision=current_run.revision+1, updated_at=now(),
+                    retired_writers=array_append(current_run.retired_writers,current_run.writer)
+                    WHERE excluded.writer<>current_run.writer AND NOT (excluded.writer=ANY(current_run.retired_writers))
                     RETURNING id,revision,state""",
                                  (*self._key, self.writer, self.run_id if self.scope == 'chat' else None, self.owner, self.scope_id)).fetchone()
             if row is None:
@@ -130,8 +130,8 @@ class RunStore:
 
     def check_in(self, db):
         self._authorize(db)
-        if not db.execute('SELECT 1 FROM agent_loop_runs WHERE id=? AND writer=? AND revision IN (?,?) FOR UPDATE',
-                          (self._id, self.writer, self._revision, self._settlement_revision)).fetchone():
+        if not db.execute('SELECT 1 FROM agent_loop_runs WHERE owner=? AND id=? AND writer=? AND revision IN (?,?) FOR UPDATE',
+                          (self.owner, self._id, self.writer, self._revision, self._settlement_revision)).fetchone():
             raise RunConflict('任务已结束或已由其他执行者接管')
 
     @contextmanager
@@ -146,8 +146,8 @@ class RunStore:
             with self.database.connect(write=True, account_scope=self.owner) as db:
                 self.check_in(db)
                 yield db
-                revision = db.execute('UPDATE agent_loop_runs SET revision=revision+1,updated_at=now() WHERE id=? RETURNING revision',
-                                      (self._id,)).fetchone()[0]
+                revision = db.execute('UPDATE agent_loop_runs SET revision=revision+1,updated_at=now() WHERE owner=? AND id=? RETURNING revision',
+                                      (self.owner, self._id,)).fetchone()[0]
             self._revision = revision
             self._settlement_revision = None
 
@@ -159,8 +159,8 @@ class RunStore:
         conditions = [(f'EXISTS ({_SCOPE_ACCESS[self.scope]})', (self.scope_id, self.owner))]
         conditions.extend(condition for condition in (self.stream_scope, authority) if condition is not None)
         sql = """SELECT 1 FROM agent_loop_runs r JOIN users u ON u.id=r.owner
-                 WHERE r.id=? AND r.writer=? AND r.revision IN (?,?) AND u.account_status='active'"""
-        params = [self._id, self.writer, self._revision, self._settlement_revision]
+                 WHERE r.owner=? AND r.id=? AND r.writer=? AND r.revision IN (?,?) AND u.account_status='active'"""
+        params = [self.owner, self._id, self.writer, self._revision, self._settlement_revision]
         for clause, args in conditions:
             sql += f' AND ({clause})'
             params.extend(args)
@@ -171,15 +171,15 @@ class RunStore:
 
     def load(self):
         with self._read() as db:
-            return db.execute('SELECT state FROM agent_loop_runs WHERE id=?', (self._id,)).fetchone()[0]
+            return db.execute('SELECT state FROM agent_loop_runs WHERE owner=? AND id=?', (self.owner, self._id,)).fetchone()[0]
 
     def load_part(self, key):
         # This observation ends before external I/O; claim and confirm still lock and compare in their write transactions.
         with self._gate, self.database.connect() as db:
             self._authorize(db)
             row = db.execute('''SELECT state -> ?::text FROM agent_loop_runs
-                WHERE id=? AND writer=? AND revision IN (?,?)''',
-                (key, self._id, self.writer, self._revision, self._settlement_revision)).fetchone()
+                WHERE owner=? AND id=? AND writer=? AND revision IN (?,?)''',
+                (key, self.owner, self._id, self.writer, self._revision, self._settlement_revision)).fetchone()
             if row is None:
                 raise RunConflict('任务已结束或已由其他执行者接管')
             return row[0]
@@ -192,23 +192,23 @@ class RunStore:
 
     def save(self, state):
         with self._write() as db:
-            db.execute('UPDATE agent_loop_runs SET state=?::jsonb WHERE id=?', (self._json(state), self._id))
+            db.execute('UPDATE agent_loop_runs SET state=?::jsonb WHERE owner=? AND id=?', (self._json(state), self.owner, self._id))
 
     def migrate(self, state, keep):
         with self._write() as db:
-            db.execute('''WITH removed AS (DELETE FROM agent_loop_chunks WHERE run=? AND NOT (draft=ANY(?::text[]))
+            db.execute('''WITH removed AS (DELETE FROM account_record_agent_loop_chunks WHERE user_id=? AND run=? AND NOT (draft=ANY(?::text[]))
                     RETURNING octet_length(content)+octet_length(draft)+? AS charge)
                 UPDATE agent_loop_runs SET state=?::jsonb,
-                    storage_bytes=storage_bytes-(SELECT coalesce(sum(charge),0) FROM removed) WHERE id=?''',
-                       (self._id, sorted(keep), _CHUNK_OVERHEAD, self._json(state), self._id))
+                    storage_bytes=storage_bytes-(SELECT coalesce(sum(charge),0) FROM removed) WHERE owner=? AND id=?''',
+                       (self.owner, self._id, sorted(keep), _CHUNK_OVERHEAD, self._json(state), self.owner, self._id))
 
     def _patch(self, db, patch):
         if patch is not None:
-            db.execute('UPDATE agent_loop_runs SET state=state || ?::jsonb WHERE id=?', (self._json(patch), self._id))
+            db.execute('UPDATE agent_loop_runs SET state=state || ?::jsonb WHERE owner=? AND id=?', (self._json(patch), self.owner, self._id))
 
     def _expect(self, db, expected):
         if expected is not None:
-            state = db.execute('SELECT state FROM agent_loop_runs WHERE id=?', (self._id,)).fetchone()[0]
+            state = db.execute('SELECT state FROM agent_loop_runs WHERE owner=? AND id=?', (self.owner, self._id,)).fetchone()[0]
             if any(state.get(k) != v for k, v in expected.items()):
                 raise RunConflict('任务步骤已由其他执行者更新')
 
@@ -224,8 +224,8 @@ class RunStore:
         return name
 
     def _last(self, db, name):
-        return db.execute('''SELECT start_byte+octet_length(content),is_binary FROM agent_loop_chunks
-            WHERE run=? AND draft=? ORDER BY start_byte DESC LIMIT 1''', (self._id, self._draft(name))).fetchone()
+        return db.execute('''SELECT start_byte+octet_length(content),is_binary FROM account_record_agent_loop_chunks
+            WHERE user_id=? AND run=? AND draft=? ORDER BY start_byte DESC LIMIT 1''', (self.owner, self._id, self._draft(name))).fetchone()
 
     def size(self, draft_id):
         with self._read() as db:
@@ -240,8 +240,8 @@ class RunStore:
             size = last[0] if last else 0
             self._expect(db, expected)
             if last and (offset < size or binary or last[1]):
-                same = last[1] == binary and db.execute('''SELECT 1 FROM agent_loop_chunks
-                    WHERE run=? AND draft=? AND start_byte=? AND content=?''', (self._id, name, offset, data)).fetchone()
+                same = last[1] == binary and db.execute('''SELECT 1 FROM account_record_agent_loop_chunks
+                    WHERE user_id=? AND run=? AND draft=? AND start_byte=? AND content=?''', (self.owner, self._id, name, offset, data)).fetchone()
                 if same:
                     return size
                 raise RunConflict('已提交的草稿分片不同')
@@ -261,9 +261,9 @@ class RunStore:
                           (self.owner,)).fetchone()[0]
         if used + charge > OWNER_STORAGE_BYTES:
             raise RunCapacity('账户临时草稿存储空间不足')
-        db.executemany('INSERT INTO agent_loop_chunks(run,draft,start_byte,content,is_binary) VALUES(?,?,?,?,?::int::boolean)',
-                       ((self._id, name, offset, data, int(binary)) for offset, data in chunks))
-        db.execute('UPDATE agent_loop_runs SET storage_bytes=storage_bytes+? WHERE id=?', (charge, self._id))
+        db.executemany('INSERT INTO account_record_agent_loop_chunks(user_id,run,draft,start_byte,content,is_binary) VALUES(?,?,?,?,?,?::int::boolean)',
+                       ((self.owner, self._id, name, offset, data, int(binary)) for offset, data in chunks))
+        db.execute('UPDATE agent_loop_runs SET storage_bytes=storage_bytes+? WHERE owner=? AND id=?', (charge, self.owner, self._id))
 
     def archive(self, name, data, *, patch):
         if len(data) > draft_byte_limit(self._draft(name)):
@@ -295,8 +295,8 @@ class RunStore:
 
     def read_blob(self, name):
         with self._read() as db:
-            row = db.execute('SELECT is_binary,content FROM agent_loop_chunks WHERE run=? AND draft=? AND start_byte=0',
-                             (self._id, self._draft(name))).fetchone()
+            row = db.execute('SELECT is_binary,content FROM account_record_agent_loop_chunks WHERE user_id=? AND run=? AND draft=? AND start_byte=0',
+                             (self.owner, self._id, self._draft(name))).fetchone()
             if not row or not row[0]:
                 raise RunConflict('工具输出不存在')
             return row[1]
@@ -310,9 +310,9 @@ class RunStore:
                 raise RunConflict('此草稿是二进制工具输出')
             start = 0 if limit is None else max(0, last[0] - limit)
             rows = db.execute('''SELECT substring(content FROM greatest(1,(?-start_byte+1)::int))
-                FROM agent_loop_chunks WHERE run=? AND draft=? AND start_byte>=(
-                    SELECT max(start_byte) FROM agent_loop_chunks WHERE run=? AND draft=? AND start_byte<=?)
-                ORDER BY start_byte''', (start, self._id, draft_id, self._id, draft_id, start))
+                FROM account_record_agent_loop_chunks WHERE user_id=? AND run=? AND draft=? AND start_byte>=(
+                    SELECT max(start_byte) FROM account_record_agent_loop_chunks WHERE user_id=? AND run=? AND draft=? AND start_byte<=?)
+                ORDER BY start_byte''', (start, self.owner, self._id, draft_id, self.owner, self._id, draft_id, start))
             # Every chunk is valid UTF-8; a byte-limited tail can start inside one character.
             return b''.join(row[0] for row in rows).decode('utf-8', errors='ignore' if start else 'strict')
 
@@ -323,10 +323,10 @@ class RunStore:
         with self._read() as db:
             rows = db.execute('''SELECT substring(content FROM greatest(0,?-start_byte)::int+1
                     FOR (?-greatest(?,start_byte))::int)
-                FROM agent_loop_chunks WHERE run=? AND draft=? AND NOT is_binary AND start_byte < ?
-                AND start_byte >= (SELECT max(start_byte) FROM agent_loop_chunks
-                    WHERE run=? AND draft=? AND start_byte<=?) ORDER BY start_byte''',
-                (start,end,start,self._id,self._draft(name),end,self._id,name,start))
+                FROM account_record_agent_loop_chunks WHERE user_id=? AND run=? AND draft=? AND NOT is_binary AND start_byte < ?
+                AND start_byte >= (SELECT max(start_byte) FROM account_record_agent_loop_chunks
+                    WHERE user_id=? AND run=? AND draft=? AND start_byte<=?) ORDER BY start_byte''',
+                (start,end,start,self.owner,self._id,self._draft(name),end,self.owner,self._id,name,start))
             return b''.join(row[0] for row in rows)
 
     def read(self, draft_id):
@@ -339,10 +339,10 @@ class RunStore:
 
     def discard(self, draft_id):
         with self._write() as db:
-            db.execute('''WITH removed AS (DELETE FROM agent_loop_chunks WHERE run=? AND draft=?
+            db.execute('''WITH removed AS (DELETE FROM account_record_agent_loop_chunks WHERE user_id=? AND run=? AND draft=?
                     RETURNING octet_length(content)+octet_length(draft)+? AS charge)
                 UPDATE agent_loop_runs SET storage_bytes=storage_bytes-(SELECT coalesce(sum(charge),0) FROM removed)
-                WHERE id=?''', (self._id, self._draft(draft_id), _CHUNK_OVERHEAD, self._id))
+                WHERE owner=? AND id=?''', (self.owner, self._id, self._draft(draft_id), _CHUNK_OVERHEAD, self.owner, self._id))
 
     def clear(self):
         with self._gate, self.database.connect(write=True, account_scope=self.owner) as db:
