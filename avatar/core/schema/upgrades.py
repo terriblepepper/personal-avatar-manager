@@ -106,8 +106,7 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
                 (state IN ('queued','running','succeeded','failed','cancelled','indeterminate','awaiting_input'))""")
 
     install_task_workspaces(connection, account_records=account_records, diagrams_migrated=diagrams_migrated, business_records=business_records)
-    if not business_records:
-        migrate_peer_states(connection)
+    migrate_peer_states(connection)
     if first_migration(connection, 'personal-task-message-ids-v1'):
         connection.execute("""UPDATE avatar_aip_tasks SET document=(document::jsonb ||
             jsonb_strip_nulls(jsonb_build_object(

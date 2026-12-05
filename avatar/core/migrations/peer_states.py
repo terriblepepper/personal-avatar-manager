@@ -33,7 +33,8 @@ def migrate_peer_states(connection):
         ON CONFLICT DO NOTHING RETURNING name""").fetchone()
     if not claimed:
         return
-    connection.execute('ALTER TABLE agent_dialogue_messages ADD COLUMN IF NOT EXISTS legacy_display_content text')
+    if connection.execute("SELECT relkind FROM pg_class WHERE oid='agent_dialogue_messages'::regclass").fetchone() != ('v',):
+        connection.execute('ALTER TABLE agent_dialogue_messages ADD COLUMN IF NOT EXISTS legacy_display_content text')
     last_id = 0
     while True:
         rows = connection.execute("""SELECT m.id, m.content FROM agent_dialogue_messages m
