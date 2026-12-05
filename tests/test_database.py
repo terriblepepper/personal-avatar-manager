@@ -98,8 +98,19 @@ def test_existing_account_stays_out_of_first_run_on_upgrade(postgres_url):
             install_schema(conn)
             conn.execute("ALTER TABLE users DROP COLUMN onboarding_stage")
             conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('legacy','legacy','x','user','x')")
+            conn.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
+                VALUES ('legacy-review','legacy','x','{"kept":true}','approved','x'),
+                       ('system-review',NULL,'x','{}','pending','x')""")
+            conn.execute("""INSERT INTO provision_jobs(id,submission_id,status,updated_at)
+                VALUES ('legacy-job','legacy-review','queued','x')""")
+        install_schema(conn)
         install_schema(conn)
         assert conn.execute("SELECT onboarding_stage FROM users WHERE id='legacy'").fetchone() == ('done',)
+        assert conn.execute("SELECT relkind FROM pg_class WHERE oid='profile_submissions'::regclass").fetchone() == ('v',)
+        assert conn.execute("""SELECT id,user_id,snapshot::jsonb FROM profile_submissions ORDER BY id""").fetchall() == [
+            ('legacy-review','legacy',{'kept': True}), ('system-review',None,{})]
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+            conn.execute("DELETE FROM profile_submissions WHERE id='legacy-review'")
 
 
 def seed_legacy_chat_messages(conn):
@@ -554,6 +565,10 @@ def test_postgres_soul_progress_is_monotonic_and_preserves_cancellation(pg_datab
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2026')")
         db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at)
                       VALUES('job','owner','','[]','{}','','running','','2026','2026')""")
+        assert db.execute("SELECT relkind FROM pg_class WHERE oid='soul_builds'::regclass").fetchone()[0] == 'v'
+        db.execute("INSERT INTO active_souls(user_id,build_id) VALUES ('owner','job')")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation), db.raw.transaction():
+            db.execute("DELETE FROM soul_builds WHERE id='job'")
     service = SimpleNamespace(database=pg_database)
     for percent in (75, 10):
         SoulBuildWorker.progress(service, 'job', percent, 'work')
@@ -978,6 +993,10 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 admin.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
                     VALUES ('historic-fixture','peer','','s','a-task','a-start','{}'),
                            ('other-fixture','peer','','s','b-task','b-start','{}')""")
+                admin.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
+                    VALUES ('review-a','rls-a','x','{}','pending','x'),
+                           ('review-b','rls-b','x','{}','pending','x'),
+                           ('review-system',NULL,'x','{}','pending','x')""")
                 call_id, = admin.execute("""INSERT INTO model_calls(user_id,provider,model,usage,created_at)
                     VALUES(NULL,'system','fixture','{}','x') RETURNING id""").fetchone()
                 install_row_security(admin, runtime, worker)
@@ -995,6 +1014,11 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     pid = conn.raw.info.backend_pid
                     assert conn.execute("SHOW constraint_exclusion").fetchone()[0] == 'off'
                     assert conn.execute("SHOW enable_partition_pruning").fetchone()[0] == 'on'
+                    assert [row[0] for row in conn.execute("SELECT id FROM profile_submissions")] == ['review-a']
+                    assert conn.execute("UPDATE profile_submissions SET snapshot='{}' WHERE id='review-b'").rowcount == 0
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
+                        conn.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
+                            VALUES ('review-forged','rls-b','x','{}','pending','x')""")
                     assert [row[0] for row in conn.execute("SELECT task_id FROM avatar_aip_tasks")] == ['a-task']
                     assert conn.execute("DELETE FROM avatar_aip_tasks WHERE task_id='b-task'").rowcount == 0
                     with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():

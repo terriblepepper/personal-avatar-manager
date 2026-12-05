@@ -11,13 +11,16 @@ STATEMENTS = (
               platform_token TEXT, expires DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS recovery_limits (key TEXT PRIMARY KEY, attempts BIGINT NOT NULL, reset_at DOUBLE PRECISION NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS avatar_schema_version(version BIGINT PRIMARY KEY)""",
+    """INSERT INTO avatar_schema_version(version) VALUES (1) ON CONFLICT DO NOTHING""",
+)
+
+SUBMISSIONS_LEGACY = (
     """CREATE TABLE IF NOT EXISTS profile_submissions (
               id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id), last_modified_at TEXT NOT NULL,
               snapshot TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
               reviewer TEXT REFERENCES users(id), submitted_at TEXT NOT NULL, reviewed_at TEXT, acs_input TEXT NOT NULL DEFAULT '{}', acs_document TEXT NOT NULL DEFAULT '{}')""",
     """CREATE INDEX IF NOT EXISTS submission_owner_time ON profile_submissions(user_id,submitted_at)""",
-    """CREATE TABLE IF NOT EXISTS avatar_schema_version(version BIGINT PRIMARY KEY)""",
-    """INSERT INTO avatar_schema_version(version) VALUES (1) ON CONFLICT DO NOTHING""",
 )
 
 AUTH_LEGACY = (

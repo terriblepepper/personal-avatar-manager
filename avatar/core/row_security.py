@@ -15,6 +15,10 @@ from avatar.core.migrations import session_skill_types as skills
 from avatar.core.migrations.session_skill_records import session_skills_migrated
 from avatar.core.migrations import loop_record_types as loop
 from avatar.core.migrations.loop_records import loop_records_migrated
+from avatar.core.migrations.soul_build_records import soul_builds_migrated
+from avatar.core.migrations.soul_build_types import TABLE as SOUL_BUILDS
+from avatar.core.migrations.submission_record_types import TABLE as SUBMISSIONS
+from avatar.core.migrations.submission_records import submission_records_migrated
 from avatar.core.migrations import usage_record_types as usage
 from avatar.core.migrations.usage_records import usage_records_migrated
 from avatar.core.migrations import account_record_types as account, identity_record_types as identity, wire_record_types as wire
@@ -27,8 +31,8 @@ from avatar.core.private_access import IDENTITY, OWNER
 
 PRIVATE = (
     'chat_generation_jobs', 'conversation_diagrams',
-    'profile_records', 'profile_submissions', 'agent_notifications', 'agent_intents', 'agent_task_memories',
-    'soul_builds', 'style_learning_runs', 'style_learning_settings', 'login_devices',
+    'profile_records', 'agent_notifications', 'agent_intents', 'agent_task_memories',
+    'style_learning_runs', 'style_learning_settings', 'login_devices',
     'agent_skills', 'knowledge_assets',
 )
 MATERIAL_READ = {
@@ -188,7 +192,7 @@ def install_row_security(connection, runtime, service, *, protect_collaboration=
     connection.execute(sql.SQL('REVOKE ALL ON {} FROM {}').format(acs, sql.Identifier(runtime)))
     connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(acs, sql.Identifier(service)))
     connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION avatar_peer_metadata_allowed(text,boolean) TO {}').format(roles))
-    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | loop.RECORDS.keys() | loop.WRITE_VIEWS:
+    for table in RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | aip.RECORDS.keys() | everos.RECORDS.keys() | everos.WRITE_VIEWS | rag.RECORDS.keys() | rag.WRITE_VIEWS | usage.RECORDS.keys() | refs.RECORDS.keys() | refs.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {SUBMISSIONS, SOUL_BUILDS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS}:
         relation = sql.Identifier(schema, table)
         account_roles = roles
         if table in ('identity_migration_previews', account.WRITE_VIEW_PREFIX + 'identity_migration_previews'):
@@ -425,7 +429,11 @@ def verify_row_security(connection, runtime, service):
         raise ValueError('Session skill record migration is required')
     if not loop_records_migrated(connection):
         raise ValueError('Loop checkpoint migration is required')
-    expected_views = loop.RECORDS.keys() | loop.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
+    if not submission_records_migrated(connection):
+        raise ValueError('Profile submission migration is required')
+    if not soul_builds_migrated(connection):
+        raise ValueError('Soul build record migration is required')
+    expected_views = {SUBMISSIONS, SOUL_BUILDS, account.WRITE_VIEW_PREFIX + SOUL_BUILDS} | loop.RECORDS.keys() | loop.WRITE_VIEWS | {skills.TABLE, skills.WRITE_VIEW} | refs.RECORDS.keys() | refs.WRITE_VIEWS | usage.RECORDS.keys() | rag.RECORDS.keys() | rag.WRITE_VIEWS | everos.RECORDS.keys() | everos.WRITE_VIEWS | aip.RECORDS.keys() | ACCOUNT_RECORD_VIEWS | IDENTITY_RECORD_VIEWS | wire.RECORDS.keys() | (auth.RECORDS.keys() - {'users'})
     views = {name for (name,) in connection.execute('''SELECT relname FROM pg_class
         WHERE relnamespace=current_schema()::regnamespace AND relkind='v'
           AND 'security_invoker=true'=ANY(reloptions) AND relname=ANY(%s)''', (list(expected_views),))}

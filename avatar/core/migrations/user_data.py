@@ -1,7 +1,7 @@
 """Consolidate typed personal records in the existing account message partitions."""
 from psycopg import sql
 
-from avatar.core.migrations import loop_record_types as loop
+from avatar.core.migrations import loop_record_types as loop, submission_record_types as submission, soul_build_types as builds
 from avatar.core.migrations import chat_reference_types as refs, session_skill_types as skills
 from avatar.core.migrations import everos_record_types as everos, rag_record_types as rag, usage_record_types as usage
 from avatar.core.migrations import aip_record_types as aip, auth_record_types as auth, wire_record_types as wire
@@ -89,7 +89,7 @@ def _predicate(name, identifier):
 
 def _shape_constraint(*, account_records=False, identity_records=False, wire_records=False, auth_records=False, aip_records=False,
                       everos_records=False, rag_records=False, usage_records=False, chat_references=False, session_skills=False,
-                      loop_records=False):
+                      loop_records=False, submission_records=False, soul_build_records=False):
     layouts = FIELDS | account.FIELDS if account_records else FIELDS
     records = RECORDS | account.RECORDS if account_records else RECORDS
     if identity_records:
@@ -129,6 +129,14 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
         layouts = layouts | loop.FIELDS
         records = records | loop.RECORDS
         optional = optional | loop.NULLABLE
+    if submission_records:
+        layouts = layouts | submission.FIELDS
+        records = records | submission.RECORDS
+        optional = optional | submission.NULLABLE
+    if soul_build_records:
+        layouts = layouts | builds.FIELDS
+        records = records | builds.RECORDS
+        optional = optional | builds.NULLABLE
     branches = ["(record_kind='message' AND id>0 AND channel IS NOT NULL AND role IS NOT NULL "
                 "AND content IS NOT NULL AND created_at IS NOT NULL AND "
                 + ' AND '.join(f'{field} IS NULL' for field in layouts) + ')']
@@ -151,11 +159,13 @@ def _shape_constraint(*, account_records=False, identity_records=False, wire_rec
     return ' OR '.join(branches)
 
 
-def install_user_data_parent(connection):
+def install_user_data_parent(connection, *, soul_builds=False):
     columns = ', '.join(f'{field} {kind}' for field, kind in FIELDS.items())
-    connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS avatar_soul_build_owner ON soul_builds(user_id,id)')
+    if not soul_builds:
+        connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS avatar_soul_build_owner ON soul_builds(user_id,id)')
     connection.execute('CREATE SEQUENCE IF NOT EXISTS avatar_user_record_id_seq AS bigint INCREMENT -1 START -1000')
     connection.execute('CREATE UNIQUE INDEX IF NOT EXISTS chat_conversations_owner_key ON chat_conversations(user_id,id)')
+    soul_reference = '' if soul_builds else 'FOREIGN KEY(user_id,soul_build_id) REFERENCES soul_builds(user_id,id),'
     connection.execute(f"""CREATE TABLE IF NOT EXISTS {PARENT} (
         id bigint NOT NULL DEFAULT nextval('chat_messages_id_seq'), user_id text NOT NULL,
         channel text, role text, content text, created_at text, profile_modified_at text NOT NULL DEFAULT '',
@@ -164,7 +174,7 @@ def install_user_data_parent(connection):
         record_kind text NOT NULL DEFAULT 'message', {columns},
         PRIMARY KEY(user_id,id), UNIQUE(user_id,path), UNIQUE(user_id,record_kind,collection,record_id),
         UNIQUE(user_id,record_kind,pending_conversation), UNIQUE(user_id,kind,signature,digest),
-        FOREIGN KEY(user_id,soul_build_id) REFERENCES soul_builds(user_id,id),
+        {soul_reference}
         FOREIGN KEY(user_id,pending_conversation) REFERENCES chat_conversations(user_id,id) ON DELETE CASCADE,
         CONSTRAINT avatar_user_record_shape CHECK ({_shape_constraint()})
     ) PARTITION BY LIST (user_id)""")
@@ -233,6 +243,10 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
         names = skills.COLUMN_NAMES
     if table in loop.RECORDS:
         names = loop.COLUMN_NAMES
+    if table in submission.RECORDS:
+        names = submission.COLUMNS
+    if table == builds.TABLE:
+        names = builds.COLUMNS
     if table == 'knowledge_asset_updates':
         connection.execute('ALTER TABLE knowledge_asset_updates ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0')
     fields = fields + (('source_xmin',) if table in MODEL_CONFIGS else ())
@@ -264,7 +278,7 @@ def _copy_records(connection, table, owner, fields, identifier, *, source=None):
 
 
 def _install_views(connection, records):
-    split_views = account.RECORDS.keys() | identity.RECORDS.keys() | rag.RECORDS.keys() | refs.RECORDS.keys() | skills.RECORDS.keys()
+    split_views = account.RECORDS.keys() | identity.RECORDS.keys() | rag.RECORDS.keys() | refs.RECORDS.keys() | skills.RECORDS.keys() | builds.RECORDS.keys()
     for table, (identifier, fields, defaults, _) in records.items():
         owner = 'user_id AS owner_id' if table in ('town_access_limits','town_visitor_requests') else 'user_id'
         names = COLUMN_NAMES
@@ -278,12 +292,14 @@ def _install_views(connection, records):
             names = refs.COLUMN_NAMES
         if table == skills.TABLE:
             names = skills.COLUMN_NAMES
+        if table == builds.TABLE:
+            names = builds.COLUMNS
         projections = [f'{column} AS {names[column]}'
                        if column in names else column for column in fields.split()]
         if table in account.RECORDS:
             projections.insert(account.OWNER_OFFSET.get(table, 0), owner)
         elif table != 'agent_protocol_controls':
-            projections.insert(int(table in CONVERSATION_RECORDS | private.OWNER_SECOND), owner)
+            projections.insert(int(table in CONVERSATION_RECORDS | private.OWNER_SECOND | {builds.TABLE}), owner)
         if table == 'model_artifact_cache':
             projections.append('octet_length(value)::bigint AS byte_size')
         # Keep storage defaults available to the updatable view without changing SELECT *.
@@ -299,7 +315,7 @@ def _install_views(connection, records):
         projections.extend(('id' if storage_id=='id' else 'id AS storage_id', 'record_kind'))
         if table in rag.RECORDS or table == skills.TABLE:
             projections.append('xmin')
-        if table in ('active_souls','agent_skills','material_folders'):
+        if table in ('active_souls','agent_skills','material_folders',builds.TABLE):
             projections.append('xmin::text AS row_version')
         connection.execute(f"""CREATE OR REPLACE VIEW {write_view} WITH (security_invoker=true) AS
             SELECT {', '.join(projections)}
@@ -338,6 +354,26 @@ def migrate_user_data(connection):
 
 PRIVATE_MIGRATION = 'user-data-private-records-v2'
 KEY_TABLE = 'avatar_user_record_keys'
+
+
+def install_global_text_key(connection, schema, table, field):
+    connection.execute(sql.SQL(f"""
+        CREATE FUNCTION avatar_register_{table}_key() RETURNS trigger
+        LANGUAGE plpgsql SECURITY DEFINER SET search_path TO {{}}, pg_temp AS $body$
+        BEGIN
+            IF TG_OP='UPDATE' THEN
+                IF NEW.{field}=OLD.{field} THEN RETURN NULL; END IF;
+                DELETE FROM {KEY_TABLE} WHERE (record_kind,business_key,user_id,storage_id)=
+                    (OLD.record_kind,OLD.{field},OLD.user_id,OLD.id);
+            END IF;
+            INSERT INTO {KEY_TABLE} VALUES(NEW.record_kind,NEW.{field},NEW.user_id,NEW.id);
+            RETURN NULL;
+        END $body$
+    """).format(schema))
+    connection.execute(f'REVOKE EXECUTE ON FUNCTION avatar_register_{table}_key() FROM PUBLIC')
+    connection.execute(f"""CREATE TRIGGER avatar_register_{table}_key
+        AFTER INSERT OR UPDATE OF {field} ON {PARENT}
+        FOR EACH ROW WHEN (NEW.record_kind='{table}') EXECUTE FUNCTION avatar_register_{table}_key()""")
 
 
 def private_records_migrated(connection):

@@ -92,7 +92,7 @@ TRIGGERS = (
 )
 
 
-def install_dispatch(connection, *, account_records, identity_records, auth_records=False):
+def install_dispatch(connection, *, account_records, identity_records, auth_records=False, submission_records=False, soul_build_records=False):
     connection.execute('''CREATE TABLE IF NOT EXISTS avatar_dispatch_events (
         id BIGSERIAL PRIMARY KEY, payload TEXT NOT NULL)''')
     connection.execute("""
@@ -151,6 +151,18 @@ def install_dispatch(connection, *, account_records, identity_records, auth_reco
                 body = body.replace(f'OLD.{field}', f'OLD.auth_{field}').replace(f'NEW.{field}', f'NEW.auth_{field}')
             body = ("IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END) "
                     f"<> '{kind}' THEN RETURN NULL; END IF;") + body
+        if submission_records and key == 'reviews':
+            table = 'avatar_user_data'
+            operation = operation.replace('status','submission_status')
+            body = """IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END)
+                           <> 'profile_submissions' THEN RETURN NULL; END IF;
+                       IF TG_OP='UPDATE' AND NEW.submission_status IS NOT DISTINCT FROM OLD.submission_status
+                       THEN RETURN NULL; END IF;""" + body.replace('.status','.submission_status')
+        if soul_build_records and key == 'soul':
+            table = 'avatar_user_data'
+            operation = operation.replace('status','build_status')
+            body = """IF (CASE WHEN TG_OP='DELETE' THEN OLD.record_kind ELSE NEW.record_kind END)
+                           <> 'soul_builds' THEN RETURN NULL; END IF;""" + body.replace('.status','.build_status')
         name = sql.Identifier(f'avatar_dispatch_{key}')
         connection.execute(sql.SQL("""
             CREATE OR REPLACE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $$

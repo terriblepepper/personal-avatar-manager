@@ -6,7 +6,7 @@ from avatar.core.migrations.task_workspaces import install_task_workspaces
 from avatar.core.migrations.user_chat_messages import migrate_user_chat_messages
 
 
-def upgrade(connection, *, private_records, account_records, auth_migrated=False, refs_migrated=False):
+def upgrade(connection, *, private_records, account_records, auth_migrated=False, refs_migrated=False, submissions_migrated=False):
     if not auth_migrated:
         connection.execute("""ALTER TABLE users ADD COLUMN IF NOT EXISTS onboarding_stage
         TEXT NOT NULL DEFAULT 'done' CHECK (onboarding_stage IN ('welcome','tour','done'))""")
@@ -19,7 +19,8 @@ def upgrade(connection, *, private_records, account_records, auth_migrated=False
     connection.execute("ALTER TABLE agent_task_files ADD COLUMN IF NOT EXISTS source_file_id TEXT")
     if not private_records:
         connection.execute("ALTER TABLE profile_records ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
-    connection.execute("ALTER TABLE profile_submissions ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
+    if not submissions_migrated:
+        connection.execute("ALTER TABLE profile_submissions ADD COLUMN IF NOT EXISTS reuse_signed_acs INTEGER")
 
     if first_migration(connection, 'inherited-public-material-save-v1'):
         connection.execute("""UPDATE attachments a SET saved_at=coalesce(nullif(updated_at,''),nullif(created_at,''),now()::text)
