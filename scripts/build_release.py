@@ -51,14 +51,17 @@ def copy_release_dependencies(staging):
 
 
 def main():
-    argparse.ArgumentParser(description='构建 wheel、源码包和含依赖的离线 ZIP').parse_args()
+    parser = argparse.ArgumentParser(description='构建 wheel、源码包和含依赖的离线 ZIP')
+    parser.add_argument('--online-frontend', action='store_true', help='允许 npm 下载缺少的前端依赖')
+    args = parser.parse_args()
     frontend = ROOT / 'frontend'
     npm = shutil.which('npm')
     if not npm:
         raise SystemExit('构建 Release 需要 Node.js >=22.12 和 npm；运行包无需 Node.js')
-    subprocess.run([npm, 'ci', '--offline', '--no-audit', '--no-fund'], cwd=frontend, check=True)
-    subprocess.run([npm, 'run', 'build'], cwd=frontend, check=True,
-                   env={**os.environ, 'npm_config_offline': 'true'})
+    npm_env = {**os.environ, 'npm_config_offline': 'false' if args.online_frontend else 'true',
+               'npm_config_prefer_offline': 'true'}
+    subprocess.run([npm, 'ci', '--no-audit', '--no-fund'], cwd=frontend, check=True, env=npm_env)
+    subprocess.run([npm, 'run', 'build'], cwd=frontend, check=True, env=npm_env)
     version = tomllib.loads((ROOT / 'pyproject.toml').read_text())['project']['version']
     output = ROOT / 'dist'
     output.mkdir(exist_ok=True)

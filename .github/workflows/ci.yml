@@ -11,10 +11,14 @@ permissions:
   contents: read
 
 jobs:
-  checks:
-    name: Tests and release package
+  python:
+    name: Python tests (shard ${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     services:
       postgres:
         image: postgres:16
@@ -42,15 +46,6 @@ jobs:
           version: '0.12.17'
           enable-cache: true
 
-      - name: Set up Node.js
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        with:
-          node-version: '24'
-          cache: npm
-          cache-dependency-path: |
-            frontend/package-lock.json
-            admin-frontend/package-lock.json
-
       - name: Install system tools for document tests
         run: |
           sudo apt-get update
@@ -62,22 +57,60 @@ jobs:
           uv sync --locked
           uv pip check --python .venv/bin/python
 
-      - name: Install frontend dependencies and test Vue
+
+      - name: Run Python test shard with isolated PostgreSQL schemas
+        env:
+          TEST_POSTGRES_URL: postgresql://avatar_test:avatar_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/avatar_test
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ strategy.job-total }}
         run: |
-          npm --prefix frontend ci --no-audit --no-fund
-          npm --prefix admin-frontend ci --no-audit --no-fund
-          npm --prefix frontend test
+          collection="$RUNNER_TEMP/pytest-all.txt"
+          shard="$RUNNER_TEMP/pytest-shard.txt"
+          .venv/bin/python scripts/run_tests.py --jobs 1 all --collect-only --color=no -q > "$collection"
+          awk -v target="$SHARD_INDEX" -v count="$SHARD_COUNT" '
+            /^tests\/.*\.py::/ && tests++ % count == target { print }
+          ' "$collection" > "$shard"
+          test -s "$shard"
+          .venv/bin/python scripts/run_tests.py --jobs 4 all "@$shard" -q
+
+  checks:
+    name: Tests and release package
+    needs: python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.12.17'
+          enable-cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            admin-frontend/package-lock.json
+
+      - name: Install locked Python dependencies
+        run: |
+          uv sync --locked
+          uv pip check --python .venv/bin/python
+
 
       - name: Build and verify the release bundle
         run: |
-          .venv/bin/python scripts/build_release.py
+          .venv/bin/python scripts/build_release.py --online-frontend
           .venv/bin/python -m zipfile -e dist/personal-avatar-manager-*.zip "$RUNNER_TEMP/avatar-release"
           (cd "$RUNNER_TEMP/avatar-release" && sha256sum --quiet -c SHA256SUMS)
-
-      - name: Run Python tests with isolated PostgreSQL schemas
-        env:
-          TEST_POSTGRES_URL: postgresql://avatar_test:avatar_test@127.0.0.1:${{ job.services.postgres.ports[5432] }}/avatar_test
-        run: .venv/bin/python scripts/run_tests.py --jobs 4 all -q
+          npm --prefix frontend test
 
       - name: Upload the verified release files
         if: github.event_name == 'workflow_dispatch'
