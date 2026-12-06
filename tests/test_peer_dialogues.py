@@ -450,20 +450,52 @@ def test_peer_polling_snapshot_tracks_viewer_history(supplemented_task,context,m
     first = response.json()
     assert [t['id'] for t in first['task_page']['items']] == [identifier]
     assert user.get(path,params={'task_search':'absent'}).json()['task_page']['total'] == 0
-    assert user.get('/api/agent-dialogues/'+identifier).json()['history_revision'] == first['history_revision']
+    task_path = '/api/agent-dialogues/' + identifier
+    assert user.get(task_path).json()['history_revision'] == first['history_revision']
+    with monkeypatch.context() as patch:
+        patch.setattr(service.session_store, 'task_page',
+                      lambda *a, **kw: pytest.fail('compact window hydrated task sidebar'))
+        for url in (path, task_path):
+            response = user.get(url, params={'window': 'true'})
+            assert response.is_success, response.text
+            compact = response.json()
+            assert compact['history_revision'] == first['history_revision']
+            assert 'task_page' not in compact
+            assert not compact['tasks']
+            if url == task_path:
+                assert compact['task']['id'] == identifier
+        brief = user.get(task_path, params={'summary': 'true'}).json()
+        assert brief['session_id'] == sid and brief['task']['delivery_mode'] == 'negotiation'
+        assert 'messages' not in brief and 'files' not in brief['task']
+    sidebar = user.get(path, params={'window':'true','task_sidebar':'true'}).json()
+    assert [t['id'] for t in sidebar['task_page']['items']] == [identifier]
+    assert sidebar['tasks'] == sidebar['task_page']['items']
     previous_peer = other.get(path).json()['history_revision']
     with app.state.database.connect(write=True) as db:
         db.execute("UPDATE agent_dialogues SET delivery_mode='message' WHERE id=?", (identifier,))
         db.execute('''INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,speaker_role,content,usage,created_at)
                       VALUES(?,1,'peer-1','Peer','agent','summary text','null',?)''',(identifier,now()))
+    previous = service.create(users[0], SimpleNamespace(
+        target_aic='peer-1', objective='previous message', request_id='window-previous',
+        delivery_mode='message'))
+    with app.state.database.connect(write=True) as db:
+        db.execute('''INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,speaker_role,content,usage,created_at)
+                      VALUES(?,1,'peer-1','Peer','agent','earlier message','null',?)''',(previous,now()))
+    compact = user.get(task_path, params={'window':'true'}).json()
+    assert compact['id'] == sid and 'task' not in compact
+    assert {row['dialogue_id'] for row in compact['messages']} == {identifier, previous}
+    assert [row['dialogue_id'] for row in user.get(task_path).json()['messages']] == [identifier]
     with monkeypatch.context() as patch:
         patch.setattr(service.session_store, 'session', lambda *a, **kw: pytest.fail('compact list hydrated entire session'))
         summary = user.get('/api/agent-sessions?summary=true').json()['items'][0]
-        assert summary['messages'] == [{'speaker_role':'agent','content':'summary text'}]
+        assert summary['messages'] == [{'speaker_role':'agent','content':'earlier message'}]
     with app.state.database.connect(write=True) as db:
         db.execute('UPDATE agent_task_members SET hidden=1 WHERE user_id=? AND task_id=?',(users[0]['id'],identifier))
     hidden = user.get(path).json()
-    assert user.get('/api/agent-sessions?summary=true').json()['items'][0]['messages'] == []
+    assert user.get('/api/agent-sessions?summary=true').json()['items'][0]['messages'] == [
+        {'speaker_role':'agent','content':'earlier message'}]
+    assert user.get(task_path, params={'summary':'true'}).status_code == 404
+    assert user.get(task_path, params={'window':'true'}).status_code == 404
     assert hidden['history_revision'] != first['history_revision'] and hidden['task_page']['items'] == []
     assert other.get(path).json()['history_revision'] == previous_peer
     assert user.get('/api/agent-dialogues/'+identifier).status_code == 404
@@ -738,6 +770,8 @@ def test_peer_session_history_http(peers, unrelated_peer):
         assert response.status_code == 200 and response.json()['offset'] == 0
         assert [row['id'] for row in response.json()['items']] == [task_id]
     assert unrelated_peer.get(records).json()['items'] == []
+    assert unrelated_peer.get(path, params={'window':'true'}).status_code == 404
+    assert unrelated_peer.get(f'/api/agent-dialogues/{task_id}', params={'summary':'true'}).status_code == 404
 
     params = {'task_id': task_id}
     assert unrelated_peer.get(path + '/compact', params=params).status_code == 404
@@ -830,7 +864,9 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
     assert len(set(promoted)) == 2
     with app.state.database.connect() as tx:
         for user, identifier in zip(users,promoted,strict=True):
-            assert resources.metadata_many(tx,[task],user['id'])[task_id][0]['promoted_id'] == identifier
+            cards = resources.metadata_many(tx,[task],user['id'])
+            assert cards[task_id][0]['promoted_id'] == identifier
+            assert resources.metadata_many(tx,[task],user['id'],workspace=workspace) == cards
             assert files.list(user['id'],workspace)[0]['promoted_id'] == identifier
         assert tx.execute('SELECT promoted_id FROM chat_files WHERE id=?',(item['id'],)).fetchone()[0] == promoted[0]
 
@@ -855,6 +891,15 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
             return row['message_id']
 
     message_id = deliver(task_id, item['id'])
+    task_url = f'/api/agent-dialogues/{task_id}'
+    link = f'[shared](/api/conversations/{workspace}/files/{item["id"]})'
+    with app.state.database.connect(write=True) as tx:
+        tx.execute('UPDATE agent_dialogue_messages SET content=? WHERE id=?', (link,message_id))
+    for viewer in (actor,peer):
+        window = viewer.get(task_url,params={'window':'true'}).json()
+        legacy = viewer.get(task_url).json()
+        assert window['task']['files'] == legacy['task']['files']
+        assert window['messages'][0]['content'] == legacy['messages'][0]['content'] == link
     original = files.directory.path(users[0]['id'], workspace, item['id'] + '.blob')
     assert original.read_bytes() == b'one original'
     with app.state.database.connect(write=True) as tx:
@@ -874,6 +919,8 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
             assert (card['id'], card['message_id'], card['expired']) == (item['id'], message_id, True)
     for user, identifier in zip(users, promoted, strict=True):
         assert files.attachments.directory.available(user['id'], identifier, len(b'one original'))
+    for viewer in (actor,peer):
+        assert viewer.get(task_url,params={'window':'true'}).json()['task']['files'][0]['expired'] is True
 
     ordinary = dialogue_service.create(users[0], SimpleNamespace(
         target_aic='admin', objective='message', request_id='share-message', delivery_mode='message'))

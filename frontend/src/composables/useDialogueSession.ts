@@ -5,7 +5,8 @@ import { useHistoryScroll } from './useHistoryScroll'
 import type { Detail, Message, Session, Task } from './dialogueTypes'
 import type { Page } from '../types'
 
-export function useDialogueSession(transcript: Ref<HTMLElement | undefined>, clearPreview: () => void, denied: () => void) {
+export function useDialogueSession(transcript: Ref<HTMLElement | undefined>, clearPreview: () => void,
+    denied: () => void, sidebarVisible: () => boolean, canonicalize: (session: string, task: string) => void) {
   const sessions=ref<Session[]>([]), current=ref(''), taskId=ref(''), detail=ref<Detail|null>(null)
   const search=ref(''), offset=ref(0), total=ref(0), switching=ref(false), shownTask=ref('')
   const older=ref<Message[]>([])
@@ -43,14 +44,20 @@ export function useDialogueSession(transcript: Ref<HTMLElement | undefined>, cle
         return
       }
       const path = detailPath(session,task)
-      const query = new URLSearchParams()
-      if (taskOffset.value) query.set('task_offset', String(taskOffset.value))
-      if (taskSearch.value) query.set('task_search', taskSearch.value)
-      const tail = () => request<Detail>(path + (query.size ? '?' + query : ''), 'GET', undefined, signal)
+      const query = new URLSearchParams({ window: 'true' })
+      if (sidebarVisible()) {
+        query.set('task_sidebar', 'true')
+        if (taskOffset.value) query.set('task_offset', String(taskOffset.value))
+        if (taskSearch.value) query.set('task_search', taskSearch.value)
+      }
+      const tail = () => request<Detail>(path + '?' + query, 'GET', undefined, signal)
       let value = await tail()
       if (signal.aborted) return
       const previous = detail.value
-      const sameHistory = () => !!previous?.history_revision && shownTask.value === task
+      const resolvedSession = value.session_id || session
+      const resolvedTask = task && value.task ? value.task.id : ''
+      const scoped = resolvedSession === session && resolvedTask === task
+      const sameHistory = () => scoped && !!previous?.history_revision && shownTask.value === task
         && previous.history_revision === value.history_revision
       let retain = sameHistory() && value.has_more
       let cursor = previous?.messages.at(-1)?.turn ?? 0
@@ -58,7 +65,7 @@ export function useDialogueSession(transcript: Ref<HTMLElement | undefined>, cle
       const missing:Message[] = [], messageTasks:Task[] = []
       // The latest ten messages need not overlap a tab's previous tail after it wakes up.
       while (retain && cursor < first) {
-        const page = await request<Detail>(path + '?after=' + cursor, 'GET', undefined, signal)
+        const page = await request<Detail>(path + '?window=true&after=' + cursor, 'GET', undefined, signal)
         if (signal.aborted) return
         if (page.history_revision !== value.history_revision) {
           retain = false
@@ -92,12 +99,17 @@ export function useDialogueSession(transcript: Ref<HTMLElement | undefined>, cle
         resetHistory(!sameHistory())
         hasOlder.value = value.has_more
       }
-      for (const row of [...(retain ? messageTasks : []),...(value.message_tasks || []),...page.items,...(value.task ? [value.task] : [])]) taskMap.value[row.id] = row
-      taskTotal.value = page.total
-      taskOffset.value = page.offset
-      shownTask.value = task
-      detail.value = {...value, tasks:page.items}
+      for (const row of [...(retain ? messageTasks : []),...(value.message_tasks || []),...(page?.items || []),...(value.task ? [value.task] : [])]) taskMap.value[row.id] = row
+      if (page) {
+        taskTotal.value = page.total
+        taskOffset.value = page.offset
+      }
+      current.value = resolvedSession
+      taskId.value = resolvedTask
+      shownTask.value = resolvedTask
+      detail.value = {...value, tasks:page?.items || []}
       switching.value = false
+      if (!scoped) canonicalize(resolvedSession, resolvedTask)
       if (followTail) {
         await nextTick()
         if (!signal.aborted && transcript.value) transcript.value.scrollTop = transcript.value.scrollHeight
@@ -125,7 +137,7 @@ export function useDialogueSession(transcript: Ref<HTMLElement | undefined>, cle
     olderRequest = controller
     const before=Math.min(...previous.messages.map(m=>m.turn),...older.value.map(m=>m.turn))
     try {
-      const value=await request<Detail>(detailPath(session,task)+'?before='+before,'GET',undefined,controller.signal)
+      const value=await request<Detail>(detailPath(session,task)+'?window=true&before='+before,'GET',undefined,controller.signal)
       if (controller.signal.aborted || session !== current.value || task !== shownTask.value || switching.value) return
       if (value.history_revision !== previous.history_revision) {
         resetHistory(); detail.value = null

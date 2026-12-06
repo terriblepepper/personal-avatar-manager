@@ -77,7 +77,7 @@ class PeerSessions:
         with self.database.connect() as db:
             return self.views(db, [row], user)[0]
 
-    def views(self, db, rows, user):
+    def views(self, db, rows, user, *, workspace=None):
         if not rows:
             return []
         ids = list({row['id'] for row in rows})
@@ -89,7 +89,7 @@ class PeerSessions:
             FROM agent_dialogues d LEFT JOIN agent_protocol_controls c ON c.task_id=d.id
             LEFT JOIN agent_task_memories m ON m.task_id=d.id AND m.user_id=?
             WHERE d.id=ANY(?::text[])""", (user['id'], user['id'], ids), prepare=True)}
-        cards = self.resources.metadata_many(db, rows, user['id'])
+        cards = self.resources.metadata_many(db, rows, user['id'], workspace=workspace)
         return [self.task_view(dict(row),user,details.get(row['id']),cards[row['id']]) for row in rows]
 
     def task_view(self,row,user,detail,cards):
@@ -100,21 +100,27 @@ class PeerSessions:
         result['active_speaker_is_own'] = (row['next_speaker'] == 0) == (row['user_id'] == user['id'])
         result.update(is_initiator=row['user_id']==user['id'],confirmed_by_me=bool(row['confirmation_acknowledged']&(1 if row['user_id']==user['id'] else 2)),expires_at=row['expires_at'] if row['delivery_mode']!='message' and row['status']=='ended' else None,
                       workspace_expired=expired,other_deleted=False)
-        result['rejected']=bool(row['rejected'])
-        result['sending_prepared']=confirmed_message(row,row['user_id']) is not None and row['status'] in ('queued','running')
         result['message_delivered']=bool(row['delivery_mode']=='message' and row['status']=='ended' and detail and detail['action']=='complete')
         result['skill_commands']=''
         result['excluded_skills']=[]
         result.update(self.retry_status(row,user['id'],bool(detail and detail['retried'])))
         result['returned_summary']=(detail['content'] or '') if detail else ''
-        bit=1 if row['user_id']==user['id'] else 2
-        result['can_accept']=row['delivery_mode']!='message' and row['status']=='awaiting_acceptance' and row['target_user_id']==user['id']
+        result.update(self.task_state(row,user['id']))
+        return result
+
+    @staticmethod
+    def task_state(row,user_id):
+        result={key:row[key] for key in ('id','delivery_mode','status','error','waiting_reason','end_reason')}
+        result['rejected']=bool(row['rejected'])
+        result['sending_prepared']=confirmed_message(row,row['user_id']) is not None and row['status'] in ('queued','running')
+        bit=1 if row['user_id']==user_id else 2
+        result['can_accept']=row['delivery_mode']!='message' and row['status']=='awaiting_acceptance' and row['target_user_id']==user_id
         result['needs_confirmation']=row['delivery_mode']!='message' and row['status']=='awaiting_input' and bool(row['confirmation_required']&bit)
         result['waiting_for_other']=row['status'] in ('awaiting_acceptance','awaiting_input') and not (result['can_accept'] or result['needs_confirmation'])
         if row['status']=='awaiting_input':
             checkpoint=json.loads(row['agent_checkpoint'] or '{}')
             if checkpoint and not row['confirmation_required']:
-                mine=checkpoint['speaker_id']==user['id']
+                mine=checkpoint['speaker_id']==user_id
                 question=checkpoint.get('user_question')
                 result.update(can_supplement=mine,waiting_for_other=not mine)
                 result['waiting_label']=('等待本人补充信息' if mine else '等待对方补充信息') if question else ('等待本人继续或结束' if mine else '等待对方处理')
@@ -153,10 +159,21 @@ class PeerSessions:
                 visible.append({'id':item['id'],'group':group,'name':names[group],'status':item.get('status')})
         return visible
 
-    def get(self,user,identifier,before=None,after=None,*,task_paging=None):
+    def summary(self,user,identifier):
+        with self.database.connect() as db:
+            row=self.owned(db,user,identifier)
+            retry=self.retry_status(row,user['id'],False)
+            if retry['can_retry']:
+                retry=self.retry_state(db,row,user['id'])
+        return {'session_id':row['session_id'],'task':{**self.task_state(row,user['id']),**retry}}
+
+    def get(self,user,identifier,before=None,after=None,*,task_paging=None,window=False):
         with self.database.connect() as db:row=self.owned(db,user,identifier)
-        snapshot = self.session(user,row['session_id'],before,after,task_id=identifier,task_paging=task_paging)
-        task = next((item for item in snapshot['tasks'] if item['id'] == identifier), None)
+        task_id=None if window and row['delivery_mode']=='message' else identifier
+        snapshot=self.session(user,row['session_id'],before,after,task_id=task_id,task_paging=task_paging,window=window)
+        if task_id is None:
+            return snapshot
+        task=snapshot.get('task') or next((item for item in snapshot['tasks'] if item['id']==identifier),None)
         return {**snapshot,'task':task or self.view(row,user),'id':identifier}
 
     @contextmanager
@@ -172,14 +189,19 @@ class PeerSessions:
         with self.database.connect(write=True) as db:
             yield db
 
-    def session(self,user,identifier,before=None,after=None,task_id=None,*,task_paging=None):
+    def session(self,user,identifier,before=None,after=None,task_id=None,*,task_paging=None,window=False):
         if before is not None and after is not None or any(v is not None and not 0<=v<=2**63-1 for v in [before,after]):raise HTTPException(422,'消息游标无效')
         with self.database.connect() as db:
             task=self.owned(db,user,task_id) if task_id else None
             separate=bool(task and task['delivery_mode']!='message')
-            self.member(db,user,identifier,hidden=separate)
+            if not window:
+                self.member(db,user,identifier,hidden=separate)
             table,key=('agent_task_members','task_id') if separate else ('agent_session_members','session_id')
-            settings_id=db.execute(f'SELECT resource_conversation_id FROM {table} WHERE {key}=? AND user_id=?',(task_id if separate else identifier,user['id'])).fetchone()[0]
+            settings=db.execute(f'SELECT resource_conversation_id FROM {table} WHERE {key}=? AND user_id=? AND hidden=0',
+                                (task_id if separate else identifier,user['id'])).fetchone()
+            if settings is None:
+                raise HTTPException(404,'分身会话不存在')
+            settings_id=settings[0]
             workspace=self.resources.shared_id(db,identifier,task_id if separate else None)
         if separate and workspace_expired(task):
             workspace=settings_id=None
@@ -195,7 +217,7 @@ class PeerSessions:
         with self.database.connect() as db:
             pair=self.member(db,user,identifier,hidden=separate)
             snapshot={}
-            if task_paging is not None:
+            if window or task_paging is not None:
                 hidden = db.execute('''SELECT m.task_id FROM agent_task_members m JOIN agent_dialogues d ON d.id=m.task_id
                         WHERE d.session_id=? AND m.user_id=? AND m.hidden=1 ORDER BY m.task_id''',(identifier,user['id']))
                 # Read the viewer's visibility revision before messages so a concurrent deletion forces a fresh tail.
@@ -211,32 +233,47 @@ class PeerSessions:
             rows=db.execute('''SELECT m.*,d.objective AS task_title,d.user_id AS initiator_id,d.target_user_id AS recipient_id,d.own_aic AS initiator_aic,d.target_aic AS recipient_aic FROM agent_dialogue_messages m JOIN agent_dialogues d ON d.id=m.dialogue_id
                WHERE d.session_id=? AND m.id>?'''+condition+scope+''' AND NOT EXISTS(SELECT 1 FROM agent_task_members v WHERE v.task_id=d.id AND v.user_id=? AND v.hidden=1)
                ORDER BY m.id '''+('ASC' if after is not None else 'DESC')+' LIMIT 10',(*params,user['id'])).fetchall()
-            tasks=db.execute("SELECT * FROM agent_dialogues d WHERE session_id=? AND NOT EXISTS(SELECT 1 FROM agent_task_members v WHERE v.task_id=d.id AND v.user_id=? AND v.hidden=1) AND (status!='ended' OR ?='' OR avatar_utc_time(COALESCE(ended_at,updated_at))>avatar_utc_time(?) OR EXISTS(SELECT 1 FROM agent_dialogue_messages WHERE dialogue_id=d.id AND id>?)) ORDER BY created_at DESC,id DESC LIMIT 10",(identifier,user['id'],pair['cleared_at'],pair['cleared_at'],pair['cleared_through'])).fetchall()
+            tasks=[]
+            if not window:
+                tasks=db.execute("SELECT * FROM agent_dialogues d WHERE session_id=? AND NOT EXISTS(SELECT 1 FROM agent_task_members v WHERE v.task_id=d.id AND v.user_id=? AND v.hidden=1) AND (status!='ended' OR ?='' OR avatar_utc_time(COALESCE(ended_at,updated_at))>avatar_utc_time(?) OR EXISTS(SELECT 1 FROM agent_dialogue_messages WHERE dialogue_id=d.id AND id>?)) ORDER BY created_at DESC,id DESC LIMIT 10",(identifier,user['id'],pair['cleared_at'],pair['cleared_at'],pair['cleared_through'])).fetchall()
             message_ids=list({r['dialogue_id'] for r in rows})
             message_tasks=db.execute('SELECT * FROM agent_dialogues WHERE session_id=? AND id=ANY(?::text[])',(identifier,message_ids)).fetchall() if message_ids else []
             peer=pair['right_user_id'] if pair['left_user_id']==user['id'] else pair['left_user_id']
             auto_accept=self.auto_accept_enabled(db,user['id'],peer)
-            auto_accept_available=self.auto_accept_available(db,identifier)
+            auto_accept_available=bool(rows) or self.auto_accept_available(db,identifier)
             embedding_status={'configured':EmbeddingSettings.configured(db,user['id']),'peerConfigured':EmbeddingSettings.configured(db,peer)}
-            avatar=db.execute('SELECT aic,profile FROM avatar_directory WHERE user_id=?',(peer,)).fetchone()
-            own=db.execute('SELECT aic FROM avatar_directory WHERE user_id=?',(user['id'],)).fetchone()
+            avatars={r['user_id']:r for r in db.execute(
+                'SELECT user_id,aic,profile FROM avatar_directory WHERE user_id IN (?,?)',(peer,user['id']))}
+            avatar,own=avatars.get(peer),avatars.get(user['id'])
             acps=getattr(self.transport(),'acps',None)
             protocol=current_protocol(own['aic'],avatar['aic'],ready=bool(acps and acps.ready(user['id'],peer))) if own and avatar else ''
-            chat=db.execute("SELECT * FROM agent_dialogues d WHERE session_id=? AND delivery_mode='message' AND NOT EXISTS(SELECT 1 FROM agent_task_members v WHERE v.task_id=d.id AND v.user_id=? AND v.hidden=1) AND (status!='ended' OR ?='' OR avatar_utc_time(COALESCE(ended_at,updated_at))>avatar_utc_time(?)) ORDER BY updated_at DESC,id DESC LIMIT 1",(identifier,user['id'],pair['cleared_at'],pair['cleared_at'])).fetchone()
+            chat=None
+            if not (window and separate):
+                chat=db.execute("SELECT * FROM agent_dialogues d WHERE session_id=? AND delivery_mode='message' AND NOT EXISTS(SELECT 1 FROM agent_task_members v WHERE v.task_id=d.id AND v.user_id=? AND v.hidden=1) AND (status!='ended' OR ?='' OR avatar_utc_time(COALESCE(ended_at,updated_at))>avatar_utc_time(?)) ORDER BY updated_at DESC,id DESC LIMIT 1",(identifier,user['id'],pair['cleared_at'],pair['cleared_at'])).fetchone()
         with self.database.connect() as db:
-            messages=self.project_messages(db,rows,user,{r['id'] for r in message_tasks if workspace_expired(r)})
+            known_workspace=workspace if window else None
+            messages=self.project_messages(db,rows,user,{r['id'] for r in message_tasks if workspace_expired(r)},
+                                           workspace=known_workspace)
             all_tasks = {r['id']:r for r in [*tasks,*message_tasks,*([chat] if chat else [])]}
-            projected = {t['id']:t for t in self.views(db,list(all_tasks.values()),user)}
+            if window and task is not None:
+                all_tasks[task['id']]=task
+            projected = {t['id']:t for t in self.views(db,list(all_tasks.values()),user,workspace=known_workspace)}
         if after is None:messages.reverse()
-        page=self.task_page(user,identifier,*(task_paging or (0,'')),from_task=separate,
-                            include_items=task_paging is not None)
+        page={'items':[],'total':0}
+        if not window or task_paging is not None:
+            page=self.task_page(user,identifier,*(task_paging or (0,'')),from_task=separate,
+                                include_items=task_paging is not None)
         if task_paging is not None:snapshot['task_page']=page
-        return {'auto_accept':auto_accept,'auto_accept_available':auto_accept_available,'current_transport_mode':protocol,'embedding_status':embedding_status,'viewer_user_id':user['id'],'session_id':identifier,'id':identifier,'resource_conversation_id':workspace,'settings_conversation_id':settings_id,'accepted':bool(pair['accepted']),'can_accept':bool(task_id and any(t['id']==task_id and t['target_user_id']==user['id'] and t['status']=='awaiting_acceptance' for t in tasks)),
+        shown=projected.get(task_id)
+        can_accept=bool(shown and shown['can_accept']) if window else bool(task_id and any(
+            t['id']==task_id and t['target_user_id']==user['id'] and t['status']=='awaiting_acceptance' for t in tasks))
+        if window and shown is not None:snapshot['task']=shown
+        return {'auto_accept':auto_accept,'auto_accept_available':auto_accept_available,'current_transport_mode':protocol,'embedding_status':embedding_status,'viewer_user_id':user['id'],'session_id':identifier,'id':identifier,'resource_conversation_id':workspace,'settings_conversation_id':settings_id,'accepted':bool(pair['accepted']),'can_accept':can_accept,
                 'peer_name':json.loads(avatar['profile']).get('avatar_name','分身') if avatar else '分身','peer_aic':avatar['aic'] if avatar else '',
                 'messages':messages,'has_more':len(rows)==10,'chat':projected[chat['id']] if chat else None,'message_tasks':[projected[r['id']] for r in message_tasks],
-                'tasks':[projected[r['id']] for r in tasks],'task_total':page['total'],**snapshot}
+                'tasks':page['items'] if window else [projected[r['id']] for r in tasks],'task_total':page['total'],**snapshot}
 
-    def project_messages(self, db, rows, user, expired):
+    def project_messages(self, db, rows, user, expired, *, workspace=None):
         authors = {}
         if any(r['speaker_role']=='user' and r['speaker_name']=='用户补充要求' for r in rows):
             users = {uid for r in rows for uid in (r['speaker_user_id'],r['initiator_id'],r['recipient_id']) if uid}
@@ -252,7 +289,7 @@ class PeerSessions:
                 item['content']=without_false_tool_footer(item['content'])
             author_id=r['speaker_user_id'] or (r['initiator_id'] if r['speaker_aic']==r['initiator_aic'] else r['recipient_id'] if r['speaker_aic']==r['recipient_aic'] else None)
             item.update(is_own=author_id==user['id'],turn=r['id'],usage=json.loads(r['usage']),content=self.resources.localize(db,item['content'],r['dialogue_id'],user['id'],r['id'],
-                expired=r['dialogue_id'] in expired),tool_activity=self.visible_tools(r['tool_activity'],user['id']))
+                expired=r['dialogue_id'] in expired,workspace=workspace),tool_activity=self.visible_tools(r['tool_activity'],user['id']))
             if item['speaker_role']=='user' and item['speaker_name']=='用户补充要求':
                 if author_id in authors:item['speaker_name']=authors[author_id]
             messages.append(item)

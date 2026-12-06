@@ -335,7 +335,7 @@ class PeerResources:
                             grants=lambda conn:self.session_file_grants(conn,task,owner,workspace))
         reader.validate_in(db,lock=lock)
 
-    def metadata_many(self, db, tasks, user_id):
+    def metadata_many(self, db, tasks, user_id, *, workspace=None):
         cards = {task['id']: [] for task in tasks}
         if not cards:
             return cards
@@ -347,14 +347,22 @@ class PeerResources:
         shared = """LEFT JOIN agent_shared_workspaces w ON w.scope=CASE WHEN d.delivery_mode='message' THEN 'session' ELSE 'task' END
             AND w.scope_id=CASE WHEN d.delivery_mode='message' THEN d.session_id ELSE d.id END"""
         if live:
+            if workspace is None:
+                scope=f'JOIN agent_dialogues d ON d.id=a.task_id {shared}'
+                visible='((w.conversation_id IS NULL AND f.user_id=?) OR f.conversation_id=w.conversation_id)'
+                scope_params=(user_id,)
+            else:
+                # The caller already resolved one authorized workspace for all displayed messages.
+                scope=''
+                visible='f.conversation_id=?'
+                scope_params=(workspace,)
             rows = db.execute(f"""SELECT a.task_id,f.id,f.user_id,f.conversation_id,f.filename,f.content_type,f.size,
                 f.animation_metadata,f.expires_at,{PROMOTED_ID} AS promoted_id,a.source_user_id,a.message_id,
                 CASE WHEN {GENERATED_FILE} THEN 'generated' ELSE f.origin END AS display_origin
-                FROM agent_task_files a JOIN chat_files f ON f.id=a.file_id JOIN agent_dialogues d ON d.id=a.task_id
-                {shared}
-                WHERE a.task_id=ANY(?::text[]) AND ((w.conversation_id IS NULL AND f.user_id=?) OR f.conversation_id=w.conversation_id)
+                FROM agent_task_files a JOIN chat_files f ON f.id=a.file_id {scope}
+                WHERE a.task_id=ANY(?::text[]) AND {visible}
                   AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)
-                ORDER BY f.created_at,f.id""", (user_id,live,user_id), prepare=True)
+                ORDER BY f.created_at,f.id""", (user_id,live,*scope_params), prepare=True)
             for row in rows:
                 if self.files.directory.available_in(row['user_id'],row['conversation_id'],row['id'],row['size']):
                     promoted=row['promoted_id']
@@ -494,11 +502,11 @@ class PeerResources:
                 for owner,workspace in empty - existing:
                     self.files.directory.remove_workspace(owner,workspace)
 
-    def localize(self,db,text,task_id,user_id,message_id,*,expired=False):
+    def localize(self,db,text,task_id,user_id,message_id,*,expired=False,workspace=None):
         """按本条发言的授权将附件标记、历史下载链接映射到查看者的独立副本。"""
         if '[[attachment:' not in text and '/api/conversations/' not in text:
             return text
-        shared=self.shared_for_task(db,task_id)
+        shared=workspace or self.shared_for_task(db,task_id)
         rows=db.execute("""SELECT f.id,f.user_id,f.size,f.conversation_id,a.source_file_id FROM agent_task_files a
             JOIN chat_files f ON f.id=a.file_id WHERE a.task_id=? AND a.message_id=?
             AND ((?::text IS NULL AND f.user_id=?) OR f.conversation_id=?)

@@ -216,7 +216,10 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeyp
                     assert runtime.agent is not None
                     denied = command(peer, system, 'denied', 'start', question=question)
                     denied['commandParams'] = {'skillId':'undeclared-fixture-skill'}
-                    error = await rpc(peer, system, denied, {'Authorization':'Bearer ' + token})
+                    error = await rpc(peer, system, denied, [
+                        ('Authorization', 'Bearer ' + token),
+                        ('X-Trace-Tag', 'first'), ('X-Trace-Tag', 'second'),
+                    ])
                     assert error['error']['code'] == -32012
                 else:
                     third = system.rotate()
@@ -226,8 +229,11 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeyp
         requests = inbound_requests(settings, 'platform', system.aic)
         assert 'no-client-cert' not in requests
         assert question in requests['denied']['request_json']
-        assert token not in json.dumps(requests)
-        assert requests['denied']['peer_aic'] == peer.aic
+        request = requests['denied']
+        assert request['method'] == 'POST' and request['http_version'] == '1.1'
+        assert ['authorization', 'Bearer ' + token] in request['headers']
+        assert [value for name, value in request['headers'] if name == 'x-trace-tag'] == ['first', 'second']
+        assert request['peer_aic'] == peer.aic
         audits = records(system, 'audit', question, token)
         assert all(r.get('correlationId') != 'no-client-cert' for r in audits)
         leaves = signing_leaves(system, audits)
@@ -491,6 +497,7 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
             await runtime.stop()
         requests = inbound_requests(settings, 'avatar', identity.aic)
         assert json.loads(requests['personal-task']['request_json'])['params']['command'] == invalid
+        assert ['x-avatar-access', 'public'] in requests['personal-task']['headers']
         assert token not in json.dumps(requests)
         audits = records(identity, 'audit', question, token)
         assert set(signing_leaves(identity, audits)) == {identity.leaf}

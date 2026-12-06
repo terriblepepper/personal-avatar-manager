@@ -135,16 +135,19 @@ class AvatarChat:
                 event = row['task_event'] = json.loads(row.get('task_event') or '{}')
                 if event.get('kind')=='start' and isinstance(event.get('task_id'),str):
                     starts.append(event)
-            if starts:
-                task_ids=list({event['task_id'] for event in starts})
-                tasks={task['id']:task for task in db.execute("""SELECT d.id,d.user_id,d.status,d.error,
+            task_ids = {event['task_id'] for event in starts}
+            task_ids.update(row['task_id'] for row in intents if row['status']=='confirmed' and row['task_id'])
+            tasks = {}
+            if task_ids:
+                tasks={task['id']:task for task in db.execute("""SELECT d.id,d.user_id,d.status,d.error,d.session_id,d.delivery_mode,
                     d.waiting_reason,d.end_reason,d.retry_until,EXISTS(SELECT 1 FROM agent_intents i
                     WHERE i.user_id=d.user_id AND i.status='confirmed' AND i.document::jsonb->>'retry_of'=d.id) AS retried
-                    FROM agent_dialogues d WHERE d.user_id=? AND d.id=ANY(?::text[])""",(user_id,task_ids))}
+                    FROM agent_dialogues d WHERE d.user_id=? AND d.id=ANY(?::text[])""",(user_id,list(task_ids)))}
                 # 提交卡片在原消息内显示当前状态；读取不触发模型或通信动作。
                 for event in starts:
                     if task:=tasks.get(event['task_id']):
-                        event.update(state=task['status'],reason=task['error'] or task['waiting_reason'] or task['end_reason'] or '',
+                        event.update(session_id=task['session_id'],mode=task['delivery_mode'],
+                                     state=task['status'],reason=task['error'] or task['waiting_reason'] or task['end_reason'] or '',
                                      **PeerSessions.retry_status(task,user_id,task['retried']))
         by_message={}
         for ref in references:
@@ -170,6 +173,9 @@ class AvatarChat:
                 row['content']=without_false_tool_footer(row['content'])
             row['tool_events']=[public_event(item) for item in activity if item.get('group')!='agent_receipt']
         by_intent={r['message_id']:{'id':r['id'],'conversation_id':r['conversation_id'],'status':r['status'],'task_id':r['task_id'],**json.loads(r['document'])} for r in intents}
+        for intent in by_intent.values():
+            if intent['status']=='confirmed' and (task := tasks.get(intent['task_id'])):
+                intent.update(session_id=task['session_id'],delivery_mode=task['delivery_mode'])
         for row in result:
             row['intent']=by_intent.get(row['id'])
         return result

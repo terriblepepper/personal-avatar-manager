@@ -4,8 +4,9 @@ import DialoguesView from '../src/views/DialoguesView.vue'
 const {request,notifyError}=vi.hoisted(()=>({request:vi.fn(),notifyError:vi.fn()}))
 vi.mock('../src/api/client',()=>({request,notifyError}))
 import { reactive } from 'vue'
-const route = reactive({query:{session:'session-1'}})
-vi.mock('vue-router',()=>({useRoute:()=>route,useRouter:()=>({replace:vi.fn()})}))
+const route = reactive<{query:{session:string;task?:string}}>({query:{session:'session-1'}})
+const replace = vi.fn()
+vi.mock('vue-router',()=>({useRoute:()=>route,useRouter:()=>({replace})}))
 afterEach(()=>vi.useRealTimers())
 it('retries a failed message with the same request ID',async()=>{
   let sends=0
@@ -13,7 +14,7 @@ it('retries a failed message with the same request ID',async()=>{
     if(path==='/me/skills')return []
     if(path==='/agent-dialogue-settings')return {max_rounds:10}
     if(path?.startsWith('/agent-sessions?'))return {items:[],offset:0,total:0}
-    if(path==='/agent-sessions/session-1')return {task_page:{items:[],offset:0,total:0},peer_name:'peer',resource_conversation_id:'resource',messages:[],has_more:false}
+    if(path==='/agent-sessions/session-1?window=true')return {task_page:{items:[],offset:0,total:0},peer_name:'peer',resource_conversation_id:'resource',messages:[],has_more:false}
     if(path==='/agent-sessions/session-1/messages'&&method==='POST'){if(++sends===1)throw Error('network');return {}}
     return {items:[]}
   })
@@ -27,24 +28,43 @@ it('retries a failed message with the same request ID',async()=>{
   expect(writes).toHaveLength(2);expect(writes[0]?.[2].request_id).toBeTruthy();expect(writes[1]?.[2].request_id).toBe(writes[0]?.[2].request_id)
   wrapper.unmount()
 })
-it('renders task boundaries, message attachments and public tool details',async()=>{
-  request.mockImplementation(async(path:string)=>{
-    if(path==='/me/skills')return []
-    if(path==='/agent-dialogue-settings')return {max_rounds:10}
-    if(path?.startsWith('/agent-sessions?'))return {items:[],offset:0,total:0}
-    if(path==='/agent-sessions/session-1')return {task_page:{items:[],offset:0,total:0},peer_name:'peer',resource_conversation_id:'resource',has_more:false,messages:[{turn:1,dialogue_id:'d',speaker_name:'peer',speaker_role:'agent',content:'hello',tool_activity:[{id:'tool',name:'Python',status:'completed',output:'42'}]},
+it('opens a legacy message bookmark immediately and shows main history before loading the sidebar', async () => {
+  route.query.task = 'old-message'
+  replace.mockClear()
+  let resolveDetail!: (value: unknown) => void
+  const snapshot = {session_id:'session-1',peer_name:'peer',resource_conversation_id:'resource',has_more:false,
+    messages:[{turn:1,dialogue_id:'d',speaker_name:'peer',speaker_role:'agent',content:'hello',tool_activity:[{id:'tool',name:'Python',status:'completed',output:'42'}]},
       {turn:2,dialogue_id:'d',speaker_role:'user',speaker_name:'Alice',is_own:true,content:'first'},
       {turn:3,dialogue_id:'d',speaker_role:'user',speaker_name:'Bob',is_own:false,content:'second'}],message_tasks:[{id:'d',delivery_mode:'message',status:'ended',created_at:'start',ended_at:'end',files:[{id:'f',message_id:1,filename:'result.txt',download_url:'/api/conversations/resource/files/f'}]}]}
+  request.mockReset().mockImplementation(async(path:string)=>{
+    if(path==='/me/skills')return []
+    if(path==='/agent-dialogue-settings')return {max_rounds:10}
+    if(path==='/agent-dialogues/old-message?window=true')return new Promise(resolve => { resolveDetail = resolve })
+    if(path==='/agent-sessions/session-1?window=true&task_sidebar=true')return {
+      ...snapshot,task_page:{items:[],total:0,offset:0},
+    }
     return {items:[]}
   })
-  const wrapper=mount(DialoguesView,{global:{stubs:{Teleport:true,ChatFilesManager:true,MarkdownContent:true}}});await flushPromises()
-  expect(wrapper.text()).toContain('请求开始');expect(wrapper.text()).toContain('请求结束')
-  expect(wrapper.get('.peer-user-note.peer-own small').text()).toBe('我补充要求')
-  expect(wrapper.get('.peer-user-note.peer-other small').text()).toBe('Bob补充要求')
-  expect(wrapper.text()).toContain('Python');expect(wrapper.text()).toContain('42')
-  expect(wrapper.get('.source-trigger').text()).toContain('1 份文件')
-  expect(wrapper.get('.source-chip').text()).toContain('result.txt')
-  wrapper.unmount()
+  const wrapper=mount(DialoguesView,{global:{stubs:{Teleport:true,ChatFilesManager:true,MarkdownContent:true}}})
+  try {
+    await flushPromises()
+    expect(wrapper.get('#agent-dialogue-window').text()).toContain('正在加载消息')
+    expect(request.mock.calls.some(([path])=>path.includes('task_sidebar'))).toBe(false)
+    resolveDetail(snapshot)
+    await flushPromises()
+    expect(replace).toHaveBeenCalledWith({query:{session:'session-1',task:undefined}})
+    expect(wrapper.get('.peer-window-heading h2').text()).toBe('peer')
+    expect(wrapper.find('.peer-task-context').exists()).toBe(false)
+    expect(wrapper.text()).toContain('请求开始');expect(wrapper.text()).toContain('请求结束')
+    expect(wrapper.get('.peer-user-note.peer-own small').text()).toBe('我补充要求')
+    expect(wrapper.get('.peer-user-note.peer-other small').text()).toBe('Bob补充要求')
+    expect(wrapper.text()).toContain('Python');expect(wrapper.text()).toContain('42')
+    expect(wrapper.get('.source-trigger').text()).toContain('1 份文件')
+    expect(wrapper.get('.source-chip').text()).toContain('result.txt')
+    await wrapper.get('.peer-task-toggle').trigger('click')
+    await flushPromises()
+    expect(request.mock.calls.some(([path])=>path==='/agent-sessions/session-1?window=true&task_sidebar=true')).toBe(true)
+  } finally { wrapper.unmount(); delete route.query.task }
 })
 
 it('catches up past one page, backs off at rest and drops history after a visibility change', async () => {
@@ -78,7 +98,7 @@ it('catches up past one page, backs off at rest and drops history after a visibi
     last = 26; state = 'ended'
     await vi.advanceTimersByTimeAsync(1500); await flushPromises()
     expect(view.findAll('.peer-message p').map(p=>p.text())).toEqual(rows(1,26).map(m=>m.content))
-    expect(view.get('.dialogue-state').text()).toContain('任务已结束')
+    expect(view.get('.dialogue-state').text()).toContain('本轮会话已结束')
     request.mockClear()
     await vi.advanceTimersByTimeAsync(29999)
     expect(request.mock.calls.filter(([url])=>url.startsWith(path))).toHaveLength(0)
@@ -100,11 +120,11 @@ it.each(['success','error'])('isolates late session reads and writes after navig
   let followup = false
   const late = new Error('previous session')
   request.mockReset().mockImplementation(async (url:string) => {
-    if (url === path+'session-1' && followup) return new Promise((resolve,reject) => {
+    if (url === path+'session-1?window=true' && followup) return new Promise((resolve,reject) => {
       finishRead = () => outcome === 'success' ? resolve(snapshot('stale peer')) : reject(Object.assign(late,{status:404}))
     })
-    if (url === path+'session-1') return snapshot('peer A')
-    if (url === path+'session-2') return snapshot('peer B')
+    if (url === path+'session-1?window=true') return snapshot('peer A')
+    if (url === path+'session-2?window=true') return snapshot('peer B')
     if (url === path+'session-1/messages') return new Promise((resolve,reject) => {
       finishWrite = () => outcome === 'success' ? resolve({}) : reject(late)
     })
@@ -148,9 +168,9 @@ it('loads older turns on upward input, preserves the reading position and ignore
   request.mockReset().mockImplementation(async (path: string) => {
     if (path === '/me/skills') return []
     if (path === '/agent-dialogue-settings') return {max_rounds:10}
-    if (path.includes('?before=')) return new Promise(resolve => { resolveOlder = resolve })
-    if (path === '/agent-sessions/session-1') return snapshot(last-9,last)
-    if (path === '/agent-sessions/session-2') return snapshot(otherLast-9,otherLast)
+    if (path.includes('&before=')) return new Promise(resolve => { resolveOlder = resolve })
+    if (path === '/agent-sessions/session-1?window=true') return snapshot(last-9,last)
+    if (path === '/agent-sessions/session-2?window=true') return snapshot(otherLast-9,otherLast)
     return {items:[],offset:0,total:0}
   })
   const view = mount(DialoguesView, {attachTo:document.body, global:{stubs:{ ChatFilesManager:true, ConversationTools:true,
@@ -168,11 +188,11 @@ it('loads older turns on upward input, preserves the reading position and ignore
     const original = turns()[0]!
     const anchorTop = () => turns().indexOf(original)*20-top
     vi.spyOn(original, 'getBoundingClientRect').mockImplementation(() => new DOMRect(0,anchorTop(),100,20))
-    const pages = () => request.mock.calls.filter(([path]) => path.includes('?before='))
+    const pages = () => request.mock.calls.filter(([path]) => path.includes('&before='))
     log.element.scrollTop = 0
     await log.trigger('wheel',{deltaY:-20})
     await log.trigger('keydown',{key:'PageUp'})
-    expect(pages().map(([path])=>path)).toEqual(['/agent-sessions/session-1?before=41'])
+    expect(pages().map(([path])=>path)).toEqual(['/agent-sessions/session-1?window=true&before=41'])
     expect(log.text()).not.toContain('加载更早消息')
     expect(log.attributes('tabindex')).toBe('0')
     last = 51
@@ -197,7 +217,7 @@ it('loads older turns on upward input, preserves the reading position and ignore
 
     log.element.scrollTop = 0
     await log.trigger('keydown',{key:'Home'})
-    expect(pages()[2]?.[0]).toBe('/agent-sessions/session-2?before=111')
+    expect(pages()[2]?.[0]).toBe('/agent-sessions/session-2?window=true&before=111')
     resolveOlder({...snapshot(109,110), has_more:false}); await flushPromises()
     await log.trigger('wheel',{deltaY:-25})
     expect(pages()).toHaveLength(3)
@@ -214,7 +234,7 @@ it.each([undefined, ''])('discards previous messages when history revision is %s
   request.mockReset().mockImplementation(async (path: string) => {
     if (path === '/me/skills') return []
     if (path === '/agent-dialogue-settings') return {max_rounds: 10}
-    if (path !== '/agent-sessions/session-1') return {items: [], total: 0, offset: 0}
+    if (path !== '/agent-sessions/session-1?window=true') return {items: [], total: 0, offset: 0}
     const messages = Array.from({length: 10}, (_, i) => ({
       turn: i + first, dialogue_id: 'chat', speaker_name: 'Peer', speaker_role: 'agent', content: String(i + first),
     }))

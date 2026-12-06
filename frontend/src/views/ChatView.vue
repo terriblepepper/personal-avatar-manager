@@ -305,6 +305,9 @@ async function send(control: NonNullable<GenerationRequest['agent_control']> = '
 const quickPrompts=['介绍一下你自己','有哪些分身','查询我的申请状态']
 async function ask(text:string){draft.value=text;await send()}
 function openSession(session:string,task?:string){void router.push({path:'/dialogues',query:{session,task}})}
+watch(() => messages.value.some(row => !!(row.task_event?.task_id || row.intent?.task_id)), hasPeerLink => {
+  if (hasPeerLink) void import('./DialoguesView.vue').catch(() => undefined)
+})
 function resume(){if(!document.hidden&&!destroyed&&!busy.value&&conversationId.value)void loadConversation(conversationId.value)}
 watch(conversationId,id=>{
   history.reset();selectedFiles.value=[]

@@ -68,8 +68,13 @@ def create_dialogue(body: DialogueRequest,request: Request,user=Depends(current_
 # 结果与约束：第三方统一 404，不返回私有档案或其他聊天。
 @router.get('/agent-dialogues/{identifier}')
 def dialogue(identifier: str, request: Request, before: int|None=None, after: int|None=None,
-        task_offset: PageOffset = 0, task_search: PageSearch = '', user=Depends(current_user)):
-    return request.app.state.dialogues.session_store.get(user,identifier,before=before,after=after,task_paging=(task_offset,task_search))
+        task_offset: PageOffset = 0, task_search: PageSearch = '', summary: bool = False,
+        window: bool = False, task_sidebar: bool = False, user=Depends(current_user)):
+    sessions=request.app.state.dialogues.session_store
+    if summary:
+        return sessions.summary(user,identifier)
+    return sessions.get(user,identifier,before=before,after=after,window=window,
+                        task_paging=(task_offset,task_search) if task_sidebar or not window else None)
 
 
 @router.post('/agent-dialogues/{identifier}/retry-draft')
@@ -158,8 +163,10 @@ def agent_sessions(request:Request,offset: PageOffset = 0,search: PageSearch = '
 
 @router.get('/agent-sessions/{identifier}')
 def agent_session(identifier: str, request: Request, before: int|None=None, after: int|None=None,
-        task_offset: PageOffset = 0, task_search: PageSearch = '', user=Depends(current_user)):
-    return request.app.state.dialogues.session_store.session(user,identifier,before=before,after=after,task_paging=(task_offset,task_search))
+        task_offset: PageOffset = 0, task_search: PageSearch = '', window: bool = False,
+        task_sidebar: bool = False, user=Depends(current_user)):
+    return request.app.state.dialogues.session_store.session(user,identifier,before=before,after=after,window=window,
+        task_paging=(task_offset,task_search) if task_sidebar or not window else None)
 
 @router.put('/agent-sessions/{identifier}/auto-accept')
 def set_auto_accept(identifier: str, body: SkillToggle, request: Request, user=Depends(current_user)):
