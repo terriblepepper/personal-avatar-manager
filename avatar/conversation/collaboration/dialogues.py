@@ -40,8 +40,8 @@ class AgentDialogues:
         )
         self.recovery = PeerRecovery(self.executor, self.calls)
 
-    def targets(self,user,db=None):
-        return [{'aic':t['aic'],'name':t['name']} for t in self.chat.assistant_router.catalog(db)
+    def targets(self,user,db=None,*,target_aic=None):
+        return [{'aic':t['aic'],'name':t['name']} for t in self.chat.assistant_router.catalog(db,target_aic=target_aic)
                 if t['row']['user_id']!=user['id'] and t['row']['identity_status']=='active']
 
     async def trigger(self, user, message, parent):
@@ -69,10 +69,10 @@ class AgentDialogues:
         return creation.create_dialogue(self,user,body,source_conversation_id,db,request,prepared=prepared)
 
     # 仅确认弹窗可提交此意图；幂等恢复同一个任务，不重复发送或共享额外内容。
-    async def confirm_intent(self,user,identifier,body):
+    async def confirm_intent(self,user,identifier,body,*,receipt_only=False):
         request = PeerRequest.from_body('intent', identifier, body)
         async with self.request_lock(user, request):
-            return await run_blocking(creation.confirm_submission, self, user, identifier, body, request)
+            return await run_blocking(creation.confirm_submission, self, user, identifier, body, request, receipt_only=receipt_only)
 
     def retry_draft(self,user,identifier,request_id):
         return creation.retry_draft(self,user,identifier,request_id)
@@ -345,7 +345,9 @@ class AgentDialogues:
 
     # 删除本方历史游标和记忆，不改写对方记忆、任务账单或对方保留的原文。
     def clear_session(self,user,identifier,hide=False):
-        with ExitStack() as resources, self.database.connect(write=True, account_scope=None if hide else user['id']) as db:
+        # The last member may hide a shared workspace owned by the other member.
+        access = service_database_access() if hide else nullcontext()
+        with access, ExitStack() as resources, self.database.connect(write=True, account_scope=None if hide else user['id']) as db:
             self.session_store.member(db,user,identifier,hidden=True)
             if hide:
                 if db.execute("SELECT 1 FROM agent_dialogues WHERE session_id=? AND delivery_mode='message' AND status NOT IN ('ended','failed')",(identifier,)).fetchone():
@@ -370,7 +372,7 @@ class AgentDialogues:
         return {'cleared':True}
 
     def dismiss_all_history(self,user,session=None):
-        with ExitStack() as resources, self.database.connect(write=True) as db:
+        with service_database_access(), ExitStack() as resources, self.database.connect(write=True) as db:
             if session:self.session_store.member(db,user,session)
             condition="d.status='ended'"+(' AND d.session_id=?' if session else '')
             values=(user['id'],session) if session else (user['id'],)

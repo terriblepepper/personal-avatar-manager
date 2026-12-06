@@ -49,9 +49,13 @@ class AvatarAssistantRouter:
     # 职责：生成当前可调度分身及其公开别名集合。
     # 输入：从 agents 与已激活 users 查询，使用 public_profile 过滤身份资料。
     # 结果与约束：返回含 AIC、显示名、规范化别名及内部行的目标列表；无公开名称的目标不参与名称调度。
-    def catalog(self, db=None):
+    def catalog(self, db=None, *, target_aic=None):
         with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            rows=db.execute("SELECT a.* FROM avatar_directory a JOIN users u ON u.id=a.user_id WHERE u.account_status='active' ORDER BY a.aic").fetchall()
+            if target_aic is None:
+                rows = db.execute("SELECT * FROM avatar_directory WHERE account_status='active' ORDER BY aic").fetchall()
+            else:
+                rows = db.execute("SELECT * FROM avatar_directory WHERE account_status='active' AND aic=?",
+                                  (target_aic,)).fetchall()
         result=[]
         for row in rows:
             public=public_profile(json.loads(row['profile']))

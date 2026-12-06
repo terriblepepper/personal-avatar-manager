@@ -959,7 +959,7 @@ def test_postgres_upgrade_preserves_original_skill(pg_database):
     asyncio.run(check())
 
 
-def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url, monkeypatch):
+def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url, monkeypatch, tmp_path):
     from uuid import uuid4
 
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -1388,6 +1388,38 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                     assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
                     assert conn.execute("SELECT user_id FROM model_calls WHERE id=?", (call_id,)).fetchone()[0] is None
                     assert conn.execute("SELECT user_id FROM audit_events WHERE action='private system event'").fetchone()[0] is None
+
+
+                from avatar.conversation.collaboration.dialogues import AgentDialogues
+                from avatar.files.conversation.attachments import ChatFiles
+
+                database.data_dir = tmp_path
+                files = ChatFiles(database)
+                dialogues = AgentDialogues(database, SimpleNamespace(chat_files=files))
+                for bulk in (False, True):
+                    session_id = f'files-{int(bulk)}'
+                    counterpart = 'rls-c' if bulk else 'rls-b'
+                    with service_database_access(), database.connect(write=True) as conn:
+                        conn.execute("""INSERT INTO agent_peer_sessions
+                            (id,left_user_id,right_user_id,creator_id,accepted,created_at,updated_at)
+                            VALUES (?,'rls-a',?,'rls-a',1,'x','x')""", (session_id, counterpart))
+                        conn.execute("""INSERT INTO agent_session_members(session_id,user_id)
+                            VALUES (?,'rls-a'),(?,?)""", (session_id, session_id, counterpart))
+                        workspace = dialogues.resources.workspace(conn, 'rls-a', session_id)
+                        conn.execute("""INSERT INTO chat_files(id,user_id,conversation_id,filename,
+                            content_type,size,extraction_status,created_at)
+                            VALUES (?,'rls-a',?,'shared.txt','text/plain',1,'ready','x')""", (session_id, workspace))
+                    original = files.directory.path('rls-a', workspace, session_id + '.blob')
+                    original.write_bytes(b'x')
+                    for owner, retained in (('rls-a', True), (counterpart, False)):
+                        with account_database_access(owner):
+                            if bulk:
+                                assert dialogues.dismiss_all_history({'id': owner})['sessions'] == 1
+                            else:
+                                assert dialogues.clear_session({'id': owner}, session_id, hide=True)['cleared']
+                        assert original.exists() is retained
+                    with service_database_access(), database.connect() as conn:
+                        assert conn.execute("SELECT 1 FROM agent_shared_workspaces WHERE scope_id=?", (session_id,)).fetchone() is None
 
                 from avatar.conversation.collaboration.inbox import AgentInbox
                 from avatar.core.migrations.activity_records import install_activity_access

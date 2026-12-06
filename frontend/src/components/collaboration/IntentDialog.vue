@@ -41,7 +41,7 @@ async function send() {
   try {
     const characters = Array.from(objective.value)
     const result = await request<{ session_id: string; id: string }>(
-      `/agent-intents/${encodeURIComponent(props.intent.id)}/confirm`, 'POST', {
+      `/agent-intents/${encodeURIComponent(props.intent.id)}/confirm?receipt_only=true`, 'POST', {
         target_aic: target.value,
         objective: characters.slice(0, 2000).join(''),
         share_content: characters.length > 2000,

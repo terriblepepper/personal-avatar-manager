@@ -213,8 +213,8 @@ def delete_agent_session(identifier:str,request:Request,user=Depends(current_use
     return request.app.state.dialogues.clear_session(user,identifier,True)
 
 @router.post('/agent-intents/{identifier}/confirm')
-async def confirm_agent_intent(identifier:str,body:IntentConfirm,request:Request,user=Depends(current_user)):
-    return await request.app.state.dialogues.confirm_intent(user,identifier,body)
+async def confirm_agent_intent(identifier:str,body:IntentConfirm,request:Request,receipt_only:bool=False,user=Depends(current_user)):
+    return await request.app.state.dialogues.confirm_intent(user,identifier,body,receipt_only=receipt_only)
 
 @router.get('/agent-intents/{identifier}')
 def agent_intent(identifier:str,request:Request,user=Depends(current_user)):

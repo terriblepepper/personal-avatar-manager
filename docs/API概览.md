@@ -164,6 +164,7 @@
 
 - `GET /agent-intents/{identifier}`、`GET /agent-intents/{identifier}/targets`
 - `POST /agent-intents/{identifier}/confirm|choose|cancel`
+- `confirm?receipt_only=true` 在请求持久保存后返回 `id` 和 `session_id`，会话详情通过查询接口获取。省略参数时返回完整会话详情。
 
 **通知中心**
 

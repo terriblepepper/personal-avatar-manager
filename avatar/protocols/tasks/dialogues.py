@@ -1,5 +1,6 @@
 """经过真实 mTLS 认证的本平台分身任务；不借用最终用户令牌，不开放任意跨账户调用。"""
 import asyncio
+from contextlib import nullcontext
 from weakref import WeakValueDictionary
 import hashlib
 import json
@@ -13,6 +14,8 @@ from avatar.conversation.collaboration.tools import task_tool_result
 from avatar.conversation.loop.peer import PeerTurn, speaker as turn_speaker, wire_id
 from avatar.conversation.loop.store import RunStore
 from avatar.core.db import now,dump
+from avatar.core.database_access import service_database_access
+from avatar.protocols.errors import RegistrationFailure
 from avatar.core.execution import AgentNeedsInput, run_blocking, finish_on_cancel
 from avatar.protocols.tasks.peer_audit import PeerAudit
 from avatar.protocols.tasks.store import ManagementTaskError
@@ -32,8 +35,13 @@ class PeerDialogueTasks:
         pair=db.execute('SELECT * FROM agent_peer_sessions WHERE id=?',(command.get('sessionId'),)).fetchone()
         peer=db.execute("SELECT a.user_id FROM avatar_directory a JOIN users u ON u.id=a.user_id WHERE a.aic=? AND a.identity_status='active' AND u.account_status='active'",(context.peer_aic,)).fetchone()
         if not row or not pair or not peer or not (row['accepted'] or row['delivery_mode']=='message') or {user_id,peer['user_id']}!={pair['left_user_id'],pair['right_user_id']}:raise ManagementTaskError(-32009,'分身会话或委派任务未授权')
-        expected=entity_oidc_identity(self.settings,peer['user_id'],db=db)
         identity=(command.get('commandParams') or {}).get('requester')
+        # The verified peer is a participant, but its OIDC binding is private to that account.
+        try:
+            with service_database_access(), (self.database.connect() if self.database.service_pool else nullcontext(db)) as identity_db:
+                expected=entity_oidc_identity(self.settings,peer['user_id'],db=identity_db)
+        except RegistrationFailure:
+            raise ManagementTaskError(-32009,'mTLS 分身缺少有效的 OIDC 绑定') from None
         if identity!={'id':expected['keycloakSubject'],'issuer':expected['keycloakIssuer']}:
             raise ManagementTaskError(-32009,'消息中的请求者身份与 mTLS 分身绑定不一致')
         return dict(row)
