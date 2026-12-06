@@ -135,6 +135,14 @@ def records(identity, category, *private_values):
     return documents
 
 
+def inbound_requests(settings, receiver, local_aic):
+    files = sorted((settings.data_dir / 'logs').glob('aip-inbound-*.jsonl'))
+    result = [json.loads(line) for path in files for line in path.read_text().splitlines()]
+    assert result
+    assert all(row['receiver'] == receiver and row['local_aic'] == local_aic for row in result)
+    return {json.loads(row['request_json'])['params']['command']['taskId']: row for row in result}
+
+
 def signing_leaves(identity, audit):
     leaves = []
     for record in audit:
@@ -215,6 +223,11 @@ def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeyp
         finally:
             await runtime.stop()
 
+        requests = inbound_requests(settings, 'platform', system.aic)
+        assert 'no-client-cert' not in requests
+        assert question in requests['denied']['request_json']
+        assert token not in json.dumps(requests)
+        assert requests['denied']['peer_aic'] == peer.aic
         audits = records(system, 'audit', question, token)
         assert all(r.get('correlationId') != 'no-client-cert' for r in audits)
         leaves = signing_leaves(system, audits)
@@ -468,6 +481,7 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
             assert result['result']['status']['state'] == 'completed'
             assert (await rpc(identity, identity, complete, visitor))['result'] == result['result']
             invalid = command(identity, identity, 'personal-task', 'cancel')
+            invalid['commandParams'] = {'keycloakUserId': 'original-user', 'keycloakSubject': 'original-subject'}
             rejected = await rpc(identity, identity, invalid, visitor)
             assert rejected['error']['code'] == -32004
             refusals = [record.getMessage() for record in caplog.records if 'Personal AIP rejected' in record.getMessage()]
@@ -475,6 +489,9 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
             assert all(question not in line and token not in line for line in refusals)
         finally:
             await runtime.stop()
+        requests = inbound_requests(settings, 'avatar', identity.aic)
+        assert json.loads(requests['personal-task']['request_json'])['params']['command'] == invalid
+        assert token not in json.dumps(requests)
         audits = records(identity, 'audit', question, token)
         assert set(signing_leaves(identity, audits)) == {identity.leaf}
         assert [r['body']['phase'] for r in audits if r['body'].get('commandId') == invalid['id']] == ['rejected']

@@ -15,6 +15,7 @@ from avatar.protocols.identity.system import (
 from avatar.protocols.tasks.management import SystemManagementService
 from avatar.runtime.system_partner import SystemPartnerHandler
 from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
+from avatar.protocols.transport.request_logs import AipRequestLog
 from avatar.protocols.transport.components import install_amp_components, stop_entity_agent
 from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
@@ -41,6 +42,7 @@ class SystemAipRuntime:
     def __init__(self, settings, database, model_client=None, vault=None, *, heartbeat=None):
         self.heartbeat = heartbeat or AmpHeartbeatScheduler(settings)
         self.owns_heartbeat = heartbeat is None
+        self.request_log = AipRequestLog(settings, 'platform')
         self.settings = settings
         self.management = SystemManagementService(database, settings.oidc_public_url, model_client, vault)
         self.agent = None
@@ -86,7 +88,8 @@ class SystemAipRuntime:
             agent = WitAgent(metadata={'application': 'personal-avatar-manager', 'entry': 'town-management'})
             listener = PassiveTlsListener(directory, local_aic=selected_aic,
                                                       bind_address=settings.system_aip_bind_address, bind_port=settings.system_aip_port,
-                                                      max_connections=64, max_streams=1, request_timeout=15.0, max_body_bytes=65536)
+                                                      max_connections=64, max_streams=1, request_timeout=15.0, max_body_bytes=65536,
+                                                      request_log=self.request_log)
             install_amp_components(agent, directory, selected_aic, paths.root, self.heartbeat.kafka)
             agent.install(SystemPartnerHandler(directory, selected_aic, self.management,
                                                server_name=parsed.hostname, base_path='/aip', public_endpoint=endpoint['url'],

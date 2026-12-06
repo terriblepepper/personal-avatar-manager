@@ -218,7 +218,8 @@ class AmpHeartbeatScheduler:
             target.last_ok = False
             target.failures += 1
             if monotonic() >= self.warn_after:
-                log.warning('AMP heartbeat failed (%s, %s)', target.kind, type(exc).__name__)
+                log.warning('AMP heartbeat failed (%s, %s)', target.kind, type(exc).__name__,
+                            extra={'local_aic': target.aic})
                 self.warn_after = monotonic() + 60
         else:
             self.sent += 1

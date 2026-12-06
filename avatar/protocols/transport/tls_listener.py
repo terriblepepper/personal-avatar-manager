@@ -99,12 +99,21 @@ class _HttpConnection(H11Protocol):
         try:
             async with asyncio.timeout(component.stream_timeout if stream else component.request_timeout):
                 size = 0
+                path = scope['path']
+                body = bytearray() if component.request_log is not None and scope['method'] == 'POST' else None
+
                 async def bounded_receive():
-                    nonlocal size
+                    nonlocal size, body
                     event = await receive()
-                    size += len(event.get('body', b''))
+                    chunk = event.get('body', b'')
+                    size += len(chunk)
                     if size > component.max_body_bytes:
                         raise OverflowError('request body exceeds listener limit')
+                    if body is not None and event['type'] == 'http.request':
+                        body.extend(chunk)
+                        if not event.get('more_body', False):
+                            complete, body = bytes(body), None
+                            await asyncio.to_thread(component.request_log, path, entity.aic, self.peer.aic, complete)
                     return event
                 await self._deliver_verified(scope, bounded_receive, send)
         except OverflowError:
@@ -249,12 +258,14 @@ class TlsListenerComponent(BaseAipListenerComponent):
     prepare_tls_context = staticmethod(server_context)
 
     def __init__(self, directory, *, bind_address='127.0.0.1', bind_port=0, max_connections=64,
-                 max_streams=16, request_timeout=30.0, stream_timeout=300.0, max_body_bytes=1048576):
+                 max_streams=16, request_timeout=30.0, stream_timeout=300.0, max_body_bytes=1048576,
+                 request_log=None):
         super().__init__()
         if min(max_connections, request_timeout, stream_timeout, max_body_bytes) <= 0 or max_streams < 0:
             raise ValueError('AIP listener limits must be positive')
         self.directory, self.bind_address, self.bind_port = directory, bind_address, bind_port
         self.max_connections, self.max_streams = max_connections, max_streams
+        self.request_log = request_log
         self.request_timeout, self.stream_timeout, self.max_body_bytes = request_timeout, stream_timeout, max_body_bytes
 
     async def _open_listener(self, ctx):

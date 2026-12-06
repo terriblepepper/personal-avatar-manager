@@ -144,8 +144,11 @@ class Settings:
     town_gateway_concurrency: int = 4
     amp_heartbeat_kafka_brokers: tuple[str, ...] = ()
     database_service_url: str = field(default="", repr=False)
+    log_retention_days: int = 30
 
     def __post_init__(self):
+        if not 1 <= self.log_retention_days <= 3650:
+            raise ValueError('AVATAR_LOG_RETENTION_DAYS 须为 1 至 3650')
         if not 1 <= self.town_gateway_concurrency <= 8:
             raise ValueError('小镇匿名网关并发须为 1 至 8')
         if self.amp_heartbeat_interval != 0 and not 5 <= self.amp_heartbeat_interval <= 300:
@@ -241,6 +244,7 @@ class Settings:
                    amp_heartbeat_interval=float(interval),
                    amp_heartbeat_log_max_bytes=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
                    amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
+                   log_retention_days=int(os.getenv('AVATAR_LOG_RETENTION_DAYS', '30')),
                    amp_kafka_brokers=brokers,
                    amp_heartbeat_kafka_brokers=heartbeat_brokers,
                    database_service_url=os.getenv("AVATAR_PG_SERVICE_URL", ""),

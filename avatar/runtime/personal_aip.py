@@ -16,6 +16,7 @@ from avatar.protocols.registration.entity import entity_identity_paths
 from avatar.protocols.transport.endpoints import entity_endpoint, registered_oidc_matches
 from avatar.protocols.errors import RegistrationFailure
 from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
+from avatar.protocols.transport.request_logs import AipRequestLog
 from avatar.protocols.transport.components import install_amp_components, stop_entity_agent
 from wit_acps_task_runtime import TASK_AUDIT
 from wit_acps_task_runtime.authorization import AipAuthorization
@@ -111,6 +112,7 @@ class PersonalAipRuntime:
     def __init__(self, settings, chat, *, heartbeat=None):
         self.heartbeat = heartbeat or AmpHeartbeatScheduler(settings)
         self.owns_heartbeat = heartbeat is None
+        self.request_log = AipRequestLog(settings, 'avatar')
         self.settings, self.database = settings, chat.service.database
         self.tasks = PersonalTaskService(chat, settings)
         self.instances, self.failures = {}, {}
@@ -155,7 +157,8 @@ class PersonalAipRuntime:
         agent.install(DirectLeaderComponent(directory=directory), required=True)
         listener=PassiveTlsListener(directory,local_aic=row['aic'],
             bind_address=self.settings.system_aip_bind_address,bind_port=parsed.port,
-            max_connections=128,max_streams=1,request_timeout=180,max_body_bytes=65536)
+            max_connections=128,max_streams=1,request_timeout=180,max_body_bytes=65536,
+            request_log=self.request_log)
         handler = await run_blocking(PersonalPartnerHandler, self.tasks, row['user_id'], row['aic'],
                                      admission_directory=directory, server_name=parsed.hostname,
                                      base_path='/aip', public_endpoint=endpoint['url'], listener=listener)
@@ -221,7 +224,8 @@ class PersonalAipRuntime:
                 try:
                     await finish_on_cancel(stop_entity_agent(agent, self.directories[uid], aic))
                 except Exception as error:
-                    log.warning('个人协议停止时回收异常：user=%s type=%s', uid, type(error).__name__)
+                    log.warning('个人协议停止时回收异常：user=%s type=%s', uid, type(error).__name__,
+                                extra={'local_aic': aic})
                 finally:
                     self.instances.pop(uid, None)
                     self.directories.pop(uid, None)
@@ -247,7 +251,8 @@ class PersonalAipRuntime:
                     self.failures[row['user_id']] = float('inf')
                     import httpx
                     self.failure_reasons[row['user_id']] = ('证书平台限流，请手动 Health 检查' if isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code==429 else '入口尚未就绪，请手动 Health 检查')
-                    log.warning('个人协议未就绪：user=%s type=%s', row['user_id'], type(exc).__name__)
+                    log.warning('个人协议未就绪：user=%s type=%s', row['user_id'], type(exc).__name__,
+                                extra={'local_aic': row['aic']})
             self._topology = topology
         except BaseException:
             await self.stop()
