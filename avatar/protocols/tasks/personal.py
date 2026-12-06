@@ -176,7 +176,7 @@ class PersonalTaskService:
         target = await run_blocking(self.target, user_id, aic)
         headers={k.lower():v for k,v in getattr(context,'headers',{}).items()}
         public = headers.get('x-avatar-access')=='public' or not headers.get('authorization')
-        if headers.get('x-avatar-access')!='public' and (command.get('dataItems') == [{'type':'data','data':{'peerDialogueTask':command.get('taskId')}}] or command.get('command') in ('get','complete','cancel') and await run_blocking(self.is_peer_task, command)):
+        if headers.get('x-avatar-access')!='public' and (command.get('dataItems') == [{'type':'data','data':{'peerDialogueTask':command.get('taskId')}}] or command.get('command') in ('get','complete','cancel') and await run_blocking(self.is_peer_task, command, user_id)):
             handler=getattr(self,'peer_dialogues',None)
             if handler is None:raise ManagementTaskError(-32009,'分身委派入口未启用')
             return target, None, handler
@@ -504,8 +504,9 @@ class PersonalTaskService:
                 await run_blocking(self.discard,rowid,previous)
 
     # 控制命令没有 dataItems；只在已存在的配对任务中选择分身鉴权路径，随后仍核对 TLS peer。
-    def is_peer_task(self,command):
-        with self.database.connect() as db:
+    def is_peer_task(self,command,user_id):
+        # A read without the receiving account would hide the paired task under RLS.
+        with account_database_access(user_id), self.database.connect() as db:
             return bool(db.execute('SELECT 1 FROM agent_dialogues WHERE id=? AND session_id=?',(command.get('taskId'),command.get('sessionId'))).fetchone())
 
     async def answer(self, target, context, session, **options):

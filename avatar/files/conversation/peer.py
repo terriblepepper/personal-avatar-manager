@@ -337,8 +337,13 @@ class PeerResources:
 
     def metadata_many(self, db, tasks, user_id):
         cards = {task['id']: [] for task in tasks}
+        if not cards:
+            return cards
+        linked = {row['task_id'] for row in db.execute(
+            "SELECT DISTINCT task_id FROM agent_task_files WHERE task_id=ANY(?::text[])",
+            (list(cards),), prepare=True)}
         expired = {task['id'] for task in tasks if workspace_expired(task)}
-        live = list(cards.keys() - expired)
+        live = list(linked - expired)
         shared = """LEFT JOIN agent_shared_workspaces w ON w.scope=CASE WHEN d.delivery_mode='message' THEN 'session' ELSE 'task' END
             AND w.scope_id=CASE WHEN d.delivery_mode='message' THEN d.session_id ELSE d.id END"""
         if live:
@@ -365,7 +370,7 @@ class PeerResources:
             for row in db.execute("""SELECT task_id,expired_files FROM agent_task_members
                 WHERE user_id=? AND hidden=0 AND task_id=ANY(?::text[])""", (user_id,list(expired))):
                 cards[row['task_id']] = json.loads(row['expired_files'])
-                if not cards[row['task_id']]:
+                if not cards[row['task_id']] and row['task_id'] in linked:
                     missing.append(row['task_id'])
             if missing:
                 rows = db.execute(f"""SELECT a.task_id,coalesce(a.source_file_id,f.id) AS id,f.filename,f.content_type,f.size,

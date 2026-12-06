@@ -83,7 +83,7 @@ class PeerAcpsTransport:
             result=await self.send(job,leader_id,partner_id,operation,command_id)
         try:
             async with asyncio.timeout(480):
-                while result.get('status',{}).get('state')=='working':
+                while result.get('status',{}).get('state') in ('accepted','working'):
                     await asyncio.sleep(1)
                     result=await self.send(job,leader_id,partner_id,'get',uuid.uuid4().hex)
         except TimeoutError:

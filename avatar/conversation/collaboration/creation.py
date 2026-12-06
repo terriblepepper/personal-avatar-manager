@@ -122,7 +122,7 @@ def create_dialogue(dialogues,user,body,source_conversation_id=None,db=None,requ
     return identifier
 
 
-def confirm_submission(dialogues, user, identifier, body, request):
+def confirm_submission(dialogues, user, identifier, body, request, *, receipt_only=False):
     with dialogues.database.connect(write=True) as db:
         row=dialogues.intent.load(db,user,identifier)
         task_id = dialogues.replay(db, user, request, row['task_id'])
@@ -133,7 +133,7 @@ def confirm_submission(dialogues, user, identifier, body, request):
                 raise HTTPException(422,'请补充任务要求')
             if saved.get('retry_of'):check_retry(dialogues,db,user,saved['retry_of'])
             # 用户在表单内可搜索并选择任何当前公开且可用的其他分身，模型不授予身份权限。
-            if body.target_aic not in {t['aic'] for t in dialogues.targets(user,db=db)}:raise HTTPException(422,'目标分身已不可用，请重新搜索选择')
+            if not dialogues.targets(user,db=db,target_aic=body.target_aic):raise HTTPException(422,'目标分身已不可用，请重新搜索选择')
             task=SimpleNamespace(target_aic=body.target_aic,objective=body.objective,request_id='intent:'+identifier,
                 kind='booking' if saved.get('requires_confirmation') else 'chat',
                 delivery_mode=saved['delivery_mode'],shared_content=body.shared_content if body.share_content else '',max_rounds=None,file_ids=getattr(body,'file_ids',[]),resource_conversation_id=row['conversation_id'] if saved.get('origin')=='peer_task_draft' else None)
@@ -141,6 +141,12 @@ def confirm_submission(dialogues, user, identifier, body, request):
             saved.update(objective=body.objective,target_aic=body.target_aic,shared_content=task.shared_content)
             db.execute("UPDATE agent_intents SET status='confirmed',task_id=?,document=? WHERE id=?",(task_id,dump(saved),identifier))
             dialogues.intent.record_result(db,row,'已确认'+('发送消息' if task.delivery_mode=='message' else '发起任务')+'，请求已进入通信队列。实际送达与失败原因请查看分身会话；尚不能视为已送达。',task_event={'kind':'start','task_id':task_id,'title':body.objective,'mode':task.delivery_mode,'state':'submitted','reason':'请求已提交，实际进度请查看对应会话。'})
+        if receipt_only:
+            row = db.execute('SELECT session_id FROM agent_dialogues WHERE user_id=? AND id=?',
+                             (user['id'], task_id)).fetchone()
+            if row is None:
+                raise HTTPException(404,'任务不存在')
+            return {'id': task_id, 'session_id': row[0]}
     return dialogues.session_store.get(user,task_id)
 
 

@@ -81,6 +81,8 @@ class PeerSessions:
         if not rows:
             return []
         ids = list({row['id'] for row in rows})
+        # Reuse the partition plans for the prepared task and file projections.
+        db.execute('SET LOCAL plan_cache_mode = force_generic_plan')
         details = {r['id']: r for r in db.execute("""SELECT d.id,c.action,m.content,
             EXISTS(SELECT 1 FROM agent_intents i WHERE i.user_id=? AND i.status='confirmed'
                    AND i.document::jsonb->>'retry_of'=d.id) AS retried
@@ -153,7 +155,9 @@ class PeerSessions:
 
     def get(self,user,identifier,before=None,after=None,*,task_paging=None):
         with self.database.connect() as db:row=self.owned(db,user,identifier)
-        return {**self.session(user,row['session_id'],before,after,task_id=identifier,task_paging=task_paging),'task':self.view(row,user),'id':identifier}
+        snapshot = self.session(user,row['session_id'],before,after,task_id=identifier,task_paging=task_paging)
+        task = next((item for item in snapshot['tasks'] if item['id'] == identifier), None)
+        return {**snapshot,'task':task or self.view(row,user),'id':identifier}
 
     @contextmanager
     def workspace_transaction(self, owner, scope, shared):
@@ -224,7 +228,8 @@ class PeerSessions:
             all_tasks = {r['id']:r for r in [*tasks,*message_tasks,*([chat] if chat else [])]}
             projected = {t['id']:t for t in self.views(db,list(all_tasks.values()),user)}
         if after is None:messages.reverse()
-        page=self.task_page(user,identifier,*(task_paging or (0,'')),from_task=separate)
+        page=self.task_page(user,identifier,*(task_paging or (0,'')),from_task=separate,
+                            include_items=task_paging is not None)
         if task_paging is not None:snapshot['task_page']=page
         return {'auto_accept':auto_accept,'auto_accept_available':auto_accept_available,'current_transport_mode':protocol,'embedding_status':embedding_status,'viewer_user_id':user['id'],'session_id':identifier,'id':identifier,'resource_conversation_id':workspace,'settings_conversation_id':settings_id,'accepted':bool(pair['accepted']),'can_accept':bool(task_id and any(t['id']==task_id and t['target_user_id']==user['id'] and t['status']=='awaiting_acceptance' for t in tasks)),
                 'peer_name':json.loads(avatar['profile']).get('avatar_name','分身') if avatar else '分身','peer_aic':avatar['aic'] if avatar else '',
@@ -253,7 +258,7 @@ class PeerSessions:
             messages.append(item)
         return messages
 
-    def task_page(self,user,identifier,offset=0,search='',*,from_task=False):
+    def task_page(self,user,identifier,offset=0,search='',*,from_task=False,include_items=True):
         if not 0<=offset<=2**63-1:raise HTTPException(422,'任务分页偏移无效')
         with self.database.connect() as db:
             member=self.member(db,user,identifier,hidden=from_task)
@@ -262,6 +267,8 @@ class PeerSessions:
             if search:
                 clause+=" AND strpos(lower(d.objective||' '||d.status),lower(?))>0";args+= (search,)
             total=db.execute('SELECT COUNT(*) FROM agent_dialogues d WHERE '+clause,args).fetchone()[0]
+            if not include_items:
+                return {'total': total}
             offset=min(offset,((max(total,1)-1)//10)*10)
             rows=db.execute('SELECT * FROM agent_dialogues d WHERE '+clause+' ORDER BY created_at DESC,id DESC LIMIT 10 OFFSET ?',(*args,offset)).fetchall()
             items = self.views(db, rows, user)

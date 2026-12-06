@@ -197,7 +197,7 @@ def test_peer_transport_polls_accepted_task_without_resending(context):
     transport=PeerAcpsTransport(SimpleNamespace(database=app.state.database));operations=[]
     async def send(job,left,right,operation,command_id):
         operations.append(operation)
-        return {'status':{'state':'working' if len(operations)==1 else 'awaiting-completion'},'products':[{'dataItems':[{'type':'text','text':'done'}]}]}
+        return {'status':{'state':'accepted' if len(operations)==1 else 'awaiting-completion'},'products':[{'dataItems':[{'type':'text','text':'done'}]}]}
     transport.send=send
     result=asyncio.run(transport.exchange({'id':'task','session_id':'session','revision':1},'left','right'))
     assert result['text']=='done' and operations==['start','get']
@@ -705,8 +705,12 @@ def test_peer_draft_and_intent_http(public_peers, unrelated_peer):
     assert targets.status_code == 200 and [item['aic'] for item in targets.json()['items']] == ['admin'], targets.text
     chosen = actor.post(path + '/choose', json=choice)
     assert chosen.status_code == 200 and chosen.json()['status'] == 'editing', chosen.text
+    receipt = actor.post(path + '/confirm', params={'receipt_only': 'true'}, json=confirmation)
+    assert receipt.status_code == 200 and set(receipt.json()) == {'id', 'session_id'}, receipt.text
+    assert receipt.json()['session_id'] == session_id
     submitted = actor.post(path + '/confirm', json=confirmation)
     assert submitted.status_code == 200 and submitted.json()['task']['objective'] == 'chosen task', submitted.text
+    assert submitted.json()['id'] == receipt.json()['id']
     assert actor.get(path).json()['status'] == 'confirmed'
     cancelled = actor.post('/api/agent-intents/' + reopened.json()['id'] + '/cancel')
     assert cancelled.status_code == 200 and cancelled.json()['status'] == 'cancelled', cancelled.text
@@ -829,6 +833,59 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
             assert resources.metadata_many(tx,[task],user['id'])[task_id][0]['promoted_id'] == identifier
             assert files.list(user['id'],workspace)[0]['promoted_id'] == identifier
         assert tx.execute('SELECT promoted_id FROM chat_files WHERE id=?',(item['id'],)).fetchone()[0] == promoted[0]
+
+    dialogue_service = app.state.dialogues
+
+    def deliver(identifier, file_id, *, ordinary=False):
+        with app.state.database.connect(write=True) as tx:
+            tx.execute("UPDATE chat_files SET origin='generated' WHERE id=?", (file_id,))
+            tx.execute("UPDATE agent_dialogues SET status='running',accepted=1 WHERE id=?", (identifier,))
+            job = dict(tx.execute('SELECT * FROM agent_dialogues WHERE id=?', (identifier,)).fetchone())
+        speaker = {'user_id': users[0]['id'], 'aic': job['own_aic'], 'profile': '{}'}
+        receiver = {'user_id': users[1]['id'], 'aic': job['target_aic']}
+        result = {'text': 'file', 'usage': None}
+        if not ordinary:
+            result['task_action'] = {'name': 'send_message', 'arguments': {'content': 'file'}}
+        assert dialogue_service.executor.deliver(job, speaker, receiver, result) is False
+        with app.state.database.connect() as tx:
+            row = tx.execute("""SELECT a.message_id FROM agent_task_files a JOIN agent_dialogue_messages m
+                ON m.id=a.message_id AND m.dialogue_id=a.task_id WHERE a.task_id=? AND a.file_id=?""",
+                (identifier, file_id)).fetchone()
+            assert row is not None
+            return row['message_id']
+
+    message_id = deliver(task_id, item['id'])
+    original = files.directory.path(users[0]['id'], workspace, item['id'] + '.blob')
+    assert original.read_bytes() == b'one original'
+    with app.state.database.connect(write=True) as tx:
+        tx.execute("UPDATE agent_dialogues SET status='ended',expires_at='2000-01-01' WHERE id=?", (task_id,))
+        resources.sync_task_expiry(tx, task_id)
+        assert tx.execute("SELECT expires_at FROM chat_files WHERE id=?", (item['id'],)).fetchone()[0] == '2000-01-01'
+        with pytest.raises(HTTPException) as expired:
+            files.owned(tx, users[1]['id'], workspace, item['id'])
+        assert expired.value.status_code == 410
+    resources.cleanup()
+    assert not original.exists()
+    with app.state.database.connect() as tx:
+        assert tx.execute("SELECT 1 FROM agent_task_files WHERE task_id=?", (task_id,)).fetchone() is None
+        expired_task = dict(tx.execute('SELECT * FROM agent_dialogues WHERE id=?', (task_id,)).fetchone())
+        for user in users:
+            card, = resources.metadata_many(tx, [expired_task], user['id'])[task_id]
+            assert (card['id'], card['message_id'], card['expired']) == (item['id'], message_id, True)
+    for user, identifier in zip(users, promoted, strict=True):
+        assert files.attachments.directory.available(user['id'], identifier, len(b'one original'))
+
+    ordinary = dialogue_service.create(users[0], SimpleNamespace(
+        target_aic='admin', objective='message', request_id='share-message', delivery_mode='message'))
+    with app.state.database.connect(write=True) as tx:
+        shared_session = resources.workspace(tx, users[0]['id'], task['session_id'], ordinary)
+    item, = asyncio.run(files.upload(users[0], shared_session, 'ordinary.txt', b'ordinary'))['items']
+    with app.state.database.connect(write=True) as tx:
+        resources.share(tx, users[0], ordinary, [item['id']])
+    assert deliver(ordinary, item['id'], ordinary=True) != message_id
+    with app.state.database.connect() as tx:
+        assert tx.execute("SELECT COUNT(*) FROM agent_notifications WHERE task_id=? AND dedupe_key LIKE 'message:%'"
+                          " AND dedupe_key<>'message:None'", (ordinary,)).fetchone()[0] == 1
 
 
 def test_contact_tool_requires_confirmation_and_rejects_foreign_files(peers, monkeypatch):
@@ -1577,11 +1634,19 @@ def test_react_entry_checkpoints_keep_proofs_written_before_model(context, suppl
     assert outcome['status']['state'] == 'awaiting-input'
 
 
-def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_path):
+def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postgres_url, tmp_path):
+    from contextlib import closing
     from uuid import uuid4
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    from avatar.core.database_access import account_database_access, service_database_access
+    from avatar.core.postgres import PostgresDatabase
+    from avatar.core.row_security import install_row_security, remove_row_security
     from wit.acps.aip.base import AipContext
     from avatar.protocols.transport.delegated import delegated
     from avatar.core.config import Settings
+    from avatar.conversation.collaboration.sessions import PeerSessions
     from avatar.protocols.registration.entity import entity_identity_paths
     from avatar.runtime.personal_aip import PersonalAipRuntime
     from avatar.core.chat_messages import ensure_user_table
@@ -1595,6 +1660,13 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_p
                         entity_aip_port=min(alice.port,bob.port), entity_aip_port_end=max(alice.port,bob.port),
                         system_aip_bind_address='127.0.0.1', system_aip_public_url='https://127.0.0.1:10000/aip/rpc')
     payload, job = 'private-peer-message-'+uuid4().hex, dict(id='peer-task',session_id='session')
+    negotiation = dict(id='peer-negotiation', session_id='session')
+    reply_ready = asyncio.Event()
+
+    async def answer_peer(task, owner):
+        assert task['id'] == negotiation['id'] and owner == 'alice'
+        await reply_ready.wait()
+        return SimpleNamespace(text='verified model fixture', usage=None, task_action=None)
     with pg_database.connect(write=True) as db:
         for user, identity in [('alice',alice), ('bob',bob)]:
             db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user','now')", (user,user))
@@ -1610,28 +1682,81 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, tmp_p
             request_id,created_at,updated_at,session_id,message_prepared,delivery_mode)
             VALUES('peer-task','alice',?,'bob',?,?,'running','request','now','now','session',1,'message')""",
             (alice.aic,bob.aic,payload))
-    chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
-    runtime = PersonalAipRuntime(settings, chat)
-    runtime.tasks.peer_dialogues = PeerDialogueTasks(SimpleNamespace(database=pg_database), settings)
-
-    async def check():
+        db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,objective,status,
+            request_id,created_at,updated_at,session_id,accepted,delivery_mode)
+            VALUES('peer-negotiation','alice',?,'bob',?,'fixture task','running','negotiation','now','now','session',1,'negotiation')""",
+            (alice.aic,bob.aic))
+        for user in ('alice','bob'):
+            db.execute("INSERT INTO agent_session_members(session_id,user_id) VALUES('session',?)", (user,))
+            for task in (job, negotiation):
+                db.execute("INSERT INTO agent_task_members(task_id,user_id) VALUES(?,?)", (task['id'],user))
+    suffix = uuid4().hex
+    roles = ('runtime_' + suffix, 'service_' + suffix)
+    options = conninfo_to_dict(postgres_url)
+    with closing(psycopg.connect(postgres_url, autocommit=True)) as admin:
         try:
-            await runtime.sync()
-            transport = PeerAcpsTransport(runtime)
-            initial = await transport.send(job,'bob','alice','start','start-id')
-            assert initial['products'][0]['dataItems'][0]['text'] == payload
-            assert await transport.send(job,'bob','alice','start','start-id') == initial
-            final = await transport.send(job,'bob','alice','complete','complete-id')
-            with pg_database.connect() as db:
-                assert delegated(db, AipContext(bob.aic,alice.aic), job['id'], session_id=job['session_id']) == final
-            assert final['status']['state'] == 'completed'
+            with admin.transaction():
+                for role in roles:
+                    admin.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}').format(
+                        sql.Identifier(role), sql.Literal(suffix)))
+                install_row_security(admin, *roles)
+            runtime_url, service_url = [make_conninfo(**{**options, 'user': role, 'password': suffix}) for role in roles]
+            with closing(PostgresDatabase(runtime_url, service_url=service_url)) as database:
+                database.initialize()
+                chat = SimpleNamespace(service=SimpleNamespace(database=database,
+                                       attachments=SimpleNamespace(directory=tmp_path)))
+                runtime = PersonalAipRuntime(settings, chat)
+                sessions = PeerSessions(database, None, lambda: None)
+                executor = SimpleNamespace(answer_peer=answer_peer)
+                runtime.tasks.peer_dialogues = PeerDialogueTasks(
+                    SimpleNamespace(database=database, executor=executor, session_store=sessions), settings)
+
+                async def check():
+                    try:
+                        with account_database_access('alice'), database.connect() as db:
+                            assert db.execute("SELECT subject FROM oidc_identities WHERE user_id='bob'").fetchone() is None
+                        with service_database_access():
+                            await runtime.sync()
+                            transport = PeerAcpsTransport(runtime)
+                            initial = await transport.send(job,'bob','alice','start','start-id')
+                            assert initial['products'][0]['dataItems'][0]['text'] == payload
+                            assert await transport.send(job,'bob','alice','start','start-id') == initial
+                            final = await transport.send(job,'bob','alice','complete','complete-id')
+
+                            queued = await transport.send(negotiation,'bob','alice','start','task-start')
+                            assert queued['status']['state'] == 'working'
+                            polled = await transport.send(negotiation,'bob','alice','get','task-get')
+                            assert polled['status']['state'] == 'working'
+                            reply_ready.set()
+                            async with asyncio.timeout(10):
+                                while polled['status']['state'] == 'working':
+                                    await asyncio.sleep(.05)
+                                    polled = await transport.send(negotiation,'bob','alice','get',uuid4().hex)
+                            assert polled['status']['state'] == 'awaiting-completion'
+                            assert polled['products'][0]['dataItems'][0]['text'] == 'verified model fixture'
+                            reply_ready.clear()
+                            continued = await transport.send(negotiation,'bob','alice','continue','task-continue')
+                            assert continued['status']['state'] == 'working'
+                            canceled = await transport.send(negotiation,'bob','alice','cancel','task-cancel')
+                            assert canceled['status']['state'] == 'canceled'
+                        with account_database_access('bob'), database.connect() as db:
+                            assert delegated(db, AipContext(bob.aic,alice.aic), job['id'], session_id=job['session_id']) == final
+                        assert final['status']['state'] == 'completed'
+                    finally:
+                        with service_database_access():
+                            await runtime.stop()
+
+                asyncio.run(check())
         finally:
-            await runtime.stop()
-    asyncio.run(check())
+            with admin.transaction():
+                remove_row_security(admin, *roles)
+                admin.execute(sql.SQL('DROP ROLE {}').format(sql.SQL(',').join(map(sql.Identifier, roles))))
     audits = records(alice, 'audit', payload)
     assert set(signing_leaves(alice, audits)) == {alice.leaf}
-    assert [(row['body']['commandId'],row['body']['phase']) for row in audits] == [
+    assert [(row['body']['commandId'],row['body']['phase']) for row in audits if row['correlationId']==job['id']] == [
         ('start-id','intent'), ('start-id','outcome'), ('complete-id','intent'), ('complete-id','outcome')]
+    assert {(row['body']['commandId'],row['body']['phase']) for row in audits if
+            row['correlationId']==negotiation['id']} >= {('task-start','outcome'), ('task-cancel','outcome')}
     for identity, direction in [(bob,'outbound'), (alice,'inbound')]:
         access = records(identity, 'access', payload)
         assert [r['body']['direction'] for r in access if r['correlationId']==job['id']] == [direction] * 3
