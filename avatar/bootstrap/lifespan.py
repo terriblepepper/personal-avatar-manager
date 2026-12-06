@@ -5,6 +5,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from avatar.core.database_access import service_database_access
 from avatar.core.performance import record_duration
 from avatar.core.resource_limits import ServiceLimits
+from avatar.core.runtime_logs import RuntimeLogs, capture_runtime_logs
 from avatar.files.parsing import text_worker
 from avatar.models.capabilities import refresh_all
 
@@ -45,6 +46,8 @@ async def lifespan(app):
             tasks.append(asyncio.create_task(coroutine, name=name))
 
     async with AsyncExitStack() as stack:
+        logs = RuntimeLogs(settings.data_dir, settings.log_retention_days)
+        stack.enter_context(capture_runtime_logs(logs))
         stack.push_async_callback(asyncio.to_thread, state.database.close)
         stack.push_async_callback(asyncio.to_thread, state.chat.rag.store.close)
         stack.push_async_callback(state.chat.sandbox.aclose)
@@ -70,6 +73,7 @@ async def lifespan(app):
             stack.push_async_callback(town.stop)
         stack.push_async_callback(stop_tasks, tasks)
 
+        start(logs.maintain(), 'avatar-runtime-log-retention')
         start(sample_loop_lag(), 'avatar-event-loop-lag')
         start(state.monitor.run(), 'avatar-platform-monitor')
         start(state.changes.run(), 'avatar-commit-dispatch')
