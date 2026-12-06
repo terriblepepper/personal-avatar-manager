@@ -451,7 +451,8 @@ class AgentDialogues:
             source_message_id=None
             avatar=db.execute('SELECT aic,profile,last_modified_at FROM avatar_directory WHERE user_id=?',(member['user_id'],)).fetchone()
             if destination and avatar:
-                task_event = {'kind':'end','task_id':identifier,'title':task['objective'],'mode':task['delivery_mode'],
+                task_event = {'kind':'end','task_id':identifier,'session_id':task['session_id'],
+                              'title':task['objective'],'mode':task['delivery_mode'],
                               'state':'ended','reason':reason,'summary':messages[0]['content']}
                 source_message_id = insert_message(
                     db, member['user_id'], channel='assistant', role='assistant',

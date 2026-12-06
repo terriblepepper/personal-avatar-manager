@@ -4,13 +4,14 @@ import { onMounted, ref } from 'vue'
 import { ElButton, ElInput, ElOption, ElSelect } from 'element-plus'
 import AppDialog from '../AppDialog.vue'
 import { request, notifyError } from '../../api/client'
+import { taskForMode } from '../../api/dialogues'
 import MarkdownContent from '../MarkdownContent.vue'
 import ChatFilesManager from '../chat/ChatFilesManager.vue'
 import ComposerToolbar from '../chat/ComposerToolbar.vue'
 import ConversationTools from '../chat/ConversationTools.vue'
 interface Intent {id:string;conversation_id:string;target_query:string;target_aic:string;objective:string;shared_content:string;delivery_mode?:string;file_ids?:string[];origin?:string}
 interface Target {aic:string;name:string}
-const props=defineProps<{intent:Intent}>(),emit=defineEmits<{closed:[];sent:[sessionId:string,taskId:string]}>()
+const props=defineProps<{intent:Intent}>(),emit=defineEmits<{closed:[];sent:[sessionId:string,taskId?:string]}>()
 const directMessage = props.intent.delivery_mode === 'message'
 const toolsSaving = ref(false)
 const sourceView=ref(true),resourceBusy=ref(false)
@@ -49,7 +50,7 @@ async function send() {
         file_ids: files.value,
       },
     )
-    emit('sent', result.session_id, result.id)
+    emit('sent', result.session_id, taskForMode(result.id, props.intent.delivery_mode))
   } catch (error) {
     notifyError(error)
   } finally {

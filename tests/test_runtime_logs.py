@@ -57,10 +57,16 @@ def test_aip_archive_preserves_raw_body_and_original_encoding(tmp_path):
 
     log = AipRequestLog(Settings(data_dir=tmp_path), 'platform')
     raw = '{\n  "keycloakSubject": "分身", "keycloakUserId": "123", "keycloakUserId": "456"\n}'
-    log('/aip/rpc', 'system', 'peer', raw.encode())
+    scope = {'method': 'POST', 'http_version': '1.1', 'path': '/aip/rpc',
+             'raw_path': b'/aip/%72pc', 'query_string': b'tag=a&tag=b',
+             'headers': [(b'x-fixture', b'\xff'), (b'x-fixture', b'other')]}
+    log(scope, 'system', 'peer', raw.encode())
     encoded = raw.encode('utf-16')
-    log('/aip/rpc', 'system', 'peer', encoded)
+    log(scope, 'system', 'peer', encoded)
     archive, = log.archive.root.glob('aip-inbound-*.jsonl')
     first, second = map(json.loads, archive.read_text().splitlines())
     assert first['request_json'] == raw
+    assert first['raw_path'] == '/aip/%72pc' and first['query_string'] == 'tag=a&tag=b'
+    assert [value.encode('latin-1') for name, value in first['headers'] if name == 'x-fixture'] == [bytes([255]), b'other']
+    assert archive.stat().st_mode & 0o777 == 0o600
     assert base64.b64decode(second['body_base64']) == encoded

@@ -7,17 +7,19 @@ import MessagesView from '../src/views/MessagesView.vue'
 import { createNotificationInbox, notificationInboxKey } from '../src/composables/useNotificationInbox'
 import NotificationBell from '../src/components/NotificationBell.vue'
 import ChatIntent from '../src/components/collaboration/ChatIntent.vue'
+import TaskEventCard from '../src/components/collaboration/TaskEventCard.vue'
 
 vi.mock('../src/stores/session', () => ({useSessionStore: () => ({user:{id:'viewer',role:'user'}})}))
-const request = vi.hoisted(() => vi.fn())
+const {request,routerPush} = vi.hoisted(() => ({request:vi.fn(),routerPush:vi.fn().mockResolvedValue(undefined)}))
 vi.mock('../src/api/client', () => ({request, notifyError: vi.fn()}))
-vi.mock('vue-router', async importOriginal => ({ ...await importOriginal<typeof import('vue-router')>(), useRoute: () => ({query:{session:'s'}}), useRouter: () => ({replace:vi.fn(),push:vi.fn()}) }))
+vi.mock('vue-router', async importOriginal => ({ ...await importOriginal<typeof import('vue-router')>(), useRoute: () => ({query:{session:'s'}}), useRouter: () => ({replace:vi.fn(),push:routerPush}) }))
 enableAutoUnmount(afterEach)
 afterEach(() => {
   document.body.replaceChildren()
   window.getSelection()?.removeAllRanges()
   Reflect.deleteProperty(navigator,'clipboard')
   request.mockReset()
+  routerPush.mockClear()
 })
 
 const body = '第一段 **强调**。\n\n第二段。\n\n```mermaid\ngraph TD; A-->B\n```\n\n> 引用来源：\n> 私有来源 · RAG'
@@ -58,7 +60,7 @@ it('copies the rendered personal reply and preserves native selection and nested
 
 it('opens peer copy from the keyboard, restores focus, and falls back to a temporary textarea', async () => {
   request.mockImplementation((path:string) => {
-    if(path==='/agent-sessions/s') return {task_page:{items:[],offset:0,total:0},peer_name:'对方',resource_conversation_id:'c',embedding_status:{configured:true,peerConfigured:false},messages:[{turn:1,speaker_role:'user',speaker_name:'我',content:'补充正文'}]}
+    if(path==='/agent-sessions/s?window=true') return {task_page:{items:[],offset:0,total:0},peer_name:'对方',resource_conversation_id:'c',embedding_status:{configured:true,peerConfigured:false},messages:[{turn:1,speaker_role:'user',speaker_name:'我',content:'补充正文'}]}
     if(path==='/me/skills')return []
     return {items:[],max_rounds:5,offset:0,total:0}
   })
@@ -91,8 +93,13 @@ it('opens peer copy from the keyboard, restores focus, and falls back to a tempo
 })
 
 it('marks one notification and confirms deletion from the compact feed', async () => {
-  const item={id:7,title:'回复',content:'已处理',created_at:'',read_at:null}
-  request.mockImplementation((path:string)=>path.startsWith('/notifications?')?{items:[item],total:1,offset:0}:{})
+  const item={id:7,title:'回复',content:'已处理',created_at:'',read_at:null,
+    kind:'message',session_id:'peer-session',task_id:'message-7'}
+  let marked!: (value:unknown) => void
+  request.mockImplementation((path:string)=>{
+    if (path === '/notifications/7/read') return new Promise(resolve => { marked=resolve })
+    return path.startsWith('/notifications?') ? {items:[item],total:1,offset:0} : {}
+  })
   const view=mount(MessagesView,{props:{management:false},attachTo:document.body})
   await flushPromises()
   const row=view.get<HTMLElement>('.notification-row')
@@ -110,13 +117,26 @@ it('marks one notification and confirms deletion from the compact feed', async (
   await flushPromises()
   expect(confirm).toHaveBeenCalled()
   expect(request.mock.calls.filter(call=>call[2]?.action==='delete')).toHaveLength(0)
+  await row.get('button').trigger('click')
+  expect(routerPush).toHaveBeenCalledWith({path:'/dialogues',query:{session:'peer-session',task:undefined}})
+  marked({})
+  await flushPromises()
 })
 
-it('opens the task named by the confirmed intent', async () => {
-  request.mockResolvedValue({session_id:'peer-session'})
+it('opens message cards immediately and resolves old task cards with a lightweight lookup', async () => {
+  const message = mount(TaskEventCard, { props: {
+    event: { kind: 'start', task_id: 'message-7', session_id: 'peer-session', mode: 'message', state: 'ended' },
+  } })
+  expect(message.text()).toContain('本轮会话已结束')
+  await message.get('button').trigger('click')
+  expect(message.emitted('opened')).toEqual([['peer-session', undefined]])
+  expect(request).not.toHaveBeenCalled()
+
+  request.mockResolvedValue({session_id:'peer-session', task:{id:'task-7',delivery_mode:'negotiation'}})
   const card=mount(ChatIntent,{props:{intent:{id:'i',status:'confirmed',task_id:'task-7'}}})
   await card.get('button').trigger('click')
   await flushPromises()
+  expect(request.mock.calls[0]?.[0]).toBe('/agent-dialogues/task-7?summary=true')
   expect(card.emitted('opened')).toEqual([['peer-session','task-7']])
 })
 

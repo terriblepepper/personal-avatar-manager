@@ -844,10 +844,13 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     other = current_user_id(admin)
     cid = client.post('/api/conversations',json={'channel':'assistant'}).json()['id']
     with app.state.database.connect(write=True) as db:
+        left, right = sorted((owner, other))
+        db.execute("""INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,created_at,updated_at)
+                   VALUES('history-pair',?,?,?,?,?)""",(left,right,owner,now(),now()))
         for task, source, peer in [('owned',owner,other),('foreign',other,owner)]:
             db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
-                       objective,request_id,created_at,updated_at,status,error,retry_until)
-                       VALUES(?,?,'a',?,'b','例',?,?,?,'failed',?,1)""",(task,source,peer,task,now(),now(),source))
+                       objective,request_id,created_at,updated_at,status,error,retry_until,session_id,delivery_mode)
+                       VALUES(?,?,'a',?,'b','例',?,?,?,'failed',?,1,'history-pair','message')""",(task,source,peer,task,now(),now(),source))
         message_ids = [insert_message(db, owner, conversation_id=cid, channel='assistant', role='assistant',
                                       content='', created_at=now(), task_event=dump({'kind':'start','task_id':task}))
                        for task in ('owned', 'owned', 'foreign')]
@@ -873,6 +876,8 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     assert len(rows) == 3 and all(row['user_id']==owner for row in rows)
     assert [r['task_event'].get('reason') for r in rows] == [owner,owner,None]
     assert rows[0]['task_event']['can_retry']
+    assert [(row['task_event'].get('session_id'),row['task_event'].get('mode')) for row in rows] == [
+        ('history-pair','message'),('history-pair','message'),(None,None)]
     assert rows[0]['attachments'][0]['promoted_id']==own_copy
     assert app.state.chat.chat_files.list(owner,cid)[0]['promoted_id']==own_copy
 

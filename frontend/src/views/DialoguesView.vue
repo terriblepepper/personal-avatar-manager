@@ -46,7 +46,10 @@ const transcript=ref<HTMLElement>()
 const {
   sessions,current,taskId,detail,search,offset,total,taskMap,taskSearch,taskOffset,taskTotal,
   switching,shownTask,allMessages,historyEvents,resetHistory,cancelHistory,polling,
-} = useDialogueSession(transcript, () => { filePreview.value = null }, closeSession)
+} = useDialogueSession(transcript, () => { filePreview.value = null }, closeSession, () => taskMenu.value, (session, task) => {
+  const { task: _task, ...query } = route.query
+  if (query.session) void router.replace({ query: { ...query, session, task: task || undefined } })
+})
 
 const toolPending = ref(false), effortPending = ref(false)
 const toolsSaving = computed(() => toolPending.value || effortPending.value)
@@ -109,7 +112,7 @@ const progress = computed(() => {
     note: task.waiting_reason || ''
   }
   if (task.status === 'ended') return {
-    label: task.message_delivered ? '已回复' : '任务已结束',
+    label: task.message_delivered ? '已回复' : detail.value?.task ? '任务已结束' : '本轮会话已结束',
     tone: 'success',
     note: task.end_reason || task.reason || ''
   }
@@ -142,6 +145,10 @@ function selectTask(value: string) {
   if (!busy.value) enterSession(current.value, value)
 }
 function taskPage(value: number) { taskOffset.value=value; void polling.restart() }
+function toggleTaskSidebar() {
+  taskMenu.value = !taskMenu.value
+  if (taskMenu.value) void polling.refresh()
+}
 const windowPanel = ref<HTMLElement>()
 const openFullscreen = ref(false)
 let sessionTrigger: HTMLElement | undefined
@@ -246,7 +253,7 @@ function remove(path:string,text:string,method='POST',close=false) {
     else { resetHistory(); detail.value=null; enterSession(current.value,'') }
   }))
 }
-function enterSession(session:string, task:string) {
+function enterSession(session:string, task = '') {
   if (session === current.value && task === taskId.value && detail.value) return
   scope++
   writeState.value='idle'; resetDraft()
@@ -325,16 +332,16 @@ onBeforeUnmount(() => { scope++ })
         @keydown.esc.stop.prevent="escapeSession">
         <div class="cardhead window-header chat-header">
           <button type="button" class="button small peer-task-toggle" :aria-expanded="taskMenu"
-            aria-controls="peer-task-navigation" @click="taskMenu=!taskMenu">
+            aria-controls="peer-task-navigation" @click="toggleTaskSidebar">
             <AppIcon name="panel" :size="15" />任务侧栏
           </button>
           <div class="peer-window-heading">
-            <h2>{{ detail?.task ? '任务 · ' + detail.peer_name : detail?.peer_name || '分身对话' }}</h2>
-            <span class="dialogue-state" role="status" :title="activeStage">{{ switching ? '正在切换…' : progress.label }}
+            <h2>{{ switching ? '分身间会话' : detail?.task ? '任务 · ' + detail.peer_name : detail?.peer_name || '分身间会话' }}</h2>
+            <span class="dialogue-state" role="status" :title="activeStage">{{ switching ? '正在加载消息…' : progress.label }}
               <template v-if="!switching && activeStage">：{{ activeStage }}</template>
-              <template v-if="detail?.task && detail.task.round_limit!=null"> ·
+              <template v-if="!switching && detail?.task && detail.task.round_limit!=null"> ·
                 {{ detail.task.rounds_done ?? 0 }}/{{ detail.task.round_limit }} 轮</template>
-              <template v-if="transport"> · {{ transport }}</template>
+              <template v-if="!switching && transport"> · {{ transport }}</template>
             </span>
           </div>
           <div class="window-controls">
@@ -350,7 +357,7 @@ onBeforeUnmount(() => { scope++ })
             @remove="remove(`/agent-sessions/${encodeURIComponent(current)}/tasks/delete-all`,'删除已完成任务记录？')"
             @toggle="toggleAutoAccept" @page="taskPage" @search="taskSearch=$event;taskPage(0)" />
           <main class="peer-chat-pane" :aria-busy="switching">
-            <section v-if="detail?.task" :key="shownTask" class="peer-task-context">
+            <section v-if="!switching && detail?.task" :key="shownTask" class="peer-task-context">
               <h3 :title="detail.task.objective">{{ detail.task.objective }}</h3>
               <div v-if="detail.task.can_accept" class="peer-request-bar" role="group" aria-label="处理任务请求">
                 <strong>收到任务请求</strong>
@@ -379,56 +386,58 @@ onBeforeUnmount(() => { scope++ })
                 <MarkdownContent :source="detail.task.returned_summary" :diagrams="false" />
               </details>
             </section>
-            <p v-else-if="detail?.chat?.status==='awaiting_input'" class="notice" role="status">{{ progress.label }}
+            <p v-else-if="!switching && detail?.chat?.status==='awaiting_input'" class="notice" role="status">{{ progress.label }}
               <template v-if="progress.note"> · {{ progress.note }}</template>
             </p>
-            <p v-else-if="detail?.chat?.error" class="notice error">{{ detail.chat.error }}</p>
+            <p v-else-if="!switching && detail?.chat?.error" class="notice error">{{ detail.chat.error }}</p>
             <ElButton v-if="activeTask?.can_retry" size="small" :disabled="switching" @click="retry(activeTask)">重新编辑并发送
             </ElButton>
             <EmbeddingNotice v-bind="detail?.embedding_status" :peer-name="detail?.peer_name" />
             <MessageCopyMenu :key="current+shownTask" ref="copyMenu" />
             <div ref="transcript" class="dialogue-log" role="log" aria-label="分身会话消息记录" tabindex="0" v-on="historyEvents"
               @contextmenu="copyMenu?.open($event)" @keydown="copyMenu?.open($event)">
-              <p v-if="detail && !allMessages.length" class="sub">{{ detail.task ? '本任务暂无消息。' : '主会话暂无消息。' }}</p>
-              <ContextCompacted v-if="compressionThrough && compactedAfter === undefined" />
-              <template v-for="{ item, task, starts, ends, files } in transcriptRows"
-                v-memo="[item, task, starts, ends, files, resourceId, shownTask, item.turn === compactedAfter]"
-                :key="shownTask+':'+item.turn">
-                <div v-if="starts" class="peer-request-boundary" role="separator" :title="task?.objective">请求开始 ·
-                  {{ task?.delivery_mode==='message'?'发送消息':'任务' }}
-                  <template v-if="task?.created_at"> · {{ date(task?.created_at) }}</template>
-                </div>
-                <article v-if="item.speaker_role==='user'" class="peer-user-note" :data-history-message="item.turn"
-                  data-copy-message tabindex="0" aria-haspopup="menu" :class="item.is_own?'peer-own':'peer-other'">
-                  <small>{{ item.is_own?'我':item.speaker_name }}补充要求</small>
-                  <ChatMarkdown hide-citations :artifact-reply="false" :source="item.content" :attachments="files"
-                    :conversation-id="resourceId" @preview="filePreview=$event" />
-                </article>
-                <article v-else class="peer-turn peer-message" :data-history-message="item.turn" data-copy-message
-                  tabindex="0" aria-haspopup="menu" :class="item.is_own?'peer-own':'peer-other'">
-                  <strong class="peer-speaker-name">{{ item.speaker_name }}</strong>
-                  <div class="bubble">
-                    <ToolActivity v-if="item.tool_activity?.length" :items="item.tool_activity" />
-                    <ChatMarkdown hide-citations :source="item.content" :events="item.tool_activity" :attachments="files"
+              <template v-if="!switching">
+                <p v-if="detail && !allMessages.length" class="sub">{{ detail.task ? '本任务暂无消息。' : '主会话暂无消息。' }}</p>
+                <ContextCompacted v-if="compressionThrough && compactedAfter === undefined" />
+                <template v-for="{ item, task, starts, ends, files } in transcriptRows"
+                  v-memo="[item, task, starts, ends, files, resourceId, shownTask, item.turn === compactedAfter]"
+                  :key="shownTask+':'+item.turn">
+                  <div v-if="starts" class="peer-request-boundary" role="separator" :title="task?.objective">请求开始 ·
+                    {{ task?.delivery_mode==='message'?'发送消息':'任务' }}
+                    <template v-if="task?.created_at"> · {{ date(task?.created_at) }}</template>
+                  </div>
+                  <article v-if="item.speaker_role==='user'" class="peer-user-note" :data-history-message="item.turn"
+                    data-copy-message tabindex="0" aria-haspopup="menu" :class="item.is_own?'peer-own':'peer-other'">
+                    <small>{{ item.is_own?'我':item.speaker_name }}补充要求</small>
+                    <ChatMarkdown hide-citations :artifact-reply="false" :source="item.content" :attachments="files"
                       :conversation-id="resourceId" @preview="filePreview=$event" />
-                    <ChatNotices :items="item.tool_activity"
-                      :message="item.state === 'ended' || item.state === 'awaiting_input' ? item.state_detail || (item.state === 'ended' ? '任务已结束' : '等待用户') : undefined" />
+                  </article>
+                  <article v-else class="peer-turn peer-message" :data-history-message="item.turn" data-copy-message
+                    tabindex="0" aria-haspopup="menu" :class="item.is_own?'peer-own':'peer-other'">
+                    <strong class="peer-speaker-name">{{ item.speaker_name }}</strong>
+                    <div class="bubble">
+                      <ToolActivity v-if="item.tool_activity?.length" :items="item.tool_activity" />
+                      <ChatMarkdown hide-citations :source="item.content" :events="item.tool_activity" :attachments="files"
+                        :conversation-id="resourceId" @preview="filePreview=$event" />
+                      <ChatNotices :items="item.tool_activity"
+                        :message="item.state === 'ended' || item.state === 'awaiting_input' ? item.state_detail || (item.state === 'ended' ? (task?.delivery_mode === 'message' ? '本轮会话已结束' : '任务已结束') : '等待用户') : undefined" />
+                    </div>
+                  </article>
+                  <div v-if="ends" class="peer-request-boundary" role="separator">请求结束<template v-if="task?.ended_at"> ·
+                      {{ date(task?.ended_at) }}</template>
+                  </div>
+                  <ContextCompacted v-if="item.turn === compactedAfter" />
+                </template>
+                <article v-if="runningTask && (!runningTask.sending_prepared || !detail?.task)"
+                  :key="runningTask.id + ':' + runningTask.active_speaker" class="peer-turn peer-pending"
+                  :class="runningTask.active_speaker_is_own ? 'peer-own' : 'peer-other'">
+                  <strong class="peer-speaker-name">{{ runningTask.active_speaker || '分身' }}</strong>
+                  <div class="bubble">
+                    <ToolActivity :items="runningTask.tool_activity || []" :pending="activeStage" />
+                    <ChatNotices :items="runningTask.tool_activity" />
                   </div>
                 </article>
-                <div v-if="ends" class="peer-request-boundary" role="separator">请求结束<template v-if="task?.ended_at"> ·
-                    {{ date(task?.ended_at) }}</template>
-                </div>
-                <ContextCompacted v-if="item.turn === compactedAfter" />
               </template>
-              <article v-if="runningTask && (!runningTask.sending_prepared || !detail?.task)"
-                :key="runningTask.id + ':' + runningTask.active_speaker" class="peer-turn peer-pending"
-                :class="runningTask.active_speaker_is_own ? 'peer-own' : 'peer-other'">
-                <strong class="peer-speaker-name">{{ runningTask.active_speaker || '分身' }}</strong>
-                <div class="bubble">
-                  <ToolActivity :items="runningTask.tool_activity || []" :pending="activeStage" />
-                  <ChatNotices :items="runningTask.tool_activity" />
-                </div>
-              </article>
             </div>
             <div class="peer-composer">
               <AgentQuestionPrompt v-if="!taskClosed" ref="questionPrompt" :key="current+'/'+shownTask"

@@ -7,6 +7,7 @@ import AppDialog from '../components/AppDialog.vue'
 import ContextMenu from '../components/ContextMenu.vue'
 import RecordPagination from '../components/RecordPagination.vue'
 import { request, notifyError } from '../api/client'
+import { taskForMode } from '../api/dialogues'
 import { useNotificationInbox } from '../composables/useNotificationInbox'
 import { useLivePolling } from '../composables/usePlatformUpdates'
 import { date } from '../utils/format'
@@ -85,14 +86,18 @@ async function resolveTaskRequest(item:Notice, decision:'accept'|'reject') {
 }
 async function open(item:Notice) {
   try {
-    await request('/notifications/' + item.id + '/read', 'POST', undefined, controller.signal)
-    if (controller.signal.aborted) return
     if (item.session_id) {
-      await router.push({path:'/dialogues',query:{session:item.session_id,task:item.task_id}})
-      emit('opened')
-    } else detail.value = item
-    await inbox.refreshLists()
-  } catch (error) { notifyError(error) }
+      const read = request('/notifications/' + item.id + '/read', 'POST')
+      const navigation = router.push({ path:'/dialogues', query:{
+        session:item.session_id, task:taskForMode(item.task_id,item.kind),
+      } }).then(() => { if (!controller.signal.aborted) emit('opened') })
+      await Promise.all([read,navigation])
+    } else {
+      await request('/notifications/' + item.id + '/read', 'POST', undefined, controller.signal)
+      if (!controller.signal.aborted) detail.value = item
+    }
+    if (!controller.signal.aborted) await inbox.refreshLists()
+  } catch (error) { if (!controller.signal.aborted) notifyError(error) }
 }
 function go(item:Notice){const path=item.target_page;if(path&&['overview','reviews','jobs','agents','users','settings','history','avatar','profile','account','models','files'].includes(path)){detail.value=null;void router.push(item.admin_only?'/admin/'+(path==='reviews'?'history':path):path==='overview'?'/':'/'+path)}}
 const menu=ref<InstanceType<typeof ContextMenu>>()

@@ -99,7 +99,6 @@ class _HttpConnection(H11Protocol):
         try:
             async with asyncio.timeout(component.stream_timeout if stream else component.request_timeout):
                 size = 0
-                path = scope['path']
                 body = bytearray() if component.request_log is not None and scope['method'] == 'POST' else None
 
                 async def bounded_receive():
@@ -113,7 +112,7 @@ class _HttpConnection(H11Protocol):
                         body.extend(chunk)
                         if not event.get('more_body', False):
                             complete, body = bytes(body), None
-                            await asyncio.to_thread(component.request_log, path, entity.aic, self.peer.aic, complete)
+                            await asyncio.to_thread(component.request_log, scope, entity.aic, self.peer.aic, complete)
                     return event
                 await self._deliver_verified(scope, bounded_receive, send)
         except OverflowError:
