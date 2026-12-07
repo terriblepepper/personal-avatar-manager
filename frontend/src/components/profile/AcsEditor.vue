@@ -7,11 +7,19 @@ import AcsListField from './AcsListField.vue'
 import { request } from '../../api/client'
 interface Skill {id:string;name:string;description:string;version:string;tags:string[];examples:string[];input_modes:string[];output_modes:string[]}
 interface Provider {country_code:string;organization:string;department:string;name:string;url:string;license:string;email:string;domain_registrations:{domain:string;registration_number:string;registration_type:string}[]}
-export interface AcsInput {template_owner?:string;name:string;description:string;version:string;icon_url:string;documentation_url:string;location:string;provider:Provider;default_input_modes:string[];default_output_modes:string[];skills:Skill[]}
-const props=defineProps<{modelValue:AcsInput|null; document:unknown; modified:string; locked:boolean; online:boolean; editing:boolean; inherited:boolean; registered?:boolean; direct:boolean; profile:Record<string,unknown>}>()
+export interface AcsInput {template_owner?:string;name:string;description:string;version:string;icon_url:string;documentation_url:string;location:string;web_app_url_prefix?:string|null;provider:Provider;default_input_modes:string[];default_output_modes:string[];skills:Skill[]}
+const props=defineProps<{modelValue:AcsInput|null; document:unknown; modified:string; locked:boolean; online:boolean; editing:boolean; inherited:boolean; registered?:boolean; direct:boolean; webAppTemplate?:string; profile:Record<string,unknown>}>()
 const emit=defineEmits<{ 'update:modelValue':[value:AcsInput|null]; edit:[value:boolean] }>()
 const editing=computed(()=>props.editing || !props.online), preview=ref<unknown>(props.document), errors=ref(''), valid=ref(props.inherited||props.online&&!props.editing), downloadUrl=ref('')
 watch(preview,value=>{if(downloadUrl.value)URL.revokeObjectURL(downloadUrl.value);downloadUrl.value=value?URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'})):''},{immediate:true})
+const webAppError = ref('')
+const webAppHost = computed(() => {
+  const doc = preview.value as { webAppUrl?: string } | null
+  return doc?.webAppUrl?.replace(/^https?:\/\//, '').replace(/\/$/, '') || ''
+})
+const domainPrefix = computed(() =>
+  props.modelValue?.web_app_url_prefix ?? webAppHost.value.split('.')[0] ?? ''
+)
 const tab = ref<'basic' | 'skills' | 'provider'>('basic')
 const inheritedSkills = computed(() => {
   const doc = props.document
@@ -34,8 +42,8 @@ async function validate(reset = false) {
   try {
     const p = props.profile
     const result = await request<{
-      document: { name: string; description: string }
-      validation: { valid: boolean; errors: string[] }
+      document: { name: string; description: string; webAppUrl?: string }
+      validation: { valid: boolean; errors: string[]; web_app_url_error?: string }
       generated_description?: string
     }>('/me/acs/preview', 'POST', {
       acs_input: props.modelValue,
@@ -51,9 +59,10 @@ async function validate(reset = false) {
     if (ticket !== sequence) return
     preview.value = result.document
     valid.value = result.validation.valid
+    webAppError.value = result.validation.web_app_url_error || ''
     if (reset && props.modelValue)
       props.modelValue.description = result.generated_description ?? result.document.description
-    errors.value = result.validation.valid ? '校验通过' : result.validation.errors.join('；')
+    errors.value = result.validation.valid ? '校验通过' : result.validation.errors.filter(error => error !== webAppError.value).join('；')
   } catch (e) {
     if (ticket === sequence) {
       valid.value = false
@@ -64,7 +73,7 @@ async function validate(reset = false) {
 const skillPrefix=computed(()=>(String(props.profile.name || '').trim() || '该用户')+'能够')
 function suffix(description:string){return description.startsWith(skillPrefix.value)?description.slice(skillPrefix.value.length):description}
 function updateSkill(skill:Skill,event:Event){const value=(event.target as HTMLTextAreaElement).value;skill.description=value?skillPrefix.value+value:''}
-watch(()=>[props.modelValue,props.profile,editing.value],()=>{sequence++;clearTimeout(timer);if(editing.value&&!props.inherited){valid.value=false;timer=setTimeout(validate,400)}else{valid.value=!!props.document;errors.value=''}},{deep:true})
+watch(()=>[props.modelValue,props.profile,editing.value],()=>{sequence++;clearTimeout(timer);if(editing.value&&!props.inherited){valid.value=false;timer=setTimeout(validate,400)}else{valid.value=!!props.document;errors.value='';webAppError.value=''}},{deep:true})
 onMounted(()=>{if(editing.value&&!props.inherited)void validate()})
 onBeforeUnmount(()=>{sequence++;clearTimeout(timer);if(downloadUrl.value)URL.revokeObjectURL(downloadUrl.value)})
 function visibility(key:string){const v=props.profile.visibility;return typeof v==='object'&&v!==null&&key in v&&v[key as keyof typeof v]==='private'?'private':'public'}
@@ -104,6 +113,24 @@ function setEdit(value:boolean){emit('edit',value)}
                   <button type="button" class="acs-description-reset" title="恢复生成的能力描述" aria-label="恢复生成的能力描述" @click="validate(true)">↶</button>
                 </span>
               </label>
+              <div v-if="direct" class="field wide">
+                <label for="acs-web-app-url">Web App URL *</label>
+                <div v-if="editing" class="form-control-group">
+                  <input id="acs-web-app-url" class="form-control" :value="domainPrefix"
+                    :aria-invalid="!!webAppError" aria-describedby="acs-web-app-hint acs-web-app-error"
+                    aria-required="true" autocomplete="off" autocapitalize="none" :spellcheck="false"
+                    maxlength="253" @input="modelValue.web_app_url_prefix = ($event.target as HTMLInputElement).value">
+                  <span v-if="webAppTemplate" class="acs-url-suffix">.{{ webAppTemplate }}</span>
+                </div>
+                <input v-else id="acs-web-app-url" class="form-control" :value="webAppHost" readonly>
+                <div v-if="editing" class="acs-field-footer">
+                  <small id="acs-web-app-hint">用于身份识别。可修改自动生成的前缀，只能填写一级。</small>
+                  <button v-if="modelValue.web_app_url_prefix != null" type="button" class="button small"
+                    @click="modelValue.web_app_url_prefix = null">恢复自动生成</button>
+                </div>
+                <p v-if="editing" id="acs-web-app-error" role="status"
+                  :class="webAppError ? 'notice error' : ''">{{ webAppError }}</p>
+              </div>
             </div>
             <div class="grid2 acs-formats">
               <MimeEditor v-model="modelValue.default_input_modes" label="默认输入格式"/>
@@ -165,6 +192,11 @@ function setEdit(value:boolean){emit('edit',value)}
 </template>
 
 <style scoped>
+.acs-url-suffix {
+  max-width: 60%;
+  overflow-wrap: anywhere;
+  padding: .25rem .5rem;
+}
 .skill-description-prefix {
   flex: 0 1 auto;
   max-width: 40%;

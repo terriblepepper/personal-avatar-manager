@@ -19,6 +19,7 @@ dependencies = [
     "aiokafka>=0.12,<1",
     "acps-sdk==2.3.0",
     "pypdf>=7,<8",
+    "pypinyin==0.55.0",
     "pyjwt[crypto]>=2.10,<3",
     "pyyaml>=6,<7",
     "python-multipart>=0.0.22,<0.1",

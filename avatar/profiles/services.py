@@ -6,10 +6,12 @@ from time import perf_counter
 from fastapi import HTTPException
 from avatar.accounts.roles import ADMIN_ROLES
 from avatar.core.db import dump, event, now
+from avatar.core.database_access import database_access, service_database_access
 from avatar.core.performance import measure, record_duration
 from avatar.core.activity_visibility import event_scope, event_source
 from avatar.profiles.schemas import Profile
 from avatar.protocols.identity.acs import resolve_input, build_acs, public_base_url
+from avatar.protocols.identity.web_app import resolve_web_app_url, web_app_host
 from avatar.protocols.errors import RegistrationFailure
 from avatar.files.library.attachments import AttachmentService
 from avatar.contracts.profile_fields import public_profile, FIXED_PUBLIC_FIELDS
@@ -60,12 +62,31 @@ class AvatarService:
         except RegistrationFailure as exc:
             raise HTTPException(409, str(exc)) from None
         document={**document,'endPoints':[endpoint] if endpoint else []}
-        document.pop('webAppUrl',None)
         document['entityMeta']={**document.get('entityMeta',{}),'environment':'1.0.0'}
         if endpoint:
             from urllib.parse import urlsplit
             document['certificate']={**document['certificate'],'altNames':{'dns':[],'ip':[urlsplit(endpoint['url']).hostname]}}
         return document
+
+    def _web_app_url(self, db, user_id, content, name):
+        if getattr(self.provider, 'mode', 'demo') != 'acps-direct':
+            return None, '', ''
+        row = db.execute("SELECT value FROM settings WHERE key='web_app_url_template'").fetchone()
+        template = json.loads(row[0]) if row else ''
+        reserved = set()
+        if template:
+            query = """SELECT acs_document::jsonb->>'webAppUrl' FROM profile_records WHERE user_id<>?
+                       UNION SELECT acs_document::jsonb->>'webAppUrl' FROM avatar_records WHERE user_id<>?
+                       AND identity_status IN ('active','unregistering')"""
+            # The runtime role only sees its own drafts. The service query projects only the URLs.
+            if getattr(self.database, 'service_pool', None) and not database_access()[1]:
+                with service_database_access(), self.database.connect() as directory:
+                    rows = directory.execute(query, (user_id, user_id)).fetchall()
+            else:
+                rows = db.execute(query, (user_id, user_id)).fetchall()
+            reserved = {web_app_host(row[0]) for row in rows if row[0]}
+        url, error = resolve_web_app_url(template, name, content.web_app_url_prefix, reserved)
+        return url, error, template
 
     def _draft_acs(self, db, user_id, record, agent):
         profile = dict(record) if record else {}
@@ -74,15 +95,25 @@ class AvatarService:
         draft['visibility'] = {**draft.get('visibility',{}), **{key:'public' for key in FIXED_PUBLIC_FIELDS}}
         content = self.personal_acs(json.loads(profile.get('acs_input','{}')),draft)
         document = json.loads(profile.get('acs_document','{}'))
+        url, url_error, template = self._web_app_url(db, user_id, content, draft.get('name', ''))
         if not document:
-            document = build_acs(content,user_id,public_base_url(db),agent['aic'] if agent else '',profile.get('updated_at'))
-        errors=content.errors()
+            document = build_acs(content,user_id,public_base_url(db),agent['aic'] if agent else '',
+                                 profile.get('updated_at'),web_app_url=url)
+        if url is not None:
+            if url:
+                document['webAppUrl'] = url
+            else:
+                document.pop('webAppUrl', None)
+        errors = content.errors()
+        if url_error:
+            errors.append(url_error)
         if record:
             try:
                 document=self.deployment_acs(document,user_id,db,allocate=False)
             except HTTPException as exc:
                 errors.append(str(exc.detail))
-        return draft,content,document,{'valid':not errors,'errors':errors}
+        return draft,content,document,{'valid':not errors,'errors':errors,
+                                       'web_app_url_error': url_error, 'web_app_url_template': template}
 
     # 职责：汇总本人资料、分身、申请记录、事件和模型用量。
     # 输入：user_id 必须由已授权调用方提供。
@@ -139,7 +170,6 @@ class AvatarService:
             if not profile['acs_editing']:
                 profile['acs_input']['name'] = visible_input['name']
         if profile['acs_active_document']:
-            profile['acs_active_document'].pop('webAppUrl',None)
             profile['acs_active_document']['entityMeta']={**profile['acs_active_document'].get('entityMeta',{}),'environment':'1.0.0'}
             profile['acs_active_document']['active']=True
         profile['acs_document'] = document
@@ -235,11 +265,15 @@ class AvatarService:
             content = self.personal_acs(fields, profile.model_dump())
             profile.avatar_name = content.name
             agent = self.decode_agent(db.execute('SELECT * FROM avatar_records WHERE user_id=?',(user['id'],)).fetchone())
+            url, url_error, _ = self._web_app_url(db, user['id'], content, profile.name)
+            if url_error and content.web_app_url_prefix is not None:
+                raise HTTPException(422, url_error)
             reuse = None
             if agent and agent['identity_status']=='active' and getattr(self.provider,'mode','demo')=='acps-direct':
                 active = active_input(agent)
                 if request.acs_edit and request.acs_input is not None:
-                    reuse = int(content == active)
+                    reuse = int(content.model_copy(update={'web_app_url_prefix': active.web_app_url_prefix}) == active
+                                and url == agent['acs_document'].get('webAppUrl', ''))
                 else:
                     original = self.personal_acs(previous.model_dump(),profile.model_dump())
                     if request.acs_input is not None and content != original.model_copy(update={'name':content.name}):
@@ -249,7 +283,8 @@ class AvatarService:
                     if reuse is None:reuse = int(previous == active)
                     if content.name != active.name:reuse = 0
             modified = next_modified_at(p['last_modified_at'])
-            document = build_acs(content, user['id'], public_base_url(db), agent['aic'] if agent else '', modified)
+            document = build_acs(content, user['id'], public_base_url(db), agent['aic'] if agent else '', modified,
+                                 web_app_url=url)
             document=self.deployment_acs(document,user['id'],db)
             db.execute("UPDATE profile_records SET draft=?,acs_input=?,acs_document=?,reuse_signed_acs=?,last_modified_at=?,status='draft',reason='',updated_at=? WHERE user_id=?",
                        (dump(profile.model_dump(exclude={"attachments"})), dump(content.model_dump()), dump(agent['acs_document'] if reuse else document), reuse, modified, modified, user["id"]))
@@ -281,21 +316,24 @@ class AvatarService:
             if content.errors() and not self.inherited_acs(user['id'], db):
                 raise HTTPException(422, '；'.join(content.errors()))
             current = db.execute('SELECT * FROM avatar_records WHERE user_id=?', (user['id'],)).fetchone()
-            document = build_acs(content, user['id'], public_base_url(db), current['aic'] if current else '')
-            document=self.deployment_acs(document,user['id'],db)
-
-            existing = current
             reuse = p['reuse_signed_acs'] if current and current['identity_status']=='active' else None
             submitted_input=content.model_dump()
             if reuse:
                 document=json.loads(current['acs_document'])
                 submitted_input=signed_input(json.loads(current['acs_input']),document)
                 validated.avatar_name=submitted_input.get('name') or validated.avatar_name
+            else:
+                url, url_error, _ = self._web_app_url(db, user['id'], content, validated.name)
+                if url_error:
+                    raise HTTPException(422, url_error)
+                document = build_acs(content, user['id'], public_base_url(db), current['aic'] if current else '',
+                                     web_app_url=url)
+                document = self.deployment_acs(document, user['id'], db)
             db.execute("INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at,acs_input,acs_document,reuse_signed_acs) VALUES(?,?,?,?,?,?,?,?,?)",
                        (str(uuid.uuid4()), user["id"], p['last_modified_at'], dump(validated.model_dump(exclude={"attachments"})), "pending", now(), dump(submitted_input), dump(document),reuse))
-            db.execute("UPDATE profile_records SET status=?,updated_at=?,reason='' WHERE user_id=?",
-                       ("updating" if existing else "pending", now(), user["id"]))
-            event(db, user["id"], user["username"], "提交更新审核" if existing else "提交创建审核", f"资料修改于 {p['last_modified_at']}", actor_id=user['id'])
+            db.execute("UPDATE profile_records SET status=?,acs_document=?,updated_at=?,reason='' WHERE user_id=?",
+                       ("updating" if current else "pending", dump(document), now(), user["id"]))
+            event(db, user["id"], user["username"], "提交更新审核" if current else "提交创建审核", f"资料修改于 {p['last_modified_at']}", actor_id=user['id'])
         return self.overview(user["id"], access_scope=user.get("access_scope", "full"))
 
     # 职责：审核一条待处理分身资料快照。
@@ -390,10 +428,17 @@ class AvatarService:
                 value=getattr(request,key+'_visibility')
                 if value is not None:values['visibility']={**values.get('visibility',{}),key:value}
             content = self.personal_acs(request.acs_input.model_dump(), values)
-            document = build_acs(content, user['id'], public_base_url(db), agent['aic'] if agent else '')
+            url, url_error, template = self._web_app_url(db, user['id'], content, values.get('name', ''))
+            document = build_acs(content, user['id'], public_base_url(db), agent['aic'] if agent else '',
+                                 web_app_url=url)
             document=self.deployment_acs(document,user['id'],db,allocate=False)
         errors = content.errors()
-        return {'document': document,'generated_description':self.personal_acs({},values).description, 'validation': {'valid': not errors, 'errors': errors}, 'mode': getattr(self.provider, 'mode', 'demo')}
+        if url_error:
+            errors.append(url_error)
+        return {'document': document,'generated_description':self.personal_acs({},values).description,
+                'validation': {'valid': not errors, 'errors': errors, 'web_app_url_error': url_error,
+                               'web_app_url_template': template},
+                'mode': getattr(self.provider, 'mode', 'demo')}
 
     # 职责：获取本人已保存草稿或已生效分身的 ACS，供预览和下载。
     # 输入：user 为已认证账户，source 为 draft 或 approved。
