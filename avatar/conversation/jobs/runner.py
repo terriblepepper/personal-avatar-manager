@@ -127,7 +127,7 @@ class GenerationRunner:
             body = ChatRequest.model_validate(json.loads(row['payload']))
             def load_actor():
                 with self.database.read(AccountScope(uid), repeatable_read=True) as db:
-                    actor = AccountRepository.session_account(db, uid)
+                    actor = AccountRepository.actor(db, uid)
                     validate_versions(db,uid,json.loads(row['authorization']))
                 return actor
             actor = await asyncio.to_thread(load_actor)

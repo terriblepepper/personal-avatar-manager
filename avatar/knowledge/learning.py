@@ -90,7 +90,7 @@ class StyleLearning:
                 samples.append({'conversation_id':row['conversation_id'],'message_id':row['id'],'text':text})
                 sources[row['conversation_id']]=row['id'];size+=len(text)
             if not samples:return {'queued':False,'reason':'no_new_messages'}
-            account=AccountRepository.session_account(db,user['id'])
+            account=AccountRepository.actor(db,user['id'])
             profile=ProfileRepository.avatar(db,user['id'])
             if not account or account['account_status']!='active' or not profile:raise HTTPException(409,'请先完成个人资料审核并创建分身')
             require_complete(self.knowledge.chat.service.models.current(db,user['id']))
@@ -122,7 +122,7 @@ class StyleLearning:
         self.checked=time.monotonic()
         day=day or datetime.now(timezone.utc).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
         with self.database.read(ServiceScope('Find accounts eligible for automatic Soul learning')) as db:
-            users=[AccountRepository.session_account(db,uid) for uid in repository.learning_candidates(db,day)]
+            users=[AccountRepository.actor(db,uid) for uid in repository.learning_candidates(db,day)]
         for user in users:
             if not user or user['account_status']!='active':
                 continue
@@ -177,7 +177,7 @@ class StyleLearning:
             if not state or state['status']!='running':
                 return
             latest=self.active_build(db,owner)
-            account=AccountRepository.session_account(db,owner)
+            account=AccountRepository.actor(db,owner)
             if latest!=parent or not account or account['account_status']!='active':
                 raise HTTPException(409,'生效版本或账户状态已变化，未覆盖新版本')
             inherited=repository.owned_build(db,owner,latest)

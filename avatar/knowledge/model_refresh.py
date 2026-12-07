@@ -26,7 +26,7 @@ ORIGIN = 'model_refresh'
 
 def active(db, user_id):
     build = current_build(db,user_id)
-    account = AccountRepository.session_account(db,user_id)
+    account = AccountRepository.actor(db,user_id)
     if build and build['status']=='approved' and account and account['account_status']=='active':
         return build
 

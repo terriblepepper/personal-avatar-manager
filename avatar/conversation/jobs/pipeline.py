@@ -55,7 +55,7 @@ def validate_authorization(db,job=None,*,lock=False):
     if not job:return
     if not isinstance(job,dict):job=dict(job)
     uid=job['user_id'];scope=json.loads(job['authorization'])
-    actor = AccountRepository.session_account(db, uid)
+    actor = AccountRepository.actor(db, uid)
     if not actor or actor['account_status'] != 'active':
         raise HTTPException(403, '账户已停用，未继续执行或保存回答')
     if not repo.active_claim(db, job['task_id'], uid, scope.get('claim_token'), lock=lock):

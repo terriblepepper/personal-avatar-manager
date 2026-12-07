@@ -35,7 +35,7 @@ class SoulBuildService:
     @staticmethod
     def admit(db, user_id):
         profile = ProfileRepository.avatar(db,user_id)
-        account = AccountRepository.session_account(db,user_id)
+        account = AccountRepository.actor(db,user_id)
         if not profile or not account or account['account_status']!='active':
             raise HTTPException(409,'请先完成个人资料审核并创建分身')
         if repository.has_open_build(db,user_id):

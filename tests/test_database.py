@@ -1075,6 +1075,7 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
     from cryptography.hazmat.primitives.asymmetric import rsa
     import jwt
 
+    from avatar.accounts.repository import AccountRepository
     from avatar.api.admin_routes import router as records_router
     from avatar.api.town_routes import router as town_router
     from avatar.protocols.tasks.town_public import TownPublicAuthorization
@@ -1171,6 +1172,10 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                     pid = db.query_one(query('SELECT pg_backend_pid() AS pid'))['pid']
                     assert db.query_one(query('SHOW constraint_exclusion')) == {'constraint_exclusion': 'partition'}
                     assert db.query_one(query('SHOW enable_partition_pruning')) == {'enable_partition_pruning': 'on'}
+                    actor = AccountRepository.actor(db, 'rls-a')
+                    assert actor['id'] == 'rls-a' and actor['account_status'] == 'active'
+                    assert 'email' not in actor and 'phone' not in actor
+                    assert AccountRepository.actor(db, 'rls-b') is None
                     assert db.query_all(query('SELECT id FROM profile_submissions')) == [{'id': 'review-a'}]
                     assert db.execute(query("UPDATE profile_submissions SET snapshot='{}' WHERE id='review-b'")) == 0
                     assert db.query_all(query('SELECT content FROM chat_messages')) == [{'content': 'private-a'}]

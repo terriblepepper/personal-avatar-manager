@@ -62,6 +62,8 @@ _CLEAR_ACCOUNT_LIMITS = StatementSpec('account.clear_owner_limits', """DELETE FR
     WHERE limit_kind='login_limits' AND (user_id=%s OR (user_id IS NULL AND limit_key LIKE %s))""")
 _ISSUE_SESSION = StatementSpec('account.issue_session', """INSERT INTO account_sessions
     (token,user_id,csrf,expires_at,access_scope,auth_method) VALUES (%s,%s,%s,to_timestamp(%s),%s,%s)""")
+_ACCOUNT_ACTOR = StatementSpec('account.actor', '''SELECT id,username,role,is_root::int AS is_root,
+    person_type,account_status,onboarding_stage FROM users WHERE id=%s''')
 _SESSION_ACCOUNT = StatementSpec('account.session_account', """SELECT id,username,role,is_root::int AS is_root,
     person_type,student_id,teacher_id,account_status,account_reason,email,phone,onboarding_stage
     FROM users WHERE id=%s""")
@@ -223,6 +225,10 @@ class AccountRepository:
     @staticmethod
     def revoke_entry_tokens(db, user_id):
         db.execute(_REVOKE_ENTRY_TOKENS, (user_id,))
+
+    @staticmethod
+    def actor(db, user_id):
+        return db.query_one(_ACCOUNT_ACTOR, (user_id,))
 
     @staticmethod
     def session_account(db, user_id):

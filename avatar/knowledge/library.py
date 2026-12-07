@@ -103,7 +103,7 @@ def sync_assets(k):
             with account_database_access(uid), database.write(AccountScope(uid)) as db:
                 if not repository.claim_asset_sync(db,request):
                     continue
-                account=AccountRepository.session_account(db,uid)
+                account=AccountRepository.actor(db,uid)
                 if not account or account['account_status']!='active':
                     continue
                 active=repository.current_build(db,uid)
