@@ -14,6 +14,7 @@ from avatar.protocols.identity.acs import resolve_input,build_acs,public_base_ur
 from avatar.protocols.registration.entity import EntityRegistrationRunner,entity_identity_paths,certificate_projection
 from avatar.protocols.errors import RegistrationPending,RegistrationFailure
 from avatar.protocols.identity.atr_config import read_atr_config
+from avatar.protocols.identity.web_app import registry_web_app_url, web_app_host
 from avatar.protocols.identity.system import private_directory,create_identity_json,system_identity_paths
 from avatar.protocols.identity import document as identity_document
 from avatar.protocols.identity.document import wit_candidate_config, sync_component_acs, plain_json, publish_identity_document
@@ -55,6 +56,8 @@ def signed_input(stored, document):
     for field in ('name', 'description'):
         if field in document:
             result[field] = document[field]
+    host = web_app_host(document.get('webAppUrl'))
+    result['web_app_url_prefix'] = host.partition('.')[0] if host else None
     descriptions = {s['id']: s['description'] for s in document.get('skills', [])}
     if 'skills' in result:
         result['skills'] = [{**s, 'description': descriptions.get(s['id'], s['description'])} for s in result['skills']]
@@ -97,7 +100,7 @@ def require_profile(profile):
         if not public.get(key):raise HTTPException(422,'实体注册所需的'+label+'必须设置为公开')
 
 
-def direct_candidate(settings,user_id,profile,stored,*,database):
+def direct_candidate(settings,user_id,profile,stored,*,database,web_app_url=''):
     require_profile(profile)
     content=personal_input(stored,profile)
     if content.errors():raise RegistrationFailure('ACS 技能配置不完整：'+'；'.join(content.errors()))
@@ -107,8 +110,7 @@ def direct_candidate(settings,user_id,profile,stored,*,database):
         identity = entity_oidc_identity(settings, user_id, db=db) if endpoint else None
     if not endpoint:raise RegistrationFailure('个人实体通信端点尚未启用')
     content=content.model_copy(update={'icon_url':content.icon_url or base.rstrip('/')+'/static/system-avatar.svg','documentation_url':content.documentation_url or base.rstrip('/')+'/api/docs','provider':content.provider.model_copy(update={'url':content.provider.url or base})})
-    doc=build_acs(content,user_id,base)
-    doc.pop('webAppUrl',None)
+    doc=build_acs(content,user_id,base,web_app_url=registry_web_app_url(web_app_url))
     from urllib.parse import urlsplit
     import ipaddress
     host=urlsplit(endpoint['url']).hostname
@@ -126,10 +128,10 @@ def _direct_component(config):
 
 
 class DirectRegistrationRunner(EntityRegistrationRunner):
-    async def configuration(self,user_id,profile,stored=None):
-        return await run_blocking(self._configuration,user_id,profile,stored)
+    async def configuration(self,user_id,profile,stored=None,*,web_app_url=''):
+        return await run_blocking(self._configuration,user_id,profile,stored,web_app_url)
 
-    def _configuration(self,user_id,profile,stored):
+    def _configuration(self,user_id,profile,stored,web_app_url=''):
         settings=self.settings;paths=entity_identity_paths(settings.data_dir,user_id)
         if not settings.registry_username or not settings.registry_password:
             raise RegistrationPending('等待配置 Registry 注册凭据',phase='configuration')
@@ -137,7 +139,7 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
         if not source.is_file():raise RegistrationFailure('缺少 Registry 和 CA 连接配置')
         infrastructure=read_atr_config(source,settings.registry_username,settings.registry_password)
         for directory in (paths.root.parent,paths.root,paths.certificates):private_directory(directory)
-        candidate=direct_candidate(settings,user_id,profile,stored or {},database=self.database)
+        candidate=direct_candidate(settings,user_id,profile,stored or {},database=self.database,web_app_url=web_app_url)
         if paths.acs.is_file() and not (stored or {}).get('template_owner'):
             saved = identity_document.identity_json(paths.acs)
             if saved != candidate:
@@ -177,9 +179,10 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
             raise RegistrationFailure('当前候选与正在审核的 ACS 不同；保留原申请，禁止自动覆盖或重复注册')
         return paths,config
 
-    async def advance(self,user_id,profile,stored=None):
+    async def advance(self,user_id,profile,stored=None,*,web_app_url=''):
+        web_app_url = registry_web_app_url(web_app_url)
         async with asyncio.timeout(self.settings.system_atr_call_timeout):
-            paths,config=await self.configuration(user_id,profile,stored)
+            paths,config=await self.configuration(user_id,profile,stored,web_app_url=web_app_url)
             async with blocking_context(wit_candidate_config(config)) as input_config:
                 component=await run_blocking(_direct_component,input_config)
                 agent=WitAgent(metadata={'application':'personal-avatar-manager','entry':'direct-personal-registration'})
@@ -196,6 +199,8 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
                         if not result.aic or component.final_acs is None:raise RegistrationFailure('未取得正式 ACS，不能标记上线')
                         document=plain_json(component.final_acs)
                 finally:await run_blocking(sync_component_acs,config,component)
+            if web_app_url and document.get('webAppUrl') != web_app_url:
+                raise RegistrationFailure('Registry 正式 ACS 中的 Web App URL 与审核快照不一致',phase='identity_verification')
             await run_blocking(publish_identity_document,paths.acs,document,result.aic,user_id)
             async with blocking_context(wit_candidate_config(config)) as input_config:
                 component=await run_blocking(registration_component,input_config)
@@ -212,14 +217,14 @@ class DirectRegistrationProvider:
     # 职责：为首次审核通过的用户注册身份，已有用户只更新业务资料。
     # 输入：user_id 稳定不变，profile 为已审核公开/私密资料快照，previous 为原分身。
     # 结果与约束：不向 Registry 发送私密资料；正式声明的修改必须按平台规范单独处理；遇到协议不兼容保留远端 AIC 等待对账。
-    async def provision(self, user_id, profile, previous, *, acs_input=None):
+    async def provision(self, user_id, profile, previous, *, acs_input=None, web_app_url=''):
         if previous:
             if not previous['aic'].startswith('DEMO-') and any(
                     str(item.get('id', '')).startswith('avatar.manager.') for item in previous.get('acs_document', {}).get('skills', [])):
                 raise RegistrationFailure('已有正式分身继承了管理技能，请保留原 AIC 并按平台规范迁移；不会自动替换身份')
             return {'aic': previous['aic'], 'certificate': previous['certificate'], 'acs_document': previous.get('acs_document', {})}
         try:
-            return await self.runner.advance(user_id, profile, stored=acs_input)
+            return await self.runner.advance(user_id, profile, stored=acs_input, web_app_url=web_app_url)
         except (RegistrationFailure, RegistrationPending):
             raise
         except (OSError, httpx.HTTPError) as exc:

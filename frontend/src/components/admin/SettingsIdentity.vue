@@ -41,7 +41,7 @@ async function loadSettings(){
   try{
     const data=await request<{settings:Record<string,string>;environment?:{registration_mode?:string};mode?:string}>('/admin/settings')
     if(disposed)return
-    settings.value=Object.fromEntries(Object.keys(urls).map(key=>[key,data.settings[key]||'']))
+    settings.value=Object.fromEntries([...Object.keys(urls),'web_app_url_template'].map(key=>[key,data.settings[key]||'']))
     mode.value=data.environment?.registration_mode||data.mode||'未配置'
   }catch(e){if(!disposed)notifyError(e)}
 }
@@ -49,7 +49,7 @@ async function save(){
   if(busy.value || !mode.value)return
   busy.value=true
   try{
-    await request('/admin/settings','PUT',settings.value)
+    settings.value=await request<Record<string,string>>('/admin/settings','PUT',settings.value)
     if(!disposed)ElMessage.success('配置已保存')
   }catch(e){if(!disposed)notifyError(e)}finally{busy.value=false}
 }
@@ -85,7 +85,18 @@ onBeforeUnmount(() => { disposed = true })
     </section>
     <section class="card"><div class="cardhead"><h2>注册与证书服务</h2><span class="tag">{{ mode }}</span></div>
       <p class="notice">此处 URL 用于业务设置。正式 ATR 身份配置由服务器管理。</p>
-      <form @submit.prevent="save"><div class="formgrid"><label v-for="(label,key) in urls" :key="key" class="field">{{ label }}<input placeholder=" " class="form-control" v-model="settings[key]" type="url" maxlength="500"></label></div><button class="button primary" :disabled="busy || !mode">保存配置</button></form>
+      <form @submit.prevent="save">
+        <div class="formgrid">
+          <label v-for="(label,key) in urls" :key="key" class="field">{{ label }}<input placeholder=" " class="form-control" v-model="settings[key]" type="url" maxlength="500"></label>
+          <label class="field">Web App URL 模板
+            <input class="form-control" v-model.trim="settings.web_app_url_template" placeholder="avatars.example.org"
+              maxlength="251" autocomplete="off" autocapitalize="none" :spellcheck="false"
+              aria-describedby="web-app-template-hint">
+            <small id="web-app-template-hint">填写分身身份域名的共同后缀。只填域名，例如 avatars.example.org。</small>
+          </label>
+        </div>
+        <button class="button primary" :disabled="busy || !mode">保存配置</button>
+      </form>
     </section>
     <section class="card">
       <div class="cardhead"><h2>平台证书</h2><div>

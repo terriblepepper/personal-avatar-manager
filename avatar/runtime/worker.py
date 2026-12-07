@@ -12,6 +12,7 @@ from avatar.profiles.services import AvatarService
 from avatar.protocols.identity.acs import resolve_input, build_acs, public_base_url
 from avatar.protocols.errors import RegistrationPending, RegistrationFailure
 from avatar.profiles.entity_lifecycle import remap_identity
+from avatar.protocols.identity.web_app import web_app_host
 from avatar.protocols.registration.direct import (
     personal_input,
     signed_input,
@@ -161,17 +162,22 @@ class ProvisionWorker:
             profile.pop("attachments",None)
             # 外部创建可能耗时，先结束认领事务再 await，避免长期持有 数据库写锁。
             direct=getattr(self.provider,'mode','')=='acps-direct'
+            approved_document = json.loads(job['acs_document'])
+            web_app_url = approved_document.get('webAppUrl') or ''
             cleanup_pending = job['registration_phase'] == 'identity_cleanup'
             if old and direct and old.get('identity_status') in ('active','unregistering'):
                 incoming=personal_input(json.loads(job['acs_input']),profile)
                 existing=active_input(old)
                 reuse = job['reuse_signed_acs']
-                if reuse and json.loads(job['acs_document']) != old.get('acs_document'):
+                if reuse and approved_document != old.get('acs_document'):
                     raise RegistrationFailure('审核快照绑定的正式 ACS 已变化，请核对当前身份')
-                replacing = not reuse and incoming != existing
+                replacing = not reuse and (
+                    incoming.model_copy(update={'web_app_url_prefix': existing.web_app_url_prefix}) != existing
+                    or web_app_host(web_app_url) != web_app_host(old['acs_document'].get('webAppUrl'))
+                )
                 if replacing or old['identity_status']=='unregistering':
                     await run_blocking(direct_candidate, self.provider.runner.settings, job['user_id'],
-                                       profile, json.loads(job['acs_input']), database=self.database)
+                                       profile, json.loads(job['acs_input']), database=self.database, web_app_url=web_app_url)
                     await run_blocking(self._drain, job)
                     settings=self.provider.runner.settings
                     phase = 'certificate_revocation'
@@ -190,7 +196,8 @@ class ProvisionWorker:
             if direct and old and not retired and old['identity_status'] not in ('active','unregistering'):
                 raise RegistrationFailure('原身份未激活，请先核对身份维护记录')
             if retired:phase = 'certificate_issuing'
-            identity = await self.provider.provision(job["user_id"], profile, None if retired else old, **({"acs_input":json.loads(job["acs_input"])} if direct else {}))
+            options = {'acs_input': json.loads(job['acs_input']), 'web_app_url': web_app_url} if direct else {}
+            identity = await self.provider.provision(job["user_id"], profile, None if retired else old, **options)
             await run_blocking(self._complete, job, old, profile, direct, retired, identity)
         except RegistrationPending as exc:
             await run_blocking(self._pend, job, exc)

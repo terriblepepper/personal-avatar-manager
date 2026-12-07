@@ -129,6 +129,7 @@ class AcsInput(BaseModel):
     icon_url: str = Field(default='', max_length=500)
     documentation_url: str = Field(default='', max_length=500)
     location: str = Field(default='', max_length=160)
+    web_app_url_prefix: str | None = Field(default=None, max_length=253)
     provider: AcsProviderInput = Field(default_factory=AcsProviderInput)
     default_input_modes: list[str] = Field(default_factory=lambda: ['text/plain'], min_length=1, max_length=10)
     default_output_modes: list[str] = Field(default_factory=lambda: ['text/plain'], min_length=1, max_length=10)
@@ -270,7 +271,7 @@ def resolve_input(stored, profile):
 # 职责：根据表单与平台状态生成示例结构的完整 ACS 候选。
 # 输入：content 为 AcsInput，user_id 为内部账户 ID，base_url 为平台设置地址，aic 与时间由平台提供。
 # 结果与约束：未正式注册时 active=false、协议端点为空；不复制示例身份、不包含 Key 或私密资料，保留证书申请元数据但不签发证书。
-def build_acs(content, user_id, base_url, aic='', modified=None):
+def build_acs(content, user_id, base_url, aic='', modified=None, *, web_app_url=None):
     parsed = urlsplit(base_url)
     hostname = parsed.hostname
     if parsed.scheme not in ('http', 'https') or not hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -285,7 +286,6 @@ def build_acs(content, user_id, base_url, aic='', modified=None):
     document = {
         'aic': aic, 'active': False, 'lastModifiedTime': timestamp, 'protocolVersion': '02.02',
         'name': content.name, 'description': content.description, 'version': content.version,
-        'webAppUrl': base_url.rstrip('/') + '/',
         'provider': {'countryCode': content.provider.country_code, 'organization': content.provider.organization,
                      'department': content.provider.department, 'name': content.provider.name, 'url': content.provider.url,
                      'license': content.provider.license, 'email': content.provider.email,
@@ -303,6 +303,10 @@ def build_acs(content, user_id, base_url, aic='', modified=None):
                        'serviceMode': 'personal-avatar-qa'},
         'certificate': {'altNames': {'dns': dns, 'ip': ips}, 'requestedValidity': 49},
     }
+    if web_app_url is None:
+        web_app_url = base_url.rstrip('/') + '/'
+    if web_app_url:
+        document['webAppUrl'] = web_app_url
     document['iconUrl'] = content.icon_url
     document['documentationUrl'] = content.documentation_url
     # 使用已安装 SDK 校验标准字段；保留示例中的 certificate 和 domainRegistrations 扩展，不因 SDK 忽略扩展而删除。

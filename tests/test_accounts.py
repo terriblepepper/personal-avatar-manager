@@ -409,6 +409,7 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     from dataclasses import replace
     from types import SimpleNamespace
     from unittest.mock import Mock
+    from avatar.protocols.registration.direct import direct_candidate
     app, user, _ = context
     service = app.state.service
     uid = identity(user)['id']
@@ -418,10 +419,37 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     with service.database.connect(write=True) as db:
         db.execute('INSERT INTO oidc_identities(issuer,subject,username,user_id) VALUES(?,?,?,?)',
                    (settings.oidc_issuer, 'overview-test', 'tester', uid))
+        db.execute("INSERT INTO settings(key,value) VALUES('web_app_url_template',?)",
+                   ('"avatars.example.test"',))
     connect = Mock(wraps=service.database.connect)
     monkeypatch.setattr(service.database, 'connect', connect)
     preview = user.post('/api/me/acs/preview', json={k:profile[k] for k in ('acs_input','last_modified_at')})
     assert preview.status_code == 200
+    payload = {k: profile[k] for k in ('acs_input', 'last_modified_at')}
+    generated = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
+    assert generated.json()['document']['webAppUrl'] == 'lc.avatars.example.test'
+    english = user.post('/api/me/acs/preview', json={**payload, 'profile_name': "Ada Lovelace"})
+    assert english.json()['document']['webAppUrl'] == 'ada-lovelace.avatars.example.test'
+    invalid = user.post('/api/me/acs/preview', json={**payload, 'acs_input': {
+        **payload['acs_input'], 'web_app_url_prefix': 'nested.label',
+    }})
+    assert invalid.status_code == 200 and not invalid.json()['validation']['valid']
+    assert 'webAppUrl' not in invalid.json()['document']
+    other = TestClient(app)
+    assert register_auth_user(other).status_code == 201
+    login(other, 'newstudent', 'password123')
+    with service.database.connect(write=True) as db:
+        db.execute('UPDATE profile_records SET acs_document=? WHERE user_id=?',
+                   ('{"webAppUrl":"https://lc.avatars.example.test"}', identity(other)['id']))
+    replacement = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
+    assert replacement.json()['document']['webAppUrl'] == 'lc-2.avatars.example.test'
+    duplicate_input = {**payload['acs_input'], 'web_app_url_prefix': 'LC'}
+    duplicate = user.put('/api/me/profile', json={
+        'profile': PROFILE, 'acs_input': duplicate_input, 'last_modified_at': profile['last_modified_at'],
+    })
+    assert duplicate.status_code == 422 and '已被占用' in duplicate.json()['detail']
+    connect.reset_mock()
+    preview = user.post('/api/me/acs/preview', json=payload)
     candidate = preview.json()['document']['endPoints']
     with service.database.connect() as db:
         assert not db.execute('SELECT 1 FROM avatar_entity_ports WHERE user_id=?', (uid,)).fetchone()
@@ -439,6 +467,12 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     assert response.status_code==200,response.text
     with service.database.connect() as db:
         assert db.execute('SELECT port FROM avatar_entity_ports WHERE user_id=?',(uid,)).fetchone()[0]==settings.entity_aip_port
+    draft = response.json()['profile']
+    domain = draft['acs_document']['webAppUrl']
+    formal = direct_candidate(settings, uid, {**PROFILE, 'organization': 'Example University'},
+                              draft['acs_input'], database=service.database, web_app_url=domain)
+    assert formal['webAppUrl'] == 'https://' + domain
+    assert formal['endPoints'] == first
     connect.reset_mock()
     assert service.saved_acs({'id':uid},'draft')['document']['endPoints']==first
     assert connect.call_count==1 and not connect.call_args.kwargs.get('write')
@@ -824,10 +858,14 @@ def test_review_badge_tracks_transaction_and_session(context):
     fields = user.get('/api/profile-fields')
     assert fields.status_code == 200 and fields.json()
 
-    settings = {'public_url': 'https://avatar.example'}
+    settings = {'public_url': 'https://avatar.example', 'web_app_url_template': 'Avatars.Example.Test'}
+    malformed = {**settings, 'web_app_url_template': 'https://avatars.example.test/path'}
+    assert admin.put('/api/admin/settings', json=malformed).status_code == 422
     assert user.put('/api/admin/settings', json=settings).status_code == 403
     assert admin.put('/api/admin/settings', json=settings).status_code == 200
-    assert admin.get('/api/admin/settings').json()['settings']['public_url'] == settings['public_url']
+    saved_settings = admin.get('/api/admin/settings').json()['settings']
+    assert saved_settings['public_url'] == settings['public_url']
+    assert saved_settings['web_app_url_template'] == 'avatars.example.test'
 
     with app.state.database.connect(write=True) as db:
         job = db.execute("UPDATE provision_jobs SET status='failed' WHERE submission_id=? RETURNING id",
