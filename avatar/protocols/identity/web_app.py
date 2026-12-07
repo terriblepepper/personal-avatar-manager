@@ -10,8 +10,10 @@ from avatar.core.platform_settings import DNS_LABEL
 
 
 def web_app_host(url):
+    if not url:
+        return ''
     try:
-        return (urlsplit(url).hostname or '') if url else ''
+        return urlsplit(url if '://' in url else f'//{url}').hostname or ''
     except ValueError:
         return ''
 
@@ -30,7 +32,7 @@ def resolve_web_app_url(template, name, prefix, reserved):
         host = f'{prefix}.{template}'
         if host in reserved:
             return '', '此 Web App URL 已被占用'
-        return f'https://{host}', ''
+        return host, ''
     if not name.strip():
         return '', '请先填写姓名，或手动填写 Web App URL 前缀'
     initials = ''.join(lazy_pinyin(name, style=Style.FIRST_LETTER))
@@ -44,4 +46,4 @@ def resolve_web_app_url(template, name, prefix, reserved):
             return '', '可生成的前缀已用尽，请手动填写 Web App URL 前缀'
         host = f"{base[:room].rstrip('-')}{suffix}.{template}"
         if host not in reserved:
-            return f'https://{host}', ''
+            return host, ''

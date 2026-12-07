@@ -426,9 +426,9 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     assert preview.status_code == 200
     payload = {k: profile[k] for k in ('acs_input', 'last_modified_at')}
     generated = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
-    assert generated.json()['document']['webAppUrl'] == 'https://lc.avatars.example.test'
+    assert generated.json()['document']['webAppUrl'] == 'lc.avatars.example.test'
     english = user.post('/api/me/acs/preview', json={**payload, 'profile_name': "Ada Lovelace"})
-    assert english.json()['document']['webAppUrl'] == 'https://ada-lovelace.avatars.example.test'
+    assert english.json()['document']['webAppUrl'] == 'ada-lovelace.avatars.example.test'
     invalid = user.post('/api/me/acs/preview', json={**payload, 'acs_input': {
         **payload['acs_input'], 'web_app_url_prefix': 'nested.label',
     }})
@@ -441,7 +441,7 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
         db.execute('UPDATE profile_records SET acs_document=? WHERE user_id=?',
                    ('{"webAppUrl":"https://lc.avatars.example.test"}', identity(other)['id']))
     replacement = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
-    assert replacement.json()['document']['webAppUrl'] == 'https://lc-2.avatars.example.test'
+    assert replacement.json()['document']['webAppUrl'] == 'lc-2.avatars.example.test'
     duplicate_input = {**payload['acs_input'], 'web_app_url_prefix': 'LC'}
     duplicate = user.put('/api/me/profile', json={
         'profile': PROFILE, 'acs_input': duplicate_input, 'last_modified_at': profile['last_modified_at'],

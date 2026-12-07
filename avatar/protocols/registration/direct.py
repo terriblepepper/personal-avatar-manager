@@ -198,7 +198,7 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
                         if not result.aic or component.final_acs is None:raise RegistrationFailure('未取得正式 ACS，不能标记上线')
                         document=plain_json(component.final_acs)
                 finally:await run_blocking(sync_component_acs,config,component)
-            if web_app_url and str(document.get('webAppUrl') or '').rstrip('/') != web_app_url:
+            if web_app_url and document.get('webAppUrl') != web_app_url:
                 raise RegistrationFailure('Registry 正式 ACS 中的 Web App URL 与审核快照不一致',phase='identity_verification')
             await run_blocking(publish_identity_document,paths.acs,document,result.aic,user_id)
             async with blocking_context(wit_candidate_config(config)) as input_config:
