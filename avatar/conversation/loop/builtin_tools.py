@@ -131,7 +131,7 @@ def bind_tools(chat, config, question, validate, trace, context, drafts, deliver
         turn.browse_materials = delivery.browse
         if conversation := config.get('_personal_conversation'):
             async def contact(args):
-                document = await run_blocking(chat.dialogues.intent.loop_draft, config['_material_owner'],
+                document = await run_blocking(chat.dialogues.loop_draft, config['_material_owner'],
                                               conversation, question, args.model_dump(), config.get('_generated_files', ()))
                 return ToolOutcome({'status':'awaiting_owner_confirmation'},
                                    action={'name':'contact_avatar','arguments':document})

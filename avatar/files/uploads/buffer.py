@@ -5,6 +5,7 @@ import mmap
 import os
 import uuid
 from fastapi import HTTPException
+from avatar.contracts.db import ServiceScope
 from avatar.core.execution import run_blocking
 from avatar.files.word_pdfs import WORD_SUFFIXES, read_word_pdf, link_word_pdf, discard_original
 
@@ -86,9 +87,7 @@ def clean_removed(originals):
         except OSError:logging.getLogger(__name__).warning('Deferred private original cleanup until restart')
 
 
-def recover_removed(database,directory,table):
-    if table not in ('attachments','knowledge_assets') or table != directory.table:
-        raise ValueError('Invalid original table')
+def recover_removed(database, directory, original_exists):
     for staged in directory.glob('.removed-*'):
         identifier = staged.name[9:45]
         try:
@@ -97,17 +96,18 @@ def recover_removed(database,directory,table):
         except ValueError:
             continue
         owner = staged.parent.parent.name
-        with database.connect(write=True,account_scope=owner) as db:
+        with database.write(ServiceScope('Recover interrupted deletion of a private original'),
+                            advisory_lock_key=f'original-recovery:{owner}') as db:
             if staged.is_symlink() or not staged.is_file():
                 continue
-            row = db.execute('SELECT user_id FROM '+table+' WHERE id=?',(identifier,)).fetchone()
+            exists = original_exists(db, owner, identifier)
             target = staged.with_name(identifier+'.blob')
-            if row is None:
+            if not exists:
                 if target.exists() or target.is_symlink():
                     staged.unlink(missing_ok=True)
                 else:
                     clean_removed([(target,staged)])
-            elif row['user_id'] == owner:
+            else:
                 try:
                     os.link(staged, target, follow_symlinks=False)
                 except FileExistsError:

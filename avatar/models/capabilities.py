@@ -5,14 +5,15 @@ import logging
 from urllib.parse import urlsplit
 from fastapi import HTTPException
 
-from avatar.core.database_access import service_database_access
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.core.database_access import account_database_access
 from avatar.core.db import dump,now
 from avatar.core.execution import run_blocking
-from avatar.models.artifact_cache import UPSERT, fingerprint, prune
+from avatar.models.artifact_cache import fingerprint, prune
 from avatar.models.discovery import discover
 from avatar.models.metadata import EMBEDDINGS
-from avatar.models.model_config import complete
-from avatar.models import platform_defaults
+from avatar.models.model_config import complete, model_key
+from avatar.models import platform_defaults, repository
 
 log = logging.getLogger(__name__)
 
@@ -23,25 +24,21 @@ def target(config):
 
 def remember(database,user_id,config,rows,*,on_change):
     signature=target(config)
-    with database.connect(write=True, account_scope=user_id) as db:
-        with db.raw.cursor() as cursor:
-            cursor.executemany(UPSERT, (
-                (user_id,'capabilities',signature,fingerprint(row['id']),'',dump(row).encode(),now())
-                for row in rows))
-        db.execute("""DELETE FROM model_artifact_cache c USING (
-            SELECT signature,digest FROM model_artifact_cache WHERE user_id=? AND kind='capabilities'
-            ORDER BY updated_at DESC,signature,digest OFFSET 4000) stale
-            WHERE c.user_id=? AND c.kind='capabilities' AND (c.signature,c.digest)=(stale.signature,stale.digest)""",
-            (user_id,user_id))
+    with database.write(AccountScope(user_id)) as db:
+        stamp = now()
+        repository.store_cache_entries(db, [
+            (user_id, 'capabilities', signature, fingerprint(row['id']), '', dump(row).encode(), stamp)
+            for row in rows
+        ])
+        repository.trim_capabilities(db, user_id)
         prune(db,user_id)
         refresh_saved(db,user_id,on_change)
 
 
 def automatic(db,user_id,config,*,embedding=False):
     if not config:return config
-    row=db.execute("SELECT value FROM model_artifact_cache WHERE user_id=? AND kind='capabilities' AND signature=? AND digest=?",
-                   (user_id,target(config),fingerprint(config.get('model','')))).fetchone()
-    return apply_capabilities(config, json.loads(row[0]) if row else {}, embedding=embedding)
+    row = repository.capability(db, user_id, target(config), fingerprint(config.get('model', '')))
+    return apply_capabilities(config, json.loads(row['value']) if row else {}, embedding=embedding)
 
 
 def apply_capabilities(config, info, *, embedding=False):
@@ -70,14 +67,17 @@ def apply_capabilities(config, info, *, embedding=False):
 
 
 def refresh_saved(db,user_id,on_change):
-    for table,column,embedding in (('model_settings','model_config',False),('embedding_settings','config',True)):
-        row=db.execute(f'SELECT {column} FROM {table} WHERE user_id=?',(user_id,)).fetchone()
-        if not row:continue
-        previous=json.loads(row[0])
+    for kind in ('llm', 'embedding'):
+        embedding = kind == 'embedding'
+        row = repository.account_configuration(db, kind, user_id)
+        if not row:
+            continue
+        previous = json.loads(row['config'])
         if not complete(previous):
             continue
         config=automatic(db,user_id,previous,embedding=embedding)
-        if config!=previous:db.execute(f'UPDATE {table} SET {column}=? WHERE user_id=?',(dump(config),user_id))
+        if config != previous:
+            repository.refresh_account_configuration(db, kind, user_id, dump(config))
         if not embedding or bool(config.get('multimodal_enabled')) != bool(previous.get('multimodal_enabled')):
             on_change(db,user_id,previous,config,embedding=embedding)
 
@@ -85,18 +85,18 @@ def refresh_saved(db,user_id,on_change):
 async def detect(database,user_id,config,client,vault,*,on_change):
     if not complete(config):return
     try:
-        result=await discover(client,config,vault.decrypt(config['encrypted_key']))
+        result=await discover(client,config,model_key(vault, config))
     except HTTPException as error:
         log.info('Capability discovery unavailable (HTTP %s)', error.status_code)
         return
     await run_blocking(remember,database,user_id,config,result['models'],on_change=on_change)
 
 
-async def detect_default(database, kind, config, stamp, client, vault, *, on_change):
+async def detect_default(database, kind, config, stamp, client, vault, *, on_change, dependent_owners):
     if not config.get('encrypted_key'):
         return
     try:
-        result = await discover(client, config, vault.decrypt(config['encrypted_key']))
+        result = await discover(client, config, model_key(vault, config))
     except HTTPException as error:
         log.info('Platform model capability discovery unavailable (HTTP %s)', error.status_code)
         return
@@ -105,32 +105,33 @@ async def detect_default(database, kind, config, stamp, client, vault, *, on_cha
     if refreshed == config:
         return
 
-    @service_database_access()
     def publish():
-        with database.connect(write=True) as db:
+        with database.write(ServiceScope('Publish discovered platform model capabilities'),
+                            advisory_lock_key=f'model-default:{kind}') as db:
             previous, revision = platform_defaults.saved(db, kind)
             if revision == stamp and previous == config:
-                platform_defaults.write(db, kind, previous, refreshed, stamp, on_change)
+                platform_defaults.write(db, kind, previous, refreshed, stamp, on_change,
+                                        dependent_owners=dependent_owners)
 
     await run_blocking(publish)
 
 
-async def refresh_all(database,client,vault,*,on_change):
+async def refresh_all(database, client, vault, *, on_change, dependent_owners):
     def list_configs():
-        with database.connect() as db:
-            return db.execute('''SELECT user_id,model_config,NULL FROM model_settings
-                UNION ALL SELECT user_id,config,NULL FROM embedding_settings
-                UNION ALL SELECT kind,config,updated_at FROM platform_model_defaults''').fetchall()
+        with database.read(ServiceScope('Discover capabilities for saved model configurations')) as db:
+            return repository.configurations_for_probe(db)
     rows=await run_blocking(list_configs)
     semaphore=asyncio.Semaphore(2)
     async def one(row):
         async with semaphore:
             try:
-                identifier, raw, stamp = row
+                identifier, raw, stamp = row['owner'], row['config'], row['updated_at']
                 if stamp is None:
-                    await detect(database, identifier, json.loads(raw), client, vault, on_change=on_change)
+                    with account_database_access(identifier):
+                        await detect(database, identifier, json.loads(raw), client, vault, on_change=on_change)
                 else:
-                    await detect_default(database, identifier, json.loads(raw), stamp, client, vault, on_change=on_change)
+                    await detect_default(database, identifier, json.loads(raw), stamp, client, vault,
+                                         on_change=on_change, dependent_owners=dependent_owners)
             except Exception:
                 log.exception('Saved model capability refresh failed')
     await asyncio.gather(*(one(row) for row in rows))

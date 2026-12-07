@@ -3,6 +3,7 @@ import asyncio
 import json
 import uuid
 from contextlib import nullcontext
+from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
 from avatar.conversation.jobs.store import GenerationStore, TERMINAL
 from avatar.conversation.jobs.runner import GenerationRunner
@@ -30,7 +31,7 @@ def chat_response(request, user, body, database):
             snapshot = await asyncio.to_thread(store.get,user['id'],body.request_id)
             if snapshot != previous:
                 event = {'type': 'snapshot', 'snapshot': snapshot}
-                yield 'event: snapshot\ndata: ' + json.dumps(event, ensure_ascii=False) + '\n\n'
+                yield 'event: snapshot\ndata: ' + json.dumps(jsonable_encoder(event), ensure_ascii=False) + '\n\n'
                 if snapshot and not snapshots_only:
                     text=snapshot.get('reply','')
                     if text.startswith(delivered) and text!=delivered:
@@ -45,7 +46,7 @@ def chat_response(request, user, body, database):
                          {'type':'awaiting_input', **snapshot['result']} if snapshot['state']=='awaiting_input' else
                          {'type': 'done', **snapshot.get('result', {})} if snapshot['done'] else
                          {'type': 'error', 'message': snapshot['error']})
-                yield 'event: ' + event['type'] + '\ndata: ' + json.dumps(event, ensure_ascii=False) + '\n\n'
+                yield 'event: ' + event['type'] + '\ndata: ' + json.dumps(jsonable_encoder(event), ensure_ascii=False) + '\n\n'
                 return
             yield ': keep-alive\n\n'
             if wakeup is None:

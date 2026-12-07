@@ -5,18 +5,24 @@ import uuid
 
 from fastapi import HTTPException
 
+from avatar.contracts.db import ServiceScope
+from avatar.core.database_access import account_database_access
 from avatar.models.usage import insert_usage
 from avatar.core.db import dump, now
 from avatar.conversation.loop.runtime import SUPPORTED_CHECKPOINTS, prepare_checkpoint, resume_safe
+from avatar.conversation.loop.repository import (
+    PeerTurnAuthority, peer_source_version_row,
+)
+from avatar.knowledge.soul_document import approved_style_row
+from avatar.protocols.repository import WireRepository
+from avatar.conversation.collaboration.repository import wire_message_count
 from avatar.conversation.loop.store import RunStore
 from avatar.knowledge.learning import auto_style_advance
 
 
 def active_peer_style(db, owner):
-    style=db.execute("""SELECT b.id,b.checksum FROM active_souls s
-        JOIN avatar_approved_soul_styles b ON b.id=s.build_id AND b.user_id=s.user_id
-        WHERE s.user_id=?""",(owner,)).fetchone()
-    return dict(style) if style else {'id':None,'checksum':None}
+    style = approved_style_row(db, owner)
+    return {'id': style['id'], 'checksum': style['checksum']} if style else {'id': None, 'checksum': None}
 
 
 def check_peer_style(db, owner, pinned):
@@ -30,18 +36,17 @@ def speaker(task):
 
 
 def wire_id(db, task, owner):
-    count = db.execute('SELECT COUNT(*) FROM agent_dialogue_messages WHERE dialogue_id=?', (task['id'],)).fetchone()[0]
+    count = wire_message_count(db, task['id'], dict(task).get('user_id'))
     return str(uuid.uuid5(uuid.NAMESPACE_URL, ':'.join([task['id'], str(task['revision']), str(count), owner])))
 
 
 def pause_wire(db, task, checkpoint):
     owner = speaker(task)
     command = wire_id(db, task, owner)
-    key = (task['id'], task['session_id'], command,
+    key = (owner, task['id'], task['session_id'], command,
            task['target_aic'] if task['next_speaker'] else task['own_aic'],
            task['own_aic'] if task['next_speaker'] else task['target_aic'])
-    row = db.execute('SELECT state,document FROM agent_wire_results WHERE task_id=? AND session_id=? AND command_id=? '
-                     'AND local_aic=? AND peer_aic=?', key).fetchone()
+    row = WireRepository.run_result(db, key)
     if row is None:
         checkpoint['unconfirmed_wire'] = command
         return
@@ -51,8 +56,11 @@ def pause_wire(db, task, checkpoint):
     stamp = now()
     result.update(id=uuid.uuid4().hex,sentAt=stamp,status={'state':'awaiting-input','stateChangedAt':stamp,
                   'dataItems':[{'type':'text','text':'任务已暂停'},{'type':'data','data':{'revision':task['revision']}}]})
-    db.execute("UPDATE agent_wire_results SET state='awaiting-input',document=? WHERE task_id=? AND session_id=? AND command_id=? AND local_aic=? AND peer_aic=? AND state='working'",
-               (dump(result), *key))
+    WireRepository.pause_run(db, key, result)
+
+
+class _WorkspaceMissing(Exception):
+    pass
 
 
 class PeerTurn:
@@ -62,9 +70,12 @@ class PeerTurn:
         self.active = None
         self.billing = None
         self.validate_session_files = None
-        with service.database.connect(write=True) as db:
-            self.workspace = service.resources.workspace(db, owner, task['session_id'], task['id'])
-            self.settings_workspace = service.resources.settings_workspace(db, owner, task['session_id'], task['id'])
+        with service.database.read(ServiceScope('Read authorized peer turn'), repeatable_read=True) as db:
+            self.workspace = service.resources.workspace(db, owner, task['session_id'], task['id'], create=False)
+            self.settings_workspace = service.resources.settings_workspace(
+                db, owner, task['session_id'], task['id'], create=False)
+            if self.workspace is None or self.settings_workspace is None:
+                raise _WorkspaceMissing
             state=RunStore.inspect_in(db,owner,'dialogue',task['id'],'turn') or {}
             receipt=json.loads(task.get('pending_file_delivery') or '{}')
             prior=state or (receipt if receipt.get('speaker')==owner else {})
@@ -73,35 +84,51 @@ class PeerTurn:
             self.style = prior['peer_style'] if prior else active_peer_style(db,owner)
             self.source = self.authority(db)
 
-    def authority(self, db):
-        task = self.service.sessions.owned(db, {'id': self.owner}, self.task['id'])
-        if (task['status'] != 'running' or task['revision'] != self.task['revision']
-                or speaker(task) != self.owner or not (task['accepted'] or task['delivery_mode'] == 'message')):
+    @classmethod
+    def prepare(cls, service, task, owner):
+        try:
+            return cls(service, task, owner)
+        except _WorkspaceMissing:
+            with service.database.read(ServiceScope('Verify the current peer speaker')) as db:
+                cls._current_task(service, db, task, owner)
+            with account_database_access(owner), service.sessions.workspace_transaction(owner, 'task', task['id']) as db:
+                cls._current_task(service, db, task, owner)
+                service.resources.workspace(db, owner, task['session_id'], task['id'])
+                service.resources.settings_workspace(db, owner, task['session_id'], task['id'])
+        try:
+            return cls(service, task, owner)
+        except _WorkspaceMissing:
+            raise HTTPException(409, '分身会话工作区已变化，请重试') from None
+
+    @staticmethod
+    def _current_task(service, db, expected, owner):
+        task = service.sessions.owned(db, {'id': owner}, expected['id'])
+        if (task['status'] != 'running' or task['revision'] != expected['revision']
+                or speaker(task) != owner or not (task['accepted'] or task['delivery_mode'] == 'message')):
             raise HTTPException(409, '分身任务状态或当前发言方已变化')
-        if key := self.task.get('_wire_key'):
-            if not db.execute("SELECT 1 FROM agent_wire_results WHERE local_aic=? AND peer_aic=? AND command_id=? "
-                              "AND task_id=? AND session_id=? AND state='working'", (*key,task['id'],task['session_id'])).fetchone():
+        if key := expected.get('_wire_key'):
+            local, peer, command = key
+            wire = WireRepository.run_result(db,
+                                (owner, task['id'], task['session_id'], command, local, peer))
+            if not wire or wire['state'] != 'working':
                 raise HTTPException(409, '分身协议命令已停止')
+        return task
+
+    def authority(self, db):
+        task = self._current_task(self.service, db, self.task, self.owner)
         return self.source_version(self.service, db, task, self.owner, self.workspace, style=self.style)
 
     @staticmethod
     def source_version(service, db, task, owner, workspace, *, style=None):
         side = 'initiator' if owner == task['user_id'] else 'target'
-        table,key=('agent_session_members','session_id') if task['delivery_mode']=='message' else ('agent_task_members','task_id')
-        scope_id=task['session_id'] if key=='session_id' else task['id']
-        settings = db.execute(f'SELECT resource_conversation_id FROM {table} WHERE {key}=? AND user_id=? AND hidden=0',
-                              (scope_id,owner)).fetchone()
-        row = db.execute("""SELECT c.tools_config,m.cleared_through,models.llm_checksum,models.embedding_checksum
-                         FROM chat_conversations c JOIN agent_session_members m ON m.user_id=c.user_id AND m.session_id=?
-                         JOIN avatar_model_sources models ON models.user_id=c.user_id WHERE c.id=? AND c.user_id=?""",
-                         (task['session_id'], settings[0] if settings else workspace, owner)).fetchone()
+        row = peer_source_version_row(db, owner, task, workspace)
         if row is None:
             raise HTTPException(409, '分身会话资料授权已失效')
         own, target = service.sessions.participants(db, task['user_id'], task['target_aic'])
         if own['aic'] != task['own_aic'] or target['user_id'] != task['target_user_id']:
             raise HTTPException(409, '参与分身的身份已变化')
         return hashlib.sha256(dump([service.output_revision(db,task,owner,style=style), task[side+'_skills'],
-                                    task[side+'_excluded_skills'], *row]).encode()).hexdigest()
+                                    task[side+'_excluded_skills'], *row.values()]).encode()).hexdigest()
 
     def validate(self, db):
         if self.authority(db) != self.source:
@@ -117,20 +144,15 @@ class PeerTurn:
 
     def stream_authority(self):
         task = self.task
-        clause = """EXISTS (SELECT 1 FROM agent_dialogues d JOIN users u ON u.id=d.user_id
-                   JOIN users t ON t.id=d.target_user_id WHERE d.id=? AND d.status='running' AND d.revision=?
-                   AND d.next_speaker=? AND (d.accepted=1 OR d.delivery_mode='message')
-                   AND u.account_status='active' AND t.account_status='active')"""
-        values = (task['id'], task['revision'], task['next_speaker'])
-        if key := task.get('_wire_key'):
-            clause += """ AND EXISTS (SELECT 1 FROM agent_wire_results WHERE local_aic=? AND peer_aic=?
-                          AND command_id=? AND task_id=? AND session_id=? AND state='working')"""
-            values += (*key, task['id'], task['session_id'])
-        return clause, values
+        return PeerTurnAuthority(self.owner, task['id'], task['revision'], task['next_speaker'],
+                                 task['session_id'], task.get('_wire_key'))
 
     def check(self):
-        with self.service.database.connect() as db:
-            self.commit(db,files=False)
+        if self.active is not None:
+            self.active.check()
+        else:
+            with self.service.database.read(ServiceScope('Validate peer turn lease')) as db:
+                self.validate(db)
 
     @staticmethod
     def _legacy_staged_public(state):
@@ -200,11 +222,10 @@ class PeerTurn:
         safe = PeerTurn.resume_safe(state, automatic=True, read_batch=read)
         if task['transport_mode'] == 'acps':
             command_id = wire_id(db, task, owner)
-            wire = db.execute('SELECT state FROM agent_wire_results WHERE task_id=? AND session_id=? AND command_id=? '
-                              'AND local_aic=? AND peer_aic=?',
-                              (task['id'], task['session_id'], command_id,
-                               task['target_aic'] if task['next_speaker'] else task['own_aic'],
-                               task['own_aic'] if task['next_speaker'] else task['target_aic'])).fetchone()
+            wire = WireRepository.run_result(db,
+                                (owner, task['id'], task['session_id'], command_id,
+                                 task['target_aic'] if task['next_speaker'] else task['own_aic'],
+                                 task['own_aic'] if task['next_speaker'] else task['target_aic']))
             return bool(wire and (wire['state'] in ('awaiting-completion','awaiting-input')
                                   or wire['state'] == 'working' and (known or safe)))
         return known or safe

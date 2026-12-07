@@ -1,13 +1,35 @@
-"""Persistent word statistics; server-owned active manifests gate every FTS hit."""
+"""PostgreSQL lexical staging and publication-scoped FTS."""
 import json
+
+from avatar.contracts.db import AccountScope, StatementSpec
+from avatar.rag.access import read_scope
 from avatar.rag.stores.tokenization import tokens
 
 
-# 职责：把规范化词项拼成 OR 语义的 PostgreSQL tsquery。
-# 输入：terms 来自 tokens()，只含小写字母、数字、下划线和汉字。
-# 结果与约束：返回 to_tsquery 可解析的字符串；调用方保证 terms 非空。
-def _tsquery(terms):
-    return ' | '.join(term for term in terms if term)
+_STAGE = StatementSpec('rag_stage_lexical', """
+    INSERT INTO file_rag_vector_stage(user_id,collection,record_id,source,file_id,lexical_text,lexical_metadata,tokens)
+    SELECT %s,%s,record_id,source,file_id,text,metadata,tokens
+    FROM unnest(%s::text[],%s::text[],%s::text[],%s::text[],%s::text[],%s::text[])
+        AS staged(record_id,source,file_id,text,metadata,tokens)
+    ON CONFLICT(user_id,collection,record_id) DO UPDATE SET
+      lexical_text=excluded.lexical_text,lexical_metadata=excluded.lexical_metadata,
+      tokens=excluded.tokens,version=file_rag_vector_stage.version+1
+""")
+_CONTAINS = StatementSpec('rag_stage_lexical_contains', """
+    SELECT count(*) AS found FROM file_rag_vector_stage
+    WHERE user_id=%s AND collection=%s AND record_id=ANY(%s::text[]) AND lexical_text IS NOT NULL
+""")
+_SEARCH = StatementSpec('rag_lexical_search', """
+    SELECT v.node_id AS id,v.lexical_text AS text,v.lexical_metadata,
+        -ts_rank_cd(v.tsv,to_tsquery('simple',%s)) AS lexical_score
+    FROM file_rag_vectors v
+    JOIN file_rag_publications p ON (p.user_id,p.id)=(v.user_id,v.publication_id)
+    JOIN file_rag_documents d ON (d.user_id,d.source,d.file_id)=(p.user_id,p.source,p.file_id)
+    WHERE v.user_id=%s AND p.collection=%s AND v.node_id=ANY(%s::text[])
+      AND (p.source,p.file_id)=(v.source,v.file_id) AND d.active_publication=p.id
+      AND p.lexical_ready AND v.tsv @@ to_tsquery('simple',%s)
+    ORDER BY lexical_score,v.node_id LIMIT %s
+""")
 
 
 class LexicalStore:
@@ -15,50 +37,38 @@ class LexicalStore:
         self.database=database
 
     def stage(self,user_id,collection,records):
-        with self.database.connect(write=True, account_scope=user_id) as db:
+        with self.database.write(AccountScope(user_id)) as db:
             self.stage_in(db,user_id,collection,records)
 
     @staticmethod
     def stage_in(db,user_id,collection,records):
         ids,metadata,texts=records
-        for identifier,meta,text in zip(ids,metadata,texts,strict=True):
-            terms=' '.join(tokens(meta.get('filename','')+' '+meta.get('section','')+' '+text))
-            db.execute("""INSERT INTO account_record_rag_lexical_records(user_id,collection,record_id,file_id,source,text,metadata,tokens)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(user_id,record_kind,collection,record_id) DO UPDATE SET
-                file_id=excluded.file_id,source=excluded.source,text=excluded.text,metadata=excluded.metadata,tokens=excluded.tokens""",
-                (user_id,collection,identifier,meta['file_id'],meta['source'],text,json.dumps(meta,ensure_ascii=False),terms))
+        sources, files, content, serialized, terms = [], [], [], [], []
+        for _,meta,text in zip(ids,metadata,texts,strict=True):
+            sources.append(meta['source'])
+            files.append(meta['file_id'])
+            content.append(text)
+            serialized.append(json.dumps(meta,ensure_ascii=False))
+            terms.append(' '.join(tokens(meta.get('filename','')+' '+meta.get('section','')+' '+text)))
+        return db.execute(_STAGE, (user_id,collection,ids,sources,files,content,serialized,terms))
 
     def contains(self,user_id,collection,identifiers):
-        if not identifiers:return False
-        with self.database.connect() as db:
-            count=db.execute("""SELECT count(*) FROM rag_lexical_records
-                WHERE user_id=? AND collection=? AND record_id=ANY(?::text[])
-                  AND (tokens='' OR to_tsvector('simple',tokens)
-                       @@ to_tsquery('simple',split_part(tokens,' ',1)))""",
-                (user_id,collection,list(identifiers))).fetchone()[0]
-        return count==len(set(identifiers))
+        if not identifiers:
+            return False
+        with self.database.read(read_scope()) as db:
+            return db.query_one(_CONTAINS, (user_id,collection,list(identifiers)))['found']==len(set(identifiers))
 
     def search(self,user_id,collection,allowed_ids,queries,limit=36):
-        if not allowed_ids:return []
-        found={};allowed=list(allowed_ids)
-        with self.database.connect() as db:
+        if not allowed_ids:
+            return []
+        found = {}
+        with self.database.read(read_scope()) as db:
             for query in queries:
-                terms=list(dict.fromkeys(tokens(query)))[:64]
-                if not terms:continue
-                rows=db.execute("""SELECT r.record_id,r.text,r.metadata,
-                    -ts_rank_cd(to_tsvector('simple',r.tokens),to_tsquery('simple',?)) AS rank
-                    FROM rag_lexical_records r
-                    JOIN file_rag_nodes n ON n.user_id=r.user_id AND n.collection=r.collection AND n.record_id=r.record_id
-                    JOIN file_rag_documents d ON d.source=n.source AND d.file_id=n.file_id
-                    JOIN rag_publications p ON p.id=d.active_publication AND p.lexical_ready=1
-                    WHERE to_tsvector('simple',r.tokens) @@ to_tsquery('simple',?)
-                      AND r.user_id=? AND r.collection=?
-                      AND r.record_id=ANY(?::text[])
-                    ORDER BY rank,r.record_id LIMIT ?""",
-                    (_tsquery(terms),_tsquery(terms),user_id,collection,allowed,max(1,min(limit,128)))).fetchall()
+                terms = ' | '.join(dict.fromkeys(tokens(query)[:64]))
+                if not terms:
+                    continue
+                rows = db.query_all(_SEARCH, (terms,user_id,collection,list(allowed_ids),terms,max(1,min(limit,128))))
                 for row in rows:
-                    if row['record_id'] not in found:found[row['record_id']]={'id':row['record_id'],'text':row['text'],'metadata':json.loads(row['metadata']),'lexical_score':row['rank']}
+                    row['metadata'] = json.loads(row.pop('lexical_metadata'))
+                    found.setdefault(row['id'],row)
         return sorted(found.values(),key=lambda row:(row['lexical_score'],row['id']))[:limit]
-
-    def delete_in(self,db,user_id,collection,identifiers):
-        db.execute('DELETE FROM rag_lexical_records WHERE user_id=? AND collection=? AND record_id=ANY(?::text[])',(user_id,collection,list(identifiers)))

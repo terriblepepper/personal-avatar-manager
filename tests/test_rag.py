@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from avatar.core.database_access import account_database_access
 from avatar.core.resource_budget import ResourceController, ResourcePolicy, ResourceSample
 from avatar.rag.query import FileQuery
 from tests.support import MODEL, current_user_id, saved_file, upload
@@ -29,6 +30,8 @@ def test_public_material_requires_saved_permission_through_delivery(context):
     from fastapi import HTTPException
     from avatar.conversation.jobs.pipeline import capture_authorization
     from avatar.conversation.loop.personal import source_snapshot
+    from avatar.core.db import dump
+    from avatar.core.execution import current_generation
     from avatar.files.library.delivery import SavedMaterials
 
     app, owner_client, visitor_client = context
@@ -41,8 +44,8 @@ def test_public_material_requires_saved_permission_through_delivery(context):
         assert owner_client.patch('/api/me/attachments/'+identifier, json={'visibility':'public'}).status_code == 200
     dbs = app.state.database
     with dbs.connect(write=True) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-            VALUES(?,'file-owner','{}','{}','1','1','1')""", (owner,))
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES(?,'file-owner','{}','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (owner,))
     rag = app.state.chat.rag
     scope = (owner, 'file-owner', {'id':parent}, [])
     library = SavedMaterials(app.state.service.attachments,owner)
@@ -51,8 +54,13 @@ def test_public_material_requires_saved_permission_through_delivery(context):
     with dbs.connect(write=True) as db:
         db.execute('UPDATE attachments SET saved_at=NULL WHERE id=?', (unsaved,))
     with dbs.connect() as db:
-        assert set(capture_authorization(db,visitor,SimpleNamespace(conversation_id=parent))['materials']) == {saved}
+        authorization = capture_authorization(db,visitor,SimpleNamespace(conversation_id=parent))
         assert set(source_snapshot(db,visitor,parent,owner,'file-owner')['materials']) == {saved}
+    token = current_generation.set({'authorization':dump(authorization)})
+    try:
+        assert {row['id'] for row in rag.documents(*scope,False)} == {saved}
+    finally:
+        current_generation.reset(token)
     published = visitor_client.get('/api/avatars/file-owner/public').json()['profile']['attachments']
     assert {row['id'] for row in published} == {saved}
     assert visitor_client.get('/api/avatars/file-owner/attachments/'+unsaved).status_code == 404
@@ -62,9 +70,16 @@ def test_public_material_requires_saved_permission_through_delivery(context):
     assert error.value.status_code == 404
     assert asyncio.run(rag.read_tool((*scope,False), {'file_id':saved})).content['pages'][0]['text'] == 'published.txt'
     assert rag._live_search_keys(public_rows) == rag._live_search_keys(public_delivery) == {('profile',saved)}
-    for owner_rows in (rag.documents(*scope,True),library.documents()):
-        assert rag._live_search_keys(owner_rows) == {('profile',unsaved),('profile',saved)}
+    with account_database_access(owner):
+        for owner_rows in (rag.documents(*scope,True),library.documents()):
+            assert rag._live_search_keys(owner_rows) == {('profile',unsaved),('profile',saved)}
     assert owner_client.get('/api/me/attachments/'+unsaved).content == b'draft.txt'
+    assert owner_client.patch('/api/me/attachments/'+saved, json={'visibility':'private'}).status_code == 200
+    token = current_generation.set({'authorization':dump(authorization)})
+    try:
+        assert rag.documents(*scope,False) == []
+    finally:
+        current_generation.reset(token)
 
 
 def quiet(**changes):
@@ -149,7 +164,8 @@ def test_resource_settings_are_admin_only_and_save_atomically(context):
     assert admin.put(path,json=legacy).json()['policy']['sandbox']==sandbox
     assert admin.put(path,json={**legacy,'sandbox':{**sandbox,'per_user':257}}).status_code==422
     assert admin.put(path,json={**legacy,'sandbox':{**sandbox,'storage_mib':65537}}).status_code==422
-    assert ResourceController.from_database(app.state.chat.service.database).policy.sandbox.model_dump()==sandbox
+    from avatar.runtime.ops_repository import OpsRepository
+    assert OpsRepository(app.state.database).resource_policy().sandbox.model_dump()==sandbox
     invalid=admin.put('/api/admin/rag-resources',json={**original,'max_jobs':0})
     assert invalid.status_code==422
     state=admin.get('/api/admin/rag-resources').json()
@@ -160,11 +176,11 @@ def test_resource_settings_are_admin_only_and_save_atomically(context):
 
 def test_failed_os_limit_change_keeps_previous_settings(context,monkeypatch):
     from fastapi import HTTPException
-    import avatar.api.resource_routes as routes
+    from avatar.core.resource_limits import ServiceLimits
     app,_,admin=context
     original=admin.get('/api/admin/rag-resources').json()['policy']
     def denied(*args):raise HTTPException(503,'simulated systemd permission denial')
-    monkeypatch.setattr(routes.ServiceLimits,'apply',denied)
+    monkeypatch.setattr(ServiceLimits,'apply',denied)
     response=admin.put('/api/admin/rag-resources',json={**original,'enforce_systemd':True})
     assert response.status_code==503
     state=admin.get('/api/admin/rag-resources').json()
@@ -192,7 +208,6 @@ def test_os_enforcement_refuses_to_change_an_unrelated_service(monkeypatch):
 
 
 def test_index_dispatch_is_globally_bounded_and_fair(pg_database):
-    from avatar.core.chat_messages import ensure_user_table
     from avatar.rag.indexing.service import FileRag
 
     policy = ResourcePolicy(max_jobs=8, query_reserved=2)
@@ -202,8 +217,6 @@ def test_index_dispatch_is_globally_bounded_and_fair(pg_database):
             "INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'hash','user','2026-01-01')",
             [(uid, uid) for uid in users],
         )
-        for uid in users:
-            ensure_user_table(db, uid)
         db.executemany(
             "INSERT INTO file_rag_documents(source,file_id,user_id,status,updated_at) "
             "VALUES('profile',?,?,'queued','2026-01-01')",
@@ -350,24 +363,11 @@ def test_soul_material_analysis_uses_bounded_workers(context,monkeypatch):
     asyncio.run(check())
 
 
-class MemoryVectors:
-    from avatar.rag.stores.postgres import PostgresFiles
-    pack=staticmethod(PostgresFiles.pack)
-    def __init__(self):self.data={}
-    def write(self,uid,collection,records,vectors):
-        for identifier,meta,text in zip(*records,strict=True):
-            self.data[(uid,collection,identifier)]={'id':identifier,'text':text,'metadata':meta}
-    def contains(self,uid,collection,ids,connection=None):return all((uid,collection,identifier) in self.data for identifier in ids)
-    def records(self,uid,collection,ids):return [self.data[(uid,collection,i)] for i in ids if (uid,collection,i) in self.data]
-    def delete_in(self,db,uid,collection,ids):
-        for identifier in ids:self.data.pop((uid,collection,identifier),None)
-    def close(self):pass
-
 
 def prepared_index(context,monkeypatch):
     app,client,_=context;rag=app.state.chat.rag;uid=current_user_id(client)
     fid=saved_file(client,'agent-notes.txt',b'agent evidence')
-    store=MemoryVectors();monkeypatch.setattr(rag,'store',store)
+    store=rag.store
     rag.resources.update(quiet())
     async def prepare(row,*args):
         return [{'page':1,'text':'智能体协议 agent development ACPS','modality':'text','section':'协议'},
@@ -388,12 +388,13 @@ def test_search_materials_returns_exact_query_evidence_and_notices(context, monk
     failed = saved_file(client, 'unavailable.txt', b'Unavailable content.')
     excluded = saved_file(client, 'other.txt', b'Retry after a timeout.')
     with rag.database.connect(write=True) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-                      VALUES(?,'fixture-aic','{}','{}','1','1','1')""", (owner,))
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                      VALUES(?,'fixture-aic','{}','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""", (owner,))
         db.execute("UPDATE attachments SET relative_path='notes/' || filename WHERE id IN (?,?)", (good, failed))
         db.execute("UPDATE file_rag_documents SET status='failed',error='parse failed' WHERE file_id=?", (failed,))
 
-    asyncio.run(rag.index('profile', good, owner))
+    with account_database_access(owner):
+        asyncio.run(rag.index('profile', good, owner))
 
     async def generate(*args, **kwargs):
         pytest.fail('material search called a generative model')
@@ -402,12 +403,12 @@ def test_search_materials_returns_exact_query_evidence_and_notices(context, monk
     search = Mock(wraps=rag.store.search)
     monkeypatch.setattr(rag.store, 'search', search)
     scope = (owner, 'fixture-aic', {'id':'session'}, [], True)
-    connect=rag.database.connect
+    read=rag.database.read
     def off_loop(*args,**kwargs):
         try:asyncio.get_running_loop()
-        except RuntimeError:return connect(*args,**kwargs)
+        except RuntimeError:return read(*args,**kwargs)
         raise AssertionError('RAG retrieval opened a blocking DB connection on its event loop')
-    monkeypatch.setattr(rag.database,'connect',off_loop)
+    monkeypatch.setattr(rag.database,'read',off_loop)
     result = asyncio.run(rag.search_tool(scope, {'query':' retry after timeout ', 'folder':'notes'}))
 
     async def stale_stream(*args):
@@ -435,7 +436,8 @@ def test_search_materials_returns_exact_query_evidence_and_notices(context, monk
 def test_index_does_not_publish_when_vector_write_is_incomplete(context,monkeypatch):
     rag,uid,fid,store=prepared_index(context,monkeypatch)
     monkeypatch.setattr(store,'contains',lambda *args:False)
-    asyncio.run(rag.index('profile',fid,uid))
+    with account_database_access(uid):
+        asyncio.run(rag.index('profile',fid,uid))
     with rag.database.connect() as db:
         assert db.execute('SELECT status FROM file_rag_documents WHERE file_id=?',(fid,)).fetchone()[0]=='failed'
 
@@ -445,93 +447,112 @@ def test_sync_only_requeues_incomplete_publications(context,monkeypatch):
     postgres = context[0].state.chat.rag.store
     rag,owner,identifier,_ = prepared_index(context,monkeypatch)
     monkeypatch.setattr(rag,'store',postgres)
-    asyncio.run(rag.index('profile',identifier,owner))
+    with account_database_access(owner):
+        asyncio.run(rag.index('profile',identifier,owner))
     def sync_status():
-        status = rag.sync({'id':owner})
+        with account_database_access(owner):
+            status = rag.sync({'id':owner})
         return next(item['status'] for item in status['items'] if item['file_id']==identifier)
     assert sync_status() == 'ready'
     with rag.database.connect(write=True) as db:
-        db.execute("""DELETE FROM rag_vector_records
-            WHERE user_id=? AND record_id=(SELECT record_id FROM file_rag_nodes WHERE file_id=? LIMIT 1)""",
+        db.execute("""DELETE FROM file_rag_vectors
+            WHERE user_id=? AND node_id=(SELECT record_id FROM file_rag_nodes WHERE file_id=? LIMIT 1)""",
             (owner,identifier))
     assert sync_status() == 'queued'
 
-def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(context,monkeypatch):
-    from unittest.mock import Mock
-    from avatar.rag.indexing.service import revision
-    from avatar.core.migrations.rag_records import migrate_filename_revisions
-    from avatar.rag.stores.postgres import PostgresFiles
+def test_legacy_filename_revisions_migrate_once_in_the_schema_transaction(postgres_url):
+    import json
+    from hashlib import sha256
+    import psycopg
+    from tests.test_database import seed_flat_legacy_accounts, upgrade_legacy_fixture
 
-    rag, owner, kept, _ = prepared_index(context, monkeypatch)
-    monkeypatch.setattr(rag, 'store', PostgresFiles(rag.database))
-    renamed = saved_file(context[1], '原名.txt', b'renamed sample')
-    for identifier in (kept, renamed):
-        asyncio.run(rag.index('profile', identifier, owner))
-    marker = 'file-rag-filename-revisions-v1'
-    with rag.database.connect(write=True) as db:
-        db.execute('DELETE FROM data_migrations WHERE name=?', (marker,))
-        db.execute("UPDATE attachments SET filename='新名.txt',relative_path='新名.txt' WHERE id=?", (renamed,))
-        db.execute("UPDATE rag_publications SET revision=split_part(revision,':',1) WHERE file_id=ANY(?::text[])", ([kept,renamed],))
-        db.execute("UPDATE file_rag_documents SET revision=split_part(revision,':',1),status='ready' WHERE file_id=ANY(?::text[])", ([kept,renamed],))
-
-    def states(db):
-        return {row['file_id']:tuple(row)[1:] for row in db.execute("""SELECT d.file_id,d.status,d.revision,
-            p.revision,d.xmin::text,p.xmin::text FROM account_record_file_rag_documents d JOIN account_record_rag_publications p ON p.id=d.active_publication
-            WHERE d.file_id=ANY(?::text[])""", ([kept,renamed],))}
-
-    with rag.database.connect() as db:
-        for table in ('rag_lexical_records', 'rag_vector_records'):
-            assert db.execute("SELECT relkind FROM pg_class WHERE oid=CAST(? AS regclass)", (table,)).fetchone()[0] == 'v'
-        before = states(db)
-    with pytest.raises(RuntimeError, match='rollback migration'):
-        with rag.database.connect(write=True) as db:
-            migrate_filename_revisions(db.raw)
-            assert db.execute('SELECT 1 FROM data_migrations WHERE name=?',(marker,)).fetchone()
-            assert states(db)[kept][1] != before[kept][1]
-            raise RuntimeError('rollback migration')
-    with rag.database.connect() as db:
-        assert not db.execute('SELECT 1 FROM data_migrations WHERE name=?',(marker,)).fetchone()
-        assert states(db) == before
-
-    rag.database.initialize()
-    with rag.database.connect(write=True) as db:
-        after = states(db)
-        expected = revision(rag.file(db,'profile',kept,owner))
-        assert after[kept][:3] == ('ready', expected, expected)
-        assert after[renamed][0] == 'queued'
-        repeated = Mock(wraps=db.raw)
-        migrate_filename_revisions(repeated)
-        assert not any(call.args[0].lstrip().upper().startswith('UPDATE') for call in repeated.execute.call_args_list)
-    rag.database.initialize()
-    with rag.database.connect() as db:
-        assert states(db) == after
+    legacy = 'a' * 64
+    filenames = {'kept': ('原名.txt', '原名.txt'), 'renamed': ('新名.txt', '原名.txt')}
+    expected = legacy + ':' + sha256('原名.txt'.encode()).hexdigest()
+    with psycopg.connect(postgres_url) as raw, raw.transaction(force_rollback=True):
+        seed_flat_legacy_accounts(raw)
+        raw.execute("""
+            CREATE TABLE attachments(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,filename TEXT NOT NULL,
+                content_type TEXT NOT NULL,size BIGINT NOT NULL,sha256 TEXT NOT NULL,extraction_status TEXT NOT NULL,
+                created_at TEXT NOT NULL);
+            CREATE TABLE file_rag_documents(source TEXT NOT NULL,file_id TEXT NOT NULL,user_id TEXT NOT NULL,
+                status TEXT NOT NULL,revision TEXT NOT NULL,active_publication TEXT NOT NULL,error TEXT NOT NULL DEFAULT '',
+                generation BIGINT NOT NULL DEFAULT 0,PRIMARY KEY(source,file_id));
+            CREATE TABLE rag_publications(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,source TEXT NOT NULL,file_id TEXT NOT NULL,
+                revision TEXT NOT NULL,signature TEXT NOT NULL,collection TEXT NOT NULL,coverage TEXT NOT NULL,
+                record_ids TEXT NOT NULL,manifest TEXT NOT NULL,created_at TEXT NOT NULL);
+            CREATE TABLE rag_vector_records(user_id TEXT NOT NULL,collection TEXT NOT NULL,record_id TEXT NOT NULL,
+                document TEXT NOT NULL,metadata JSONB NOT NULL,embedding REAL[] NOT NULL,PRIMARY KEY(user_id,collection,record_id))
+        """)
+        for identifier, (filename, embedded) in filenames.items():
+            raw.execute("""INSERT INTO attachments VALUES
+                (%s,'a',%s,'text/plain',4,'checksum','ready','2026-12-07Z')""", (identifier, filename))
+            raw.execute("""INSERT INTO file_rag_documents(source,file_id,user_id,status,revision,active_publication)
+                VALUES('profile',%s,'a','ready',%s,%s)""", (identifier,legacy,identifier))
+            raw.execute("""INSERT INTO rag_publications VALUES
+                (%s,'a','profile',%s,%s,'sig','old-collection','full',%s,'{}','2026-12-07Z')""",
+                        (identifier,identifier,legacy,json.dumps([identifier])))
+            raw.execute("""INSERT INTO rag_vector_records VALUES
+                ('a','old-collection',%s,'indexed text',%s::jsonb,ARRAY[1,0]::real[])""",
+                        (identifier,json.dumps({'filename':embedded},ensure_ascii=False)))
+        with raw.transaction(force_rollback=True):
+            assert upgrade_legacy_fixture(raw)
+            assert raw.execute("SELECT revision FROM file_rag_documents WHERE file_id='kept'").fetchone() == (expected,)
+        assert raw.execute("SELECT to_regclass('data_migrations'),to_regclass('file_rag_publications')").fetchone() == (None,None)
+        assert raw.execute("SELECT DISTINCT status,revision FROM file_rag_documents").fetchall() == [('ready',legacy)]
+        assert upgrade_legacy_fixture(raw)
+        query = """SELECT d.file_id,d.status,d.revision,p.revision,d.generation
+            FROM file_rag_documents d JOIN file_rag_publications p
+                ON (d.user_id,d.active_publication)=(p.user_id,p.id)
+            WHERE d.user_id='a' ORDER BY d.file_id"""
+        after = [('kept','ready',expected,expected,0), ('renamed','queued',legacy,expected,1)]
+        assert raw.execute(query).fetchall() == after
+        assert raw.execute("""SELECT node_id,vector_document,embedding FROM file_rag_vectors
+            WHERE user_id='a' ORDER BY node_id""").fetchall() == [
+                ('kept','indexed text',[1.0,0.0]), ('renamed','indexed text',[1.0,0.0])]
+        assert upgrade_legacy_fixture(raw) == []
+        assert raw.execute(query).fetchall() == after
 
 
 def test_published_index_survives_failed_same_content_rebuild(context,monkeypatch):
     from avatar.rag.indexing.service import revision,signature
     from avatar.models.embedding import EmbeddingSettings
     rag,uid,fid,store=prepared_index(context,monkeypatch)
-    asyncio.run(rag.index('profile',fid,uid))
+    with account_database_access(uid):
+        asyncio.run(rag.index('profile',fid,uid))
     with rag.database.connect() as db:
         row=rag.file(db,'profile',fid,uid)
         token=signature(EmbeddingSettings.current(db,uid),rag.chat.service.models.current(db,uid))
     active=rag.active_index('profile',fid,uid,revision(row),token)
     assert active and active['manifest']['expected_chunks']==2
-    rag.sync({'id':uid},force=True)
+    with account_database_access(uid):
+        rag.sync({'id':uid},force=True)
     assert rag.active_index('profile',fid,uid,revision(row),token)['id']==active['id']
     def fail(*args):raise RuntimeError('simulated vector storage outage')
-    monkeypatch.setattr(store,'write',fail)
-    asyncio.run(rag.index('profile',fid,uid))
+    with monkeypatch.context() as failed_storage, account_database_access(uid):
+        failed_storage.setattr(store,'write',fail)
+        asyncio.run(rag.index('profile',fid,uid))
     assert rag.active_index('profile',fid,uid,revision(row),token)['id']==active['id']
-    with rag.database.connect(write=True) as db:db.execute("UPDATE attachments SET caption='changed' WHERE id=?",(fid,))
-    with rag.database.connect() as db:changed=rag.file(db,'profile',fid,uid)
+
+    with rag.database.connect(write=True) as db:
+        db.execute("UPDATE attachments SET caption='changed' WHERE id=?",(fid,))
+        changed=rag.file(db,'profile',fid,uid)
     assert rag.active_index('profile',fid,uid,revision(changed),token) is None
+    with account_database_access(uid):
+        rag.sync({'id':uid})
+        asyncio.run(rag.index('profile',fid,uid))
+    replacement=rag.active_index('profile',fid,uid,revision(changed),token)
+    assert replacement and replacement['id'] != active['id']
+    with rag.database.connect() as db:
+        assert db.execute('SELECT id FROM file_rag_publications WHERE id=?', (active['id'],)).fetchone()
+        assert not db.execute('SELECT 1 FROM file_rag_vectors WHERE publication_id=?', (active['id'],)).fetchone()
 
 
 def test_lexical_index_finds_cjk_and_code_and_hides_staging(context,monkeypatch):
     from avatar.rag.stores.lexical import LexicalStore
     rag,uid,fid,store=prepared_index(context,monkeypatch);lexical=LexicalStore(rag.database)
-    asyncio.run(rag.index('profile',fid,uid))
+    with account_database_access(uid):
+        asyncio.run(rag.index('profile',fid,uid))
     with rag.database.connect() as db:
         document=db.execute('SELECT collection FROM file_rag_documents WHERE file_id=?',(fid,)).fetchone()
         ids=[row[0] for row in db.execute('SELECT record_id FROM file_rag_nodes WHERE file_id=?',(fid,))]
@@ -541,7 +562,10 @@ def test_lexical_index_finds_cjk_and_code_and_hides_staging(context,monkeypatch)
     assert lexical.search('another-user',collection,ids,['智能体协议'],12)==[]
     assert lexical.search(uid,collection,[],['retry_request'],12)==[]
     staged=(['not-published'],[{'file_id':fid,'source':'profile','filename':'new.txt'}],['hidden secret'])
-    lexical.stage(uid,collection,staged)
+    with account_database_access('another-user'), pytest.raises(PermissionError):
+        lexical.stage(uid,collection,staged)
+    with account_database_access(uid):
+        lexical.stage(uid,collection,staged)
     assert lexical.search(uid,collection,['not-published'],['hidden'],12)==[]
 
 
@@ -549,7 +573,8 @@ def test_lexical_incomplete_write_does_not_publish(context,monkeypatch):
     from avatar.rag.stores.lexical import LexicalStore
     rag,uid,fid,_=prepared_index(context,monkeypatch)
     monkeypatch.setattr(LexicalStore,'contains',lambda *args,**kwargs:False)
-    asyncio.run(rag.index('profile',fid,uid))
+    with account_database_access(uid):
+        asyncio.run(rag.index('profile',fid,uid))
     with rag.database.connect() as db:assert db.execute('SELECT status FROM file_rag_documents WHERE file_id=?',(fid,)).fetchone()[0]=='failed'
 
 
@@ -559,12 +584,13 @@ def test_gc_cannot_delete_staging_records_during_publication(context,monkeypatch
     verified=threading.Event();resume=threading.Event();write=store.write;contains=store.contains
     def staged(*args):
         write(*args)
-        with rag.database.connect(write=True) as db:db.execute('UPDATE file_rag_gc SET delete_after=0 WHERE file_id=?',(fid,))
+        with rag.database.connect(write=True) as db:db.execute('UPDATE file_rag_gc SET delete_after=to_timestamp(0) WHERE file_id=?',(fid,))
     def check(*args):
         result=contains(*args);verified.set();resume.wait(3);return result
     monkeypatch.setattr(store,'write',staged);monkeypatch.setattr(store,'contains',check)
     async def run():
-        index=asyncio.create_task(rag.index('profile',fid,uid));prune=None
+        with account_database_access(uid):
+            index=asyncio.create_task(rag.index('profile',fid,uid));prune=None
         try:
             assert await asyncio.to_thread(verified.wait,3)
             prune=asyncio.create_task(asyncio.to_thread(rag.prune))
@@ -576,7 +602,9 @@ def test_gc_cannot_delete_staging_records_during_publication(context,monkeypatch
     with rag.database.connect() as db:
         doc=db.execute('SELECT status,collection FROM file_rag_documents WHERE file_id=?',(fid,)).fetchone()
         ids=[r[0] for r in db.execute('SELECT record_id FROM file_rag_nodes WHERE file_id=?',(fid,))]
-    assert doc['status']=='ready' and ids and contains(uid,doc['collection'],ids)
+    assert doc['status']=='ready' and ids
+    with rag.database.connect() as db:
+        assert ('profile',fid) in store.complete_publications(db,uid)
 
 
 def test_worker_renews_foreground_index_lease(context,monkeypatch):
@@ -588,22 +616,27 @@ def test_worker_renews_foreground_index_lease(context,monkeypatch):
     original_vectors=rag.vectors
     async def check():
         cycle=asyncio.Event();started=asyncio.Event();release=asyncio.Event()
-        monkeypatch.setattr(rag,'dispatch',lambda pending:cycle.set())
+        async def dispatch(pending):
+            cycle.set()
+        monkeypatch.setattr(rag,'dispatch',dispatch)
         async def vectors(*args):
             started.set();await release.wait();return await original_vectors(*args)
         monkeypatch.setattr(rag,'vectors',vectors)
         worker=asyncio.create_task(rag.run());foreground=None
         try:
             await asyncio.wait_for(cycle.wait(),3)
-            foreground=asyncio.create_task(rag.index('profile',fid,uid))
+            with account_database_access(uid):
+                foreground=asyncio.create_task(rag.index('profile',fid,uid))
             await asyncio.wait_for(started.wait(),3)
+            with rag.database.connect(write=True) as db:
+                db.execute("UPDATE file_rag_documents SET lease_until=CURRENT_TIMESTAMP-interval '1 second' WHERE file_id=?", (fid,))
             clock[0]+=40
             for _ in range(150):
                 with rag.database.connect() as db:
-                    row=db.execute('SELECT status,lease_until FROM file_rag_documents WHERE file_id=?',(fid,)).fetchone()
-                if row['status']!='running' or row['lease_until']>clock[0]:break
+                    row=db.execute('SELECT status,lease_until>CURRENT_TIMESTAMP AS valid FROM file_rag_documents WHERE file_id=?',(fid,)).fetchone()
+                if row['status']!='running' or row['valid']:break
                 await asyncio.sleep(.02)
-            assert row['status']=='running' and row['lease_until']>clock[0]
+            assert row['status']=='running' and row['valid']
         finally:
             release.set()
             if foreground:await foreground
@@ -614,13 +647,13 @@ def test_worker_renews_foreground_index_lease(context,monkeypatch):
 
 
 def test_startup_only_fails_expired_index_leases(context, monkeypatch):
-    import time
+    from datetime import UTC, datetime, timedelta
 
     rag, _, first, _ = prepared_index(context, monkeypatch)
     second = saved_file(context[1], 'expired.txt', b'expired')
     with rag.database.connect(write=True) as db:
         db.executemany("UPDATE file_rag_documents SET status='running',lease_until=? WHERE file_id=?",
-                       [(time.time() + 300, first), (time.time() - 1, second)])
+                       [(datetime.now(UTC) + timedelta(seconds=300), first), (datetime.now(UTC) - timedelta(seconds=1), second)])
 
     async def check():
         started = asyncio.Event()
@@ -655,10 +688,11 @@ def test_old_index_completion_preserves_new_running_generation(context, monkeypa
 
     monkeypatch.setattr(rag, 'prepare', replace_generation)
     if outcome == 'cancel':
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError), account_database_access(owner):
             asyncio.run(rag.index('profile', fid, owner))
     else:
-        asyncio.run(rag.index('profile', fid, owner))
+        with account_database_access(owner):
+            asyncio.run(rag.index('profile', fid, owner))
     with rag.database.connect() as db:
         assert db.execute('SELECT status FROM file_rag_documents WHERE file_id=?', (fid,)).fetchone()[0] == 'running'
 
@@ -705,91 +739,96 @@ def test_index_status_can_read_profile_only_and_counts_partial(context, monkeypa
 
 # PostgreSQL exact-cosine retrieval and transactional pruning
 
+def _publish_test_vectors(database, store, uid, collection, records, vectors):
+    from avatar.rag.stores.lexical import LexicalStore
+    from avatar.rag.stores.repository import init_documents, publish_in
+
+    source, file_id = (records[1][0][field] for field in ('source','file_id'))
+    with account_database_access(uid):
+        store.write(uid,collection,records,vectors)
+    assert store.contains(uid,collection,records[0])
+    with database.connect(write=True) as db:
+        init_documents(db,uid,source,[file_id])
+        LexicalStore.stage_in(db,uid,collection,records)
+        publish_in(db,publication=uid+'-publication',user_id=uid,source=source,file_id=file_id,
+                   revision='r1',signature='sig',collection=collection,coverage='full',
+                   record_ids=records[0],manifest={'complete':True})
+
+
 def test_vectors_rank_only_visible_chunks_and_prune_atomically(pg_database):
     from avatar.rag.stores.postgres import PostgresFiles
 
     with pg_database.connect(write=True) as conn:
-        for uid in ('alice', 'bob'):
-            conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)",
-                         (uid, uid, 'hash', 'user', '2026'))
+        for uid in ('alice','bob'):
+            conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,'user',CURRENT_TIMESTAMP)",
+                         (uid,uid,'hash'))
     store = PostgresFiles(pg_database)
-    rows = [{'text': text, 'page': page, 'modality': 'text'} for text, page in
-            [('best', 2), ('second', 3), ('wrong page', 1), ('not granted', 2)]]
-    vectors = [[9., 0.], [1., 1.], [1., 0.], [1., 0.]]
-    records = store.pack('profile', 'file-1', 'a.txt', rows, vectors, 'full')
+    rows = [{'text':text,'page':page,'modality':'text'} for text,page in
+            [('best',2),('second',3),('wrong page',1),('not granted',2)]]
+    vectors = [[9.,0.],[1.,1.],[1.,0.],[1.,0.]]
+    records = store.pack('profile','file-1','a.txt',rows,vectors,'full')
     ids = records[0]
-    store.write('alice', 'col', records, vectors)
-    store.write('alice', 'col', records, vectors)
-    store.write('bob', 'col', (ids, records[1], ['private'] * len(ids)), list(reversed(vectors)))
-    plan = FileQuery(query='unmatched', page_start=2)
-    assert not store.contains('alice', 'other-col', ids)
-    assert not store.contains('unknown-user', 'col', ids)
-    assert store.contains('alice', 'col', ids)
-    found = store.search('alice', 'col', ids[:3], ['unmatched'], [[1., 0.]], plan)
-    assert [row['text'] for row in found] == ['best', 'second']
-    assert store.search('unknown-user', 'col', ids, ['second'], [[1., 0.]], plan) == []
-    fused = store.search('alice', 'col', ids[:3], ['second'], [[1., 0.]], plan)
+    with account_database_access('alice'):
+        store.write('alice','col',records,vectors)
+    assert store.contains('alice','col',ids)
+    assert not store.contains('alice','other-col',ids)
+    assert not store.contains('unknown-user','col',ids)
+    assert store.search('alice','col',ids,['second'],[[1.,0.]],FileQuery(query='q')) == []
+    _publish_test_vectors(pg_database,store,'alice','col',records,vectors)
+    _publish_test_vectors(pg_database,store,'bob','col',(ids,records[1],['private']*len(ids)),list(reversed(vectors)))
+    plan = FileQuery(query='unmatched',page_start=2)
+    found = store.search('alice','col',ids[:3],['unmatched'],[[1.,0.]],plan)
+    assert [row['text'] for row in found] == ['best','second']
+    assert store.search('unknown-user','col',ids,['second'],[[1.,0.]],plan) == []
+    fused = store.search('alice','col',ids[:3],['second'],[[1.,0.]],plan)
     assert fused[0]['text'] == 'second'
-    from avatar.rag.stores.lexical import LexicalStore
-    LexicalStore(pg_database).stage('alice', 'col', records)
-    assert store.search('alice', 'col', ids[:3], ['second'], [[1., 0.]], plan) == fused
     with pytest.raises(RuntimeError):
         with pg_database.connect(write=True) as conn:
-            store.delete_in(conn, 'alice', 'col', ids[:1])
+            conn.execute('DELETE FROM file_rag_vectors WHERE user_id=? AND node_id=?',('alice',ids[0]))
             raise RuntimeError('rollback')
-    assert store.contains('alice', 'col', ids)
+    assert [row['text'] for row in store.search('alice','col',ids[:3],[],[[1.,0.]],plan)] == ['best','second']
     with pg_database.connect(write=True) as conn:
-        store.delete_in(conn, 'alice', 'col', ids[:1])
-    assert not store.contains('alice', 'col', ids) and store.contains('bob', 'col', ids)
+        conn.execute('DELETE FROM file_rag_vectors WHERE user_id=? AND node_id=?',('alice',ids[0]))
+    assert [row['text'] for row in store.search('alice','col',ids[:3],[],[[1.,0.]],plan)] == ['second']
+    assert store.search('bob','col',ids,[],[[1.,0.]],plan)
 
 
-def test_dense_cache_validates_current_rows_on_every_search(pg_database, monkeypatch):
+def test_ranking_reads_current_published_vectors_and_lexical_terms(pg_database):
     from avatar.rag.stores.postgres import PostgresFiles
 
     with pg_database.connect(write=True) as conn:
-        for uid in ('alice', 'bob'):
-            conn.execute('INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)',
-                         (uid, uid, 'hash', 'user', '2026'))
+        for uid in ('alice','bob'):
+            conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,'user',CURRENT_TIMESTAMP)",
+                         (uid,uid,'hash'))
     store = PostgresFiles(pg_database)
-    reads = []
-    load = store._read_dense_block
-
-    def counted(db, owner, collection, ids):
-        reads.append(owner)
-        return load(db, owner, collection, ids)
-
-    monkeypatch.setattr(store, '_read_dense_block', counted)
-    rows = [dict(text=t, modality='text') for t in ('one', 'two')]
-    records = store.pack('profile', 'f', 'f.txt', rows, [[1., 0.], [0., 1.]], 'full')
+    rows = [dict(text=t, modality='text') for t in ('one','two')]
+    records = store.pack('profile','f','f.txt',rows,[[1.,0.],[0.,1.]],'full')
     ids = records[0]
-    for uid, vectors in [('alice', [[1., 0.], [0., 1.]]), ('bob', [[0., 1.], [1., 0.]])]:
-        store.write(uid, 'c', records, vectors)
+    for uid,vectors in [('alice',[[1.,0.],[0.,1.]]),('bob',[[0.,1.],[1.,0.]])]:
+        _publish_test_vectors(pg_database,store,uid,'c',records,vectors)
 
-    def first(uid, vector, allowed=ids):
-        return store.search(uid, 'c', allowed, [], [vector], FileQuery(query='q'))[0]['text']
+    def first(uid,vector,allowed=ids):
+        return store.search(uid,'c',allowed,[],[vector],FileQuery(query='q'))[0]['text']
 
-    assert first('alice', [1., 0.]) == 'one'
-    assert first('alice', [0., 1.]) == 'two'
-    assert reads == ['alice']
-    assert first('bob', [1., 0.]) == 'two'
-    assert first('alice', [1., 0.], ids[1:]) == 'two'
-    from avatar.rag.stores.lexical import LexicalStore
-    LexicalStore(pg_database).stage('alice', 'c', records)
+    assert first('alice',[1.,0.])=='one'
+    assert first('alice',[0.,1.])=='two'
+    assert first('bob',[1.,0.])=='two'
+    assert first('alice',[1.,0.],ids[1:])=='two'
     for _ in range(3):
-        assert store.search('alice', 'c', ids, ['two'], [], FileQuery(query='two'))[0]['text'] == 'two'
+        assert store.search('alice','c',ids,['two'],[],FileQuery(query='two'))[0]['text']=='two'
     with pg_database.connect(write=True) as conn:
-        conn.execute("UPDATE rag_lexical_records SET tokens='changed' WHERE user_id=? AND record_id=?",
-                     ('alice', ids[1]))
-    assert store.search('alice', 'c', ids, ['two'], [], FileQuery(query='two')) == []
-    assert store.search('alice', 'c', ids, ['changed'], [], FileQuery(query='changed'))[0]['text'] == 'two'
+        conn.execute("UPDATE file_rag_vectors SET tokens='changed',version=version+1 WHERE user_id=? AND node_id=?",
+                     ('alice',ids[1]))
+    assert store.search('alice','c',ids,['two'],[],FileQuery(query='two'))==[]
+    assert store.search('alice','c',ids,['changed'],[],FileQuery(query='changed'))[0]['text']=='two'
 
     with pg_database.connect(write=True) as conn:
-        conn.execute('UPDATE rag_vector_records SET embedding=? WHERE user_id=? AND record_id=?',
-                     ([-1., 0.], 'alice', ids[0]))
-    assert first('alice', [1., 0.]) == 'two'
+        conn.execute('UPDATE file_rag_vectors SET embedding=?,version=version+1 WHERE user_id=? AND node_id=?',
+                     ([-1.,0.],'alice',ids[0]))
+    assert first('alice',[1.,0.])=='two'
     with pg_database.connect(write=True) as conn:
-        store.delete_in(conn, 'alice', 'c', ids)
-    assert store.search('alice', 'c', ids, [], [[1., 0.]], FileQuery(query='q')) == []
+        conn.execute('DELETE FROM file_rag_vectors WHERE user_id=? AND node_id=ANY(?::text[])',('alice',ids))
+    assert store.search('alice','c',ids,[],[[1.,0.]],FileQuery(query='q'))==[]
 
 
 def test_visual_index_preserves_errors_and_uses_non_thinking_budget(context,tmp_path,monkeypatch):
@@ -809,20 +848,21 @@ def test_visual_index_preserves_errors_and_uses_non_thinking_budget(context,tmp_
         assert body['enable_thinking'] is False and body['chat_template_kwargs']=={'enable_thinking':False}
         return SimpleNamespace(text='图片文字',usage={},finish_reason='stop')
     monkeypatch.setattr(app.state.chat.model_client,'generate',success)
-    assert asyncio.run(rag.describe(row,path,config))==('图片文字','llm_vision')
-    assert asyncio.run(rag.describe(row,path.read_bytes(),config))==('图片文字','llm_vision')
-    assert seen[0][3]==seen[1][3]
-    seen.pop()
-    assert len(seen)==1
-    async def truncated(*args,**kwargs):return SimpleNamespace(text='未完成',usage={},finish_reason='length')
-    monkeypatch.setattr(app.state.chat.model_client,'generate',truncated)
-    with pytest.raises(HTTPException,match='Token 上限'):asyncio.run(rag.describe(row,path,config))
-    assert len(seen)==1
-    error=HTTPException(502,'上游具体解析错误')
-    async def failed(*args,**kwargs):raise error
-    monkeypatch.setattr(app.state.chat.model_client,'generate',failed)
-    with pytest.raises(HTTPException) as caught:asyncio.run(rag.describe(row,path,config))
-    assert caught.value is error and len(seen)==1
+    with account_database_access(uid):
+        assert asyncio.run(rag.describe(row,path,config))==('图片文字','llm_vision')
+        assert asyncio.run(rag.describe(row,path.read_bytes(),config))==('图片文字','llm_vision')
+        assert seen[0][3]==seen[1][3]
+        seen.pop()
+        assert len(seen)==1
+        async def truncated(*args,**kwargs):return SimpleNamespace(text='未完成',usage={},finish_reason='length')
+        monkeypatch.setattr(app.state.chat.model_client,'generate',truncated)
+        with pytest.raises(HTTPException,match='Token 上限'):asyncio.run(rag.describe(row,path,config))
+        assert len(seen)==1
+        error=HTTPException(502,'上游具体解析错误')
+        async def failed(*args,**kwargs):raise error
+        monkeypatch.setattr(app.state.chat.model_client,'generate',failed)
+        with pytest.raises(HTTPException) as caught:asyncio.run(rag.describe(row,path,config))
+        assert caught.value is error and len(seen)==1
 
 
 def test_model_configuration_probe_failure_preserves_settings_and_index(context,monkeypatch):
@@ -892,7 +932,7 @@ def test_atomic_original_read_preserves_cursor_and_checks_private_access(provisi
     identifier = saved_file(user, 'private-notes.txt', content.encode())
     uid = current_user_id(user)
     with app.state.database.connect(write=True) as db:
-        aic = db.execute('SELECT aic FROM avatar_records WHERE user_id=?', (uid,)).fetchone()[0]
+        aic = db.execute('SELECT aic FROM avatars WHERE user_id=?', (uid,)).fetchone()[0]
         db.execute("UPDATE attachments SET visibility='private' WHERE id=?", (identifier,))
 
     async def generate(*args, **kwargs):
@@ -957,7 +997,7 @@ def test_encrypted_pdf_publishes_metadata_and_filename_changes_revision(tmp_path
 
     async def execute(owner, stage, function, *args):
         return function(*args)
-    rag = SimpleNamespace(work=SimpleNamespace(execute=execute),
+    rag = SimpleNamespace(work=SimpleNamespace(perform=execute),
                           cache=SimpleNamespace(get=lambda *a:parsed, put=lambda *a:None))
     rows, coverage = asyncio.run(FileRag._prepare(rag, row, {}, {}, path, '.pdf', vector=True, coverage=[]))
     assert coverage == 'metadata_only:encrypted'

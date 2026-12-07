@@ -6,11 +6,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from contextlib import ExitStack
 from fastapi import HTTPException
+from avatar.contracts.db import ServiceScope
+from avatar.core.database_access import account_database_access
 from avatar.files.conversation.resources import scan_input
 from avatar.core.db import now, dump
 from avatar.core.execution import AgentNeedsInput, execution_guard, run_blocking, finish_on_cancel
-from avatar.conversation.loop.peer import PeerTurn, check_peer_style, speaker as turn_speaker
+from avatar.conversation.loop.peer import PeerTurn, active_peer_style, check_peer_style, speaker as turn_speaker
+from avatar.conversation.collaboration import turn_repository as store
+from avatar.conversation.collaboration.creation_repository import touch_pair
 from avatar.conversation.collaboration.inbox import notify
+from avatar.files.repository import FilesRepository
+from avatar.profiles.repository import ProfileRepository
+from avatar.skills.repository import collection_revision
+from avatar.conversation.timestamps import iso_time
 from avatar.conversation.collaboration.tools import TASK_TOOLS, task_tool_result
 from avatar.conversation.tools.activity import without_false_tool_footer, ToolActivity, memory_evidence
 from avatar.sandbox.tool import AtomicSandbox
@@ -47,7 +55,8 @@ class PeerTurnExecutor:
             run.charge(config,result.usage)
         else:
             def record_usage():
-                with self.database.connect(write=True, account_scope=speaker['user_id']) as db:
+                with self.database.write(ServiceScope('Record peer model usage'),
+                                         advisory_lock_key=speaker['user_id']) as db:
                     insert_usage(db, speaker['user_id'], config['provider'], config['model'], dump(result.usage), now(),
                                  purpose=purpose, caller_id=job['user_id'])
             await run_blocking(record_usage)
@@ -55,16 +64,13 @@ class PeerTurnExecutor:
         return result
 
     @staticmethod
-    def needs_peer_reply(db,identifier,speaker_aic):
+    def needs_peer_reply(db, owner, identifier, speaker_aic):
         """补充后的己方发言须先交给对方回复；从原文计算，不受摘要和页面刷新影响。"""
-        return bool(db.execute("""SELECT 1 FROM agent_dialogue_messages u WHERE u.dialogue_id=?
-          AND u.speaker_role='user' AND u.speaker_name!='用户授权共享资料'
-          AND NOT EXISTS(SELECT 1 FROM agent_dialogue_messages a WHERE a.dialogue_id=u.dialogue_id
-            AND a.speaker_role='agent' AND a.speaker_aic!=? AND a.id>u.id) LIMIT 1""",(identifier,speaker_aic)).fetchone())
+        return store.needs_reply(db, (owner,identifier,speaker_aic)) is not None
 
     @staticmethod
-    def owner_can_stop(db,identifier,speaker):
-        last=db.execute('SELECT speaker_user_id,speaker_aic,speaker_role,speaker_name FROM agent_dialogue_messages WHERE dialogue_id=? ORDER BY id DESC LIMIT 1',(identifier,)).fetchone()
+    def owner_can_stop(db, owner, identifier, speaker):
+        last = store.last_speaker(db, (owner,identifier))
         if not last or last['speaker_role']!='user' or last['speaker_name']!='用户补充要求':
             return False
         return last['speaker_user_id']==speaker['user_id'] if last['speaker_user_id'] else last['speaker_aic']==speaker['aic']
@@ -105,7 +111,9 @@ class PeerTurnExecutor:
         activity = ToolActivity(events, enqueue)
         try:
             try:
-                with execution_guard(run.check, stream_authority=run.stream_authority()), activity.track(private_io=True) as progress:
+                with (account_database_access(speaker_id),
+                      execution_guard(run.check, stream_authority=run.stream_authority()),
+                      activity.track(private_io=True) as progress):
                     return await self._answer_peer(job, speaker_id, progress, events)
             finally:
                 await finish_on_cancel(drain_activity())
@@ -114,9 +122,9 @@ class PeerTurnExecutor:
             raise
 
     def begin_answer(self, job, speaker_id):
-        run = PeerTurn(self, job, speaker_id)
+        run = PeerTurn.prepare(self, job, speaker_id)
         job['_peer_run'] = run
-        with self.database.connect() as db:
+        with self.database.read(ServiceScope('Verify an existing peer delivery')) as db:
             run.validate(db)
             current = self.sessions.owned(db, {'id': speaker_id}, job['id'])
             if receipt := self.verified_delivery(db, current, speaker_id):
@@ -125,12 +133,12 @@ class PeerTurnExecutor:
 
     def save_pause(self, job, speaker_id, run, pause):
         outputs=[f for f in pause.generated_files if not f.get('public_material_id')]
-        with ExitStack() as cleanup, self.database.connect(write=True) as db:
+        with ExitStack() as cleanup, self.database.write(ServiceScope('Save paused peer turn'), advisory_lock_key=job['user_id']) as db:
             run.commit(db)
             task=self.sessions.owned(db,{'id':speaker_id},job['id'])
             if task['status']!='running' or task['revision']!=job['revision']:
                 raise HTTPException(409,'任务状态已变化，未保存本轮输出') from None
-            workspace=self.resources.workspace(db,speaker_id,job['session_id'],job['id'])
+            workspace=run.workspace
             prior=self.saved_outputs(db,task,speaker_id,workspace)
             persisted = {f['id'] for f in prior}
             outputs = [item for item in outputs if item['id'] not in persisted]
@@ -143,7 +151,7 @@ class PeerTurnExecutor:
                         'activity':[*old_activity,*json.loads(task['tool_activity'])]}
             if pause.user_question:
                 checkpoint['user_question']=pause.user_question
-            db.execute('UPDATE agent_dialogues SET agent_checkpoint=? WHERE id=?',(dump(checkpoint),job['id']))
+            store.save_checkpoint(db, (dump(checkpoint),job['user_id'],job['id'],job['revision']))
             pause.usage = run.settle(db)
 
     def verified_delivery(self, db, task, owner, *, text=None, lock=False):
@@ -162,18 +170,20 @@ class PeerTurnExecutor:
 
     def output_revision(self,db,job,speaker_id,files=None,*,style=None):
         # 补充前撤销的资料权限也约束旧草稿的交付。
-        sources=db.execute('SELECT a.aic,a.identity_status,a.last_modified_at,u.account_status,c.updated_at,k.updated_at AS skill_revision,s.build_id '
-                           'FROM avatar_directory a JOIN users u ON u.id=a.user_id LEFT JOIN attachment_collections c ON c.user_id=a.user_id '
-                           'LEFT JOIN agent_skill_collections k ON k.user_id=a.user_id LEFT JOIN active_souls s ON s.user_id=a.user_id WHERE a.user_id=?',
-                           (speaker_id,)).fetchone()
-        files=self.resources.model_files(db,job['id'],speaker_id) if files is None else files
-        identity=list(sources) if sources else []
+        sources = ProfileRepository(self.database).public_identity(speaker_id, owner_only=True, db=db)
+        materials = FilesRepository.attachment_revision(db, speaker_id) or {}
+        skills = collection_revision(db, speaker_id) or {}
+        files = self.resources.model_files(db,job['id'],speaker_id) if files is None else files
         if style is not None:
             check_peer_style(db,speaker_id,style)
-            if identity:
-                identity[-1]=style['id']
-        scope=[identity,sorted((f['id'],f['sha256'],f['description']) for f in files)]
-        if sources and sources['skill_revision']:
+        active = style if style is not None else active_peer_style(db,speaker_id)
+        skill_revision = skills.get('updated_at')
+        identity = [
+            sources['aic'],sources['identity_status'],iso_time(sources['last_modified_at']),sources['account_status'],
+            materials.get('updated_at'),iso_time(skill_revision) if skill_revision else None,active['id']
+        ] if sources else []
+        scope = [identity, sorted((f['id'],f['sha256'],f['description']) for f in files)]
+        if sources and skill_revision:
             scope.append('skills-paused')
         return hashlib.sha256(dump(scope).encode()).hexdigest()
 
@@ -184,9 +194,7 @@ class PeerTurnExecutor:
         if checkpoint.get('source_revision')!=self.output_revision(db,job,speaker_id,style=checkpoint.get('peer_style')):
             raise HTTPException(409,'原作品的资料授权已变化')
         storage_owner=self.chat.chat_files.session(db,speaker_id,workspace)['user_id']
-        rows=db.execute("SELECT id,filename,size,sha256,animation_metadata::jsonb->>'html_mode' AS html_mode FROM chat_files WHERE user_id=? AND conversation_id=? AND origin='generated' "
-                        "AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP) AND id IN ("+','.join('?' for _ in ids)+')',
-                        (storage_owner,workspace,*ids))
+        rows = self.resources.saved_generated_files(db,storage_owner,workspace,ids)
         saved = []
         for row in rows:
             path = self.chat.chat_files.directory.path(storage_owner,workspace,row['id']+'.blob')
@@ -201,16 +209,10 @@ class PeerTurnExecutor:
             raise HTTPException(409,'原分身作品已删除或过期')
         return saved
 
-    @staticmethod
-    def memory_query(session_id,task_id,through,user_id):
-        scope = 'd.id=?' if task_id else "d.session_id=? AND d.delivery_mode='message'"
-        query = (' FROM agent_dialogue_messages m JOIN agent_dialogues d ON d.id=m.dialogue_id WHERE '+scope+
-                 ' AND m.id>? AND NOT EXISTS(SELECT 1 FROM agent_task_members tm WHERE tm.task_id=d.id AND tm.user_id=? AND tm.hidden=1)')
-        return query,(task_id or session_id,through,user_id)
+    memory_bytes = staticmethod(store.memory_bytes)
 
     def memory_rows(self,db,session_id,task_id,through,user_id):
-        query,params = self.memory_query(session_id,task_id,through,user_id)
-        rows=[dict(r) for r in db.execute('SELECT m.*,d.objective AS task_title'+query+' ORDER BY m.id',params)]
+        rows = store.memory_rows(db,session_id,task_id,through,user_id)
         for row in rows:
             row['content']=self.resources.localize(db,row['content'],row['dialogue_id'],user_id,row['id'])
             evidence=memory_evidence(item for item in json.loads(row['tool_activity']) if item.get('user_id')==user_id)
@@ -220,8 +222,8 @@ class PeerTurnExecutor:
 
     def record_turn_activity(self, job, speaker_id, events):
         """持久化当前发言的工具进度，过期任务不能覆盖新任务状态。"""
-        with self.database.connect(write=True) as db:
-            row = db.execute('SELECT tool_activity,revision,status,next_speaker,user_id,target_user_id FROM agent_dialogues WHERE id=?',(job['id'],)).fetchone()
+        with self.database.write(ServiceScope('Record peer turn activity')) as db:
+            row = store.activity(db, (job['user_id'],job['id']))
             if not row or row['revision'] != job['revision'] or row['status'] != 'running' or turn_speaker(row)!=speaker_id:
                 return
             activities = json.loads(row['tool_activity'])
@@ -233,7 +235,7 @@ class PeerTurnExecutor:
                     by_id[event['id']] = item
                     activities.append(item)
                 item.update({k:v for k,v in event.items() if k != 'type'})
-            db.execute('UPDATE agent_dialogues SET tool_activity=? WHERE id=?',(dump(activities),job['id']))
+            store.save_activity(db, (dump(activities),job['user_id'],job['id'],job['revision']))
 
     async def _answer_peer(self,job,speaker_id,progress,events):
         turn = await run_blocking(prepare_turn, self, job, speaker_id)
@@ -266,9 +268,9 @@ class PeerTurnExecutor:
             result=await self.billed(job,turn.speaker,config,self.chat.memory.summarize((config,key,system,history),summary,history[:split],self.chat.model_client),'agent_dialogue_memory')
             summary=result.text;history=history[split:]
             def save_summary():
-                with self.database.connect(write=True, account_scope=speaker_id) as db:
-                    if turn.ordinary:db.execute('UPDATE agent_session_members SET summary=?,summary_through=? WHERE session_id=? AND user_id=? AND cleared_through=? AND summary_through=?',(summary,turn.rows[split-1]['id'],job['session_id'],speaker_id,turn.member['cleared_through'],turn.memory['summary_through']))
-                    else:db.execute('UPDATE agent_task_members SET summary=?,summary_through=? WHERE task_id=? AND user_id=? AND hidden=0 AND summary_through=? AND EXISTS(SELECT 1 FROM agent_session_members WHERE session_id=? AND user_id=? AND cleared_through=?)',(summary,turn.rows[split-1]['id'],job['id'],speaker_id,turn.memory['summary_through'],job['session_id'],speaker_id,turn.member['cleared_through']))
+                with self.database.write(ServiceScope('Update authorized peer memory'), advisory_lock_key=speaker_id) as db:
+                    if turn.ordinary:store.save_session_summary(db,(summary,turn.rows[split-1]['id'],job['session_id'],speaker_id,turn.member['cleared_through'],turn.memory['summary_through']))
+                    else:store.save_task_summary(db,(summary,turn.rows[split-1]['id'],job['id'],speaker_id,turn.memory['summary_through'],job['session_id'],turn.member['cleared_through']))
             await run_blocking(save_summary)
         if checkpoint and checkpoint['speaker_id']==speaker_id:
             if checkpoint.get('source_revision') in (None,job['_output_source_revision']) and (evidence := memory_evidence(checkpoint.get('activity', []))):
@@ -279,7 +281,7 @@ class PeerTurnExecutor:
 
         def read_input(identifier,maximum,keep):
             """沙箱只读取本轮授权快照，且限制送入执行器的原件字节数。"""
-            with self.database.connect() as db:
+            with self.database.read(ServiceScope('Read an authorized peer sandbox input')) as db:
                 task=self.sessions.owned(db,turn.actor,job['id'])
                 if task['revision']!=job['revision'] or task['status']!='running':
                     raise HTTPException(409,'任务已改变，未读取工具输入')
@@ -305,7 +307,7 @@ class PeerTurnExecutor:
                     if tool['name']=='end_task' else tool for tool in tools]
             context=({**context[0],'_tools':tools,'_peer_can_stop':turn.may_stop},*context[1:])
         def initial_grants():
-            with self.database.connect() as db:
+            with self.database.read(ServiceScope('Read authorized peer file grants')) as db:
                 return self.resources.session_file_grants(db,job,speaker_id,turn.workspace)
         snapshot = await run_blocking(initial_grants)
         def file_grants(db):
@@ -346,7 +348,7 @@ class PeerTurnExecutor:
         speaker_id=run.owner
         public_files = () if action and action['name'] == 'wait_for_user' else public_exports(config)
         outputs = [*config.get('_generated_files', ()), *public_files]
-        with ExitStack() as stack, self.database.connect(write=True) as db:
+        with ExitStack() as stack, self.database.write(ServiceScope('Save verified peer answer'), advisory_lock_key=job['user_id']) as db:
             run.commit(db)
             public=[item for item in outputs if item.get('public_material_id')]
             saved_ids={item['id'] for item in saved}
@@ -360,7 +362,7 @@ class PeerTurnExecutor:
                       'public':public,'file_ids':list(dict.fromkeys(item['id'] for item in [*saved,*outputs]))}
             if proofs:=config.get('_session_read_proofs'):
                 delivery['session_file_reads']=proofs
-            db.execute('UPDATE agent_dialogues SET pending_file_delivery=? WHERE id=?',(dump(delivery),job['id']))
+            store.save_delivery(db, (dump(delivery),job['user_id'],job['id'],job['revision']))
         return SimpleNamespace(**answer)
 
     # 发言使用发送前选定的通道；ACPS 以真实证书复用 taskId/sessionId，内部通道保持相同会话与权限边界。
@@ -373,21 +375,19 @@ class PeerTurnExecutor:
             await self.flush_controls(job['id'])
 
     def prepare_delivery(self, job):
-        with self.database.connect() as db:
+        with self.database.read(ServiceScope('Resolve peer delivery identities')) as db:
             own,target=self.sessions.participants(db,job['user_id'],job['target_aic'])
             if own['aic']!=job['own_aic']:raise HTTPException(409,'分身身份已变更，请刷新任务')
         speaker,peer=(own,target) if job['next_speaker']==0 else (target,own)
-        with self.database.connect(write=True) as db:
-            db.execute("UPDATE agent_dialogues SET active_speaker=?,tool_activity='[]' WHERE id=? AND revision=? AND status='running'",
-                       (json.loads(speaker['profile']).get('avatar_name','分身'),job['id'],job['revision']))
+        with self.database.write(ServiceScope('Announce claimed peer turn')) as db:
+            store.set_speaker(db, (json.loads(speaker['profile']).get('avatar_name','分身'),job['user_id'],job['id'],job['revision']))
         return speaker, peer
 
     def deliver(self, job, speaker, peer, result):
         if result.get('needs_input'):
             checkpoint={'v':1,'speaker_id':speaker['user_id'],'sandbox_attempted':result['checkpoint'].get('sandbox_attempted') is True}
-            with self.database.connect(write=True) as db:
-                db.execute("UPDATE agent_dialogues SET status='awaiting_input',waiting_reason=?,agent_checkpoint=COALESCE(agent_checkpoint,?),revision=revision+1,confirmation_required=0,active_speaker='',error='',updated_at=? WHERE id=? AND revision=? AND status='running'",
-                           (result['needs_input'],dump(checkpoint),now(),job['id'],job['revision']))
+            with self.database.write(ServiceScope('Pause peer turn awaiting input')) as db:
+                store.wait_for_input(db, (result['needs_input'],dump(checkpoint),now(),job['user_id'],job['id'],job['revision']))
             return
         ordinary=job['delivery_mode']=='message'
         if (confirmed := confirmed_message(job,speaker['user_id'])) is not None:
@@ -400,16 +400,16 @@ class PeerTurnExecutor:
         done=state=='ended'
         if ordinary:done=job['next_speaker']==1;state='queued';required=0;waiting=''
         if not text and state not in ('ended','awaiting_input'):raise HTTPException(502,'接收方未返回有效发言')
-        with ExitStack() as cleanup,self.database.connect(write=True) as db:
-            current=db.execute('SELECT * FROM agent_dialogues WHERE id=?',(job['id'],)).fetchone()
+        with ExitStack() as cleanup, self.database.write(ServiceScope('Deliver the claimed peer turn'), advisory_lock_key=job['user_id']) as db:
+            current = store.lock_task(db, (job['user_id'],job['id']))
             if not current or current['revision']!=job['revision'] or current['status']!='running':return
-            pending=bool(db.execute("SELECT 1 FROM agent_pending_inputs WHERE task_id=? AND applied=0 AND (message!='' OR skill_commands!='' OR removed_skills='[]')",(job['id'],)).fetchone())
-            reply_owed=self.needs_peer_reply(db,job['id'],speaker['aic'])
-            response_owed=self.needs_peer_reply(db,job['id'],peer['aic'])
+            pending = store.has_pending_inputs(db, (job['id'],[job['user_id'],job['target_user_id']])) is not None
+            reply_owed=self.needs_peer_reply(db,job['user_id'],job['id'],speaker['aic'])
+            response_owed=self.needs_peer_reply(db,job['user_id'],job['id'],peer['aic'])
             task_action=result.get('task_action') or {}
             action_name='send_message' if confirmed is not None else task_action.get('name','')
             explicit_stop=not ordinary and done and action_name=='end_task' and task_action['arguments'].get('stop_requested') is True
-            if explicit_stop and not self.owner_can_stop(db,job['id'],speaker):
+            if explicit_stop and not self.owner_can_stop(db,job['user_id'],job['id'],speaker):
                 raise HTTPException(409,'当前发言方没有新的本人补充可授权停止任务')
             if ordinary and response_owed:
                 done=True
@@ -418,23 +418,20 @@ class PeerTurnExecutor:
             if done and (pending or reply_owed and not explicit_stop):
                 if not text.strip():raise HTTPException(502,'最新补充尚未得到对方回复，分身未返回可转达的正文，任务未结束')
                 done=False;state='queued';waiting='';required=0;action_name='send_message'
-            turn=db.execute('SELECT COALESCE(MAX(turn),0)+1 FROM agent_dialogue_messages WHERE dialogue_id=?',(job['id'],)).fetchone()[0]
+            turn = store.next_turn(db, (job['user_id'],job['id']))['turn']
             held=json.loads(current['agent_checkpoint'] or '{}')
             prior=held.get('activity', []) if held.get('speaker_id')==speaker['user_id'] else []
             activity=dump([] if confirmed is not None else [*prior,*json.loads(current['tool_activity'])])
             mode=result.get('transport_mode','acps')
             proposal=None
             if confirmed is not None and not ordinary:
-                proposal=db.execute("UPDATE agent_dialogue_messages SET state=?,transport_mode=? WHERE dialogue_id=? AND turn=1 AND state='awaiting_acceptance' RETURNING id",
-                                    (state,mode,job['id'])).fetchone()
+                proposal = store.accept_first_message(db, (state,mode,job['user_id'],job['id']))
             if proposal:
                 message_id=proposal['id']
             else:
-                message_id=db.execute('''INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,
-                    speaker_user_id,content,usage,created_at,state,state_detail,tool_activity,transport_mode,task_action)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)''',
-                    (job['id'],turn,speaker['aic'],json.loads(speaker['profile']).get('avatar_name','分身'),speaker['user_id'],
-                     text,dump(result.get('usage')),now(),state,waiting,activity,mode,action_name)).lastrowid
+                values = (job['user_id'],job['id'],turn,speaker['aic'],json.loads(speaker['profile']).get('avatar_name','分身'),
+                          speaker['user_id'],text,dump(result.get('usage')),now(),state,waiting,activity,mode,action_name)
+                message_id = store.insert_message(db, values)['id']
             uid = speaker['user_id']
             delivery = self.verified_delivery(db, current, uid, text=result['text'], lock=True)
             if delivery and delivery['file_ids']:
@@ -443,12 +440,12 @@ class PeerTurnExecutor:
                 paths.extend(self.resources.share(db,{'id':uid},job['id'],delivery['file_ids'],workspace,generated=True,
                                                   authorize_ids={item['id'] for item in delivery['public']}))
             if delivery:
-                db.execute('UPDATE agent_dialogues SET pending_file_delivery=NULL WHERE id=?',(job['id'],))
+                store.save_delivery(db, (None,job['user_id'],job['id'],job['revision']))
             PeerTurn.clear(db, job['id'], speaker['user_id'])
-            db.execute('UPDATE agent_task_files SET message_id=? WHERE task_id=? AND source_user_id=? AND message_id IS NULL',(message_id,job['id'],speaker['user_id']))
+            store.link_files(db, (message_id,job['user_id'],job['id'],speaker['user_id']))
             if ordinary:
-                db.execute('UPDATE agent_session_members SET hidden=0 WHERE session_id=?',(job['session_id'],))
-            count=db.execute("SELECT COUNT(*) FROM agent_dialogue_messages WHERE dialogue_id=? AND speaker_role='agent'",(job['id'],)).fetchone()[0]
+                store.show_session(db, (job['session_id'],[job['user_id'],job['target_user_id']]))
+            count = store.count_messages(db, (job['user_id'],job['id']))['count']
             rounds=job['rounds_done']+int(count%2==0)
             checkpoint=current['agent_checkpoint'] if not done and state=='queued' and held.get('speaker_id') not in (None,speaker['user_id']) else None
             if not done and not ordinary and not pending and not reply_owed and state=='queued':
@@ -456,23 +453,24 @@ class PeerTurnExecutor:
                 if rounds>=job['round_limit']:
                     pause_reason='已达到会话自动轮次。可以继续，或补充信息后继续。'
                 elif count>=4:
-                    recent=[tuple(r) for r in db.execute('SELECT speaker_role,speaker_aic,content FROM agent_dialogue_messages WHERE dialogue_id=? ORDER BY turn DESC LIMIT 4',(job['id'],))]
+                    recent = [tuple(r.values()) for r in store.recent_messages(db, (job['user_id'],job['id']))]
                     if recent[:2]==recent[2:] and all(r[0]=='agent' for r in recent):
                         pause_reason='双方重复了同一轮发言。可以补充新信息后继续。'
                 if pause_reason:
                     state='awaiting_input'
                     waiting=pause_reason
                     checkpoint=dump({'v':1,'speaker_id':peer['user_id'],'sandbox_attempted':False})
-            db.execute("UPDATE agent_dialogues SET agent_checkpoint=?,revision=revision+1,next_speaker=?,rounds_done=?,status=?,waiting_reason=?,confirmation_required=?,message_prepared=0,active_speaker='',error='',retry_until=0,updated_at=? WHERE id=?",(checkpoint,1-job['next_speaker'],rounds,'queued' if done else state,waiting,required,now(),job['id']))
+            store.finish_turn(db, (checkpoint,1-job['next_speaker'],rounds,'queued' if done else state,
+                                          waiting,required,now(),job['user_id'],job['id'],job['revision']))
             if required:
-                db.execute('UPDATE agent_dialogues SET initiator_confirmed=CASE WHEN ?&1 THEN 0 ELSE initiator_confirmed END,target_confirmed=CASE WHEN ?&2 THEN 0 ELSE target_confirmed END WHERE id=?',(required,required,job['id']))
+                store.reset_confirmation(db, (required,required,job['user_id'],job['id']))
             if ordinary:
                 notify(db,peer['user_id'],'message',job['session_id'],job['id'],'收到分身回复' if job['next_speaker'] else '收到分身消息',text,'message:'+str(message_id))
             self.apply_inputs(db,job['id'])
             if pending and not required:
-                db.execute("UPDATE agent_dialogues SET status='queued',rounds_done=0 WHERE id=?",(job['id'],))
+                store.queue_next(db, (job['user_id'],job['id']))
             elif done:
                 reason='双方分身已完成本轮聊天' if ordinary else waiting or '分身判断当前委派任务已完成'
                 self.close_record(db,job['id'],reason,'cancel' if explicit_stop else 'complete')
-            db.execute('UPDATE agent_peer_sessions SET updated_at=? WHERE id=?',(now(),job['session_id']))
+            touch_pair(db, (now(),job['session_id'],speaker['user_id']))
         return done and not pending

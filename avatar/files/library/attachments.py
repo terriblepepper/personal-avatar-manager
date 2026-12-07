@@ -1,14 +1,18 @@
 from avatar.core.user_storage import ConversationBlobs, UserBlobs
+from avatar.files.repository import FilesRepository, attachment_exists
+from avatar.models.repository import delete_parse_cache
 from avatar.files.uploads.buffer import clean_removed, staged_removals, upload_work, write_original, recover_removed
 # 模块说明：独立资料文件存储、归属、说明和隐私；用户保存立即生效，原件不进入公开静态目录。
 import asyncio
 import json
 import uuid
 from contextlib import nullcontext
+from datetime import datetime
 from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from avatar.accounts.roles import ADMIN_ROLES
+from avatar.contracts.db import AccountScope, PublicReadScope, ServiceScope
 from avatar.core.db import now, dump, event
 from avatar.core.tokens import estimate
 from avatar.core.revisions import next_modified_at
@@ -52,12 +56,24 @@ class AttachmentService:
     # 职责：配置当前数据目录下的受保护原件位置。
     # 输入：database 为 Database 实例。
     # 结果与约束：仅建立服务依赖和解析并发限制，实际写入时创建 0700 目录。
-    def __init__(self, database, *, recover=True):
+    def __init__(self, database, *, recover=True, avatar_revision=None, public_avatar_owner=None,
+                 remove_profile_references=None, refresh_index=None, register_file=None, drop_files=None, refresh_file=None, avatar_aic=None,
+                 detach_source_attachments=None, knowledge_original_locations=None):
         self.database = database
-        self.directory = UserBlobs(database,'attachments','attachments')
+        self.avatar_revision = avatar_revision
+        self.avatar_aic = avatar_aic
+        self.public_avatar_owner = public_avatar_owner
+        self.remove_profile_references = remove_profile_references
+        self.refresh_index = refresh_index
+        self.register_file = register_file
+        self.drop_files = drop_files
+        self.refresh_file = refresh_file
+        self.detach_source_attachments = detach_source_attachments
+        self.knowledge_original_locations = knowledge_original_locations
+        self.directory = UserBlobs(database.data_dir, 'attachments')
         self.parsing = asyncio.Semaphore(2)
         if recover:
-            recover_removed(database,self.directory,'attachments')
+            recover_removed(database, self.directory, attachment_exists)
 
     inspect_file = staticmethod(inspect_file)
 
@@ -65,19 +81,18 @@ class AttachmentService:
     # 输入：user_id 为已授权文件所有人。
     # 结果与约束：无文件操作返回空字符串，与个人资料日期和审核状态独立。
     def collection_date(self, user_id, db=None):
-        with (nullcontext(db) if db is not None else self.database.connect()) as connection:
-            row=connection.execute('SELECT updated_at FROM attachment_collections WHERE user_id=?',(user_id,)).fetchone()
-        return row['updated_at'] if row else ''
+        with (nullcontext(db) if db is not None else self.database.read(AccountScope(user_id))) as connection:
+            row=FilesRepository.attachment_revision(connection, user_id)
+        return (row['updated_at'] or '') if row else ''
 
     # 职责：在事务中推进文件集合日期，使旧文件记忆不再参与后续回答。
     # 输入：db 为写事务，user_id 为所有人。
     # 结果与约束：日期严格递增且晚于生效资料日期，不改变资料草稿、审核状态或资料日期。
-    @staticmethod
-    def touch(db, user_id):
-        row=db.execute('SELECT updated_at FROM attachment_collections WHERE user_id=?',(user_id,)).fetchone()
-        agent=db.execute('SELECT last_modified_at FROM avatar_records WHERE user_id=?',(user_id,)).fetchone()
-        modified=next_modified_at(max(row['updated_at'] if row else '',agent['last_modified_at'] if agent else ''))
-        db.execute('INSERT INTO attachment_collections(user_id,updated_at) VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET updated_at=excluded.updated_at',(user_id,modified))
+    def touch(self, db, user_id):
+        row=FilesRepository.attachment_revision(db, user_id)
+        avatar_revision = self.avatar_revision(db, user_id) if self.avatar_revision else None
+        modified = next_modified_at(max(row['updated_at'] or '' if row else '', avatar_revision or ''))
+        FilesRepository.touch_collection(db, user_id, modified)
         return modified
 
     # 职责：核对账户文件集合的并发日期，不检查个人资料审核状态。
@@ -85,23 +100,27 @@ class AttachmentService:
     # 结果与约束：资料待审核或执行时仍可管理文件；过期集合日期返回 409，不接受他人账号。
     @staticmethod
     def editable(db, user_id, last_modified_at=None):
-        row=db.execute('SELECT updated_at FROM attachment_collections WHERE user_id=?',(user_id,)).fetchone()
-        if last_modified_at is not None and (row['updated_at'] if row else '')!=last_modified_at:
+        row=FilesRepository.attachment_revision(db, user_id)
+        current = row['updated_at'] if row else None
+        if last_modified_at is not None and (
+            not current or datetime.fromisoformat(current) != datetime.fromisoformat(last_modified_at)
+        ):
             raise HTTPException(409,'资料文件已变更，请刷新后再操作')
         return row
 
     @staticmethod
     def quota(db,user_id):
-        total = db.execute('SELECT coalesce(sum(size),0) FROM attachments WHERE user_id=?',(user_id,)).fetchone()[0]
+        total = FilesRepository.storage_usage(db, user_id)
         return {'used_bytes': total, 'limit_bytes': MAX_STORED_SIZE}
+
+    def quota_for(self, user_id):
+        with self.database.read(AccountScope(user_id)) as db:
+            return self.quota(db, user_id)
 
     @staticmethod
     def collection_stats(db, user_id):
-        row = db.execute("""
-            SELECT (SELECT coalesce(sum(size),0) FROM attachments WHERE user_id=?) AS used_bytes,
-                   coalesce((SELECT updated_at FROM attachment_collections WHERE user_id=?),'') AS updated_at
-        """, (user_id,user_id)).fetchone()
-        return {'quota': {'used_bytes':row['used_bytes'],'limit_bytes':MAX_STORED_SIZE}, 'updated_at':row['updated_at']}
+        row = FilesRepository.collection_stats(db, user_id)
+        return {'quota': {'used_bytes':row['used_bytes'],'limit_bytes':MAX_STORED_SIZE}, 'updated_at':row['updated_at'] or ''}
 
     # 职责：接收有界原件并在隔离线程中解析入库。
     # 输入：user 为已认证账户，last_modified_at 可选核对文件集合日期，filename 与 data 为限长文件，caption 可留空后续填写。
@@ -125,18 +144,16 @@ class AttachmentService:
     # 输入：校验后的用户、修改日期、名称、字节、扩展名及可为空的暂存说明。
     # 结果与约束：写入 0600 UUID 文件，最终事务重新检查日期与配额；失败删除未登记原件，解析失败仍保留文件供补充说明。
     def _store(self, user, last_modified_at, filename, data, extension, caption, relative_path='', deduplicate=False, batch_id='', visibility=None, source=None):
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(user['id'])) as db:
             self.editable(db, user['id'], last_modified_at)
-        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.directory.chmod(0o700)
         identifier = str(uuid.uuid4())
-        path = self.directory.new(user['id'],identifier + '.blob')
+        path = self.directory.path(user['id'], identifier + '.blob', create=True)
         checksum, md5 = write_original(path, data, extension=extension, source=source, with_md5=source is not None)
         try:
             extracted,status='','rag_pending'
-            with self.database.connect(write=True, account_scope=user['id']) as db:
+            with self.database.write(AccountScope(user['id'])) as db:
                 self.editable(db,user['id'],last_modified_at)
-                if deduplicate and db.execute('SELECT 1 FROM attachments WHERE user_id=? AND sha256=?',(user['id'],checksum)).fetchone():raise HTTPException(409,'相同内容已在资料库中，不能重复转存')
+                if deduplicate and FilesRepository.duplicate_attachment(db, user['id'], checksum):raise HTTPException(409,'相同内容已在资料库中，不能重复转存')
                 quota = self.quota(db,user['id'])
                 if quota['used_bytes']+len(data)>quota['limit_bytes']:
                     raise HTTPException(413,'资料文件总大小不能超过 10 GiB，请先删除不需要的文件')
@@ -144,10 +161,16 @@ class AttachmentService:
                 ensure_folders(db,user['id'],'/'.join(relative_path.split('/')[:-1]))
                 modified=self.touch(db,user['id'])
                 effective_visibility=visibility or inherited(db,user['id'],relative_path.rpartition('/')[0])
-                db.execute('INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extracted_text,extraction_status,created_at,caption,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                           (identifier,user['id'],filename,'application/zip' if extension=='.zip' else TYPES[extension],len(data),checksum,extracted,status,now(),caption,modified))
-                db.execute('UPDATE attachments SET extraction_version=1,relative_path=?,visibility=?,visibility_override=?,saved_at=? WHERE id=?',
-                           (relative_path,effective_visibility,int(visibility is not None),modified if visibility is not None or effective_visibility=='public' else None,identifier))
+                FilesRepository.store_attachment(db, (
+                    identifier, user['id'], filename, 'application/zip' if extension == '.zip' else TYPES[extension],
+                    len(data), checksum, extracted, status, now(), caption, modified,
+                ))
+                saved_at = modified if visibility is not None or effective_visibility == 'public' else None
+                FilesRepository.initialize_attachment_details(
+                    db, user['id'], identifier, relative_path, effective_visibility, visibility is not None, saved_at,
+                )
+                if self.register_file:
+                    self.register_file(db, user['id'], 'profile', identifier)
                 event(db, user['id'], user['username'], '上传资料附件', audit_detail(identifier,batch_id), actor_id=user['id'])
         except BaseException:
             discard_original(path)
@@ -165,9 +188,9 @@ class AttachmentService:
         references = list(references or ())
         if not references:
             return []
-        with self.database.connect() as db:
-            rows = db.execute('SELECT '+self.summary_fields+' FROM attachments WHERE user_id=? AND id=ANY(?::text[])',
-                              (user_id, list({ref['id'] for ref in references})))
+        scope = ServiceScope('Read review attachment metadata') if admin else AccountScope(user_id)
+        with self.database.read(scope) as db:
+            rows = FilesRepository.attachments(db, user_id, sorted({ref['id'] for ref in references}))
             by_id = {row['id']: self._summary(row, admin) for row in rows}
         return self.resolve_refs(by_id, references)
 
@@ -176,8 +199,15 @@ class AttachmentService:
         return [{**by_id[ref['id']], 'visibility': ref.get('visibility','private'), 'caption': ref.get('caption','')}
                 for ref in references if ref['id'] in by_id]
 
-    summary_fields = """id,filename,size,content_type,relative_path,created_at,visibility,caption,visibility_override,
-        saved_at,updated_at,animation_metadata"""
+    summary_fields = FilesRepository.attachment_fields
+
+    @staticmethod
+    def submission_summaries(db, ids, owners):
+        return FilesRepository.attachment_summaries(db, owners, ids)
+
+    @staticmethod
+    def admin_inventory(db, owners):
+        return FilesRepository.attachment_summaries(db, owners)
 
     @staticmethod
     def _summary(row, admin=False):
@@ -190,11 +220,7 @@ class AttachmentService:
 
     @staticmethod
     def prompt_catalog(db, user_id, question, *, include_private=False):
-        rows = db.execute("""SELECT id,filename,left(caption,300) AS caption,count(*) OVER () AS total
-            FROM attachments WHERE user_id=? AND (?=1 OR (visibility='public' AND saved_at IS NOT NULL))
-            ORDER BY (strpos(lower(?),lower(filename))>0 OR strpos(lower(filename),nullif(lower(?),''))>0
-                      OR strpos(lower(?),lower(id))>0) DESC NULLS LAST, created_at DESC,id LIMIT 12""",
-            (user_id, int(include_private), question, question, question)).fetchall()
+        rows = FilesRepository.material_catalog(db, user_id, question, include_private)
         candidates = [{'id':r['id'], 'filename':r['filename'],
                        **({'description':r['caption']} if r['caption'] else {})} for r in rows]
         total = rows[0]['total'] if rows else 0
@@ -207,31 +233,43 @@ class AttachmentService:
         return result
 
     def public_context(self,user_id,references=None,question='',db=None,*,target_aic=None,include_private=False):
-        with (nullcontext(db) if db is not None else self.database.connect()) as connection:
-            if target_aic is not None and not connection.execute('SELECT 1 FROM avatar_directory WHERE aic=? AND user_id=?',(target_aic,user_id)).fetchone():raise HTTPException(404,'目标分身不存在')
-            return [{'id':row['id'],'filename':row['filename'],'caption':row['caption'][:300],'text_excerpt':'','excerpt_only':True} for row in connection.execute("SELECT id,filename,caption FROM attachments WHERE user_id=? AND (?=1 OR (visibility='public' AND saved_at IS NOT NULL)) ORDER BY created_at DESC",(user_id,int(include_private)))]
+        scope = AccountScope(user_id) if include_private else PublicReadScope()
+        with (nullcontext(db) if db is not None else self.database.read(scope)) as connection:
+            if target_aic is not None and (
+                self.public_avatar_owner is None or self.public_avatar_owner(connection, target_aic) != user_id
+            ):
+                raise HTTPException(404, '目标分身不存在')
+            rows = FilesRepository.material_context(connection, user_id, include_private)
+            return [{'id': row['id'], 'filename': row['filename'], 'caption': row['caption'][:300],
+                     'text_excerpt': '', 'excerpt_only': True} for row in rows]
 
     # 职责：列出本人独立管理的所有文件。
     # 输入：user_id 为当前认证账户，文件设置来自附件表而非审核快照。
     # 结果与约束：包含暂存和已保存文件、说明、可见性和并发日期，不暴露路径或他人内容。
     def inventory(self, user_id, admin=False, db=None):
-        with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            return [self._summary(row,admin) for row in db.execute(
-                'SELECT '+self.summary_fields+' FROM attachments WHERE user_id=? ORDER BY created_at DESC,id',(user_id,))]
+        scope = ServiceScope('Read administrator attachment inventory') if admin else AccountScope(user_id)
+        with (nullcontext(db) if db is not None else self.database.read(scope)) as db:
+            return [self._summary(row, admin) for row in FilesRepository.attachments(db, user_id)]
 
     # 职责：保存单文件说明和公开性，立即供后续检索或下载使用。
     # 输入：user 为所有人，identifier 为文件 ID，request 含选填说明、可选可见性及文件并发日期。
     # 结果与约束：无需审核，空说明允许保存；只修改独立文件设置，不改变个人资料日期或申请状态；私密设置立即撤销公开访问并排除旧记忆。
     def update_description(self, user, identifier, request):
-        with self.database.connect(write=True, account_scope=user['id']) as db:
-            row=db.execute('SELECT * FROM attachments WHERE id=? AND user_id=?',(identifier,user['id'])).fetchone()
+        with self.database.write(AccountScope(user['id'])) as db:
+            row=FilesRepository.attachment(db, user['id'], identifier)
             if not row:
                 raise HTTPException(404,'附件不存在')
             if request.updated_at is not None and request.updated_at!=row['updated_at']:
                 raise HTTPException(409,'文件设置已变更，请刷新后再保存')
             self.editable(db,user['id'],request.last_modified_at)
             modified=self.touch(db,user['id'])
-            db.execute('UPDATE attachments SET caption=?,visibility=?,visibility_override=?,saved_at=coalesce(saved_at,?),updated_at=? WHERE id=?',(row['caption'] if request.caption is None else request.caption,request.visibility or row['visibility'],int(request.visibility is not None or row['visibility_override']),modified,modified,identifier))
+            FilesRepository.update_attachment_details(
+                db, user['id'], identifier, row['caption'] if request.caption is None else request.caption,
+                request.visibility or row['visibility'], bool(request.visibility is not None or row['visibility_override']),
+                modified,
+            )
+            if self.refresh_index and request.caption is not None and request.caption != row['caption']:
+                self.refresh_index(db, user['id'], [identifier])
             event(db,user['id'],user['username'],'保存资料文件设置（立即生效）',identifier, actor_id=user['id'])
         return {'last_modified_at':modified,'files':self.inventory(user['id'])}
 
@@ -239,25 +277,29 @@ class AttachmentService:
     # 输入：user 为当前账户，identifier 为文件 ID，admin 仅由管理权限路由设为 True。
     # 结果与约束：普通路径不能读取他人文件，返回 404 避免枚举；原件始终作为下载附件响应。
     def file_for(self, user, identifier, admin=False):
-        with self.database.connect() as db:
-            row = db.execute('SELECT * FROM attachments WHERE id=?', (identifier,)).fetchone()
-        if not row or (row['user_id'] != user['id'] and not (admin and user['role'] in ADMIN_ROLES)):
+        review = admin and user['role'] in ADMIN_ROLES
+        scope = ServiceScope('Download an attachment for review') if review else AccountScope(user['id'])
+        with self.database.read(scope) as db:
+            if review:
+                row = FilesRepository.review_attachment(db, identifier)
+            else:
+                row = FilesRepository.attachment(db, user['id'], identifier)
+        if not row:
             raise HTTPException(404, '附件不存在')
         return self._original(row)
 
     def _original(self, row):
         if not self.directory.available(row['user_id'], row['id']):
             raise HTTPException(404, '附件原件缺失，请联系管理员恢复备份')
-        return self.directory.new(row['user_id'], row['id'] + '.blob'), dict(row)
+        return self.directory.path(row['user_id'], row['id'] + '.blob'), dict(row)
 
     # 职责：确认公开下载链接仍对应所有人当前已保存公开文件。
     # 输入：aic 为已生效分身身份，identifier 为具体附件 ID。
     # 结果与约束：暂存文件不开放下载；独立保存为私密或删除后旧公开链接立即失效；不依赖仅凭随机 ID 的公开访问。
     def public_file(self, aic, identifier):
-        with self.database.connect() as db:
-            row = db.execute("""SELECT f.* FROM attachments f JOIN avatar_directory a ON a.user_id=f.user_id
-                WHERE a.aic=? AND f.id=? AND f.visibility='public' AND f.saved_at IS NOT NULL""",
-                (aic, identifier)).fetchone()
+        with self.database.read(PublicReadScope()) as db:
+            owner = self.public_avatar_owner(db, aic) if self.public_avatar_owner else None
+            row = FilesRepository.published_attachment(db, owner, identifier) if owner else None
         if not row:
             raise HTTPException(404,'公开附件不存在')
         return self._original(row)
@@ -268,53 +310,45 @@ class AttachmentService:
     def remove(self,user,identifier=None,last_modified_at=None,*,folder_path=None,recursive=False,selection=None):
         reference_paths=[]
         with staged_removals() as stage:
-            with self.database.connect(write=True, account_scope=user['id']) as db:
+            with self.database.write(AccountScope(user['id'])) as db:
                 self.editable(db,user['id'],last_modified_at)
                 if selection is not None:
                     rows,folders=select(db,user['id'],selection)
-                    db.executemany('DELETE FROM material_folders WHERE user_id=? AND path=?',[(user['id'],p) for p in folders])
+                    FilesRepository.remove_folders(db, user['id'], sorted(folders))
                 elif folder_path is None:
-                    rows=db.execute('SELECT id FROM attachments WHERE id=? AND user_id=?',(identifier,user['id'])).fetchall()
+                    rows=FilesRepository.selected_files(db, user['id'], [identifier], [])
                     if not rows:raise HTTPException(404,'附件不存在')
                 else:
                     validate_path(folder_path)
-                    if not db.execute('SELECT 1 FROM material_folders WHERE user_id=? AND path=?',(user['id'],folder_path)).fetchone():raise HTTPException(404,'文件夹不存在')
-                    prefix=folder_path+'/'
-                    rows=db.execute('SELECT id FROM attachments WHERE user_id=? AND substr(relative_path,1,?)=?',(user['id'],len(prefix),prefix)).fetchall()
-                    children=db.execute('SELECT 1 FROM material_folders WHERE user_id=? AND substr(path,1,?)=?',(user['id'],len(prefix),prefix)).fetchone()
-                    if (rows or children) and not recursive:raise HTTPException(409,'文件夹非空，请确认删除全部文件与子目录')
-                    db.execute('DELETE FROM material_folders WHERE user_id=? AND (path=? OR substr(path,1,?)=?)',(user['id'],folder_path,len(prefix),prefix))
+                    if not FilesRepository.folder(db, user['id'], folder_path):
+                        raise HTTPException(404, '文件夹不存在')
+                    rows = FilesRepository.folder_contents(db, user['id'], folder_path + '/')
+                    folders = FilesRepository.selected_folders(db, user['id'], [folder_path])
+                    if (rows or len(folders) > 1) and not recursive:
+                        raise HTTPException(409, '文件夹非空，请确认删除全部文件与子目录')
+                    FilesRepository.remove_folders(db, user['id'], sorted(folders))
                 identifiers={row['id'] for row in rows}
                 modified=self.touch(db,user['id'])
-                profile=db.execute('SELECT draft FROM profile_records WHERE user_id=?',(user['id'],)).fetchone()
-                draft=json.loads(profile['draft']) if profile else {}
-                if any(ref['id'] in identifiers for ref in draft.get('attachments',[])):
-                    draft['attachments']=[ref for ref in draft['attachments'] if ref['id'] not in identifiers]
-                    db.execute('UPDATE profile_records SET draft=? WHERE user_id=?',(dump(draft),user['id']))
                 if identifiers:
-                    db.execute("""UPDATE profile_submissions s
-                        SET snapshot=jsonb_set(s.snapshot::jsonb,'{attachments}', COALESCE((
-                            SELECT jsonb_agg(item ORDER BY pos) FROM
-                                jsonb_array_elements(s.snapshot::jsonb->'attachments') WITH ORDINALITY AS refs(item,pos)
-                            WHERE NOT (item->>'id'=ANY(?::text[]))), '[]'::jsonb))::text
-                        WHERE s.user_id=? AND EXISTS (SELECT 1 FROM jsonb_array_elements(s.snapshot::jsonb->'attachments') item
-                            WHERE item->>'id'=ANY(?::text[]))""", (list(identifiers),user['id'],list(identifiers)))
-                agent=db.execute('SELECT profile FROM avatar_records WHERE user_id=?',(user['id'],)).fetchone()
-                if agent:
-                    content=json.loads(agent['profile'])
-                    if any(ref['id'] in identifiers for ref in content.get('attachments',[])):
-                        content['attachments']=[ref for ref in content['attachments'] if ref['id'] not in identifiers]
-                        db.execute('UPDATE avatar_records SET profile=? WHERE user_id=?',(dump(content),user['id']))
-                if identifiers:
+                    checksums = FilesRepository.attachment_checksums(db, user['id'], sorted(identifiers))
+                    if self.detach_source_attachments is not None:
+                        self.detach_source_attachments(db, user['id'], sorted(identifiers))
+                    if self.remove_profile_references is not None:
+                        self.remove_profile_references(db, user['id'], identifiers)
                     chat_directory = ConversationBlobs(self.database)
-                    reference_paths = [chat_directory.path(user['id'],r['conversation_id'],r['id']+'.blob') for r in db.execute(
-                        'SELECT id,conversation_id FROM chat_files WHERE user_id=? AND source_animation_id=ANY(?::text[])',
-                        (user['id'],list(identifiers)))]
-                db.executemany('DELETE FROM attachments WHERE id=? AND user_id=?',[(item,user['id']) for item in identifiers])
+                    copies = FilesRepository.derived_chat_files(db, user['id'], sorted(identifiers))
+                    reference_paths = [chat_directory.path(user['id'], row['conversation_id'], row['id'] + '.blob')
+                                       for row in copies]
+                    if self.drop_files:
+                        self.drop_files(db, user['id'], 'profile', sorted(identifiers))
+                        self.drop_files(db, user['id'], 'chat', [row['id'] for row in copies])
+                    FilesRepository.delete_attachments(db, user['id'], sorted(identifiers))
+                    missing_hashes = FilesRepository.missing_parse_sources(db, user['id'], checksums)
+                    delete_parse_cache(db, user['id'], missing_hashes)
                 event(db,user['id'],user['username'],'删除资料文件夹及全部内容' if folder_path is not None else '删除资料文件及全部说明',folder_path if folder_path is not None else identifier or str(len(identifiers)),actor_id=user['id'])
                 # 原件只在磁盘暂存；提交失败原路恢复，避免大文件回滚占用内存。
                 for item in sorted(identifiers):
-                    path=self.directory.new(user['id'],item+'.blob')
+                    path=self.directory.path(user['id'], item + '.blob')
                     stage(path)
         clean_removed((None,path) for path in reference_paths)
         return {'changed_count':len(identifiers),'retained':False,'deleted':True,'last_modified_at':modified,'updated_at':modified}

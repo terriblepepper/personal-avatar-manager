@@ -3,17 +3,20 @@ from avatar.core.user_storage import ConversationBlobs
 import asyncio
 import json
 import os
-import time
 import uuid
 from weakref import WeakValueDictionary
 from contextlib import contextmanager, nullcontext
+from collections import defaultdict
 from fastapi import HTTPException
-from avatar.core.chat_messages import existing_user_table, message_query
+from avatar.contracts.db import AccountScope, PairAccountScope, ServiceScope
+from avatar.core.database_access import database_access
 from avatar.core.db import now
 from avatar.core.execution import finish_on_cancel
 from avatar.files.library.attachments import AttachmentService
+from avatar.files.repository import FilesRepository
+from avatar.models.repository import delete_parse_cache
 from avatar.files.uploads.validation import check_chat_upload_size, inspect_file
-from avatar.files.conversation.resources import ConversationResources, original_hashes, reference_count, PROMOTED_ID, OUTPUT_TYPES
+from avatar.files.conversation.resources import ConversationResources, original_hashes, reference_count, OUTPUT_TYPES
 from avatar.files.uploads.buffer import upload_buffer, upload_work, write_original, clean_removed
 from avatar.files.library.folders import validate_path, renamed_filename
 from avatar.files.parsing.images import jpeg_bytes
@@ -27,8 +30,9 @@ class ChatFiles(ConversationResources):
     # 职责：保存依赖并确定私有文件目录。
     # 输入：attachments 可省略，仅清理路径时无需共享解析器。
     # 结果与约束：构造不创建原件，不扫描其他账户。
-    def __init__(self, database, attachments=None):
+    def __init__(self, database, attachments=None, *, workspace_access=None):
         self.database=database
+        self.workspace_access = workspace_access
         self.attachments=attachments or AttachmentService(database, recover=False)
         self.directory=ConversationBlobs(database)
         self.promotion_locks=WeakValueDictionary()
@@ -36,44 +40,34 @@ class ChatFiles(ConversationResources):
     # 职责：确认会话属于当前用户且为可见的 Web 父会话。
     # 输入：db 为当前事务，conversation_id 来自页面选择。
     # 结果与约束：不能用子会话、协议会话或他人 ID 上传、管理附件；占用中的会话拒绝变更。
+    def session(self, db, user_id, conversation_id, editable=False):
+        return self.workspace_access.authorize(db, user_id, conversation_id, editable)
+
     @staticmethod
-    def session(db, user_id, conversation_id, editable=False):
-        row=db.execute("SELECT * FROM chat_conversations WHERE id=? AND parent_id IS NULL AND platform='web'",(conversation_id,)).fetchone()
-        if not row:raise HTTPException(404,'会话不存在')
-        shared = db.execute("SELECT scope,scope_id FROM agent_shared_workspaces WHERE conversation_id=?",(conversation_id,)).fetchone() if row['channel']=='peer' else None
-        if shared:
-            table,key=('agent_task_members','task_id') if shared['scope']=='task' else ('agent_session_members','session_id')
-            if not db.execute(f"SELECT 1 FROM {table} WHERE {key}=? AND user_id=? AND hidden=0",(shared['scope_id'],user_id)).fetchone():
-                raise HTTPException(404,'会话不存在')
-        elif row['user_id']!=user_id:
-            raise HTTPException(404,'会话不存在')
-        if editable and row['lease_until']>time.time():raise HTTPException(409,'会话正在处理，请等待回答完成')
-        if shared and shared['scope']=='task':
-            task=db.execute("SELECT status,expires_at FROM agent_dialogues WHERE id=?",(shared['scope_id'],)).fetchone()
-        elif row['channel']=='peer' and not shared:
-            task=db.execute("""SELECT d.status,d.expires_at FROM agent_task_members m
-                JOIN agent_dialogues d ON d.id=m.task_id WHERE m.resource_conversation_id=? AND m.user_id=?
-                AND d.delivery_mode<>'message' AND m.hidden=0
-                AND NOT EXISTS(SELECT 1 FROM agent_session_members s WHERE s.resource_conversation_id=m.resource_conversation_id)
-                ORDER BY d.expires_at DESC NULLS FIRST LIMIT 1""",
-                (conversation_id,user_id)).fetchone()
-        else:
-            task=None
-        if task and task['status']=='ended':
-            if task['expires_at'] and db.execute("SELECT avatar_utc_time(?)<=CURRENT_TIMESTAMP",(task['expires_at'],)).fetchone()[0]:
-                raise HTTPException(410,'任务工作区已过期')
-            if editable:raise HTTPException(409,'已结束任务的工作区仅可查看或转存')
-        return row
+    def _write_scope(user_id, owner):
+        return AccountScope(user_id) if user_id == owner else PairAccountScope(user_id, owner)
+
+    def _storage_write(self, user_id, owner):
+        if database_access()[0] != user_id:
+            raise HTTPException(404, '会话不存在')
+        if owner == user_id:
+            return self.database.write(AccountScope(user_id))
+        return self.database.write(ServiceScope('Edit an authorized shared chat original'), advisory_lock_key=owner)
+
+    def require_editable(self, user_id, conversation_id):
+        with self.database.read(AccountScope(user_id)) as db:
+            self.session(db, user_id, conversation_id, editable=True)
+
+    def require_owned(self, user_id, conversation_id, file_id):
+        with self.database.read(AccountScope(user_id)) as db:
+            return self.owned(db, user_id, conversation_id, file_id)
 
     def model_catalog(self, db, owner, conversation):
         owner=self.session(db, owner, conversation)["user_id"]
         cards = []
         offset = 0
         while len(cards) < 20:
-            rows = db.execute("""SELECT id,filename,filename AS relative_path,left(description,300) AS description,
-                content_type,animation_metadata,'chat' AS source,origin,size FROM chat_files
-                WHERE user_id=? AND conversation_id=? AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)
-                ORDER BY created_at DESC,id LIMIT 20 OFFSET ?""",(owner,conversation,offset)).fetchall()
+            rows = FilesRepository.chat_catalog(db, owner, conversation, offset)
             cards.extend(dict(row) for row in rows if self.directory.available_in(owner,conversation,row['id'],row['size']))
             if len(rows)<20:
                 break
@@ -82,20 +76,6 @@ class ChatFiles(ConversationResources):
 
     def discover(self, owner, conversation, query, offset, outputs=(), *, grants=None):
         # Material cards keep the library original; uploaded and generated cards live in chat_files.
-        chat_rows="""SELECT id,filename,left(description,300) AS description,content_type,
-                   animation_metadata::jsonb->>'title' AS title,origin,'chat' AS source,created_at AS stamp,size
-            FROM chat_files WHERE user_id=? AND conversation_id=?
-              AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)"""
-        shared_rows=""" UNION ALL
-            SELECT a.id,a.filename,left(a.caption,300),a.content_type,a.animation_metadata::jsonb->>'title',
-                   'material','profile',links.stamp,a.size
-            FROM (SELECT l.attachment_id,max(m.created_at) AS stamp FROM {messages} m
-                  JOIN chat_message_materials l ON l.message_id=m.id WHERE m.user_id=? AND m.conversation_id=?
-                  GROUP BY l.attachment_id) links
-            JOIN attachments a ON a.id=links.attachment_id AND a.user_id=?"""
-        selection=""") SELECT id,filename,description,content_type,title,origin,source,size FROM originals
-          WHERE strpos(lower(concat_ws(' ',filename,description,title,content_type,id)),lower(?))>0
-          ORDER BY stamp DESC,id LIMIT ? OFFSET ?"""
         def page(db, term, start):
             staged=[{'id':item['id'],'filename':item['filename'],'origin':'generated','source':'chat',
                      'delivery_state':'staged','can_read':False}
@@ -106,9 +86,9 @@ class ChatFiles(ConversationResources):
             if cursor<len(staged):
                 return {'items':items,'next_offset':cursor}
             while True:
-                page_params = (*params,term,11,max(0,cursor-len(staged)))
-                rows = (message_query(db, message_table, sql, page_params) if message_table
-                        else db.execute(sql, page_params)).fetchall()
+                rows = FilesRepository.discover_chat_originals(
+                    db, owner, storage_owner, conversation, term, 11, max(0, cursor-len(staged)), verified_grants,
+                )
                 for row in rows:
                     present = (self.attachments.directory.available(owner,row['id'],row['size']) if row['source']=='profile'
                                else self.directory.available_in(storage_owner,conversation,row['id'],row['size']))
@@ -119,25 +99,14 @@ class ChatFiles(ConversationResources):
                     cursor+=1
                 if len(rows)<11:
                     return {'items':items,'next_offset':None}
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(owner)) as db:
             storage_owner=self.session(db,owner,conversation)['user_id']
-            params=(storage_owner,conversation)
-            originals=chat_rows
-            message_table = existing_user_table(db, owner) if grants is None else None
-            if message_table:
-                originals+=shared_rows
-                params+=owner,conversation,owner
-            if grants is not None:
-                originals+=""" AND EXISTS(SELECT 1 FROM jsonb_each_text(?::jsonb) g
-                    WHERE g.key=chat_files.id AND g.value=chat_files.sha256)"""
-                params+=(json.dumps(grants(db)),)
-            sql='WITH originals AS ('+originals+selection
-            committed=set()
+            verified_grants = json.dumps(grants(db)) if grants is not None else None
+            committed = set()
             if outputs:
-                ids=tuple(item['id'] for item in outputs)
-                rows=db.execute(f"SELECT id FROM chat_files WHERE user_id=? AND conversation_id=? AND id IN ({','.join('?' for _ in ids)})",
-                                (storage_owner,conversation,*ids))
-                committed={row['id'] for row in rows}
+                ids = [item['id'] for item in outputs]
+                rows = FilesRepository.chat_originals(db, storage_owner, conversation, ids)
+                committed = {row['id'] for row in rows}
             result=page(db,query.strip(),offset)
             if query.strip() and offset==0 and not result['items']:
                 result=page(db,'',0)
@@ -148,23 +117,20 @@ class ChatFiles(ConversationResources):
     # 输入：user_id/conversation_id 为已登录账户和父会话。
     # 结果与约束：不输出提取全文、原件路径或其他会话内容；提供引用、发送和转存状态。
     def list(self, user_id, conversation_id):
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(user_id)) as db:
             storage_owner=self.session(db,user_id,conversation_id)['user_id']
-            rows = db.execute(f"""SELECT f.id,f.conversation_id,f.filename,f.content_type,f.size,f.created_at,
-                f.description,f.origin,f.source_label,f.expires_at,f.referenced,f.animation_metadata,
-                EXISTS(SELECT 1 FROM chat_file_usages u WHERE u.file_id=f.id) AS sent,
-                f.origin='attachment' AND EXISTS(SELECT 1 FROM agent_shared_workspaces w WHERE w.conversation_id=f.conversation_id)
-                  AND EXISTS(SELECT 1 FROM agent_task_files a WHERE a.file_id=f.id) AS shared_attachment,
-                {PROMOTED_ID} AS promoted_id
-                FROM chat_files f WHERE f.user_id=? AND f.conversation_id=?
-                  AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP) ORDER BY f.created_at,f.id""",
-                (user_id,storage_owner,conversation_id))
+            rows = FilesRepository.chat_list(db, user_id, storage_owner, conversation_id)
+            attachments = [row['id'] for row in rows if row['origin'] == 'attachment']
+            shared = self.workspace_access.shared_attachment_ids(
+                db, storage_owner, conversation_id, attachments,
+            ) if attachments else set()
             items = []
             for row in rows:
                 if not self.directory.available_in(storage_owner,row['conversation_id'],row['id'],row['size']):
                     continue
                 item = dict(row)
                 item.pop('conversation_id')
+                item['shared_attachment'] = row['id'] in shared
                 if item['promoted_id'] and not self.attachments.directory.available(user_id,item['promoted_id']):
                     item['promoted_id']=None
                 item.update(json.loads(item.pop('animation_metadata')))
@@ -191,7 +157,7 @@ class ChatFiles(ConversationResources):
         metadata = {}
         if html_animation:
             metadata['html_mode'] = html_mode
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(user['id'])) as db:
             storage_owner=self.session(db,user['id'],conversation_id,editable=True)['user_id']
         identifier=str(uuid.uuid4())
         path=self.directory.path(storage_owner,conversation_id,identifier+'.blob',create=True)
@@ -204,10 +170,10 @@ class ChatFiles(ConversationResources):
                 encoded=jpeg_bytes(path)
                 with os.fdopen(os.open(preview,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as stream:stream.write(encoded)
                 status='vision_ready'
-            with self.database.connect(write=True, account_scope=storage_owner) as db:
+            with self._storage_write(user['id'], storage_owner) as db:
                 if self.session(db,user['id'],conversation_id,editable=True)['user_id']!=storage_owner:
                     raise HTTPException(409,'文件工作区已改变，请重试')
-                candidates=db.execute("SELECT id,size,sha256,md5 FROM chat_files WHERE user_id=? AND conversation_id=? AND (sha256=? OR sha256='') AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)",(storage_owner,conversation_id,sha)).fetchall()
+                candidates = FilesRepository.chat_duplicate_candidates(db, storage_owner, conversation_id, sha)
                 for candidate in candidates:
                     old_md5=candidate['md5']
                     if not old_md5 or not candidate['sha256'] or old_md5!=md5:
@@ -215,17 +181,23 @@ class ChatFiles(ConversationResources):
                         if not original.exists():continue
                         previous_sha,old_md5=original_hashes(original,candidate['size'])
                         if previous_sha!=sha:continue
-                        db.execute('UPDATE chat_files SET sha256=?,md5=? WHERE id=?',(sha,old_md5,candidate['id']))
+                        FilesRepository.chat_digests(db, storage_owner, candidate['id'], sha, old_md5)
+                        if self.attachments.refresh_file:
+                            self.attachments.refresh_file(db, storage_owner, 'chat', [candidate['id']])
                     if old_md5==md5:raise HTTPException(409,'该文件已在当前会话中，无需重复引用或上传')
-                referenced = not temporary and reference_count(db,conversation_id)<5
+                referenced = not temporary and reference_count(db,storage_owner,conversation_id)<5
                 if not temporary and not referenced and origin=='reference':
                     raise HTTPException(413,'同时引用文件最多五个，请先关闭不需要的引用')
-                db.execute('INSERT INTO chat_files(id,user_id,conversation_id,filename,content_type,size,extracted_text,extraction_status,created_at,referenced) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                           (identifier,storage_owner,conversation_id,filename,mime,len(data),extracted,status,now(),int(referenced)))
-                db.execute('UPDATE chat_files SET parse_checked=1,extraction_version=1,sha256=?,md5=?,animation_metadata=? WHERE id=?',
-                           (sha,md5,json.dumps(metadata,ensure_ascii=False),identifier))
-                db.execute('UPDATE chat_files SET origin=?,description=?,source_label=? WHERE id=?',(origin,description,source_label,identifier))
-                if temporary:db.execute("UPDATE chat_files SET origin='attachment',referenced=0,expires_at=coalesce(expires_at,datetime('now','+7 days')) WHERE id=?",(identifier,))
+                FilesRepository.store_chat_file(
+                    db, identifier=identifier, owner=storage_owner, conversation=conversation_id, filename=filename,
+                    mime=mime, size=len(data), extracted=extracted, status=status, created=now(),
+                    origin='attachment' if temporary else origin, description=description, source_label=source_label,
+                    sha=sha, md5=md5, referenced=referenced, parse_checked=True, extraction_version=1,
+                    metadata=json.dumps(metadata, ensure_ascii=False),
+                    expiring=temporary or self.session(db, user['id'], conversation_id)['channel'] == 'peer',
+                )
+                if self.attachments.register_file:
+                    self.attachments.register_file(db, storage_owner, 'chat', identifier)
         except BaseException:
             discard_original(path)
             preview.unlink(missing_ok=True)
@@ -240,10 +212,7 @@ class ChatFiles(ConversationResources):
 
     def owned_many(self, db, user_id, conversation_id, identifiers):
         owner = self.session(db,user_id,conversation_id)['user_id']
-        rows = {row['id']: row for row in db.execute("""SELECT * FROM chat_files
-            WHERE id=ANY(?::text[]) AND user_id=? AND conversation_id=?
-            AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)""",
-            (identifiers,owner,conversation_id))}
+        rows = {row['id']: row for row in FilesRepository.chat_originals(db, owner, conversation_id, identifiers)}
         result = []
         for identifier in identifiers:
             row = rows.get(identifier)
@@ -258,10 +227,17 @@ class ChatFiles(ConversationResources):
     @contextmanager
     def deleting(self, db, rows, *, workspaces=()):
         paths = []
+        checksums = defaultdict(set)
         for row in rows:
             for suffix in ('.blob','.jpg'):
                 paths.append(self.directory.path(row['user_id'],row['conversation_id'],row['id']+suffix))
-            db.execute('DELETE FROM chat_files WHERE id=?',(row['id'],))
+            if self.attachments.drop_files:
+                self.attachments.drop_files(db, row['user_id'], 'chat', [row['id']])
+            FilesRepository.delete_chat_file(db, row['user_id'], row['id'])
+            if row['sha256']:
+                checksums[row['user_id']].add(row['sha256'])
+        for owner, candidates in checksums.items():
+            delete_parse_cache(db, owner, FilesRepository.missing_parse_sources(db, owner, candidates))
         # Callers exit the DB transaction before this context. A rollback leaves originals in place.
         yield
         clean_removed((None,path) for path in paths)
@@ -275,7 +251,7 @@ class ChatFiles(ConversationResources):
         validate_path(folder,root=True)
         async with self.promotion_locks.setdefault(user['id'],asyncio.Lock()):
             def owned():
-                with self.database.connect() as db:return self.owned(db,user['id'],conversation_id,file_id)
+                with self.database.read(AccountScope(user['id'])) as db:return self.owned(db,user['id'],conversation_id,file_id)
             row=await asyncio.to_thread(owned)
             filename=row['filename'] if new_name is None else renamed_filename(row['filename'],new_name)
             try:
@@ -296,16 +272,17 @@ class ChatFiles(ConversationResources):
                     digest, md5 = created['sha256'], created['md5']
                 def mark_promoted():
                     nonlocal linked
-                    scope = user['id'] if row['user_id'] == user['id'] else None
-                    with self.database.connect(write=True, account_scope=scope) as db:
+                    with self.database.write(self._write_scope(user['id'], row['user_id'])) as db:
                         self.owned(db,user['id'],conversation_id,file_id)
                         if row['content_type'] == 'text/html' and json.loads(row['animation_metadata']).get('html_mode') in ('2d','3d'):
-                            db.execute('UPDATE attachments SET animation_metadata=? WHERE id=? AND user_id=?',
-                                       (row['animation_metadata'],created['id'],user['id']))
+                            FilesRepository.set_attachment_animation(
+                                db, user['id'], created['id'], row['animation_metadata'],
+                            )
                         if row['user_id']==user['id']:
-                            db.execute('UPDATE chat_files SET promoted_id=?,sha256=?,md5=? WHERE id=?',(created['id'],digest,md5,file_id))
+                            FilesRepository.chat_digests(db, row['user_id'], file_id, digest, md5,
+                                                         promoted_id=created['id'])
                         elif not row['sha256'] or not row.get('md5'):
-                            db.execute('UPDATE chat_files SET sha256=?,md5=? WHERE id=?',(digest,md5,file_id))
+                            FilesRepository.chat_digests(db, row['user_id'], file_id, digest, md5)
                     linked=True
                 await upload_work(mark_promoted)
             except BaseException:
@@ -318,25 +295,22 @@ class ChatFiles(ConversationResources):
     # 结果与约束：跨账户/不存在 ID 返回 404，已关闭引用的旧请求返回 409；最多五份。
     def selected(self, user_id, session, selected, *, persistent=True, db=None):
         parent=session['parent_id'] or session['id']
-        with (self.database.connect() if db is None else nullcontext(db)) as db:
+        with (self.database.read(AccountScope(user_id)) if db is None else nullcontext(db)) as db:
             self.session(db,user_id,parent)
             current=[self.owned(db,user_id,parent,identifier) for identifier in dict.fromkeys(selected)]
             if any(not row['referenced'] or row['origin']=='attachment' for row in current):raise HTTPException(409,'文件引用已关闭，请刷新会话后重新发送')
             if persistent:
-                return [dict(row) for row in db.execute("SELECT * FROM chat_files WHERE user_id=? AND conversation_id=? AND referenced=1 AND origin!='attachment' AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP) ORDER BY created_at,id LIMIT 5",(user_id,parent)) if self.directory.available_in(user_id,row['conversation_id'],row['id'],row['size'])]
-            table = existing_user_table(db, user_id)
-            history = message_query(db, table, '''SELECT f.* FROM chat_files f WHERE f.user_id=? AND f.conversation_id=? AND (
-                EXISTS(SELECT 1 FROM chat_file_usages u JOIN {messages} m ON m.id=u.message_id WHERE u.file_id=f.id AND m.conversation_id=?)
-                OR EXISTS(SELECT 1 FROM {messages} m WHERE m.id=f.generated_message_id AND m.conversation_id=?))
-                AND f.referenced=1 AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP) ORDER BY f.created_at DESC LIMIT 5''',
-                (user_id,parent,session['id'],session['id'])).fetchall() if table else []
+                return [row for row in FilesRepository.chat_selected(db, user_id, parent)
+                        if self.directory.available_in(user_id,row['conversation_id'],row['id'],row['size'])]
+            history = FilesRepository.history_references(db, user_id, parent, session['id'])
+
         return (current+[dict(row) for row in history if row['id'] not in selected and self.directory.available_in(user_id,row['conversation_id'],row['id'],row['size'])])[:5]
 
     @contextmanager
     def edit_session(self, user_id, conversation_id):
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(user_id)) as db:
             owner = self.session(db,user_id,conversation_id,editable=True)['user_id']
-        with self.database.connect(write=True, account_scope=owner) as db:
+        with self._storage_write(user_id, owner) as db:
             if self.session(db,user_id,conversation_id,editable=True)['user_id'] != owner:
                 raise HTTPException(409,'文件工作区已改变，请重试')
             yield db
@@ -346,9 +320,10 @@ class ChatFiles(ConversationResources):
         with self.edit_session(user_id,conversation_id) as db:
             row=self.owned(db,user_id,conversation_id,file_id)
             if row['origin']=='attachment':raise HTTPException(409,'发送附件不能设置为持续引用，请先转存到资料库')
-            if enabled and not row['referenced'] and reference_count(db,conversation_id)>=5:
+            if enabled and not row['referenced'] and reference_count(db,row['user_id'],conversation_id)>=5:
                 raise HTTPException(413,'同时引用文件最多五个')
-            db.execute('UPDATE chat_files SET referenced=? WHERE id=?',(int(enabled),file_id))
+            if FilesRepository.set_chat_reference(db, row['user_id'], file_id, enabled) and self.attachments.refresh_file:
+                self.attachments.refresh_file(db, row['user_id'], 'chat', [file_id])
         return self.list(user_id,conversation_id)
 
     # 职责：保存会话原件的补充说明，作为无法 OCR 时的用户文字依据。
@@ -356,6 +331,7 @@ class ChatFiles(ConversationResources):
     # 结果与约束：归属和租约再次校验，不宣称说明代表文件真实内容，不改个人资料副本。
     def describe(self,user_id,conversation_id,file_id,description):
         with self.edit_session(user_id,conversation_id) as db:
-            self.owned(db,user_id,conversation_id,file_id)
-            db.execute('UPDATE chat_files SET description=? WHERE id=?',(description,file_id))
+            row = self.owned(db,user_id,conversation_id,file_id)
+            if FilesRepository.set_chat_description(db, row['user_id'], file_id, description) and self.attachments.refresh_file:
+                self.attachments.refresh_file(db, row['user_id'], 'chat', [file_id])
         return self.list(user_id,conversation_id)

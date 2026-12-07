@@ -7,6 +7,7 @@ from wit_acps_task_runtime.authorization import AipAuthorization
 
 from avatar.protocols.tasks.store import SystemTaskStore
 from avatar.protocols.transport.access import LoggedDirectPartnerComponent
+from avatar.runtime.ops_repository import SystemManagementRepository
 
 
 class SystemPartnerHandler(LoggedDirectPartnerComponent):
@@ -25,7 +26,8 @@ class SystemPartnerHandler(LoggedDirectPartnerComponent):
             await emitter.emit_audit(body.model_dump(by_alias=True, exclude_none=True))
 
         authorization = AipAuthorization(directory=self.directory, audit=audit_decision)
-        self.tasks = SystemTaskStore(self.management, self.aic, ctx.get(TASK_AUDIT), authorization)
+        self.tasks = SystemTaskStore(self.management, self.aic, ctx.get(TASK_AUDIT), authorization,
+                                     repository=SystemManagementRepository(self.management.database, self.aic))
         await ctx.effect(lambda: self.tasks.close, label='system-management-tasks')
         await self.tasks.open()
 

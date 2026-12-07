@@ -1,18 +1,29 @@
 """Private knowledge workspace and its account overview."""
 
+import json
+
+from fastapi import HTTPException
+
+from avatar.accounts.auth import require_admin
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.contracts.soul_sampling import SoulSamplingPort
 from avatar.knowledge.assets import KnowledgeAssetStore
+from avatar.knowledge.active_soul_repository import approved_soul_id
+from avatar.knowledge import repository
+from avatar.knowledge.soul_document import utc_stamp
 from avatar.knowledge.builds import SoulBuildService
 from avatar.knowledge.everos_memory import EverOSMemory
 from avatar.knowledge.learning import StyleLearning
 from avatar.knowledge.media import MAX_ASSET
 from avatar.knowledge.question_bank import QuestionBank
 from avatar.knowledge.library import folders
+from avatar.knowledge.repository import KnowledgeRepository
 
 
 class KnowledgeService(SoulBuildService):
-    def __init__(self, database, chat):
+    def __init__(self, database, chat, *, sampling: SoulSamplingPort | None = None):
         assets=KnowledgeAssetStore(database,chat)
-        super().__init__(assets,QuestionBank(database),StyleLearning(assets),EverOSMemory(assets))
+        super().__init__(assets,QuestionBank(database),StyleLearning(assets,sampling),EverOSMemory(assets))
         # Existing routes and workers use these private-asset operations on the workspace.
         self.directory=assets.directory
         self.upload_lock=assets.upload_lock
@@ -26,11 +37,35 @@ class KnowledgeService(SoulBuildService):
         self.delete_asset=assets.delete_asset
         self.batch=assets.batch
 
+    def list_assets(self, user):
+        with self.database.read(AccountScope(user['id'])) as db:
+            return KnowledgeRepository.assets(db, user['id'])
+
+    def review_source(self, reviewer, identifier, asset_id):
+        require_admin(reviewer)
+        with self.database.read(ServiceScope('Download Soul review source')) as db:
+            asset = KnowledgeRepository.review_source(db, identifier, asset_id)
+        if asset is None:
+            raise HTTPException(404, '审核素材不存在')
+        return self.assets.asset_file(asset)
+
+    def review_detail(self, reviewer, identifier):
+        require_admin(reviewer)
+        with self.database.read(ServiceScope('Read Soul review detail'), repeatable_read=True) as db:
+            row = KnowledgeRepository.review_build(db, identifier)
+            if row is None:
+                raise HTTPException(404, '审核记录不存在')
+            item = self.decode(row)
+            ids = item['asset_ids']
+            assets = {asset['id']: asset for asset in KnowledgeRepository.review_assets(db, row['user_id'], ids)}
+        prefix = f'/api/admin/review-queue/soul/{identifier}/assets/'
+        return {'kind': 'soul', **item, 'snapshot': json.loads(row['profile_snapshot']),
+                'assets': [{**assets[asset_id], 'download_url': prefix + asset_id}
+                           for asset_id in ids if asset_id in assets]}
+
     @staticmethod
     def project_build(row):
-        import json
-
-        item = dict(row)
+        item = {key:utc_stamp(value) for key,value in dict(row).items()}
         for key, fallback in (('asset_ids','[]'),('document','{}'),('interview','[]'),('question_plan','[]'),('bank_answers','{}')):
             item[key] = json.loads(item.get(key) or fallback)
         if item['question_plan'] and not item['bank_answers']:
@@ -41,37 +76,25 @@ class KnowledgeService(SoulBuildService):
         return item
 
     def build_detail(self,user_id,identifier):
-        from fastapi import HTTPException
-
-        with self.database.connect() as db:
-            row = db.execute("""SELECT id,status,origin,prompt,updated_at,created_at,stage,progress,error,reason,phase,
-                asset_ids,interview_rounds,document,interview,question_plan,bank_answers FROM soul_builds
-                WHERE user_id=? AND id=?""",(user_id,identifier)).fetchone()
+        with self.database.read(AccountScope(user_id)) as db:
+            row=repository.build_detail(db,user_id,identifier)
         if not row:
             raise HTTPException(404,'构建记录不存在')
         return self.project_build(row)
 
     def view(self,user_id):
-        with self.database.connect() as db:
-            assets=[dict(r) for r in db.execute('SELECT * FROM knowledge_assets WHERE user_id=? ORDER BY created_at DESC',(user_id,))]
-            active=db.execute('SELECT build_id FROM active_souls WHERE user_id=?',(user_id,)).fetchone()
-            active_id=active[0] if active else None
-            builds=[self.project_build(r) for r in db.execute("""
-                SELECT id,status,origin,prompt,updated_at,created_at,stage,progress,error,reason,phase,asset_ids,interview_rounds,
-                    CASE WHEN id=? OR status IN ('ready','pending') THEN document END AS document,
-                    CASE WHEN status='waiting_user' THEN interview END AS interview,
-                    CASE WHEN status='waiting_user' THEN question_plan END AS question_plan,
-                    CASE WHEN status='waiting_user' THEN bank_answers END AS bank_answers
-                FROM soul_builds WHERE user_id=? AND (origin!='learning' OR id=?)
-                ORDER BY id IS NOT DISTINCT FROM ? DESC,created_at DESC,id LIMIT 100""",(active_id,user_id,active_id,active_id))]
+        with self.database.read(AccountScope(user_id),repeatable_read=True) as db:
+            assets=KnowledgeRepository.assets(db,user_id)
+            active_id=approved_soul_id(db,user_id)
+            builds=[self.project_build(row) for row in repository.build_summaries(db,user_id,active_id)]
             builds.sort(key=lambda row:row['created_at'],reverse=True)
-            learned=db.execute('SELECT updated_at FROM style_learning_memory WHERE user_id=?',(user_id,)).fetchone()
-            learning=db.execute("SELECT id,status,stage,error,updated_at FROM soul_builds WHERE user_id=? AND origin='learning' ORDER BY created_at DESC LIMIT 1",(user_id,)).fetchone()
+            learned=repository.learned_at(db,user_id)
+            learning=repository.last_learning(db,user_id)
             categories=[{'id':r['id'],'name':r['name'],'count':r['available']} for r in self.bank.categories(db) if r['active']]
-            previous=db.execute("SELECT prompt FROM soul_builds WHERE user_id=? AND origin NOT IN ('learning','model_refresh') ORDER BY created_at DESC LIMIT 1",(user_id,)).fetchone()
+            previous=repository.last_prompt(db,user_id)
             tree=folders(self,user_id,db)
             model=self.chat.service.models.get(user_id,db)['model_config']
-        return {'quota':{'used_bytes':sum(r['size'] for r in assets if not r['source_attachment_id']),'limit_bytes':MAX_ASSET},
-                'folders':tree,'learning':{**(dict(learning) if learning else {}),'learned_at':learned[0] if learned else None},
+        return {'quota':{'used_bytes':sum(row['size'] for row in assets if not row['source_attachment_id']),'limit_bytes':MAX_ASSET},
+                'folders':tree,'learning':{**(learning or {}),'learned_at':utc_stamp(learned)},
                 'soul_id':user_id,'assets':assets,'builds':builds,'active_build_id':active_id,'question_categories':categories,
-                'last_prompt':previous[0] if previous else '', 'model':model}
+                'last_prompt':previous, 'model':model}

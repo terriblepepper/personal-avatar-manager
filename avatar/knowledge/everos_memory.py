@@ -8,15 +8,22 @@ import re
 import sys
 from pathlib import Path
 from fastapi import HTTPException
+from avatar.accounts.repository import AccountRepository
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.core.database_access import account_database_access, database_access
 from avatar.core.db import dump,now
 from avatar.models.embedding import EmbeddingSettings,embed,require_embedding
 from avatar.models.artifact_cache import fingerprint as cache_signature
 from avatar.core.config import ROOT
 from avatar.core.execution import run_blocking
+from avatar.models.model_config import model_key
 from avatar.models.usage import record_usage
 from avatar.core.postgres import PostgresDatabase
-from avatar.knowledge import everos_storage
-from avatar.knowledge.memory_files import project_directory, tree_nodes
+from avatar.knowledge import everos_repository
+from avatar.knowledge.memory_files import project_directory, project_for_build, tree_nodes
+from avatar.knowledge import repository
+from avatar.knowledge.repository import media_assets
+from avatar.knowledge.active_soul_repository import approved_soul_id
 from avatar.core.user_storage import user_root
 from avatar.files.parsing.images import image_input
 from avatar.knowledge.model_refresh import target
@@ -27,6 +34,7 @@ from avatar.knowledge.style_traits import StyleTraits, style_document, ProfileIn
 class EverOSMemory:
     def __init__(self,knowledge):
         self.knowledge=knowledge
+        self.gc_after_owner = ''
 
     def scope(self,user_id):
         owner=hashlib.sha256(user_id.encode()).hexdigest()
@@ -34,18 +42,18 @@ class EverOSMemory:
         if root.is_symlink():raise HTTPException(409,'记忆目录归属异常，已停止访问')
         return owner,root
 
-    project = staticmethod(everos_storage.project_for_build)
+    project = staticmethod(project_for_build)
 
     async def tree(self,user_id,identifier=None):
         def current_build():
-            with self.knowledge.database.connect() as db:
-                active=db.execute('SELECT build_id FROM active_souls WHERE user_id=?',(user_id,)).fetchone()
-                row=db.execute('SELECT * FROM soul_builds WHERE user_id=? AND id=?',(user_id,identifier)).fetchone() if identifier else db.execute('SELECT b.* FROM active_souls a JOIN soul_builds b ON b.id=a.build_id AND b.user_id=a.user_id WHERE a.user_id=?',(user_id,)).fetchone()
+            with self.knowledge.database.read(AccountScope(user_id)) as db:
+                active=approved_soul_id(db,user_id)
+                row=repository.owned_build(db,user_id,identifier) if identifier else repository.current_build(db,user_id)
             owner,root=self.scope(user_id)
             if identifier and not row:raise HTTPException(404,'soul 修订记录不存在')
             if not row:return {'build_id':None,'revision':'','nodes':[]}
             nodes = tree_nodes(project_directory(root,owner,self.project(dict(row))),owner)
-            return {'build_id':row['id'],'active_build_id':active[0] if active else '',
+            return {'build_id':row['id'],'active_build_id':active or '',
                     'revision':hashlib.sha256(dump(nodes).encode()).hexdigest(),'nodes':nodes}
         return await run_blocking(current_build)
 
@@ -72,13 +80,13 @@ class EverOSMemory:
 
     def _prepare_compile(self,row,config,evidence):
         k=self.knowledge
-        with k.database.connect() as db:
-            if not db.execute('SELECT 1 FROM soul_builds WHERE id=? AND user_id=?',(row['id'],row['user_id'])).fetchone():raise HTTPException(404,'记忆构建不存在')
+        with account_database_access(row['user_id']), k.database.read(AccountScope(row['user_id'])) as db:
+            if not repository.owned_build(db,row['user_id'],row['id']):raise HTTPException(404,'记忆构建不存在')
             embedding=EmbeddingSettings.current(db,row['user_id'])
             require_embedding(embedding)
             approved=approved_style(db,row['user_id']) if not row.get('rebuild') and row['origin']!='learning' else None
-            base=db.execute('SELECT b.* FROM active_souls a JOIN soul_builds b ON b.id=a.build_id AND b.user_id=a.user_id WHERE a.user_id=?',(row['user_id'],)).fetchone()
-            learned=db.execute("SELECT * FROM soul_builds WHERE user_id=? AND origin='learning' AND status='approved' AND observations!='[]' ORDER BY created_at DESC LIMIT 1",(row['user_id'],)).fetchone() if row['origin']=='learning' else None
+            base=repository.current_build(db,row['user_id'])
+            learned=repository.last_learned(db,row['user_id']) if row['origin']=='learning' else None
         tree=row.get('memory_tree') or {}
         if isinstance(tree,str):tree=json.loads(tree)
         if tree.get('edits') and tree.get('base_build','')!=(base['id'] if base else ''):raise HTTPException(409,'生效记忆已更新，请重新打开记忆树后修订')
@@ -97,18 +105,15 @@ class EverOSMemory:
         project='build-'+hashlib.sha256(row['id'].encode()).hexdigest()[:32]
         media_inputs={};media=[]
         if embedding.get('multimodal_enabled'):
-            with k.database.connect() as db:
-                sources="id IN (SELECT value FROM json_each(?))"
-                params=[row['user_id'],dump(row.get('asset_ids',[]))]
+            with account_database_access(row['user_id']), k.database.read(AccountScope(row['user_id'])) as db:
+                selected = list(row.get('asset_ids',[]))
                 if base and not row.get('rebuild') and not refresh:
-                    sources+=" OR id IN (SELECT value FROM json_each(?))"
-                    params.append(base['asset_ids'])
-                assets=[dict(asset) for asset in db.execute(
-                    "SELECT * FROM knowledge_assets WHERE user_id=? AND mime LIKE 'image/%' AND ("+sources+")",params)]
+                    selected.extend(json.loads(base['asset_ids']))
+                assets=media_assets(db,row['user_id'],selected)
             for asset in assets:
                 marker='AVATAR_MEDIA_'+asset['id'].replace('-','')
                 if k.directory.available(row['user_id'],asset['id']):
-                    media_inputs[marker]=k.directory.new(row['user_id'],asset['id']+'.blob')
+                    media_inputs[marker]=k.directory.path(row['user_id'],asset['id']+'.blob')
                     if asset['id'] in row.get('asset_ids',[]) and (not refresh or refresh['embedding']):
                         caption=row.get('asset_captions',{}).get(asset['id'],asset['caption']) if refresh else asset['caption']
                         media.append({'marker':marker,'filename':asset['filename'],'caption':caption})
@@ -126,8 +131,8 @@ class EverOSMemory:
                 raise HTTPException(409,'记忆源目录归属异常')
             if not directory.is_dir():
                 # 只为能对应到本账户且从未确认过记忆的旧项目回退。
-                with k.database.connect() as db:
-                    matches=[item for item in db.execute('SELECT id,origin,memory_tree,memory_fingerprint FROM soul_builds WHERE user_id=?',(row['user_id'],)) if self.project(dict(item))==source]
+                with account_database_access(row['user_id']), k.database.read(AccountScope(row['user_id'])) as db:
+                    matches=[item for item in repository.project_references(db,row['user_id']) if self.project(dict(item))==source]
                 if not matches or any(item['memory_fingerprint'] for item in matches):
                     raise HTTPException(409,'记忆源目录缺失，请恢复已确认的源项目')
                 source=''
@@ -148,8 +153,8 @@ class EverOSMemory:
         if row.get('memory_fingerprint')==fingerprint:
             return None,embedding,fingerprint,media_inputs
         payload={**inputs,'root':str(root.resolve()),'source_id':fingerprint}
-        with k.database.connect(write=True,account_scope=row['user_id']) as db:
-            if not db.execute("UPDATE soul_builds SET memory_tree=? WHERE id=? AND user_id=? AND status='running'",(dump(tree),row['id'],row['user_id'])).rowcount:
+        with account_database_access(row['user_id']), k.database.write(AccountScope(row['user_id'])) as db:
+            if not repository.record_memory_tree(db,row['user_id'],row['id'],dump(tree)):
                 raise asyncio.CancelledError()
         return payload,embedding,fingerprint,media_inputs
 
@@ -161,43 +166,47 @@ class EverOSMemory:
         project=payload.get('project','')
         if not re.fullmatch(r'(?:learning|build-[a-f0-9]{32})',project):
             raise HTTPException(409,'记忆项目标识无效')
-        scope=(hashlib.sha256(user_id.encode()).hexdigest(),payload.get('index_signature',''))
         if operation=='ensure':return {'ready':True}
+        owner, service = database_access()
+        if owner is not None and owner != user_id and not service:
+            raise HTTPException(403,'记忆作用域不匹配，已停止访问')
+        scope = everos_repository.EverOSScope(user_id, payload.get('index_signature',''))
         write=operation not in ('existing_vectors','has_episode_vectors','search','profile')
-        with database.connect(write=write,account_scope=user_id if write else None) as db:
-            if operation=='queue_upsert':return {'upserted':everos_storage.queue_upsert(db,scope,project,payload.get('rows',[]))}
-            if operation=='queue_sync':return {'queued':everos_storage.queue_sync(db,scope,project,payload.get('rows',[]),resume=payload.get('resume',False))}
-            if operation=='queue_claim':return {'rows':everos_storage.queue_claim(db,scope,project,payload.get('limit',50))}
-            if operation=='queue_complete':everos_storage.queue_complete(db,scope,project,payload.get('rows',[]));return {'completed':True}
-            if operation=='existing_vectors':return {'rows':everos_storage.existing_vectors(db,scope,project,payload.get('md_path'))}
-            if operation=='has_episode_vectors':return {'ready':everos_storage.has_episode_vectors(db,scope,project)}
-            if operation=='archive_rows':return {'archived':everos_storage.archive_rows(db,scope,payload.get('table',''),payload.get('rows',[]),payload.get('source_schema',''))}
-            if operation=='archive_blob':return {'stored':everos_storage.archive_blob(db,scope,payload.get('kind',''),payload.get('record_id',''),bytes.fromhex(payload.get('payload_hex','')),payload.get('media_type',''))}
-            if operation=='archive_source':everos_storage.archive_source(db,scope,payload.get('table',''),payload.get('source_schema',''),payload.get('source_count',0),payload.get('digest',''));return {'archived':True}
-            if operation=='copy_vectors':return {'copied':everos_storage.copy_vectors(db,scope,payload.get('source',''),project)}
-            if operation=='upsert_file':return {'upserted':everos_storage.upsert_file_vectors(db,scope,project,payload.get('md_path',''),payload.get('records',[]))}
-            if operation=='delete_file':return {'deleted':everos_storage.delete_file_vectors(db,scope,project,payload.get('md_path',''))}
-            if operation=='replace':return {'replaced':everos_storage.replace_vectors(db,scope,project,payload.get('records',[]))}
-            if operation=='vector_begin':everos_storage.vector_begin(db,scope,project,payload.get('generation',''));return {'begun':True}
-            if operation=='vector_chunk':return {'staged':everos_storage.vector_chunk(db,scope,project,payload.get('generation',''),payload.get('records',[]))}
-            if operation=='vector_commit_file':return {'committed':everos_storage.vector_commit_file(db,scope,project,payload.get('generation',''),payload.get('md_path',''))}
-            if operation=='vector_commit':return {'committed':everos_storage.vector_commit(db,scope,project,payload.get('generation',''))}
-            if operation=='search':return {'rows':everos_storage.search_vectors(db,scope,project,payload.get('query',''),payload.get('method','keyword'),payload.get('embedding'),payload.get('limit',6),payload.get('include_profile',False),payload.get('query_tokens'))}
-            if operation=='profile':return {'row':everos_storage.get_profile(db,scope,project)}
+        transaction = database.write if write else database.read
+        with account_database_access(user_id), transaction(AccountScope(user_id)) as db:
+            if operation=='queue_upsert':return {'upserted':everos_repository.queue_upsert(db,scope,project,payload.get('rows',[]))}
+            if operation=='queue_sync':return {'queued':everos_repository.queue_sync(db,scope,project,payload.get('rows',[]),resume=payload.get('resume',False))}
+            if operation=='queue_claim':return {'rows':everos_repository.queue_claim(db,scope,project,payload.get('limit',50))}
+            if operation=='queue_complete':everos_repository.queue_complete(db,scope,project,payload.get('rows',[]));return {'completed':True}
+            if operation=='existing_vectors':return {'rows':everos_repository.existing_vectors(db,scope,project,payload.get('md_path'))}
+            if operation=='has_episode_vectors':return {'ready':everos_repository.has_episode_vectors(db,scope,project)}
+            if operation=='archive_rows':return {'archived':everos_repository.archive_rows(db,scope,payload.get('table',''),payload.get('rows',[]),payload.get('source_schema',''))}
+            if operation=='archive_blob':return {'stored':everos_repository.archive_blob(db,scope,payload.get('kind',''),payload.get('record_id',''),bytes.fromhex(payload.get('payload_hex','')),payload.get('media_type',''))}
+            if operation=='archive_source':everos_repository.archive_source(db,scope,payload.get('table',''),payload.get('source_schema',''),payload.get('source_count',0),payload.get('digest',''));return {'archived':True}
+            if operation=='copy_vectors':return {'copied':everos_repository.copy_vectors(db,scope,payload.get('source',''),project)}
+            if operation=='upsert_file':return {'upserted':everos_repository.upsert_file_vectors(db,scope,project,payload.get('md_path',''),payload.get('records',[]))}
+            if operation=='delete_file':return {'deleted':everos_repository.delete_file_vectors(db,scope,project,payload.get('md_path',''))}
+            if operation=='replace':return {'replaced':everos_repository.replace_vectors(db,scope,project,payload.get('records',[]))}
+            if operation=='vector_begin':everos_repository.vector_begin(db,scope,project,payload.get('generation',''));return {'begun':True}
+            if operation=='vector_chunk':return {'staged':everos_repository.vector_chunk(db,scope,project,payload.get('generation',''),payload.get('records',[]))}
+            if operation=='vector_commit_file':return {'committed':everos_repository.vector_commit_file(db,scope,project,payload.get('generation',''),payload.get('md_path',''))}
+            if operation=='vector_commit':return {'committed':everos_repository.vector_commit(db,scope,project,payload.get('generation',''))}
+            if operation=='search':return {'rows':everos_repository.search_vectors(db,scope,project,payload.get('query',''),payload.get('method','keyword'),payload.get('embedding'),payload.get('limit',6),payload.get('include_profile',False),payload.get('query_tokens'))}
+            if operation=='profile':return {'row':everos_repository.get_profile(db,scope,project)}
         raise HTTPException(422,'未知 EverOS 存储操作')
 
     def _scope_user(self,payload,user_id):
         claimed=payload['owner']
         if not isinstance(claimed,str) or not re.fullmatch('[0-9a-f]{64}',claimed):
             raise HTTPException(403,'记忆作用域不匹配，已停止访问')
-        with self.knowledge.database.connect() as db:
-            if user_id is None:
-                # Older internal callers supply only the hashed scope. Return one owner to Python.
-                account=db.execute("SELECT id FROM users WHERE encode(sha256(convert_to(id,'UTF8')),'hex')=? LIMIT 1",(claimed,)).fetchone()
-            else:
-                account=db.execute('SELECT id FROM users WHERE id=?',(user_id,)).fetchone()
-        if not account:raise HTTPException(403,'未知记忆所有者')
-        uid=account[0]
+        actor, service = database_access()
+        if not service and actor is not None and actor != user_id:
+            raise HTTPException(403,'记忆作用域不匹配，已停止访问')
+        with self.knowledge.database.read(ServiceScope('Resolve EverOS storage owner')) as db:
+            uid = (AccountRepository.by_owner_hash(db, claimed) if user_id is None else
+                   AccountRepository.lookup_id(db, user_id))
+        if not uid:
+            raise HTTPException(403,'未知记忆所有者')
         owner,private_root=self.scope(uid)
         root=private_root.resolve()
         if claimed!=owner or root.is_symlink() or Path(payload['root'])!=root:
@@ -245,8 +254,8 @@ class EverOSMemory:
                         if row is not None:
                             await run_blocking(worker.progress,row['id'],worker.percent,worker.stage,user_id=uid)
                             def save_result():
-                                with k.database.connect(write=True,account_scope=uid) as db:
-                                    changed=db.execute("UPDATE soul_builds SET memory_context=?,memory_fingerprint=? WHERE id=? AND user_id=? AND status='running'",(dump(result),fingerprint,row['id'],uid)).rowcount
+                                with account_database_access(uid), k.database.write(AccountScope(uid)) as db:
+                                    changed=repository.record_memory_result(db,uid,row['id'],dump(result),fingerprint)
                                     if not changed:raise asyncio.CancelledError()
                             await run_blocking(save_result)
                         completed=True
@@ -305,7 +314,8 @@ class EverOSMemory:
                             value = await run_blocking(image_input,matches[0]) if len(matches)==1 else text
                             inputs.append(value)
                         async def generate(batch):
-                            vectors,usage=await embed(k.chat.model_client,embedding,k.chat.service.vault.decrypt(embedding['encrypted_key']),batch,retry_uncertain=False)
+                            embedding_key = await run_blocking(model_key,k.chat.service.vault,embedding)
+                            vectors,usage=await embed(k.chat.model_client,embedding,embedding_key,batch,retry_uncertain=False)
                             await run_blocking(record_usage,k.database,uid,embedding,usage,'soul_embedding')
                             return vectors
                         vectors=await k.chat.rag.cache.vectors(row['user_id'],embedding,inputs,generate,kind='soul_vector')

@@ -7,15 +7,24 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from avatar.accounts.repository import AccountRepository
+from avatar.contracts.db import ServiceScope
+from avatar.conversation.identity_repository import ConversationIdentityRepository
 from avatar.core.config import Settings
-from avatar.core.database_access import service_database_access
 from avatar.core.db import Database
+from avatar.profiles.provision_repository import audit_profile_event
+from avatar.runtime.schema import has_existing_account
 from avatar.profiles.entity_lifecycle import EntityLifecycleService
+from avatar.profiles.repository import ProfileRepository
+from avatar.protocols.registration.lifecycle import RegistrationLifecycle
+from avatar.protocols.registration.entity import staged_entity_metadata
+from avatar.protocols.transport.endpoints import entity_endpoint, entity_oidc_identity
 
 
 async def execute(args):
     settings = Settings.from_env()
-    with service_database_access(), Database.open_existing(settings.data_dir, settings.database_url, service_url=settings.database_service_url) as database:
+    with Database.open_existing(settings.data_dir, settings.database_url, service_url=settings.database_service_url,
+                            existing_account=has_existing_account, audit=audit_profile_event) as database:
         await manage(args, settings, database)
 
 
@@ -23,15 +32,9 @@ async def manage(args, settings, database):
     if args.action in ('plan','plan-sni'):
         if args.execute:
             raise ValueError('plan-sni 只读，不允许 --execute')
-        from avatar.protocols.transport.endpoints import entity_endpoint, entity_oidc_identity
-        from avatar.protocols.registration.entity import staged_entity_metadata
-        with database.connect() as db:
-            rows = db.execute('SELECT user_id,aic FROM avatar_records ORDER BY user_id').fetchall()
+        with database.read(ServiceScope('Preview personal identity endpoint')) as db:
+            rows = ProfileRepository.identity_inventory(db, user_id=args.user_id, demo_only=args.all_demo)
             for row in rows:
-                if args.user_id and row['user_id'] != args.user_id:
-                    continue
-                if args.all_demo and not row['aic'].startswith('DEMO-'):
-                    continue
                 endpoint = entity_endpoint(settings,row['user_id'],allocate=False,db=db)
                 staged = staged_entity_metadata(settings.data_dir, row['user_id']) or {}
                 print(json.dumps({'user_id': row['user_id'], 'current_aic': row['aic'],
@@ -39,20 +42,22 @@ async def manage(args, settings, database):
                                   'entityMeta': entity_oidc_identity(settings, row['user_id'], db=db),
                                   'notice': '只读规划；未分配端口仅展示当前可用候选，执行注册时在事务内固定端口'}, ensure_ascii=False))
         return
-    service = EntityLifecycleService(database, settings)
-    with database.connect() as db:
-        admin = db.execute('SELECT * FROM users WHERE is_root=1').fetchone()
+    service = EntityLifecycleService(
+        database, settings, RegistrationLifecycle(database, settings=settings), ConversationIdentityRepository(),
+    )
+    with database.read(ServiceScope('Select personal identity maintenance candidates')) as db:
+        admin = AccountRepository.root_actor(db)
         if not admin:
             raise ValueError('根管理员尚未初始化')
         if args.all_demo:
             if args.action != 'register':
                 raise ValueError('--all-demo 仅用于首次 Demo 迁移')
-            users = [r['user_id'] for r in db.execute("SELECT user_id FROM avatar_records WHERE aic LIKE 'DEMO-%' AND identity_status='active' ORDER BY created_at")]
+            users = [r['user_id'] for r in ProfileRepository.identity_inventory(db, demo_only=True, active_only=True)]
         elif args.user_id:
             users = [args.user_id]
         else:
             raise ValueError('请指定 --user-id 或 register --all-demo')
-        if db.execute("SELECT 1 FROM avatar_identity_jobs WHERE status='running'").fetchone():
+        if ProfileRepository.running_identity_job(db):
             raise ValueError('有维护任务正在执行，请等待后台完成，不要并行启动运维程序')
     for user_id in users:
         service.enqueue(dict(admin), user_id, args.action)
@@ -60,9 +65,9 @@ async def manage(args, settings, database):
     if args.execute:
         while await service.once():
             pass
-    with database.connect() as db:
+    with database.read(ServiceScope('Read personal identity maintenance results')) as db:
         for user_id in users:
-            job = db.execute('SELECT action,status,error FROM avatar_identity_jobs WHERE user_id=? ORDER BY created_at DESC LIMIT 1', (user_id,)).fetchone()
+            job = ProfileRepository.latest_identity_job(db, user_id)
             print(json.dumps({'user_id': user_id, **dict(job)}, ensure_ascii=False))
 
 

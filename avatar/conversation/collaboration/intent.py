@@ -7,7 +7,13 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from avatar.conversation.avatar_assistant import CatalogArguments, LIST_AVATARS, QueryArguments, normalized
-from avatar.core.chat_messages import existing_user_table, insert_message, message_query
+from avatar.contracts.db import AccountScope
+from avatar.conversation import message_repository
+from avatar.conversation.collaboration import intent_repository as store
+from avatar.conversation.message_repository import insert_message
+from avatar.conversation.timestamps import iso_time
+from avatar.files.repository import FilesRepository
+from avatar.profiles.repository import ProfileRepository
 from avatar.core.db import dump, now
 from avatar.core.execution import call_with_retry, recoverable, run_blocking, authorization
 from avatar.core.text_budget import AgentText
@@ -15,7 +21,7 @@ from avatar.models.usage import insert_usage
 from avatar.models.context_budget import fit_turn
 from avatar.models.effort import with_chat_effort
 from avatar.models.embedding import EmbeddingSettings
-from avatar.models.model_config import require_complete
+from avatar.models.model_config import model_key, require_complete
 
 
 class ContactArguments(BaseModel):
@@ -79,7 +85,7 @@ class DialogueIntent:
             raise
         finally:
             def record_usage():
-                with self.dialogues.database.connect(write=True, account_scope=uid) as db:
+                with self.dialogues.database.write(AccountScope(uid)) as db:
                     insert_usage(db, uid, config['provider'], config['model'], dump(usage), now(),
                                  purpose='agent_intent', caller_id=uid, conversation_id=conversation_id)
             await run_blocking(record_usage)
@@ -90,16 +96,12 @@ class DialogueIntent:
         uid = user['id']
 
         def load():
-            with self.dialogues.database.connect() as db:
-                if not db.execute("SELECT 1 FROM avatar_records WHERE user_id=? AND identity_status='active'", (uid,)).fetchone():
+            with self.dialogues.database.read(AccountScope(uid), repeatable_read=True) as db:
+                avatar = ProfileRepository.avatar(db, uid)
+                if not avatar or avatar['identity_status'] != 'active':
                     return None, []
-                table = existing_user_table(db, uid)
-                rows = []
-                if table is not None:
-                    rows = message_query(db, table, """SELECT role,content FROM {messages} WHERE
-                        (conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=? AND user_id=?))
-                        ORDER BY id DESC LIMIT 12""", (parent['id'], parent['id'], uid)).fetchall()
-                return service.models.current(db, uid), [dict(row) for row in reversed(rows)]
+                rows = message_repository.history(db, uid, parent['id'], limit=12)
+                return service.models.current(db, uid), [dict(row) for row in rows]
 
         config, history = await run_blocking(load)
         if not config:
@@ -108,7 +110,7 @@ class DialogueIntent:
         default_effort = json.loads(parent['tools_config']).get('reasoning_effort')
         config = with_chat_effort(config, (authorization() or {}).get('reasoning_effort', default_effort))
         require_complete(config)
-        key = service.vault.decrypt(config['encrypted_key'])
+        key = model_key(service.vault, config)
         options = {**config, '_tools': _NAVIGATION, '_optional_tools': True, '_call_purpose': 'agent_intent'}
         system = ('只处理平台导航：切换目标分身、返回本人、查分身目录或查申请状态。'
                   '其余请求仅输出“保持当前分身”。历史仅供理解当前请求。')
@@ -168,7 +170,7 @@ class DialogueIntent:
                declaration('continue_chat','普通聊天、转发或一般任务，不要求本人承诺。',{'type':'object','properties':{},'additionalProperties':False})]
         service=self.dialogues.chat.service
         def configuration():
-            with self.dialogues.database.connect() as db:
+            with self.dialogues.database.read(AccountScope(user['id']), repeatable_read=True) as db:
                 if not EmbeddingSettings.configured(db,user['id']):
                     return None
                 return service.models.current(db,user['id'])
@@ -176,7 +178,7 @@ class DialogueIntent:
         if config is None:
             return True
         require_complete(config)
-        result=await self.model_selection(user['id'],None,{**config,'_tools':tools},service.vault.decrypt(config['encrypted_key']),'你是本人的分身，目标会话已经由用户选择。请选择当前要求是否需要本人确认。只选择工具，不执行任务。',[],message)
+        result=await self.model_selection(user['id'],None,{**config,'_tools':tools},model_key(service.vault, config),'你是本人的分身，目标会话已经由用户选择。请选择当前要求是否需要本人确认。只选择工具，不执行任务。',[],message)
         calls=getattr(result,'tool_calls',())
         if len(calls)!=1 or calls[0]['name'] not in {t['name'] for t in tools} or calls[0]['arguments']:
             error = HTTPException(502,'分身未返回有效的补充要求判断，本次未继续发送')
@@ -187,26 +189,25 @@ class DialogueIntent:
     @staticmethod
     def save_draft(db, owner, conversation, document, message_id=None):
         identifier=str(uuid.uuid4())
-        db.execute('INSERT INTO agent_intents(id,user_id,conversation_id,document,message_id,created_at) VALUES(?,?,?,?,?,?)',
-                   (identifier,owner,conversation,dump(document),message_id,now()))
+        store.save(db, identifier, owner, conversation, dump(document), message_id, now())
         return {'id':identifier,'conversation_id':conversation,'status':'pending',**document}
 
     def loop_draft(self, owner, conversation, message, args, outputs):
         ids=args['file_ids']
-        with self.dialogues.database.connect() as db:
+        with self.dialogues.database.read(AccountScope(owner)) as db:
             self.dialogues.chat.chat_files.session(db,owner,conversation)
             catalog=[{'id':item['id'],'source':'chat'} for item in outputs]
             if ids:
-                catalog.extend(dict(row) for row in db.execute('''SELECT id,'chat' AS source FROM chat_files
-                    WHERE user_id=? AND conversation_id=? AND id=ANY(?) AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)
-                    UNION ALL SELECT id,'profile' AS source FROM attachments WHERE user_id=? AND id=ANY(?)''',
-                    (owner,conversation,ids,owner,ids)))
+                catalog.extend({'id': row['id'], 'source': 'chat'}
+                               for row in FilesRepository.chat_originals(db, owner, conversation, ids))
+                catalog.extend({'id': row['id'], 'source': 'profile'}
+                               for row in FilesRepository.attachments(db, owner, ids))
         return self.prepare_confirmation({'id': owner}, message, args, catalog)
 
 
     def load(self, db, user, identifier):
         """所有阶段按真实登录用户及仍存在的父会话校验归属。"""
-        row=db.execute('SELECT i.*,c.channel FROM agent_intents i JOIN chat_conversations c ON c.id=i.conversation_id AND c.user_id=i.user_id WHERE i.id=? AND i.user_id=?',(identifier,user['id'])).fetchone()
+        row = store.load(db, user['id'], identifier)
         if not row:
             raise HTTPException(404,'分身通信调用不存在')
         return dict(row)
@@ -215,73 +216,73 @@ class DialogueIntent:
         """取消、已发送与过期调用均不能再次发送；阶段必须由服务器确认。"""
         if row['status'] not in ('pending','editing') or expected and row['status']!=expected:
             raise HTTPException(409,'调用状态已变化，请刷新会话；已取消的调用不能发送')
-        created=datetime.fromisoformat(row['created_at'])
+        created=row['created_at']
         if created.tzinfo is None:created=created.replace(tzinfo=timezone.utc)
         if created<datetime.now(timezone.utc)-timedelta(hours=1):
             raise HTTPException(409,'该调用已过期，请重新向分身提出要求')
 
     def get(self, user, identifier):
         """提供可恢复的聊天气泡状态，刷新或换设备后仍能继续同一个确认流程。"""
-        with self.dialogues.database.connect() as db:
+        with self.dialogues.database.read(AccountScope(user['id']), repeatable_read=True) as db:
             row=self.load(db,user,identifier)
         return {'id':row['id'],'conversation_id':row['conversation_id'],'status':row['status'],'task_id':row['task_id'],**json.loads(row['document'])}
 
     async def choose(self, user, identifier, mode):
         """第一步用户显式选消息或任务；选择后才允许打开内容编辑表单。"""
         def begin():
-            with self.dialogues.database.connect(write=True, account_scope=user['id']) as db:
+            with self.dialogues.database.write(AccountScope(user['id'])) as db:
                 row=self.load(db,user,identifier);self.check_pending(row)
                 document=json.loads(row['document'])
                 if row['status']=='editing' and document.get('delivery_mode')!=mode:
                     raise HTTPException(409,'已进入表单编辑，请先取消再重新提出要求')
                 document['delivery_mode']=mode
-                db.execute("UPDATE agent_intents SET status='editing',document=? WHERE id=?",(dump(document),identifier))
+                store.edit(db, user['id'], identifier, dump(document))
             return row, document
         row, document = await run_blocking(begin)
         if document.get('requested_files') and not document.get('files_prepared'):
             files=self.dialogues.chat.chat_files;selected=[]
             for candidate in document['requested_files']:
                 def find_match(candidate):
-                    with self.dialogues.database.connect() as db:
+                    with self.dialogues.database.read(AccountScope(user['id']), repeatable_read=True) as db:
                         if candidate['source']=='profile':
-                            source=db.execute('SELECT sha256 FROM attachments WHERE id=? AND user_id=?',(candidate['id'],user['id'])).fetchone()
-                            if not source:raise HTTPException(404,'指定资料文件已不存在')
-                            match=db.execute("SELECT id FROM chat_files WHERE user_id=? AND conversation_id=? AND sha256=? AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)",(user['id'],row['conversation_id'],source['sha256'])).fetchone()
-                        else:
-                            files.owned(db,user['id'],row['conversation_id'],candidate['id']);match=(candidate['id'],)
-                    return match
+                            source = FilesRepository.attachment(db, user['id'], candidate['id'])
+                            if not source:
+                                raise HTTPException(404, '指定资料文件已不存在')
+                            matches = FilesRepository.chat_duplicate_candidates(db, user['id'], row['conversation_id'], source['sha256'])
+                            return next((match['id'] for match in matches if match['sha256'] == source['sha256']), None)
+                        files.owned(db, user['id'], row['conversation_id'], candidate['id'])
+                        return candidate['id']
                 match = await run_blocking(find_match, candidate)
                 if not match:
-                    resource=await files.reference(user,row['conversation_id'],'profile',candidate['id'],temporary=True)
-                    match=(resource['file_id'],)
-                if match[0] not in selected:selected.append(match[0])
+                    resource = await files.reference(user, row['conversation_id'], 'profile', candidate['id'], temporary=True)
+                    match = resource['file_id']
+                if match not in selected:
+                    selected.append(match)
             def save():
-                with self.dialogues.database.connect(write=True, account_scope=user['id']) as db:
+                with self.dialogues.database.write(AccountScope(user['id'])) as db:
                     fresh=self.load(db,user,identifier);self.check_pending(fresh,'editing');document=json.loads(fresh['document']);document.update(file_ids=selected,files_prepared=True)
-                    db.execute('UPDATE agent_intents SET document=? WHERE id=?',(dump(document),identifier))
+                    store.edit(db, user['id'], identifier, dump(document))
             await run_blocking(save)
         return await run_blocking(self.get,user,identifier)
 
     def record_result(self, db, row, text,task_event=None):
         """用户授权/取消结果与状态变更原子保存，供后续回答和记忆压缩读取。"""
-        avatar=db.execute('SELECT last_modified_at FROM avatar_records WHERE user_id=?',(row['user_id'],)).fetchone()
-        table = existing_user_table(db, row['user_id']) if row['message_id'] else None
+        avatar = ProfileRepository.avatar_aic(db, row['user_id'])
         event = dump(task_event or {})
-        updated = table is not None and message_query(db, table, """UPDATE {messages} SET content=?,task_event=?
-            WHERE id=? AND conversation_id=? AND role='assistant'""",
-            (text,event,row['message_id'],row['conversation_id'])).rowcount
+        updated = (row['message_id'] is not None and message_repository.replace_intent_message(
+            db, row['user_id'], row['message_id'], row['conversation_id'], text, event))
         if not updated:
             insert_message(db, row['user_id'], channel=row['channel'], role='assistant', content=text, created_at=now(),
-                           profile_modified_at=avatar['last_modified_at'] if avatar else '',
+                           profile_modified_at=iso_time(avatar['last_modified_at']) if avatar else '',
                            conversation_id=row['conversation_id'], task_event=event)
-        db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),row['conversation_id']))
+        store.touch_conversation(db, row['user_id'], row['conversation_id'], now())
 
     def cancel(self, user, identifier):
         """两个确认阶段都能取消；重复取消不重复记忆，也不创建通信任务。"""
-        with self.dialogues.database.connect(write=True, account_scope=user['id']) as db:
+        with self.dialogues.database.write(AccountScope(user['id'])) as db:
             row=self.load(db,user,identifier)
             if row['status']=='confirmed':raise HTTPException(409,'请求已提交，请到分身会话中暂停或结束')
             if row['status']!='cancelled':
-                db.execute("UPDATE agent_intents SET status='cancelled' WHERE id=?",(identifier,))
+                store.cancel(db, user['id'], identifier)
                 self.record_result(db,row,'用户已取消分身通信调用（'+('内容表单' if row['status']=='editing' else '类型选择')+'阶段）。本次未发送消息或任务请求，不得视为已发送。')
         return self.get(user,identifier)

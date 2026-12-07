@@ -13,9 +13,10 @@ from avatar.accounts.auth import prune_auth_limits
 from avatar.core.text_budget import fits_text_budget
 from avatar.core.db import dump, now
 from avatar.core.execution import AgentNeedsInput, execution_guard, finish_on_cancel, run_blocking
-from avatar.conversation.loop.runtime import prepare_checkpoint, resume_safe
-from avatar.conversation.tools.reply_artifacts import without_source_footer
-from avatar.conversation.loop.store import RunConflict, RunStore
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.contracts.ports import RunConflict, TurnExecutionPort
+from avatar.profiles.repository import ProfileRepository
+from avatar.protocols.repository import PersonalExecutionAuthority, PersonalTaskRepository
 from avatar.protocols.transport.delegated import prune_peer_command_times
 from avatar.protocols.identity.ontology import AVATAR_SKILL_IDS
 from avatar.protocols.tasks import personal_turns as turns
@@ -25,7 +26,7 @@ from avatar.protocols.tasks.town_auth import TownUserAuthorization
 from avatar.protocols.tasks.town_public import TownPublicAuthorization
 from avatar.protocols.tasks.town_files import TownFiles
 from avatar.protocols.tasks.visitor_quota import charge_visitor, visitor_busy
-from avatar.protocols.tasks.guest_maintenance import expire_guests, expired_guest
+from avatar.protocols.tasks.guest_maintenance import expire_guests, expired_guest, guest_cutoff
 from avatar.protocols.tasks.town_answer import answer_town
 from avatar.protocols.tasks.town_progress import WORKING_TIMEOUT, WorkingProgress, working_snapshot
 
@@ -40,8 +41,10 @@ class PersonalTaskService:
     # 职责：保存领域服务与跨分身模型并发上限。
     # 输入：chat 为现有问答服务，settings 提供固定 OIDC 配置。
     # 结果与约束：复用原记忆压缩及 BYOK，最多同时生成 8 条协议回答；用户必须通过独立 OIDC 鉴权。
-    def __init__(self, chat, settings):
+    def __init__(self, chat, settings, *, turn_execution: TurnExecutionPort | None = None, peer_dialogues=None):
         self.chat, self.database = chat, chat.service.database
+        self.turn_execution = turn_execution or getattr(chat, 'turn_execution', None)
+        self.peer_dialogues = peer_dialogues
         self.limit = asyncio.Semaphore(8)
         self.admission_locks = WeakValueDictionary()
         self.accepting = set()
@@ -62,7 +65,7 @@ class PersonalTaskService:
 
     async def maintenance(self):
         while True:
-            for action, args in ((prune_auth_limits, (self.database,)), (prune_direct, (self.database,)), (self.expire_guests, ()),
+            for action, args in ((prune_auth_limits, (self.database,)), (prune_direct, (self.database, self.turn_execution)), (self.expire_guests, ()),
                                  (prune_peer_command_times, (self.database,))):
                 try:
                     await run_blocking(action, *args)
@@ -74,20 +77,22 @@ class PersonalTaskService:
     # 输入：应用启动时调用一次。
     # 结果与约束：只回收过期执行权，等原调用者重新鉴权后续跑。
     def recover(self):
-        if getattr(self,'peer_dialogues',None):self.peer_dialogues.recover()
-        with self.database.connect(write=True) as db:
-            for row in db.execute("""SELECT task_number,peer_aic,direct_peer,document,deadline FROM avatar_aip_tasks
-                WHERE (document::jsonb->'status'->>'state')='working' AND (deadline IS NULL OR deadline<=?)""",
-                (time.time(),)).fetchall():
-                if not expired_guest(row):
-                    turns.interrupt_in(db, row, json.loads(row['document']))
+        if self.peer_dialogues:
+            self.peer_dialogues.recover()
+        while True:
+            with self.database.write(ServiceScope('Recover expired personal task writers')) as db:
+                rows = PersonalTaskRepository.recoverable(db, time.time(), guest_cutoff(), 100)
+                for row in rows:
+                    turns.interrupt_in(self.turn_execution, db, row, json.loads(row['document']))
+            if len(rows) < 100:
+                break
 
     # 职责：校验固定端点仍对应已激活的正式个人分身。
     # 输入：user_id/AIC 由已接纳监听器固定，不能从提问或 metadata 覆盖。
     # 结果与约束：同时核对数据库所有者、AIC、本地身份状态及账户状态；注销排队后立即拒绝新请求。
     def target(self, user_id, aic):
-        with account_database_access(user_id), self.database.connect() as db:
-            row = db.execute("SELECT a.*,u.username,u.account_status FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE a.user_id=? AND a.aic=? AND a.identity_status='active' AND u.account_status='active'", (user_id, aic)).fetchone()
+        with account_database_access(user_id), self.database.read(AccountScope(user_id)) as db:
+            row = ProfileRepository.protocol_target(db, user_id, aic)
             if not row or aic.startswith('DEMO-'):
                 raise ManagementTaskError(-32003, '个人分身身份当前不可用')
             return dict(row)
@@ -132,16 +137,13 @@ class PersonalTaskService:
         return skills
 
     @staticmethod
-    def task_row(db, scope, *, replace_expired=False):
-        aic, peer, group, session, task = scope
-        rows = db.execute("""SELECT * FROM avatar_aip_tasks WHERE local_aic=? AND peer_aic=? AND group_id=? AND task_id=?
-                             AND (session_id=? OR (session_id='' AND (document::jsonb->>'sessionId')=?))""",
-                          (aic, peer, group, task, session, session)).fetchall()
+    def task_row(db, scope, user_id, *, replace_expired=False):
+        rows = PersonalTaskRepository.matches(db, user_id, scope)
         if len(rows) > 1:
             raise ManagementTaskError(-32602, '请提供原任务会话标识')
         if rows and expired_guest(rows[0]):
             if replace_expired:
-                db.execute('DELETE FROM avatar_aip_tasks WHERE task_number=?', (rows[0]['task_number'],))
+                PersonalTaskRepository.delete(db, user_id, rows[0]['task_number'])
             return None
         return rows[0] if rows else None
 
@@ -165,7 +167,7 @@ class PersonalTaskService:
         for product in result.get('products') or ():
             for index, item in enumerate(product.get('dataItems', ())):
                 if item.get('type') == 'text' and '引用来源' in item['text']:
-                    product['dataItems'][index] = {**item, 'text': without_source_footer(item['text'])}
+                    product['dataItems'][index] = {**item, 'text': self.turn_execution.without_source_footer(item['text'])}
         if command['command'] in ('start','get','continue') and any(
                 (item.get('metadata') or {}).get('inlineHtml') for product in (result.get('products') or ())
                 for item in product.get('dataItems',())):
@@ -223,11 +225,11 @@ class PersonalTaskService:
         except asyncio.CancelledError:
             if not task.cancelled() or asyncio.current_task().cancelling():
                 raise
-            return await run_blocking(self._public_result, scope)
+            return await run_blocking(self._public_result, scope, user_id)
 
-    def _public_result(self, scope):
-        with self.database.connect() as db:
-            row = self.task_row(db,scope)
+    def _public_result(self, scope, user_id):
+        with self.database.read(AccountScope(user_id)) as db:
+            row = self.task_row(db, scope, user_id)
             if not row:
                 raise ManagementTaskError(-32001,'原任务已删除')
             return turns.public_result(json.loads(row['document']))
@@ -278,8 +280,8 @@ class PersonalTaskService:
     def _admit(self, command, context, user_id, aic, target, principal, public, scope, operation, session):
         scope_peer = scope[1]
         if operation == 'get':
-            with self.database.connect() as db:
-                row = self.task_row(db, scope)
+            with self.database.read(AccountScope(user_id)) as db:
+                row = self.task_row(db, scope, user_id)
                 if not row:
                     raise ManagementTaskError(-32001, '当前调用者和会话中没有该任务')
                 document = json.loads(row['document'])
@@ -289,14 +291,14 @@ class PersonalTaskService:
                 lease_valid = deadline > time.time() if deadline is not None else not working
                 if lease_valid and not (saved.get('restart') or saved.get('user_question')):
                     return 'view', (*scope[:3], row['session_id'], scope[4]), turns.public_result(document)
-        with ExitStack() as cleanup, self.database.connect(write=True, account_scope=user_id) as db:
+        with ExitStack() as cleanup, self.database.write(AccountScope(user_id)) as db:
             return self.admit_in(db, cleanup, command, context, user_id, aic, target, principal,
                                  public, scope, operation, session)
 
     def admit_in(self, db, cleanup, command, context, user_id, aic, target, principal, public, scope, operation, session,
                  *, receipt_accepted_at=None):
         scope_peer = scope[1]
-        row = self.task_row(db, scope, replace_expired=(operation == 'start'))
+        row = self.task_row(db, scope, user_id, replace_expired=(operation == 'start'))
         max_concurrent = self.settings.town_gateway_concurrency if public and principal.get('shared_gateway') else 1
         run = {}
         deliveries = []
@@ -312,7 +314,7 @@ class PersonalTaskService:
                 cleanup.callback(self.discard,row['task_number'],deliveries)
             # The lease holder can have newer model progress than the last persisted checkpoint.
             if state == 'working' and (expired or row['deadline'] is None) and operation != 'cancel':
-                turns.interrupt_in(db, row, document)
+                turns.interrupt_in(self.turn_execution, db, row, document)
                 state = document['status']['state']
             run = document.get('_agent_resume', {})
             if (operation == 'cancel' and state in ('working','awaiting-completion','awaiting-input')
@@ -320,20 +322,20 @@ class PersonalTaskService:
                     or expired and state == 'awaiting-completion'):
                 final = 'canceled' if operation == 'cancel' else 'failed' if expired else 'completed'
                 writer = document.get('id')
-                result = turns.close_in(db,row,document,final,reason='confirmation_timeout' if final=='failed' else None)
+                result = turns.close_in(self.turn_execution, db,row,document,final,reason='confirmation_timeout' if final=='failed' else None)
                 return 'cancel', scope, (writer, result)
             if state == 'awaiting-input' and run.get('user_question'):
-                return 'view', scope, turns.close_in(db,row,document,'failed',turns.QUESTION_UNAVAILABLE,reason='interactive_question_disabled')
+                return 'view', scope, turns.close_in(self.turn_execution, db,row,document,'failed',turns.QUESTION_UNAVAILABLE,reason='interactive_question_disabled')
             restarting = operation == 'get' and state == 'awaiting-input' and run.get('restart')
             if restarting:
                 if turns.work_expired(document):
-                    return 'view', scope, turns.expire_in(db,row,document)
-                if public and visitor_busy(db, aic, scope_peer, document['sessionId'], max_concurrent):
+                    return 'view', scope, turns.expire_in(self.turn_execution, db,row,document)
+                if public and visitor_busy(db, user_id, aic, scope_peer, document['sessionId'], max_concurrent):
                     return 'view', scope, turns.public_result(document)
             if not restarting:
                 if operation != 'continue':
                     return 'view', scope, turns.public_result(document)
-                seen=db.execute('SELECT task_id FROM avatar_aip_task_commands WHERE local_aic=? AND peer_aic=? AND group_id=? AND session_id=? AND command_id=?',(*scope[:4],command['id'])).fetchone()
+                seen = PersonalTaskRepository.command_task(db, user_id, scope, command['id'])
                 if seen:
                     if seen['task_id']!=scope[-1]:raise ManagementTaskError(-32602,'命令 id 已用于其他任务')
                     return 'view', scope, turns.public_result(document)
@@ -344,9 +346,9 @@ class PersonalTaskService:
             raise ManagementTaskError(-32001, '当前调用者和会话中没有该任务')
         revision = turns.source_revision(db, user_id, aic)
         if run.get('sources') and (run['sources'] != revision or run['owner'] != user_id):
-            return 'view', scope, turns.close_in(db,row,document,'failed','原任务的资料或授权已改变，请重新发起任务')
+            return 'view', scope, turns.close_in(self.turn_execution, db,row,document,'failed','原任务的资料或授权已改变，请重新发起任务')
         if not restarting:
-            if db.execute('SELECT 1 FROM avatar_aip_task_commands WHERE local_aic=? AND peer_aic=? AND group_id=? AND session_id=? AND command_id=?',(*scope[:4],command['id'])).fetchone():
+            if PersonalTaskRepository.command_task(db, user_id, scope, command['id']):
                 raise ManagementTaskError(-32602,'命令 id 已用于其他任务')
             selected = dict(run.get('skills', {}))
             items=command.get('dataItems') or []
@@ -376,17 +378,12 @@ class PersonalTaskService:
             result['groupId'] = context.group_id
         if deliveries:
             run['previous_deliveries'] = deliveries
-        stored = dump({**result, '_agent_resume':run, **({'_file_deliveries':deliveries} if deliveries else {})})
+        stored = {**result, '_agent_resume':run, **({'_file_deliveries':deliveries} if deliveries else {})}
         deadline = accepted_at+turns.LEASE_SECONDS
-        if row:
-            rowid = row['task_number']
-            db.execute('UPDATE avatar_aip_tasks SET command_id=?,document=?,deadline=? WHERE task_number=?',
-                       (row['command_id'] if restarting else command['id'],stored,deadline,rowid))
-        else:
-            db.execute('INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document,deadline) VALUES(?,?,?,?,?,?,?,?)', (*scope, command['id'], stored, deadline))
-            rowid = self.task_row(db, scope)['task_number']
+        rowid = PersonalTaskRepository.start(db, user_id, scope, row['command_id'] if restarting else command['id'],
+                                             stored, deadline, task_number=row['task_number'] if row else None)
         if not restarting:
-            db.execute('INSERT INTO avatar_aip_task_commands VALUES(?,?,?,?,?,?)',(*scope,command['id']))
+            PersonalTaskRepository.add_command(db, user_id, rowid, scope, command['id'])
         return 'start', scope, (rowid, result, run, restarting)
 
     def discard(self, rowid, deliveries):
@@ -407,19 +404,19 @@ class PersonalTaskService:
     async def generate(self,scope,rowid,result,context,principal,run,progress):
         writer, owner = result['id'], run['owner']
         def renew(conversation_id=None):
-            turns.renew(self.database,rowid,writer,run,conversation_id,work_until=progress.deadline())
+            turns.renew(self.turn_execution, self.database,rowid,writer,run,conversation_id,work_until=progress.deadline())
         def validate(db):
             document = turns.current_in(db,rowid,writer,run)
             progress.deadline()
             lease = document['_agent_resume'].get('lease')
-            if lease and not db.execute('SELECT 1 FROM chat_conversations WHERE id=? AND lease_until=?',lease).fetchone():
-                raise RunConflict('原任务的会话执行权已变更')
+            if lease:
+                self.turn_execution.verify_conversation_lease(db, owner, lease)
             if turns.source_revision(db,owner,scope[0])!=run['sources']:
                 raise HTTPException(409,'原任务资料或授权已变更，请重新发起任务')
         def guard():
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(owner)) as db:
                 validate(db)
-        store = RunStore(self.database, owner, 'protocol', str(rowid), run['run_id'], writer, validate)
+        store = self.turn_execution.open_run(self.database, owner, 'protocol', str(rowid), run['run_id'], writer, validate)
         committed = None
         def pause_result(pause):
             if pause.user_question:
@@ -436,25 +433,21 @@ class PersonalTaskService:
                 if pause.usage:
                     store.mark_usage_recorded_in(db)
             record, items = self.files.publish(db,rowid,owner,files)
-            committed = turns.finish_in(db,rowid,result,run,state,reply,delivery=record,files=items)
+            committed = turns.finish_in(self.turn_execution, db,rowid,result,run,state,reply,delivery=record,files=items)
         async def work():
             await self.limit.acquire()
             try:
                 state = await run_blocking(store.acquire)
-                safe = await run_blocking(resume_safe, state, initial=not run.get('claimed'),
+                safe = await run_blocking(self.turn_execution.resume_safe, state, initial=not run.get('claimed'),
                                           automatic=run['automatic'], allow_question=False, read_batch=store.read)
                 if not safe:
                     raise HTTPException(409,'上次操作尚无确定回执，请核对已有结果后重新发起任务')
-                await run_blocking(prepare_checkpoint, store, state, automatic=run['automatic'], allow_question=False)
+                await run_blocking(self.turn_execution.prepare_checkpoint, store, state, automatic=run['automatic'], allow_question=False)
                 active = await run_blocking(self.target, owner, scope[0])
                 self.approved_skills(active,run['skills'])
-                stream_authority = ("""EXISTS (SELECT 1 FROM avatar_aip_tasks t WHERE t.task_number=?
-                    AND t.document::jsonb #>> '{status,state}'='working' AND t.document::jsonb->>'id'=?
-                    AND t.document::jsonb #>> '{_agent_resume,run_id}'=? AND
-                    (t.document::jsonb #>> '{_agent_resume,lease,0}' IS NULL OR EXISTS (
-                        SELECT 1 FROM chat_conversations c WHERE c.id=t.document::jsonb #>> '{_agent_resume,lease,0}'
-                        AND c.lease_until=(t.document::jsonb #>> '{_agent_resume,lease,1}')::double precision)))""",
-                    (rowid, writer, run['run_id']))
+                stream_authority = PersonalExecutionAuthority(
+                    rowid, owner, writer, run['run_id'], self.turn_execution.verify_conversation_lease,
+                )
                 with execution_guard(guard, stream_authority=stream_authority):
                     return await self.answer(active,context,result['sessionId'],principal=principal,
                                              resume=run,store=store,progress=progress.update,commit=commit,
@@ -474,28 +467,28 @@ class PersonalTaskService:
             return committed
         except AgentNeedsInput as exc:
             state, message = pause_result(exc)
-            return await run_blocking(turns.finish, self.database,rowid,result,run,state,message)
+            return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,state,message)
         except asyncio.CancelledError:
             # Fence the writer before draining an interrupted provider or a blocking tool.
             def interrupt():
-                with self.database.connect(write=True, account_scope=owner) as db:
-                    row = self.task_row(db,scope)
+                with self.database.write(AccountScope(owner)) as db:
+                    row = self.task_row(db, scope, owner)
                     if row:
                         doc = json.loads(row['document'])
                         if doc['id']==writer and doc['status']['state']=='working' and doc.get('_agent_resume',{}).get('owner')==owner:
-                            turns.interrupt_in(db,row,doc)
+                            turns.interrupt_in(self.turn_execution, db,row,doc)
             await run_blocking(interrupt)
             raise
         except turns.WorkDeadlineExceeded:
-            return await run_blocking(turns.finish, self.database,rowid,result,run,'failed',turns.TIMEOUT_MESSAGE,reason='working_timeout')
+            return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed',turns.TIMEOUT_MESSAGE,reason='working_timeout')
         except (RunConflict, TimeoutError, HTTPException, ManagementTaskError) as exc:
             message = (str(exc.detail) if isinstance(exc,HTTPException) else
                        '此次模型或工具调用超时，请重新发起任务' if isinstance(exc,TimeoutError) else str(exc))
-            return await run_blocking(turns.finish, self.database,rowid,result,run,'failed',message,reason=type(exc).__name__)
+            return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed',message,reason=type(exc).__name__)
         except Exception as exc:
             log.error('Personal AIP generation taskId=%r sessionId=%r run_id=%s error=%s',
                       *progress.ids, type(exc).__name__)
-            return await run_blocking(turns.finish, self.database,rowid,result,run,'failed','模型问答失败，请检查目标分身的模型配置或稍后再试')
+            return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed','模型问答失败，请检查目标分身的模型配置或稍后再试')
         finally:
             if not task.done():
                 task.cancel()
@@ -505,9 +498,7 @@ class PersonalTaskService:
 
     # 控制命令没有 dataItems；只在已存在的配对任务中选择分身鉴权路径，随后仍核对 TLS peer。
     def is_peer_task(self,command,user_id):
-        # A read without the receiving account would hide the paired task under RLS.
-        with account_database_access(user_id), self.database.connect() as db:
-            return bool(db.execute('SELECT 1 FROM agent_dialogues WHERE id=? AND session_id=?',(command.get('taskId'),command.get('sessionId'))).fetchone())
+        return bool(self.peer_dialogues and self.peer_dialogues.is_existing_task(command, user_id))
 
     async def answer(self, target, context, session, **options):
-        return await answer_town(self.chat, self.files, target, context, session, **options)
+        return await answer_town(self.turn_execution, self.chat, self.files, target, context, session, **options)

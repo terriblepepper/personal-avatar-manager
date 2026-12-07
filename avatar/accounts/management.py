@@ -3,6 +3,8 @@
 import json
 from fastapi import HTTPException
 from avatar.accounts.auth import require_admin
+from avatar.accounts.management_repository import AccountManagementRepository
+from avatar.contracts.db import ServiceScope
 from avatar.core.db import event, dump
 
 
@@ -22,39 +24,26 @@ class AccountManagement:
     def list(self, actor, search='', role='all', offset=0, *, db=None):
         require_admin(actor)
         if db is None:
-            with self.database.connect() as reader:
-                reader.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
+            with self.database.read(ServiceScope('List accounts for administrator'), repeatable_read=True) as reader:
                 return self.list(actor, search, role, offset, db=reader)
-        clauses, values = [], []
-        if search:
-            pattern = '%'+search.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%'
-            clauses.append("(u.username ILIKE ? ESCAPE '\\' OR u.email ILIKE ? ESCAPE '\\' OR u.phone ILIKE ? ESCAPE '\\' OR u.student_id ILIKE ? ESCAPE '\\' OR (p.draft::jsonb->>'employee_id') ILIKE ? ESCAPE '\\' OR (p.draft::jsonb->>'name') ILIKE ? ESCAPE '\\' OR i.username ILIKE ? ESCAPE '\\')")
-            values.extend([pattern]*7)
-        if role != 'all':
-            clauses.append('u.role=?');values.append(role)
-        where = ' WHERE '+' AND '.join(clauses) if clauses else ''
-        join = ' FROM users u LEFT JOIN profile_records p ON p.user_id=u.id LEFT JOIN avatar_records a ON a.user_id=u.id LEFT JOIN oidc_identities i ON i.user_id=u.id'
-        total = db.execute('SELECT COUNT(*)'+join+where,values).fetchone()[0]
-        rows = db.execute("SELECT u.id,u.username,u.role,u.is_root,u.person_type,u.student_id,u.teacher_id,u.account_status,u.email,u.phone,u.created_at,(p.draft::jsonb->>'name') name,(p.draft::jsonb->>'employee_id') employee_id,a.aic,i.username identity_username"+join+where+' ORDER BY u.is_root DESC,u.created_at DESC,u.id LIMIT 10 OFFSET ?',[*values,offset]).fetchall()
-        return {'items':[dict(row) for row in rows],'total':total,'offset':offset,'limit':10}
+        require_admin(AccountManagementRepository.admin_role(db, actor['id']) or {'role': 'user'})
+        return AccountManagementRepository.list(db, search, role, offset)
 
-    def profile(self,actor,target_id):
+    def profile(self, actor, target_id):
         """注册已通过账户的登记信息和最新审核快照，不返回未审核草稿或模型凭据。"""
         require_admin(actor)
-        with self.database.connect() as db:
-            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-            current=db.execute('SELECT role FROM users WHERE id=?',(actor['id'],)).fetchone()
-            require_admin(current if current else {'role':'user'})
-            account=db.execute("SELECT u.id,u.username,u.person_type,u.student_id,u.teacher_id,u.email,u.phone,u.account_status,u.created_at,i.username identity_username,COALESCE((p.draft::jsonb->>'name'),'') name FROM users u LEFT JOIN oidc_identities i ON i.user_id=u.id LEFT JOIN profile_records p ON p.user_id=u.id WHERE u.id=?",(target_id,)).fetchone()
-            if not account:raise HTTPException(404,'账户不存在')
-            if account['account_status']!='active':raise HTTPException(409,'账户未激活')
-            approved=db.execute("SELECT snapshot,reviewed_at FROM profile_submissions WHERE user_id=? AND status='approved' ORDER BY reviewed_at DESC,submitted_at DESC,id DESC LIMIT 1",(target_id,)).fetchone()
-            if approved:profile=json.loads(approved['snapshot']);approved_at=approved['reviewed_at']
-            else:
-                legacy=db.execute('SELECT profile,updated_at FROM avatar_records WHERE user_id=?',(target_id,)).fetchone()
-                profile=json.loads(legacy['profile']) if legacy else {};approved_at=legacy['updated_at'] if legacy else None
-        profile.pop('attachments',None)
-        return {'account':dict(account),'profile':profile,'approved_at':approved_at}
+        with self.database.read(ServiceScope('Read reviewed account profile'), repeatable_read=True) as db:
+            require_admin(AccountManagementRepository.admin_role(db, actor['id']) or {'role': 'user'})
+            account = AccountManagementRepository.account_profile(db, target_id)
+            if not account:
+                raise HTTPException(404, '账户不存在')
+            if account['account_status'] != 'active':
+                raise HTTPException(409, '账户未激活')
+            approved = AccountManagementRepository.approved_profile(db, target_id)
+            profile = json.loads(approved['document']) if approved else {}
+            approved_at = approved['approved_at'] if approved else None
+        profile.pop('attachments', None)
+        return {'account': account, 'profile': profile, 'approved_at': approved_at}
 
     # 职责：在写事务中任命管理角色或执行本人降级。
     # 输入：actor 为操作者，target_id 为目标账户 ID，role 为接口已校验的目标角色。
@@ -62,10 +51,11 @@ class AccountManagement:
     def set_role(self, actor, target_id, role):
         # 在写事务中重新检查操作者权限，防止其他请求在自主降级前
         # 已读取旧权限并在降级后继续执行授权操作。
-        with self.database.connect(write=True) as db:
-            current = db.execute('SELECT * FROM users WHERE id=?',(actor['id'],)).fetchone()
-            require_admin(dict(current) if current else {'role':'user'})
-            target = db.execute('SELECT * FROM users WHERE id=?',(target_id,)).fetchone()
+        with self.database.write(ServiceScope('Change administrative account role')) as db:
+            accounts = AccountManagementRepository.lock_role_accounts(db, actor['id'], target_id)
+            current = accounts.get(actor['id'])
+            require_admin(current or {'role': 'user'})
+            target = accounts.get(target_id)
             if not target:
                 raise HTTPException(404,'账户不存在')
             if role == 'user':
@@ -85,7 +75,7 @@ class AccountManagement:
                 raise HTTPException(409,'只有已激活账户可以成为管理员')
             if target['role'] == role:
                 return {'id':target_id,'role':role,'changed':False}
-            db.execute('UPDATE users SET role=? WHERE id=?',(role,target_id))
+            AccountManagementRepository.set_role(db, target_id, role)
             action = {'admin':'授予管理员权限','super_admin':'授予超级管理员权限','user':'管理员自主降级'}[role]
             event(db,target_id,current['username'],action,
                   dump({'username':target['username'],'from':target['role'],'to':role}), actor_id=current['id'])

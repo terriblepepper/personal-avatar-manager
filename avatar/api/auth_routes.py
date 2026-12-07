@@ -1,4 +1,3 @@
-import hashlib
 import asyncio
 from avatar.api.middleware import client_address
 from fastapi import APIRouter
@@ -8,12 +7,12 @@ from fastapi import Response
 from fastapi import HTTPException
 from typing import Literal
 import avatar.accounts.auth as auth
-from avatar.core.database_access import service_database_access
 from avatar.accounts.schemas import LoginRequest
 from avatar.accounts.schemas import PasswordChangeRequest
 from avatar.accounts.schemas import ContactChangeRequest
 from avatar.accounts.schemas import RegistrationRequest
 from avatar.accounts.schemas import PlatformEntryRequest
+from avatar.profiles.repository import ProfileRepository
 from urllib.parse import urlencode
 
 
@@ -27,10 +26,9 @@ router = APIRouter()
 def register(body: RegistrationRequest, request: Request, response: Response):
     if request.app.state.settings.oidc_enabled:
         raise HTTPException(403, '请通过 Keycloak 注册并登录')
-    user_id=auth.create_user(request.app.state.database, body)
+    user_id = auth.create_user(request.app.state.database, body, initialize_profile=ProfileRepository.initial_draft)
     if body.platform_entry_token:
-        with service_database_access(), request.app.state.database.connect(write=True, account_scope=user_id) as db:
-            token,csrf,user=auth.issue_session(db,user_id,1800,'profile')
+        token,csrf,user=auth.issue_profile_session(request.app.state.database, user_id)
         response.set_cookie('avatar_session',token,httponly=True,samesite='strict',secure=request.app.state.settings.secure_cookie,max_age=1800)
         return {'message':'注册并绑定成功','user':user,'csrf':csrf}
     return {"message": "注册成功，请登录"}
@@ -99,12 +97,7 @@ async def me(user=Depends(auth.current_profile_user)):
 
 @router.post("/me/onboarding/{stage}")
 def advance_onboarding(stage: Literal['tour', 'done'], request: Request, user=Depends(auth.current_user)):
-    with request.app.state.database.connect(write=True, account_scope=user['id']) as db:
-        db.execute("""UPDATE users SET onboarding_stage=? WHERE id=? AND role='user'
-                      AND (onboarding_stage='welcome' OR (onboarding_stage='tour' AND ?='done'))""",
-                   (stage, user['id'], stage))
-        row = db.execute("SELECT onboarding_stage,role FROM users WHERE id=?", (user['id'],)).fetchone()
-    return {"stage": row['onboarding_stage'] if row['role'] == 'user' else 'done'}
+    return auth.advance_onboarding(request.app.state.database, user['id'], stage)
 
 
 # 职责：撤销当前服务端会话并清除浏览器 Cookie。
@@ -112,10 +105,8 @@ def advance_onboarding(stage: Literal['tour', 'done'], request: Request, user=De
 # 结果与约束：按 Cookie 哈希删除当前会话，不注销其他会话，返回退出提示。
 @router.post("/auth/logout")
 async def logout(request: Request, response: Response, user=Depends(auth.current_user)):
-    def revoke_session():
-        with request.app.state.database.connect(write=True, account_scope=user['id']) as db:
-            db.execute("DELETE FROM sessions WHERE token=? AND user_id=?", (hashlib.sha256(request.cookies["avatar_session"].encode()).hexdigest(), user["id"]))
-    await asyncio.to_thread(revoke_session)
+    await asyncio.to_thread(auth.revoke_session, request.app.state.database,
+                            user['id'], request.cookies['avatar_session'])
     response.delete_cookie("avatar_session")
     result = {'message': '已退出'}
     if user.get('auth_source') == 'oidc':

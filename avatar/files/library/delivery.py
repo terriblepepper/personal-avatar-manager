@@ -1,9 +1,12 @@
 """Read-only, owner-scoped snapshots of saved files for delivery in a personal conversation."""
 import stat
+from datetime import UTC, datetime
 
 from fastapi import HTTPException
 
+from avatar.contracts.db import AccountScope, PublicReadScope
 from avatar.core.execution import authorization, current_generation
+from avatar.files.repository import FilesRepository
 from avatar.files.library.folders import with_folder_captions
 
 
@@ -15,38 +18,29 @@ class SavedMaterials:
 
     def documents(self, *, public_only=False):
         # saved_at 记录显式保存；上传后继承目录权限的原件已属于本人。
-        condition = 'user_id=?'
-        if public_only:
-            condition += " AND visibility='public' AND saved_at IS NOT NULL"
-        params = [self.owner]
         scope = authorization()
-        if scope is not None:
-            condition += " AND id=ANY(?::text[]) AND created_at::timestamptz<=to_timestamp(?)"
-            params.extend((scope.get('materials', []),current_generation.get()['created_at']))
-        with self.database.connect() as db:
-            rows=db.execute("""SELECT id,user_id,size,visibility,filename,relative_path,caption,content_type,sha256,
-                animation_metadata,'profile' AS source,(?=1) AS public_only FROM attachments WHERE """+condition+
-                ' ORDER BY relative_path,filename,id',(public_only,*params))
-            return with_folder_captions(db,(row for row in rows if
-                self.attachments.directory.available(self.owner,row['id'],row['size'])),self.owner)
+        identifiers = scope.get('materials', []) if scope is not None else None
+        cutoff = datetime.fromtimestamp(current_generation.get()['created_at'], UTC) if scope is not None else None
+        scope = PublicReadScope() if public_only else AccountScope(self.owner)
+        with self.database.read(scope) as db:
+            rows = FilesRepository.message_material_candidates(
+                db, self.owner, identifiers, cutoff, public_only=public_only,
+            )
+            return with_folder_captions(db, (row for row in rows if
+                self.attachments.directory.available(self.owner, row['id'], row['size'])), self.owner)
 
     def owned(self, db, identifier):
         scope = authorization()
         if scope is None or identifier in scope.get('materials', []):
-            condition = 'id=? AND user_id=?'
-            params = [identifier,self.owner]
-            if scope is not None:
-                condition += " AND created_at::timestamptz<=to_timestamp(?)"
-                params.append(current_generation.get()['created_at'])
-            row = db.execute('SELECT id,filename,relative_path,size,sha256,content_type,animation_digest,animation_metadata FROM attachments WHERE '+condition,
-                             params).fetchone()
+            cutoff = datetime.fromtimestamp(current_generation.get()['created_at'], UTC) if scope is not None else None
+            row = FilesRepository.material_delivery_source(db, self.owner, identifier, cutoff)
             if row:
                 return row
         raise HTTPException(404,'资料文件不存在')
 
     def original_version(self, row):
         # The attachment is immutable and remains the download source; linking it never reads or copies its bytes.
-        path = self.attachments.directory.new(self.owner,row['id']+'.blob')
+        path = self.attachments.directory.path(self.owner, row['id'] + '.blob')
         try:
             info = path.lstat()
         except FileNotFoundError:
@@ -56,7 +50,7 @@ class SavedMaterials:
         return row['sha256'], info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     def prepare(self, identifier, *, expected_path=None):
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(self.owner)) as db:
             source = self.owned(db,identifier)
             path=source['relative_path'] or source['filename']
             if expected_path is not None and path!=expected_path:
@@ -70,9 +64,7 @@ class SavedMaterials:
             if (source['filename']!=item['filename'] or (source['relative_path'] or source['filename'])!=item['relative_path']
                     or self.original_version(source)!=item['version']):
                 raise HTTPException(409,'资料文件已改变，请重新请求')
-            db.execute('INSERT OR IGNORE INTO account_record_chat_message_materials(user_id,message_id,attachment_id,position) '
-                       'VALUES(?,?,?,?)',
-                       (self.owner,message_id,source['id'],position))
+            FilesRepository.link_message_material(db, self.owner, message_id, source['id'], position)
             cards.append(material_card(source))
         return cards
 

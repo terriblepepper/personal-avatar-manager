@@ -390,8 +390,8 @@ def test_stream_writer_checks_running_job_and_account_in_postgres(pg_database):
         db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
             VALUES('stream-chat','stream-owner','personal','avatar','stream-owner','web','测试',?,?)""", (now(), now()))
         db.execute("""INSERT INTO chat_generation_jobs(task_id,user_id,request_id,conversation_id,fingerprint,payload,
-                       authorization,state,snapshot,created_at,updated_at)
-                       VALUES('stream-job','stream-owner','ask','stream-chat','f','{}',?,'running','{}',1,1)""",
+                       "authorization",state,snapshot,created_at,updated_at)
+                       VALUES('stream-job','stream-owner','ask','stream-chat','f','{}',?,'running','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",
                    ('{"claim_token":"test-claim"}',))
     store = RunStore(pg_database, 'stream-owner', 'chat', 'stream-chat', 'stream-job', 'writer')
     store.acquire()

@@ -1,5 +1,6 @@
 """Read account-scoped EverOS Markdown without starting a worker."""
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -64,3 +65,13 @@ def tree_nodes(directory, owner):
     if len(dump(nodes).encode()) > MAX_MARKDOWN:
         raise HTTPException(409, '记忆树超过读取上限')
     return sorted(nodes,key=lambda n:(n['group'],n['id']),reverse=True)
+
+
+def project_for_build(row):
+    tree = row.get('memory_tree') or {}
+    if isinstance(tree, str):
+        tree = json.loads(tree)
+    project = tree.get('project')
+    if project or row['origin'] == 'learning':
+        return project or 'learning'
+    return 'build-' + hashlib.sha256(row['id'].encode()).hexdigest()[:32]

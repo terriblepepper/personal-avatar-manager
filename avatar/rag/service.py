@@ -6,7 +6,8 @@ import json
 import re
 from dataclasses import replace
 from avatar.core import execution
-from contextlib import aclosing
+from avatar.core.database_access import account_database_access
+from contextlib import aclosing, nullcontext
 from fastapi import HTTPException
 from langchain_core.documents import Document
 from avatar.models.embedding import EmbeddingSettings,embedding_window
@@ -16,6 +17,10 @@ from avatar.rag.invalidation import signature
 from avatar.files.library.catalog import fit_catalog, fit_text_rows
 from avatar.rag.query import FileQuery, file_catalog
 from avatar.rag.material_search import MaterialDiscovery
+from avatar.rag.stores.repository import embedding_needed, index_inputs
+from avatar.rag.access import read_scope
+from avatar.profiles.repository import ProfileRepository
+from avatar.files.rag_repository import rag_profile_documents, rag_selected_chat_documents, rag_live_originals
 from avatar.files.library.folders import with_folder_captions
 
 
@@ -28,8 +33,8 @@ def _read_revision(row):
 
 
 class MaterialRag(FileRag):
-    def __init__(self, chat, *, agent_answer=None):
-        super().__init__(chat)
+    def __init__(self, chat, *, agent_answer=None, resources=None):
+        super().__init__(chat, resources=resources)
         self.agent_answer = agent_answer
 
 
@@ -223,120 +228,127 @@ class MaterialRag(FileRag):
     def documents(self, owner_id, aic, session, selected, include_private, *, file_keys=None, revisions_only=False, originals=False):
 
         scope = execution.authorization()
-        profile_ids = None if scope is None else set(scope.get('materials', []))
+        profile_ids = None if scope is None else scope.get('materials', [])
         chat_ids = None if scope is None else set(scope.get('files', []))
-        if file_keys is not None:
-            profile_ids = {key for source, key in file_keys if source == 'profile'
-                           and (profile_ids is None or key in profile_ids)}
+        public_cutoff = (scope.get('public_materials_cutoff') if scope is not None and
+                         owner_id != scope.get('material_owner_id') else None)
+        requested_ids = None if file_keys is None else [key for source,key in file_keys if source == 'profile']
         selected = [(item['id'], item['user_id']) for item in selected
                     if (chat_ids is None or item['id'] in chat_ids)
                     and (file_keys is None or ('chat', item['id']) in file_keys)]
-        with self.database.connect() as db:
-            if not db.execute('SELECT 1 FROM avatar_directory WHERE user_id=? AND aic=?', (owner_id, aic)).fetchone():
+        with self.database.read(read_scope()) as db:
+            if ProfileRepository.public_avatar_owner(db, aic) != owner_id:
                 raise HTTPException(404, '目标分身不存在')
             rows = []
-            if profile_ids is None or profile_ids:
-                fields = 'id,user_id,filename,size,sha256,relative_path,caption' if revisions_only else '*'
-                query = f"SELECT {fields} FROM attachments WHERE user_id=? AND (?=1 OR (visibility='public' AND saved_at IS NOT NULL))"
-                params = [owner_id, int(include_private)]
-                if profile_ids is not None:
-                    query += ' AND id IN (SELECT value FROM json_each(?))'
-                    params.append(json.dumps(sorted(profile_ids)))
-                rows = with_folder_captions(db, db.execute(query, params), owner_id)
+            if requested_ids != [] and (profile_ids is None or profile_ids or public_cutoff):
+                assets = rag_profile_documents(db, owner_id, profile_ids, requested_ids,
+                                               include_private, revisions_only, public_cutoff)
+                rows = with_folder_captions(db, assets, owner_id)
                 for row in rows:
                     row.update(source='profile', public_only=not include_private)
             if selected:
-                fields = 'id,user_id,conversation_id,filename,size,sha256,description' if revisions_only else '*'
                 parent = session.get('parent_id') or session['id']
-                selection = json.dumps([{'id': identifier, 'owner': user_id} for identifier, user_id in selected])
-                chat_rows = db.execute(f"SELECT {fields} FROM chat_files WHERE conversation_id=? AND referenced=1 "
-                    "AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP) "
-                    "AND (id,user_id) IN (SELECT (value::jsonb->>'id'),(value::jsonb->>'owner') "
-                    "FROM json_each(?))", (parent, selection))
+                identifiers, owners = map(list, zip(*selected, strict=True))
+                chat_rows = rag_selected_chat_documents(db, parent, identifiers, owners, revisions_only)
                 chats = {(row['id'], row['user_id']): dict(row, source='chat', caption=row['description']) for row in chat_rows}
                 rows.extend(chats[pair] for pair in selected if pair in chats)
         if originals:
             return [row for row in rows if self.original_available(row['source'],row['user_id'],row['id'],row['size'],row.get('conversation_id'))]
         return rows
 
-    def _retrieval_inputs(self, owner, documents):
-        """Read each authorized document and its current nodes in one database snapshot."""
-        sources = [row['source'] for row in documents]
-        ids = [row['id'] for row in documents]
-        with self.database.connect() as db:
-            config=EmbeddingSettings.current(db,owner)
-            if not config.get('encrypted_key'):return config,None,{}
-            model=self.chat.service.models.current(db,owner)
-            rows = db.execute("""SELECT d.source,d.file_id,d.status,d.revision,d.signature,d.error,d.collection,
-                ARRAY(SELECT n.record_id FROM file_rag_nodes n
-                      WHERE n.user_id=d.user_id AND n.source=d.source AND n.file_id=d.file_id
-                        AND d.status='ready' AND n.collection=d.collection ORDER BY n.ordinal) AS record_ids
-                FROM unnest(?::text[],?::text[]) AS allowed(source,file_id)
-                JOIN file_rag_documents d ON d.source=allowed.source AND d.file_id=allowed.file_id
-                WHERE d.user_id=?""",(sources,ids,owner))
-            return config,model,{(row['source'],row['file_id']):dict(row) for row in rows}
+    def _query_models(self, by_owner):
+        with self.database.read(read_scope()) as db:
+            result = {}
+            for owner,documents in by_owner.items():
+                config = EmbeddingSettings.current(db, owner)
+                if config.get('encrypted_key'):
+                    model = self.chat.service.models.current(db, owner)
+                    token = signature(config, model)
+                    rows = list(documents.values())
+                    need = embedding_needed(db, owner, [row['source'] for row in rows],
+                                            [row['id'] for row in rows], [revision(row) for row in rows], token)
+                    result[owner] = (config, token, need)
+            return result
 
-    def _live_search_keys(self, documents):
+    def _live_search_keys(self, documents, *, connection=None, include_owner=False):
         if not documents:
             return set()
         columns = ([r['user_id'] for r in documents], [r['source'] for r in documents],
                    [r['id'] for r in documents], [r['sha256'] for r in documents],
                    [r.get('public_only', True) for r in documents], [r.get('conversation_id') for r in documents])
-        with self.database.connect() as db:
-            rows = db.execute("""WITH wanted(owner,source,id,sha,public_only,conversation_id) AS
-                (SELECT * FROM unnest(?::text[],?::text[],?::text[],?::text[],?::boolean[],?::text[]))
-                SELECT w.owner,w.source,w.id,a.size,w.conversation_id FROM wanted w JOIN attachments a ON a.user_id=w.owner AND a.id=w.id
-                WHERE w.source='profile' AND a.sha256=w.sha AND (NOT w.public_only OR (a.visibility='public' AND a.saved_at IS NOT NULL))
-                UNION ALL
-                SELECT w.owner,w.source,w.id,f.size,f.conversation_id FROM wanted w JOIN chat_files f ON f.user_id=w.owner AND f.id=w.id
-                WHERE w.source='chat' AND f.sha256=w.sha AND f.referenced=1 AND f.conversation_id=w.conversation_id
-                AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)""",columns)
-            return {(r['source'],r['id']) for r in rows if self.original_available(r['source'],r['owner'],r['id'],r['size'],r['conversation_id'])}
+        with (nullcontext(connection) if connection is not None else self.database.read(read_scope())) as db:
+            rows = rag_live_originals(db, columns)
+            return {((r['owner'],r['source'],r['id']) if include_owner else (r['source'],r['id'])) for r in rows
+                    if self.original_available(r['source'],r['owner'],r['id'],r['size'],r['conversation_id'])}
+
+    def _rank_snapshot(self, by_owner, owners, vectors, queries, plan):
+        candidates, notices = [], []
+        with self.database.read(read_scope(),repeatable_read=True) as db:
+            snapshots = {key: row for rows in by_owner.values() for key,row in rows.items()}
+            live = self._live_search_keys(list(snapshots.values()),connection=db,include_owner=True)
+            for uid,(_,token,_) in owners.items():
+                owned = {key: row for key,row in by_owner[uid].items() if key in live}
+                if not owned:
+                    continue
+                current = EmbeddingSettings.current(db, uid)
+                model = self.chat.service.models.current(db, uid)
+                current_token = signature(current, model)
+                indexes = index_inputs(db, uid, list(owned.values()))
+                groups = {}
+                for (_,source,file_id),row in owned.items():
+                    index = indexes.get((source,file_id))
+                    if not index or index['status']!='ready' or index['revision']!=revision(row) or index['signature']!=current_token:
+                        message = ('资料索引失败：'+index['error']+'；文件：' if index and index['status']=='failed'
+                                   else '资料索引正在后台准备，可按需读取原件：')
+                        notices.append(((source,file_id),message+row['filename']))
+                    elif index['record_ids']:
+                        groups.setdefault(index['collection'],[]).extend(index['record_ids'])
+                for collection, identifiers in groups.items():
+                    rows = self.store.search(uid,collection,identifiers,queries,
+                        vectors.get(uid,[]) if current_token==token else [],plan,connection=db)
+                    for row in rows:
+                        metadata = row['metadata']
+                        key = (uid,metadata['source'],metadata['file_id'])
+                        if snapshot := owned.get(key):
+                            candidates.append(Document(page_content=row['text'], metadata={**metadata,
+                                'filename':snapshot['filename'],
+                                'relative_path':snapshot.get('relative_path') or snapshot['filename']}))
+        candidates.sort(key=lambda row:row.metadata['score'],reverse=True)
+        return candidates[:12], list(dict.fromkeys(notices))
 
     async def retrieve(self,documents,query,plan=None):
-        plan=plan or FileQuery(query=query);candidates=[];notices=[]
-        documents=[row for row in documents if plan.folder_matches(row)]
-        snapshots={(row['source'],row['id']):row for row in documents}
+        plan=plan or FileQuery(query=query)
         queries=list(dict.fromkeys([query,plan.query,*plan.alternatives]))[:3]
-        for uid in sorted({row['user_id'] for row in documents}):
-            owned = [row for row in documents if row['user_id']==uid]
-            config,model,indexes=await run_blocking(self._retrieval_inputs,uid,owned)
-            if not config.get('encrypted_key'):continue
-            groups = {}
-            token = signature(config,model)
-            for row in owned:
-                index = indexes.get((row['source'],row['id']))
-                if not index or index['status']!='ready' or index['revision']!=revision(row) or index['signature'] != token:
-                    notices.append(((row['source'],row['id']),('资料索引失败：'+index['error']+'；文件：' if index and index['status']=='failed' else '资料索引正在后台准备，可按需读取原件：')+row['filename']))
-                    continue
-                if index['record_ids']:
-                    groups.setdefault(index['collection'],[]).extend(index['record_ids'])
-            if not groups:continue
-            vectors=[];width=max(64,embedding_window(config)-128)
+        by_owner = {}
+        for row in documents:
+            if plan.folder_matches(row):
+                uid = row['user_id']
+                by_owner.setdefault(uid,{})[(uid,row['source'],row['id'])] = row
+        if not by_owner:
+            return [], []
+        owners = await run_blocking(self._query_models, by_owner)
+        vectors = {}
+        # 外部嵌入请求不占用数据库快照，搜索事务重新核验配置签名。
+        for uid,(config,_,need) in owners.items():
+            if not need:
+                continue
+            width=max(64,embedding_window(config)-128)
             try:
                 chunks = [[text[start:start+width] for start in range(0,len(text),width)] for text in queries]
-                values = await self.vectors(uid, config, [part for parts in chunks for part in parts], purpose='rag_query')
+                # The viewer's scope verified index eligibility; bind the owner's query cache and usage.
+                with account_database_access(uid):
+                    values = await self.vectors(uid, config, [part for parts in chunks for part in parts], purpose='rag_query')
                 offset = 0
+                result = []
                 for parts in chunks:
                     group = values[offset:offset + len(parts)]
-                    vectors.append([sum(items) / len(group) for items in zip(*group, strict=True)])
+                    result.append([sum(items) / len(group) for items in zip(*group, strict=True)])
                     offset += len(parts)
+                vectors[uid] = result
             except HTTPException as error:
                 if error.status_code not in (400,401,403,408,422,429,500,502,503,504):
                     raise
-                # 嵌入不可用时继续使用已发布索引的 BM25 分支。
-                vectors=[]
-            for collection,identifiers in groups.items():
-                rows=await run_blocking(self.store.search,uid,collection,identifiers,queries,vectors,plan.model_copy(update={'folder':''}))
-                for row in rows:
-                    metadata=row['metadata']
-                    identity=(metadata['source'],metadata['file_id'])
-                    snapshot=snapshots.get(identity)
-                    if snapshot and snapshot['user_id']==uid:
-                        candidates.append((identity,Document(page_content=row['text'],metadata={**metadata,
-                            'filename':snapshot['filename'], 'relative_path':snapshot.get('relative_path') or snapshot['filename']})))
-        # Vector and lexical caches know the published chunks; authorization belongs to the current original.
-        shown={key for key,_ in candidates}|{key for key,_ in notices}
-        live=await run_blocking(self._live_search_keys,[snapshots[key] for key in shown])
-        matches=sorted((item for key,item in candidates if key in live),key=lambda item:item.metadata['score'],reverse=True)
-        return matches[:12], list(dict.fromkeys((key, text) for key, text in notices if key in live))
+                # 嵌入不可用时继续使用已发布索引的全文检索分支。
+                vectors[uid] = []
+        return await run_blocking(self._rank_snapshot, by_owner, owners, vectors, queries,
+                                  plan.model_copy(update={'folder':''}))

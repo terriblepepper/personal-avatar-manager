@@ -13,7 +13,7 @@ from avatar.protocols.transport.direct_leader import DirectLeaderComponent
 from wit.acps.identity import current_local_entity
 from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.registration.entity import entity_identity_paths
-from avatar.protocols.transport.endpoints import entity_endpoint, registered_oidc_matches
+from avatar.protocols.transport.endpoints import entity_ingress_config, entity_url
 from avatar.protocols.errors import RegistrationFailure
 from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
 from avatar.protocols.transport.request_logs import AipRequestLog
@@ -26,6 +26,7 @@ from avatar.protocols.identity.document import LocalEntityDirectory
 from avatar.protocols.tasks.personal import PersonalTaskService
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.core.db import now
+from avatar.profiles.provision_repository import PersonalEndpointRepository
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +93,7 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
                     except ManagementTaskError as exc:
                         raise DirectRpcError({'code':exc.code, 'message':exc.message}) from None
                 try:
-                    result = await self.service.direct.execute(command, context, self.user_id, target, principal,
+                    result = await self.service.direct.execute_command(command, context, self.user_id, target, principal,
                                                                self.authorize, self.audit)
                 except DirectRpcError:
                     await self.audit(command, context, 'rejected', 'rejected')
@@ -109,12 +110,14 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
 # 职责：为每个个人 Endpoint 装配原生独占端口监听器；拓扑变化先关入口再重建。
 # 证书仍由账户独立 ATR 目录维护；不能通过消息或路径覆盖 TLS 选定的目标所有者。
 class PersonalAipRuntime:
-    def __init__(self, settings, chat, *, heartbeat=None):
+    def __init__(self, settings, chat, *, heartbeat=None, peer_dialogues=None, turn_execution=None):
         self.heartbeat = heartbeat or AmpHeartbeatScheduler(settings)
         self.owns_heartbeat = heartbeat is None
         self.request_log = AipRequestLog(settings, 'avatar')
         self.settings, self.database = settings, chat.service.database
-        self.tasks = PersonalTaskService(chat, settings)
+        self.endpoint_repository = PersonalEndpointRepository(self.database)
+        self.tasks = PersonalTaskService(chat, settings, peer_dialogues=peer_dialogues,
+                                         turn_execution=turn_execution)
         self.instances, self.failures = {}, {}
         self.directories = {}
         self.failure_reasons = {}
@@ -130,9 +133,11 @@ class PersonalAipRuntime:
         # 旧 ACS 的身份由下方可信绑定核验；切换登录 issuer 不重新分配端口。
         paths = entity_identity_paths(self.settings.data_dir, row['user_id'])
         document = json.loads(paths.acs.read_text())
-        with self.database.connect() as db:
-            endpoint = entity_endpoint(self.settings, row['user_id'], allocate=False, db=db)
-            bound = registered_oidc_matches(self.settings, row['user_id'], document.get('entityMeta', {}), db=db)
+        start, end, host = entity_ingress_config(self.settings)
+        port, bound = self.endpoint_repository.reserved_identity(row['user_id'], document.get('entityMeta', {}))
+        if port is None or not start <= port <= end:
+            raise RegistrationFailure('个人正式身份缺少当前服务器端口段内的固定端口')
+        endpoint = {'url': entity_url(host, port), 'transport': 'JSONRPC', 'security': [{'mtls': []}]}
         if (document.get('aic') != row['aic'] or document.get('entityUserId') != row['user_id']
                 or document.get('endPoints') != [endpoint]
                 or not bound):
@@ -200,19 +205,9 @@ class PersonalAipRuntime:
         if not self.settings.entity_aip_enabled:
             await self.stop()
             return
-        def active_entities():
-            with self.database.connect() as db:
-                return db.execute("""SELECT a.user_id,a.aic,o.username,o.subject,o.issuer,p.port,
-                    (SELECT jsonb_agg(jsonb_build_array(l.issuer,l.subject,l.username)
-                        ORDER BY l.issuer,l.subject,l.username)::text FROM oidc_identity_links l
-                        WHERE l.user_id=a.user_id) AS linked_identities
-                    FROM avatar_records a JOIN users u ON u.id=a.user_id
-                    LEFT JOIN oidc_identities o ON o.user_id=u.id
-                    LEFT JOIN avatar_entity_ports p ON p.user_id=u.id
-                    WHERE a.aic NOT LIKE 'DEMO-%' AND a.identity_status='active'
-                    AND u.account_status='active' ORDER BY a.user_id""").fetchall()
-        rows = await run_blocking(active_entities)
-        topology = tuple(tuple(row) for row in rows)
+        rows = await run_blocking(self.endpoint_repository.active_entities)
+        fields = ('user_id', 'aic', 'username', 'subject', 'issuer', 'port', 'linked_identities')
+        topology = tuple(tuple(row[field] for field in fields) for row in rows)
         if topology == self._topology and not any(deadline <= time.time() for deadline in self.failures.values()):
             return
         previous={item[0]:item for item in self._topology or ()}
@@ -313,9 +308,14 @@ class PersonalAipRuntime:
                     reason = error
             else:
                 try:
-                    with self.database.connect() as db:
-                        configured = entity_endpoint(self.settings, user_id, allocate=False, db=db)
-                    endpoint=configured['url'] if configured else None
+                    start, end, host = entity_ingress_config(self.settings)
+                    port = self.endpoint_repository.preview_port(user_id, self.settings.oidc_issuer.rstrip('/'),
+                                                                 start, end)
+                    if port is None:
+                        raise RegistrationFailure('个人分身固定端口段已用尽')
+                    if not start <= port <= end:
+                        raise RegistrationFailure('已有固定端口不在当前范围，需显式迁移')
+                    endpoint = entity_url(host, port)
                 except RegistrationFailure as exc:
                     if user_id not in self.failures and not instance:reason=str(exc)
         return {'enabled': self.settings.entity_aip_enabled, 'serving':serving,'health':self.health_checks.get(user_id),
@@ -323,11 +323,9 @@ class PersonalAipRuntime:
 
     async def health(self,user_id):
         from fastapi import HTTPException
-        def identity_status():
-            with self.database.connect() as db:
-                return db.execute('SELECT identity_status FROM avatar_records WHERE user_id=?',(user_id,)).fetchone()
-        row=await asyncio.to_thread(identity_status)
-        if not row or row[0]!='active':raise HTTPException(409,'正式身份尚未部署，请先完成注册和证书签发')
+        identity_status = await asyncio.to_thread(self.endpoint_repository.identity_status, user_id)
+        if identity_status != 'active':
+            raise HTTPException(409, '正式身份尚未部署，请先完成注册和证书签发')
         try:
             async with asyncio.timeout(30):
                 starting=user_id not in self.instances

@@ -2,6 +2,11 @@
 import asyncio
 
 from avatar.core.database_access import account_database_access
+from avatar.accounts.repository import AccountRepository
+from avatar.contracts.db import AccountScope
+from avatar.conversation import repository as conversations
+from avatar.conversation.jobs import repository as generations
+from avatar.profiles.repository import ProfileRepository
 from avatar.core.dispatch import begin_work, wait_work
 import json
 import logging
@@ -42,13 +47,13 @@ class GenerationRunner:
 
     def _cancel(self,actor,request_id,loop,active=None):
         uid=actor['id']
-        with self.database.connect(write=True) as db:
-            row=db.execute('SELECT * FROM chat_generation_jobs WHERE user_id=? AND request_id=? FOR UPDATE',(uid,request_id)).fetchone()
+        with self.database.write(AccountScope(uid)) as db:
+            row=generations.lock_request(db, uid, request_id)
             if not row:raise HTTPException(404,'任务不存在')
             if row['state'] not in ('running','queued'):return self.store.view(row,db)
             row=dict(row)
             payload=json.loads(row['payload'])
-            parent=db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?',(row['conversation_id'],uid)).fetchone()
+            parent=conversations.conversation(db, uid, row['conversation_id'])
             result={'reply':'已停止本次任务。','conversation_id':parent['id']}
             chat=getattr(getattr(self.chat,'services',None),'chat',self.chat)
             if payload.get('personal') and hasattr(chat, 'service'):
@@ -64,8 +69,8 @@ class GenerationRunner:
                         validate_sources_in(db,uid,parent['id'],binding,checkpoint['sources'])
                     except HTTPException:
                         self.store.finish_in(db,uid,request_id,'cancelled',result)
-                        return self.store.view(db.execute('SELECT * FROM chat_generation_jobs WHERE task_id=?',(row['task_id'],)).fetchone(),db)
-                target=db.execute('SELECT user_id,aic,last_modified_at FROM avatar_directory WHERE user_id=?',(uid,)).fetchone()
+                        return self.store.view(generations.by_task(db, uid, row['task_id']),db)
+                target=ProfileRepository(self.database).public_identity(uid, owner_only=True, db=db)
                 if (state and state[2].get('agent')) or target:
                     if state and state[2].get('agent'):
                         session,work,overview,context=state
@@ -78,18 +83,16 @@ class GenerationRunner:
                             work=pauses.merged_work(request,previous)
                         source=binding or previous
                         if source:
-                            session=db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?',
-                                               (source['session_id'],uid)).fetchone()
-                            target=db.execute('SELECT user_id,aic,last_modified_at FROM avatar_directory WHERE user_id=? AND aic=?',
-                                              (source['owner'],source['aic'])).fetchone()
-                            if not session or not target:raise HTTPException(409,'原分身或会话已变更')
+                            session=conversations.conversation(db, uid, source['session_id'])
+                            target = ProfileRepository(self.database).public_identity(source['owner'], owner_only=True, db=db)
+                            if not session or not target or target['aic'] != source['aic']:raise HTTPException(409,'原分身或会话已变更')
                         overview={'agent':dict(target),'_tool_events':json.loads(row['snapshot']).get('tool_events',[])}
                     config=context[0] if context else {'_agent_checkpoint':(previous or {}).get('checkpoint')}
                     error=AgentNeedsInput.from_context('任务已暂停。点击继续，或补充信息后继续。',config)
                     error.retry_dispatch=not binding and not state and bool((previous or {}).get('retry_dispatch', not previous))
                     pauses.pause(chat,actor,request,work,parent,session,overview,error,previous,db=db,job=row)
                     return self.store.view(
-                        db.execute('SELECT * FROM chat_generation_jobs WHERE task_id=?',(row['task_id'],)).fetchone(),db)
+                        generations.by_task(db, uid, row['task_id']),db)
             self.store.finish_in(db,uid,request_id,'cancelled',result)
         # Commit the durable stop before notifying the in-process task on its owning loop.
         loop.call_soon_threadsafe(self._interrupt,row['task_id'])
@@ -101,18 +104,19 @@ class GenerationRunner:
                 task.cancel()
                 break
 
-    async def execute(self, row):
-        with generation_scope(row,database=self.database):
-            try:
-                await self.generate(row)
-            except Exception:
-                await run_blocking(self.store.interrupted,row)
-                raise
-        row['_generation_finished']=True
-        saved=await asyncio.to_thread(self.store.get,row['user_id'],row['request_id'])
-        engine=getattr(getattr(self.chat,'services',None),'chat',self.chat)
-        if saved and saved['done'] and hasattr(engine,'service') and json.loads(row['payload']).get('personal') and not json.loads(row['payload']).get('agent_control'):
-            await generate_title(engine,row['user_id'],saved['conversation_id'],saved['message'],saved['reply'])
+    async def run_claim(self, row):
+        with account_database_access(row['user_id']):
+            with generation_scope(row,database=self.database):
+                try:
+                    await self.generate(row)
+                except Exception:
+                    await run_blocking(self.store.interrupted,row)
+                    raise
+            row['_generation_finished']=True
+            saved=await asyncio.to_thread(self.store.get,row['user_id'],row['request_id'])
+            engine=getattr(getattr(self.chat,'services',None),'chat',self.chat)
+            if saved and saved['done'] and hasattr(engine,'service') and json.loads(row['payload']).get('personal') and not json.loads(row['payload']).get('agent_control'):
+                await generate_title(engine,row['user_id'],saved['conversation_id'],saved['message'],saved['reply'])
 
     async def generate(self, row):
         uid, rid = row['user_id'], row['request_id']
@@ -122,8 +126,8 @@ class GenerationRunner:
             last_saved=0
             body = ChatRequest.model_validate(json.loads(row['payload']))
             def load_actor():
-                with self.database.connect() as db:
-                    actor = db.execute('SELECT id,username,role,is_root,person_type,account_status,onboarding_stage FROM users WHERE id=?', (uid,)).fetchone()
+                with self.database.read(AccountScope(uid), repeatable_read=True) as db:
+                    actor = AccountRepository.session_account(db, uid)
                     validate_versions(db,uid,json.loads(row['authorization']))
                 return actor
             actor = await asyncio.to_thread(load_actor)
@@ -215,8 +219,7 @@ class GenerationRunner:
                     queued = await run_blocking(self.store.recover, active)
                     rows = await self.claim(capacity) if queued and capacity > 0 else ()
                     for row in rows:
-                        with account_database_access(row['user_id']):
-                            task = asyncio.create_task(self.execute(row), name='chat-' + row['task_id'])
+                        task = asyncio.create_task(self.run_claim(row), name='chat-' + row['task_id'])
                         self.tasks.add(task)
                         self.active_jobs[row['task_id']] = (row, task)
                         task.add_done_callback(self.completed)

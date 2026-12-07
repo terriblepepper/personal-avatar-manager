@@ -6,8 +6,10 @@ from itertools import batched
 from weakref import WeakValueDictionary
 import hashlib
 import json
+from avatar.contracts.db import AccountScope
 from avatar.core.db import dump,now
 from avatar.core.execution import run_blocking
+from avatar.models import repository
 
 
 def fingerprint(value):return hashlib.sha256(dump(value).encode()).hexdigest()
@@ -15,54 +17,38 @@ def fingerprint(value):return hashlib.sha256(dump(value).encode()).hexdigest()
 
 MAX_ITEMS = 4096
 MAX_BYTES = 64 * 1024 * 1024
-UPSERT = """INSERT INTO model_artifact_cache(user_id,kind,signature,digest,source_hash,value,updated_at)
-    VALUES(%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(user_id,kind,signature,digest) DO UPDATE SET
-    source_hash=excluded.source_hash, value=excluded.value, updated_at=excluded.updated_at"""
 
 
 def prune(db, user_id):
-    count, size = db.raw.execute("""SELECT count(*), coalesce(sum(byte_size),0)
-        FROM model_artifact_cache WHERE user_id=%s""", (user_id,)).fetchone()
-    if count <= MAX_ITEMS and size <= MAX_BYTES:
-        return
-    db.raw.execute("""WITH ranked AS (
-        SELECT kind,signature,digest, row_number() OVER recent AS position,
-            sum(byte_size) OVER recent AS used_bytes
-        FROM model_artifact_cache WHERE user_id=%s
-        WINDOW recent AS (ORDER BY updated_at DESC,kind,signature,digest ROWS UNBOUNDED PRECEDING))
-        DELETE FROM model_artifact_cache c USING ranked r
-        WHERE c.user_id=%s AND (c.kind,c.signature,c.digest)=(r.kind,r.signature,r.digest)
-          AND (r.position>%s OR r.used_bytes>%s)""", (user_id,user_id,MAX_ITEMS,MAX_BYTES))
+    repository.trim_cache(db, user_id, MAX_ITEMS, MAX_BYTES)
 
 
 class ArtifactCache:
-    def __init__(self,database):self.database=database;self.locks=WeakValueDictionary()
+    def __init__(self, database, *, parse_source_exists=None):
+        self.database = database
+        self.parse_source_exists = parse_source_exists
+        self.locks = WeakValueDictionary()
 
     def _read(self, user_id, kind, signature, digests):
         found = {}
         stale = []
-        cutoff = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
-        with self.database.connect() as db:
+        cutoff = datetime.now(UTC) - timedelta(hours=1)
+        with self.database.read(AccountScope(user_id)) as db:
             for group in batched(digests, 8):
-                with db.raw.execute("""SELECT digest,value,updated_at FROM model_artifact_cache
-                    WHERE user_id=%s AND kind=%s AND signature=%s AND digest=ANY(%s::text[])""",
-                    (user_id, kind, signature, list(group))) as rows:
-                    for digest, value, updated_at in rows:
-                        found[digest] = json.loads(value)
-                        if updated_at < cutoff:
-                            stale.append(digest)
+                for row in repository.cache_entries(db, user_id, kind, signature, list(group)):
+                    found[row['digest']] = json.loads(row['value'])
+                    if row['last_used_at'] < cutoff:
+                        stale.append(row['digest'])
         if stale:
-            with self.database.connect(write=True, account_scope=user_id) as db:
-                db.raw.execute("""UPDATE model_artifact_cache SET updated_at=%s WHERE user_id=%s
-                    AND kind=%s AND signature=%s AND digest=ANY(%s::text[]) AND updated_at<%s""",
-                    (now(), user_id, kind, signature, stale, cutoff))
+            with self.database.write(AccountScope(user_id)) as db:
+                repository.touch_cache_entries(db, datetime.now(UTC), user_id, kind, signature, sorted(stale), cutoff)
         return found
 
     def get(self, user_id, kind, signature, key):
         digest = fingerprint(key)
         return self._read(user_id, kind, signature, [digest]).get(digest)
 
-    def _put_batch(self, user_id, kind, signature, pairs, source_hash=''):
+    def _put_batch(self, user_id, kind, signature, pairs, source_hash='', *, trim=True):
         stamp = now()
         rows = []
         for key, value in pairs:
@@ -71,14 +57,13 @@ class ArtifactCache:
                 rows.append((user_id, kind, signature, fingerprint(key), source_hash, encoded, stamp))
         if not rows:
             return
-        with self.database.connect(write=True, account_scope=user_id) as db:
-            if kind == 'parse' and not db.raw.execute("""SELECT 1 FROM attachments WHERE user_id=%s AND sha256=%s
-                UNION ALL SELECT 1 FROM chat_files WHERE user_id=%s AND sha256=%s LIMIT 1""",
-                (user_id, source_hash, user_id, source_hash)).fetchone():
+        with self.database.write(AccountScope(user_id)) as db:
+            if kind == 'parse' and (self.parse_source_exists is None or
+                                    not self.parse_source_exists(db, user_id, source_hash)):
                 return
-            with db.raw.cursor() as cursor:
-                cursor.executemany(UPSERT, rows)
-            prune(db, user_id)
+            repository.store_cache_entries(db, rows)
+            if trim:
+                prune(db, user_id)
 
     def put(self, user_id, kind, signature, key, value, source_hash=''):
         self._put_batch(user_id, kind, signature, [(key, value)], source_hash)
@@ -105,10 +90,20 @@ class ArtifactCache:
             def save_batch(batch,vectors):
                 if record_usage is not None:record_usage()
                 pairs = [(key, vector) for (key, _), vector in zip(batch, vectors, strict=True)]
-                self._put_batch(user_id, kind, signature, pairs)
+                self._put_batch(user_id, kind, signature, pairs, trim=False)
                 found.update(pairs)
-            for start in range(0,len(items),8):
-                batch=items[start:start+8];vectors=await generate([value for _,value in batch])
-                # Finish caching every successful paid result before releasing these input locks.
-                await run_blocking(save_batch,batch,vectors)
+            wrote = False
+            def trim_cache():
+                with self.database.write(AccountScope(user_id)) as db:
+                    prune(db, user_id)
+            try:
+                for start in range(0, len(items), 8):
+                    batch = items[start:start+8]
+                    vectors = await generate([value for _, value in batch])
+                    # Finish caching every successful paid result before releasing these input locks.
+                    wrote = True
+                    await run_blocking(save_batch, batch, vectors)
+            finally:
+                if wrote:
+                    await run_blocking(trim_cache)
             return [found[key] for key in keys]

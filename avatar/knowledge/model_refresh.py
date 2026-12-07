@@ -6,23 +6,29 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from avatar.accounts.repository import AccountRepository
+from avatar.contracts.db import AccountScope
+from avatar.core.database_access import account_database_access
 from avatar.core.execution import run_blocking
 from avatar.core.db import dump, event, now
 from avatar.models.artifact_cache import fingerprint
 from avatar.models.model_settings import ModelSettingsService
 from avatar.models.embedding import EmbeddingSettings, index_identity, require_embedding
 from avatar.files.word_pdfs import read_word_pdf
-from avatar.knowledge.everos_storage import project_for_build
+from avatar.knowledge.memory_files import project_for_build
 from avatar.knowledge.media import document_visuals, pdf_summary_parts
+from avatar.knowledge.repository import (
+    RevisionChanged, current_build, finish_refresh, recent_refresh, revise_build, visual_assets as visual_asset_rows,
+)
 
 ORIGIN = 'model_refresh'
 
 
 def active(db, user_id):
-    return db.execute("""SELECT b.* FROM active_souls a
-        JOIN soul_builds b ON b.id=a.build_id AND b.user_id=a.user_id
-        JOIN users u ON u.id=a.user_id
-        WHERE a.user_id=? AND b.status='approved' AND u.account_status='active'""", (user_id,)).fetchone()
+    build = current_build(db,user_id)
+    account = AccountRepository.session_account(db,user_id)
+    if build and build['status']=='approved' and account and account['account_status']=='active':
+        return build
 
 
 def target(embedding):
@@ -57,16 +63,14 @@ def schedule(db, user_id, *, embedding=False, visual=False, manual=False):
         return None
     if visual and not (embedding or manual):
         notes={item.get('id') for item in json.loads(source['notes']) if item.get('visual') is False}
-        candidates=db.execute("""SELECT id,filename,mime FROM knowledge_assets WHERE user_id=? AND id IN
-            (SELECT value FROM json_each(?))""",(user_id,source['asset_ids']))
+        candidates=visual_asset_rows(db,user_id,json.loads(source['asset_ids']))
         if not any(asset['mime'].startswith('image/') or
                    (asset['id'] not in notes and Path(asset['filename']).suffix.lower() in ('.doc','.docx','.pdf'))
                    for asset in candidates):
             return None
     refresh = {'target':target(config),'embedding':embedding,'visual':visual,'manual':manual}
     if visual:refresh['visual_target']=current_visual
-    recent = db.execute("""SELECT id,status,memory_tree,parent_build FROM soul_builds WHERE user_id=? AND origin=?
-        AND status IN ('queued','running') ORDER BY status='queued' DESC,created_at DESC LIMIT 1""",(user_id,ORIGIN)).fetchone()
+    recent = recent_refresh(db,user_id)
     if recent:
         previous = json.loads(recent['memory_tree'])['refresh']
         for flag in ('embedding','visual','manual'):
@@ -79,12 +83,11 @@ def schedule(db, user_id, *, embedding=False, visual=False, manual=False):
     if recent and recent['status']=='queued':
         identifier = recent['id']
         changes={key:value for key,value in values.items() if key not in ('id','user_id','created_at')}
-        db.execute('UPDATE soul_builds SET '+','.join(name+'=?' for name in changes)+' WHERE id=?',
-                   (*changes.values(),identifier))
+        revise_build(db,user_id,identifier,changes,create=False)
     else:
         identifier = str(uuid.uuid4())
         values.update(id=identifier,created_at=now())
-        db.execute('INSERT INTO soul_builds ('+','.join(values)+') VALUES ('+','.join('?' for _ in values)+')',tuple(values.values()))
+        revise_build(db,user_id,values['id'],values,create=True)
     return identifier
 
 
@@ -96,8 +99,7 @@ def rebase(db, row):
     if source['id']==row['parent_build']:return row
     values=snapshot(source,refresh)
     changes={key:value for key,value in values.items() if key not in ('id','user_id','created_at','status')}
-    db.execute('UPDATE soul_builds SET '+','.join(name+'=?' for name in changes)+' WHERE id=?',
-               (*changes.values(),row['id']))
+    revise_build(db,row['user_id'],row['id'],changes,create=False)
     return {**dict(row),**changes}
 
 
@@ -113,7 +115,8 @@ async def visual_assets(service,row,model):
     notes={item['id']:item for item in row['notes'] if item.get('id')}
     for identifier in row['asset_ids']:
         try:
-            asset = await run_blocking(service.asset, row['user_id'], identifier)
+            with account_database_access(row['user_id']):
+                asset = await run_blocking(service.asset, row['user_id'], identifier)
         except HTTPException as error:
             if error.status_code != 404:
                 raise
@@ -130,13 +133,14 @@ async def visual_assets(service,row,model):
             probe_key=[suffix,asset['sha256']]
             known=await run_blocking(cache.get,row['user_id'],'soul_visual_probe','v1',probe_key)
             if known is None:
-                path,_=await run_blocking(service.file,row['user_id'],identifier)
-                execute=service.chat.rag.work.execute
+                with account_database_access(row['user_id']):
+                    path,_=await run_blocking(service.file,row['user_id'],identifier)
+                perform=service.chat.rag.work.perform
                 if suffix=='.pdf':
-                    parts,_=await execute(row['user_id'],'parse',pdf_summary_parts,path,model)
+                    parts,_=await perform(row['user_id'],'parse',pdf_summary_parts,path,model)
                     known=any(bool(part.get('images')) for part in parts)
                 else:
-                    known=await execute(row['user_id'],'parse',_word_has_visuals,path,suffix)
+                    known=await perform(row['user_id'],'parse',_word_has_visuals,path,suffix)
                 await run_blocking(cache.put,row['user_id'],'soul_visual_probe','v1',probe_key,known)
         if known:
             yield identifier
@@ -184,12 +188,14 @@ async def rebuild(worker,row,model,key,embedding):
             row['observations']=retained
             row['observations'].extend(item for entry in updates for item in entry['observations'])
             row['notes']=[item for item in row['notes'] if not item.get('id')]+list(notes.values())
-            if not await run_blocking(worker.update_build,row,
-                    "UPDATE soul_builds SET notes=?,observations=? WHERE id=? AND status='running'",
-                    (dump(row['notes']),dump(row['observations']),row['id'])):
+            if not await run_blocking(worker.update_build,row,{
+                'notes':dump(row['notes']),'observations':dump(row['observations']),
+            }):
                 return
     if not (evidence or refresh['embedding'] or refresh['manual']):
-        await run_blocking(worker.update_build,row,"UPDATE soul_builds SET status='canceled',progress=100,stage='原输入的视觉证据未变化，跳过重构',updated_at=? WHERE id=? AND status='running'",(now(),row['id']))
+        await run_blocking(worker.update_build,row,{
+            'status':'canceled','progress':100,'stage':'原输入的视觉证据未变化，跳过重构','updated_at':now(),
+        })
         return
     worker.percent,worker.stage=50,'重构已获批的 Soul 索引'
     async with worker.chat.rag.work.slot(row['user_id']):
@@ -198,7 +204,7 @@ async def rebuild(worker,row,model,key,embedding):
 
 
 def _publish(database,row,refresh):
-    with database.connect(write=True,account_scope=row['user_id']) as db:
+    with account_database_access(row['user_id']), database.write(AccountScope(row['user_id'])) as db:
         current=active(db,row['user_id'])
         if not current or current['id']!=row['parent_build']:
             raise HTTPException(409,'当前 Soul 已变化，未替换已生效版本')
@@ -206,9 +212,9 @@ def _publish(database,row,refresh):
             raise HTTPException(409,'重构期间模型索引配置已变化，已保留当前 Soul')
         if refresh.get('visual_target') and visual_identity(ModelSettingsService.current(db,row['user_id']))!=refresh['visual_target']:
             raise HTTPException(409,'重构期间视觉模型已变化，已保留当前 Soul')
-        stamp=now()
-        if not db.execute("""UPDATE soul_builds SET status='approved',progress=100,stage='索引重构完成，已自动通过',
-            reason='沿用已获批的原输入与风格',reviewed_at=?,updated_at=? WHERE id=? AND status='running'""",
-            (stamp,stamp,row['id'])).rowcount:return
-        db.execute('UPDATE active_souls SET build_id=? WHERE user_id=? AND build_id=?',(row['id'],row['user_id'],row['parent_build']))
+        try:
+            if not finish_refresh(db,row['user_id'],row['id'],row['parent_build']):
+                return
+        except RevisionChanged as error:
+            raise HTTPException(409,str(error)) from None
         event(db,row['user_id'],'system','Soul 索引重构自动通过',row['id'])

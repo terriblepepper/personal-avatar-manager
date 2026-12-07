@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
+from avatar.contracts.db import ServiceScope
 from avatar.protocols.transport.certificates import registration_component
 from wit import WitAgent
 from wit.acps.atr import TRUSTED_REGISTRATION
@@ -192,7 +193,8 @@ class EntityRegistrationRunner:
             raise RegistrationFailure('个人分身本体用途或技能不符，拒绝使用管理系统模板注册个人分身') from None
         for directory in (paths.root.parent, paths.root, paths.certificates):
             private_directory(directory)
-        with self.database.connect(write=True) as db:
+        with self.database.write(ServiceScope('Reserve personal registration endpoint'),
+                                advisory_lock_key='personal-entity-port-allocation') as db:
             endpoint=entity_endpoint(settings,user_id,db=db)
             oidc_identity=entity_oidc_identity(settings,user_id,db=db) if endpoint else None
         create_identity_json(paths.acs, build_entity_candidate(ontology, user_id, profile, endpoint, oidc_identity))

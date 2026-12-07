@@ -305,8 +305,7 @@ def retry_learning(request:Request,user=Depends(owner)):
 
 @router.get('/assets')
 def assets(request:Request,user=Depends(owner)):
-    with request.app.state.database.connect() as db:
-        return [dict(r) for r in db.execute('SELECT * FROM knowledge_assets WHERE user_id=? ORDER BY created_at DESC',(user['id'],))]
+    return request.app.state.knowledge.list_assets(user)
 
 
 from avatar.files.library.batch import BatchRequest

@@ -23,7 +23,7 @@ class LoopPolicy:
 @dataclass(frozen=True)
 class ToolSpec:
     schema: dict
-    execute: Callable[[Any], Awaitable[Any]]
+    invoke: Callable[[Any], Awaitable[Any]]
     parameters: type[BaseModel] | None = None
     control: bool = False
     checkpoint: bool = False

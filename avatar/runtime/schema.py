@@ -1,25 +1,25 @@
-"""Install the application stores inside the database startup transaction."""
-from functools import partial
-
-from avatar.contracts.profile_fields import FIELDS, FIXED_PUBLIC_FIELDS
-from avatar.core.migrations.business_records import business_records_migrated
-from avatar.core.postgres_schema import install_core_schema
-from avatar.core.migrations.key_directory import migrate_key_directory
-from avatar.core.migrations.schema_metadata import migrate_schema_metadata
-from avatar.core.migrations.system_records import migrate_system_configuration, migrate_system_ledger
-from avatar.core.private_access import install_avatar_directory
-from avatar.protocols.tasks.store import initialize_system_tasks
+"""Install and verify the native PostgreSQL schema for the application."""
+from avatar.runtime.domain_schema import domain_schema_registry, install_domain_schema
 
 
 def install_schema(connection):
-    install_core_schema(connection, install_directory=partial(install_avatar_directory,
-        profile_fields=FIELDS, fixed_public_fields=FIXED_PUBLIC_FIELDS))
-    initialize_system_tasks(connection)
-    if business_records_migrated(connection):
-        migrate_system_configuration(connection)
-        migrate_system_ledger(connection)
-        migrate_schema_metadata(connection)
-        migrate_key_directory(connection)
+    from avatar.runtime.schema_access import install_native_projections
+
+    install_domain_schema(connection)
+    install_native_projections(connection)
+
+
+def has_existing_account(connection):
+    from avatar.accounts.repository import has_root_account
+
+    return has_root_account(connection)
+
+
+def verify_schema(connection, runtime_role, service_role):
+    from avatar.runtime.schema_access import verify_target_security
+
+    domain_schema_registry().verify(connection)
+    verify_target_security(connection, runtime_role, service_role)
 
 
 def main():
@@ -27,25 +27,25 @@ def main():
     import os
 
     import psycopg
-    from avatar.core.postgres import SCHEMA_LOCK, WRITE_LOCK, lock_schema_transaction
-    from avatar.core.row_security import install_row_security, remove_row_security
 
-    parser = argparse.ArgumentParser(description='Migrate PostgreSQL and install application row security')
+    from avatar.core.postgres import SCHEMA_LOCK, WRITE_LOCK, lock_schema_transaction
+
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--runtime-role', required=True)
     parser.add_argument('--service-role', required=True)
-    parser.add_argument('--rollback', action='store_true')
-    parser.add_argument('--phase', choices=('private', 'collaboration', 'all'), default='all')
     args = parser.parse_args()
-    with psycopg.connect(os.environ['AVATAR_PG_MIGRATION_URL']) as connection:
+
+    from avatar.runtime.schema_access import install_target_security
+
+    dsn = os.environ.get('AVATAR_PG_MIGRATION_URL')
+    if not dsn:
+        parser.error('AVATAR_PG_MIGRATION_URL must select the schema owner')
+    with psycopg.connect(dsn) as connection:
         lock_schema_transaction(connection, SCHEMA_LOCK)
         lock_schema_transaction(connection, WRITE_LOCK)
-        if args.rollback:
-            remove_row_security(connection, args.runtime_role, args.service_role,
-                                only_collaboration=args.phase == "collaboration")
-        else:
-            install_schema(connection)
-            install_row_security(connection, args.runtime_role, args.service_role,
-                                 protect_collaboration=args.phase != "private")
+        install_domain_schema(connection)
+        install_target_security(connection, args.runtime_role, args.service_role)
+        verify_schema(connection, args.runtime_role, args.service_role)
 
 
 if __name__ == '__main__':

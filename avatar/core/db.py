@@ -5,11 +5,6 @@ from datetime import datetime, timezone
 
 from avatar.core.config import require_database_url
 from avatar.core.postgres import PostgresDatabase
-from avatar.core.postgres_schema import install_core_schema
-
-# 审计查询统一使用 e 别名；登录记录只对本人展示，管理员也不例外。
-LOGIN_EVENT_VISIBILITY = "(e.action!='统一认证登录' OR e.user_id=?)"
-
 
 # 职责：生成系统统一使用的当前 UTC 时间字符串。
 # 输入：无参数，使用带时区的 datetime。
@@ -26,22 +21,23 @@ def dump(value):
 
 
 class Database(PostgresDatabase):
-    def __init__(self, data_dir, database_url="", *, schema=install_core_schema, service_url=None):
+    def __init__(self, data_dir, database_url="", *, schema=None, service_url=None, verify_schema=None,
+                 existing_account=None, audit=None):
         url = require_database_url(database_url)
         data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         data_dir.chmod(0o700)
         self.data_dir = data_dir
-        super().__init__(url, schema=schema, service_url=service_url)
+        super().__init__(url, schema=schema, service_url=service_url, verify_schema=verify_schema,
+                         existing_account=existing_account, audit=audit)
 
     @classmethod
     @contextmanager
-    def open_existing(cls, data_dir, database_url, *, service_url=None):
+    def open_existing(cls, data_dir, database_url, *, service_url=None, existing_account=None, audit=None):
         """运维命令只连接已引导的业务库，不在目标库创建对象。"""
-        with closing(cls(data_dir, database_url, service_url=service_url)) as database:
-            with database.pool.connection() as raw:
-                if not database._has_root(raw):
-                    raise ValueError('DATABASE_URL 未指向已初始化的业务库，请核对服务配置')
-                database._load_metadata(raw)
+        with closing(cls(data_dir, database_url, service_url=service_url,
+                         existing_account=existing_account, audit=audit)) as database:
+            with (database.service_pool or database.pool).connection() as raw:
+                database._require_existing_account(raw)
             yield database
 
     def initialize(self):
@@ -64,8 +60,4 @@ class Database(PostgresDatabase):
 # 输入：db 为连接，user_id 为关联账户，actor、action、detail 描述操作与结果。
 # 结果与约束：记录 UTC 时间，无独立提交；调用方不得将密码、Key 或临时令牌放入 detail。
 def event(db, user_id, actor, action, detail="", *, actor_id=None):
-    if actor_id is None and actor not in ('system','keycloak','demo-recovery','verified-platform'):
-        matches=db.execute('SELECT id FROM users WHERE username=? OR id=?',(actor,actor)).fetchall()
-        if len(matches)==1:actor_id=matches[0]['id']
-    db.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at,actor_id) VALUES(?,?,?,?,?,?)",
-               (user_id, actor, action, detail, now(), actor_id))
+    db.record_audit_event(user_id, actor, action, detail, actor_id=actor_id)

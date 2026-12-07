@@ -6,8 +6,10 @@ import secrets
 import time
 from urllib.parse import urlsplit
 from fastapi import HTTPException
-from avatar.core.database_access import service_database_access
-from avatar.core.db import event, now
+from psycopg import IntegrityError
+from avatar.accounts.repository import AccountRepository
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.core.db import event
 from avatar.accounts.sessions import issue_session
 
 PLATFORM = 'beiyou-dingdang'
@@ -44,11 +46,11 @@ class PlatformBindingService:
     # 输入：db 为调用方连接，token 为原始入口令牌，查询时转换为 SHA-256 摘要。
     # 结果与约束：返回令牌记录；失效或已用返回 410，当前绑定与签发时不符返回 409；本方法不消费令牌。
     @staticmethod
-    def _token(db,token):
-        row=db.execute('SELECT * FROM platform_entry_tokens WHERE token_hash=?',(hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+    def _token(db, token, *, lock=False):
+        row = AccountRepository.platform_entry(db, hashlib.sha256(token.encode()).hexdigest(), lock=lock)
         if not row or row['used_at'] or row['expires']<=time.time():
             raise HTTPException(410,'临时入口已失效或已使用，请从北邮小镇叮当平台重新发起')
-        binding=db.execute('SELECT user_id FROM platform_bindings WHERE platform=? AND account_id=?',(row['platform'],row['account_id'])).fetchone()
+        binding = AccountRepository.platform_owner(db, row['platform'], row['account_id'])
         # 签发时未绑定的入口不能在关系变化后获得新账户身份，绑定快照不一致必须重新签发。
         if (binding['user_id'] if binding else None)!=row['issued_for_user_id']:
             raise HTTPException(409,'平台绑定状态已变化，请重新获取临时入口')
@@ -57,7 +59,6 @@ class PlatformBindingService:
     # 职责：为已核验平台身份签发一次性资料入口。
     # 输入：identity 必须为 VerifiedPlatformIdentity；base_url 为可信服务根地址；ttl 为 60–900 秒，默认 300 秒。
     # 结果与约束：返回 fragment 携带随机令牌的 URL；只保存哈希和绑定快照并清理过期记录，不自动绑定或发送链接。
-    @service_database_access()
     def issue_entry_link(self,identity,base_url,ttl=300):
         if not isinstance(identity,VerifiedPlatformIdentity):raise TypeError('需要已核验的平台身份')
         parsed=urlsplit(base_url)
@@ -66,54 +67,56 @@ class PlatformBindingService:
         if not 60<=ttl<=900:raise ValueError('临时链接有效期应为 60..900 秒')
         # 使用不可预测的随机凭证，URL 只交给核验后的账号本人；数据库不保存原令牌。
         token=secrets.token_urlsafe(32)
-        with self.database.connect(write=True) as db:
-            row=db.execute('SELECT user_id FROM platform_bindings WHERE platform=? AND account_id=?',(identity.platform,identity.account_id)).fetchone()
-            db.execute('DELETE FROM platform_entry_tokens WHERE expires<?',(time.time(),))
-            db.execute('INSERT INTO platform_entry_tokens(token_hash,platform,account_id,issued_for_user_id,expires) VALUES(?,?,?,?,?)',
-                       (hashlib.sha256(token.encode()).hexdigest(),identity.platform,identity.account_id,row['user_id'] if row else None,time.time()+ttl))
+        with self.database.write(ServiceScope('Issue verified platform access link')) as db:
+            row = AccountRepository.platform_owner(db, identity.platform, identity.account_id)
+            AccountRepository.issue_entry(db, hashlib.sha256(token.encode()).hexdigest(), identity.platform,
+                                          identity.account_id, row['user_id'] if row else None, time.time() + ttl)
         return base_url.rstrip('/')+'/platform-entry#token='+token
 
     # 职责：预览有效入口应进入资料页还是注册页。
     # 输入：token 为链接中的随机令牌。
     # 结果与约束：返回 mode、平台名称及账号标识；只校验不消费，供前端决定页面流程。
-    @service_database_access()
     def preview(self,token):
-        with self.database.connect() as db:row=self._token(db,token)
+        with self.database.read(ServiceScope('Preview platform entry binding')) as db:
+            row = self._token(db, token)
         return {'mode':'profile' if row['issued_for_user_id'] else 'register','platform':'北邮小镇叮当平台','account_id':row['account_id']}
 
     # 职责：在调用者事务内建立平台账号与本地账户的一对一绑定。
     # 输入：db 必须为已有写事务；user_id 为本地账户；token 证明平台核验结果。
     # 结果与约束：拒绝覆盖任何已有绑定，插入关系并消费令牌、记录事件；异常由外层事务回滚，注册与绑定可原子完成。
     def bind_in_transaction(self,db,user_id,token):
-        row=self._token(db,token)
+        row = self._token(db, token, lock=True)
         if row['issued_for_user_id']:raise HTTPException(409,'该平台账号已绑定，请使用新的资料入口')
-        if db.execute('SELECT 1 FROM platform_bindings WHERE platform=? AND user_id=?',(row['platform'],user_id)).fetchone():
+        if AccountRepository.platform_link_exists(db, row['platform'], user_id):
             raise HTTPException(409,'当前账户已经绑定北邮小镇叮当平台，不能覆盖绑定')
-        db.execute('INSERT INTO platform_bindings VALUES(?,?,?,?)',(row['platform'],row['account_id'],user_id,now()))
-        db.execute('SELECT avatar_consume_bound_entry(?,?,?)',(row['token_hash'],user_id,now()))
+        AccountRepository.create_platform_link(db, row['platform'], row['account_id'], user_id)
+        if not AccountRepository.consume_entry(db, row['token_hash'], user_id):
+            raise HTTPException(410, '临时入口已失效或已使用，请从北邮小镇叮当平台重新发起')
         event(db,user_id,'verified-platform','绑定北邮小镇叮当平台账号')
 
     # 职责：为已完成完整本地或 OIDC 认证的账户完成平台绑定。
     # 输入：user 为当前完整会话账户，token 为未绑定账号的有效入口令牌。
     # 结果与约束：临时资料会话不能执行；成功返回提示，不改变原密码、资料、模型 Key 或管理员角色。
-    @service_database_access()
     def bind_existing(self,user,token):
         if user.get('access_scope','full')!='full':raise HTTPException(403,'请完成正常登录后绑定')
-        with self.database.connect(write=True) as db:self.bind_in_transaction(db,user['id'],token)
+        try:
+            with self.database.write(ServiceScope('Bind verified platform account')) as db:
+                self.bind_in_transaction(db, user['id'], token)
+        except IntegrityError:
+            raise HTTPException(409, '当前账户或平台账号已绑定，不能覆盖绑定') from None
         return {'message':'已绑定北邮小镇叮当平台账号'}
 
     # 职责：消费已绑定平台账号的入口并签发受限登录会话。
     # 输入：token 必须有效、未使用，且绑定关系与签发快照相同。
     # 结果与约束：同一事务内消费令牌并生成 1800 秒 profile 会话；返回令牌、CSRF 和受限用户信息，不改变数据库真实角色。
-    @service_database_access()
     def redeem(self,token):
-        with self.database.connect() as db:
-            owner=self._token(db,token)['issued_for_user_id']
-        if not owner:raise HTTPException(409,'平台账号尚未绑定，请注册或登录已有账户完成绑定')
-        with self.database.connect(write=True, account_scope=owner) as db:
-            row=self._token(db,token)
-            if row['issued_for_user_id']!=owner:raise HTTPException(409,'平台绑定状态已变化，请重新获取临时入口')
-            db.execute('UPDATE platform_entry_tokens SET used_at=? WHERE token_hash=?',(now(),row['token_hash']))
+        with self.database.write(ServiceScope('Redeem platform access link')) as db:
+            row = self._token(db, token, lock=True)
+            owner = row['issued_for_user_id']
+            if not owner:
+                raise HTTPException(409, '平台账号尚未绑定，请注册或登录已有账户完成绑定')
+            if not AccountRepository.consume_entry(db, row['token_hash'], owner):
+                raise HTTPException(410, '临时入口已失效或已使用，请从北邮小镇叮当平台重新发起')
             # 消费令牌和创建受限会话同事务完成，避免失败后出现已消费但未登录的半成状态。
             session=issue_session(db,row['issued_for_user_id'],1800,'profile')
             event(db,row['issued_for_user_id'],'verified-platform','通过平台临时入口进入个人资料')
@@ -123,5 +126,5 @@ class PlatformBindingService:
     # 输入：user_id 为已通过权限检查的本地账户 ID。
     # 结果与约束：返回平台、账号标识及绑定时间列表；不查询其他账户密码，也不签发新入口。
     def bindings(self,user_id):
-        with self.database.connect() as db:
-            return [dict(r) for r in db.execute('SELECT platform,account_id,created_at FROM platform_bindings WHERE user_id=?',(user_id,))]
+        with self.database.read(AccountScope(user_id)) as db:
+            return AccountRepository.platform_bindings(db, user_id)

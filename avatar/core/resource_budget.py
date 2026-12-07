@@ -91,11 +91,6 @@ class ResourceController:
         self.enforcement={'mode':'soft','scope':'应用预算；不是操作系统硬上限','error':''}
         self.update(self.sampler())
 
-    @classmethod
-    def from_database(cls,database):
-        with database.connect() as db:row=db.execute("SELECT value FROM settings WHERE key='rag_resource_policy'").fetchone()
-        return cls(ResourcePolicy.model_validate_json(row[0]) if row else None)
-
     def update(self,sample):
         self.sample=sample;p=self.policy
         self.cpu=min(p.max_cpu_cores,sample.cpu_cores,sample.quota_cpu_cores or math.inf)

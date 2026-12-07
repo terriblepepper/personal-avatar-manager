@@ -1,5 +1,7 @@
 """小镇负责注册/登录流程；本模块仅校验请求令牌及目标访问权限，不引导登录或创建账户。"""
 from fastapi import HTTPException
+from avatar.contracts.db import AccountScope
+from avatar.core.database_access import account_database_access
 from avatar.core.execution import run_blocking
 from avatar.accounts.oidc import OidcService
 from avatar.protocols.transport.endpoints import entity_oidc_identity
@@ -32,7 +34,7 @@ class TownUserAuthorization:
             message = 'Keycloak access token 无效或已过期' if code == -32008 else '统一认证服务暂不可用'
             raise ManagementTaskError(code, message) from None
         def owner_identity():
-            with self.database.connect() as db:
+            with account_database_access(user_id), self.database.read(AccountScope(user_id)) as db:
                 return entity_oidc_identity(self.settings, user_id, db=db)
         expected = await run_blocking(owner_identity)
         if identity.get('sub') != expected['keycloakSubject']:

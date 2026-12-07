@@ -38,12 +38,13 @@ class Subscription(asyncio.Event):
 
 
 class Changes:
-    def __init__(self, database, redis_socket, kafka_bootstrap, invalidate_reviews):
+    def __init__(self, database, redis_socket, kafka_bootstrap, invalidate_reviews, *, take_batch):
         self.database = database
         self.redis = Redis(unix_socket_path=redis_socket, socket_connect_timeout=.2,
                            socket_timeout=2, retry=Retry(NoBackoff(), 0)) if redis_socket else None
         self.kafka_bootstrap = kafka_bootstrap
         self.invalidate_reviews = invalidate_reviews
+        self.take_batch = take_batch
         self.watchers = defaultdict(set)
         self.work = {key: asyncio.Event() for key in (*QUEUE_NAMES, 'topology')}
         self.health = {'postgres': False, 'redis': False, 'kafka': False}
@@ -170,19 +171,18 @@ class Changes:
             while True:
                 loop = asyncio.get_running_loop()
                 start = loop.time()
-                rows = await (await conn.execute(
-                    'SELECT id, payload FROM avatar_dispatch_events ORDER BY id LIMIT 128')).fetchall()
-                record_duration('dispatch_poll', loop.time() - start)
-                if not rows:
+                async with conn.transaction():
+                    payloads = await self.take_batch(conn)
+                    record_duration('dispatch_poll', loop.time() - start)
+                    if payloads:
+                        # Keep the records if publication fails before the transaction commits.
+                        await self._forward(dict.fromkeys(payloads))
+                if not payloads:
                     # LISTEN precedes the scan, so a commit during the scan remains buffered.
                     # Periodic reconciliation also covers a broken or missed wake-up.
                     async for _ in conn.notifies(timeout=8, stop_after=1):
                         pass
                     continue
-                await self._forward(dict.fromkeys(payload for _, payload in rows))
-                # Each business ledger is independently scanned if its wake-up is lost.
-                await conn.execute('DELETE FROM avatar_dispatch_events WHERE id=ANY(%s)',
-                                   ([identifier for identifier, _ in rows],))
 
     async def _listen_redis(self):
         await self.namespace_ready.wait()

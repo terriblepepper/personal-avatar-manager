@@ -13,8 +13,8 @@ let sequence=0, overviewSequence=0
 async function loadPending() {
   const ticket=++sequence
   try {
-    const query=new URLSearchParams({scope:'admin',status:'pending',search:search.value,offset:String(offset.value)})
-    const result=await request<{items:Submission[];total:number;offset:number}>(`/records/submissions?${query}`)
+    const query=new URLSearchParams({status:'pending',search:search.value,offset:String(offset.value)})
+    const result=await request<{items:Submission[];total:number;offset:number}>(`/admin/records/submissions?${query}`)
     if(ticket===sequence){pending.value=result.items;total.value=result.total;offset.value=result.offset}
   } catch(e){if(ticket===sequence)notifyError(e)}
 }

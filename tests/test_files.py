@@ -55,11 +55,11 @@ def test_folder_publish_save_names_and_index_generation(context):
     assert second['saved_at']
     owner=current_user_id(user)
     with app.state.database.connect(write=True) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-            VALUES(?,'folder-test','{}','{}','1','1','1')""",(owner,))
-        db.execute('UPDATE attachments SET saved_at=NULL WHERE id=?',(inherited['id'],))
-        db.execute("DELETE FROM data_migrations WHERE name='inherited-public-material-save-v1'")
-    app.state.database.initialize()
+        stamp = '2026-01-01T00:00:00+00:00'
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,is_published)
+            VALUES(?,'folder-test','{}','{}',?,?,?,TRUE)""",(owner,stamp,stamp,stamp))
+        db.execute('UPDATE attachments SET saved_at=NULL WHERE user_id=? AND id=?',(owner,inherited['id']))
+    assert batch(user, 'public', folders=['root']).json()['changed_count'] == 1
     public='/api/avatars/folder-test/attachments/'
     assert user.get(public+inherited['id']).content==b'first.txt'
     assert user.get(public+second['id']).content==b'second.txt'
@@ -77,8 +77,7 @@ def test_folder_publish_save_names_and_index_generation(context):
     after = generations()
     assert after[inherited['id']] == before[inherited['id']]
     assert after[second['id']] == before[second['id']] + 1
-    with app.state.database.connect(write=True) as db:
-        db.execute("UPDATE attachments SET relative_path='new/notes/first.txt' WHERE id=?",(inherited['id'],))
+    assert user.patch('/api/me/material-folders', json={'path': 'new', 'caption': 'folder overview'}).status_code == 200
     assert generations()[inherited['id']] == after[inherited['id']] + 1
 
 
@@ -330,8 +329,9 @@ def test_interrupted_delete_recovers_committed_and_uncommitted_originals(context
     app, user, _ = context
     item = upload(user, 'recover.txt')
     directory = app.state.service.attachments.directory
-    original = directory / (item['id'] + '.blob')
-    original.replace(directory / ('.removed-' + item['id'] + '-interrupted'))
+    owner = current_user_id(user)
+    original = directory.path(owner, item['id'] + '.blob')
+    original.replace(directory.path(owner, '.removed-' + item['id'] + '-interrupted'))
     orphan = original.parent / '.removed-00000000-0000-0000-0000-000000000000-interrupted'
     orphan.write_bytes(b'deleted')
     AttachmentService(app.state.database)
@@ -430,28 +430,21 @@ def test_uploads_over_old_single_file_limit_use_disk_backed_buffers(context):
     assert user.get(profile.json()['download_url']).content == data
     assert user.get('/api/me/knowledge/assets/' + soul.json()['id']).content == data
 
-def test_soul_legacy_source_links_require_provenance_and_current_owner(context):
-    app, user, admin = context
-    source = upload_profile(user, 'source.txt', b'same content').json()
-    material = user.post('/api/me/knowledge/assets', files={'file': ('copy.txt', b'same content')}).json()
-    owner = current_user_id(user)
-    assert app.state.knowledge.asset(owner, material['id'])['source_attachment_id'] == ''
+def test_soul_import_links_require_provenance_and_current_owner(context):
+    _, user, admin = context
     assets = '/api/me/knowledge/assets'
-    mismatch = user.post(assets, files={'file': ('other.txt', b'other')}).json()
+    content = b'same content'
+    upload_profile(user, 'source.txt', content).raise_for_status()
+    material = user.post(assets, files={'file': ('copy.txt', content)})
+    assert material.status_code == 201 and material.json()['source_attachment_id'] == ''
+
     foreign = upload_profile(admin, 'private.txt', b'foreign bytes').json()
-    wrong_owner = user.post(assets, files={'file': ('private.txt', b'foreign bytes')}).json()
+    for identifier in ('missing', foreign['id']):
+        assert user.post(assets + '/import', json={'attachment_id': identifier}).status_code == 404
+
     valid = upload_profile(user, 'live.txt', b'live').json()
-    kept = user.post(assets + '/import', json={'attachment_id': valid['id']}).json()
-    with app.state.database.connect(write=True) as db:
-        db.execute("UPDATE knowledge_assets SET source_attachment_id='missing' WHERE id=?", (material['id'],))
-        db.execute('UPDATE knowledge_assets SET source_attachment_id=? WHERE id=?', (source['id'], mismatch['id']))
-        db.execute('UPDATE knowledge_assets SET source_attachment_id=? WHERE id=?', (foreign['id'], wrong_owner['id']))
-        db.execute("DELETE FROM data_migrations WHERE name='soul-live-asset-sources-v1'")
-    app.state.database.initialize()
-    assert app.state.knowledge.asset(owner, material['id'])['source_attachment_id'] == ''
-    assert app.state.knowledge.asset(owner, mismatch['id'])['source_attachment_id'] == ''
-    assert app.state.knowledge.asset(owner, wrong_owner['id'])['source_attachment_id'] == ''
-    assert app.state.knowledge.asset(owner, kept['id'])['source_attachment_id'] == valid['id']
+    kept = user.post(assets + '/import', json={'attachment_id': valid['id']})
+    assert kept.status_code == 201 and kept.json()['source_attachment_id'] == valid['id']
 
 
 def test_streamed_upload_batch_completion_and_download(context):
@@ -566,17 +559,17 @@ def test_new_originals_and_uploads_use_owner(context):
     app,client,admin=context
     database=app.state.database
     uid=current_user_id(client)
-    blobs=UserBlobs(database,'attachments','attachments')
-    path=blobs.new(uid,'example.blob');path.write_bytes(b'original')
+    blobs=UserBlobs(database.data_dir, 'attachments')
+    path=blobs.path(uid, 'example.blob', create=True);path.write_bytes(b'original')
     assert path.parent==database.data_dir/'users'/uid/'attachments'
     response=client.post('/api/me/attachments',content=b'kept original',headers={'X-Attachment-Filename':'kept.txt'})
     assert response.status_code==201,response.text
-    item=response.json();original=blobs/(item['id']+'.blob')
+    item=response.json();original=blobs.path(uid, item['id'] + '.blob')
     assert original.parent == path.parent and client.get(item['download_url']).content == b'kept original'
     assert path.read_bytes() == b'original'
 
     with pytest.raises(ValueError):user_root(database.data_dir,'../other')
-    with pytest.raises(ValueError):blobs/'../private'
+    with pytest.raises(ValueError):blobs.path(uid, '../private')
 
 
 def test_symlink_owner_is_rejected(context):
@@ -644,7 +637,7 @@ def test_chat_multipart_limits_each_file_before_spooling(monkeypatch):
     app.include_router(chat_file_routes.router)
     app.dependency_overrides[chat_file_routes.current_user] = lambda: {'id':'user'}
     app.state.chat = SimpleNamespace(chat_files=SimpleNamespace(upload=store,
-        session=lambda *args, **kwargs: None, database=SimpleNamespace(connect=nullcontext)))
+        require_editable=lambda *args, **kwargs: None))
 
     async def check():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://unit.invalid') as client:

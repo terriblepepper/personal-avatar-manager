@@ -1,15 +1,14 @@
 """个人分身使用服务器 IP 和稳定独占端口。"""
 from urllib.parse import urlsplit
+from avatar.accounts.identity_repository import entity_bindings, owns_subject
+from avatar.profiles.endpoint_repository import available_port, entity_port_counts, entity_ports, reserve_entity_port
 from avatar.protocols.errors import RegistrationFailure
 
 # 职责：取得指定内部账户已绑定的 Keycloak 身份，不使用本地用户名冒充 OIDC 用户。
 # 仅信任配置 issuer 下的唯一绑定；根管理员无外部身份，不能注册为小镇个人分身。
 def entity_oidc_identity(settings, user_id, *, db):
-    row = db.execute('SELECT o.issuer,o.subject,o.username FROM oidc_identities o JOIN users u ON u.id=o.user_id WHERE o.user_id=? AND o.issuer=? AND u.is_root=0',
-                     (user_id, settings.oidc_issuer.rstrip('/'))).fetchone()
-    if not row:
-        row = db.execute('SELECT issuer,subject,username FROM oidc_identity_links WHERE user_id=? AND issuer=?',
-                         (user_id, settings.oidc_issuer.rstrip('/'))).fetchone()
+    rows = entity_bindings(db, (user_id,), settings.oidc_issuer.rstrip('/'))
+    row = rows[0] if len(rows) == 1 else None
     if not row or not row['subject'] or not row['username']:
         raise RegistrationFailure('个人分身需要先绑定 Keycloak 账户并登录同步用户名')
     return {'keycloakUserId': row['username'], 'keycloakSubject': row['subject'], 'keycloakIssuer': row['issuer']}
@@ -34,12 +33,7 @@ def entity_ingress_config(settings):
 def entity_port_pool(settings, *, db):
     try:start,end,host=entity_ingress_config(settings)
     except RegistrationFailure as exc:return {'error':str(exc)}
-    allocated=db.execute('SELECT COUNT(*) FROM avatar_entity_ports').fetchone()[0]
-    count=db.execute("SELECT COUNT(*) FROM avatar_records WHERE aic NOT LIKE 'DEMO-%' AND identity_status='active'").fetchone()[0]
-    return {'mode':'ports','host':host,'start':start,'end':end,'allocated':allocated,'registered':count}
-
-def available_port(db, start, end):
-    return db.execute('SELECT avatar_available_entity_port(?,?)', (start, end)).fetchone()[0]
+    return {'mode':'ports','host':host,'start':start,'end':end,**entity_port_counts(db)}
 
 
 def entity_url(host, port):
@@ -51,13 +45,9 @@ def preview_entity_urls(settings, db, user_ids, pool, *, errors=None):
     """批量投影一页的固定或候选端点，不为预览分配端口。"""
     if not user_ids or not settings.entity_aip_enabled or 'error' in pool:
         return {}
-    marks = ','.join('?' for _ in user_ids)
-    rows = db.execute(f"""SELECT u.id,p.port,COALESCE(i.subject,l.subject) AS subject,
-                           COALESCE(i.username,l.username) AS username FROM users u
-      LEFT JOIN avatar_entity_ports p ON p.user_id=u.id
-      LEFT JOIN oidc_identities i ON i.user_id=u.id AND i.issuer=? AND u.is_root=0
-      LEFT JOIN oidc_identity_links l ON l.user_id=u.id AND l.issuer=?
-      WHERE u.id IN ({marks})""", [settings.oidc_issuer.rstrip('/')]*2 + user_ids).fetchall()
+    ports = entity_ports(db, user_ids)
+    rows = entity_bindings(db, user_ids, settings.oidc_issuer.rstrip('/'))
+    rows = [{**row, 'port': ports.get(row['id'])} for row in rows]
     start, end = pool['start'], pool['end']
     candidate = None
     if any(r['port'] is None and r['subject'] and r['username'] for r in rows):
@@ -84,9 +74,8 @@ def entity_endpoint(settings,user_id,*,db,allocate=True,existing_only=False):
     """existing_only 只返回已预留的固定端口；普通预览仍可计算候选端口。"""
     if not settings.entity_aip_enabled:return None
     start,end,host=entity_ingress_config(settings)
-    row=db.execute('SELECT port FROM avatar_entity_ports WHERE user_id=?',(user_id,)).fetchone()
-    if row:
-        port=row['port']
+    port = entity_ports(db, (user_id,)).get(user_id)
+    if port is not None:
         if not start<=port<=end:raise RegistrationFailure('已有固定端口不在当前范围，需显式迁移')
     elif existing_only:
         return None
@@ -94,13 +83,10 @@ def entity_endpoint(settings,user_id,*,db,allocate=True,existing_only=False):
         entity_oidc_identity(settings,user_id,db=db)
         port=available_port(db,start,end)
         if port is None:raise RegistrationFailure('个人分身固定端口段已用尽')
-        if allocate:db.execute('INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)',(user_id,port))
+        if allocate:reserve_entity_port(db, user_id, port)
     return {'url':entity_url(host,port),'transport':'JSONRPC','security':[{'mtls':[]}]}
 
 
 def registered_oidc_matches(settings, user_id, metadata, *, db):
     """已签发 ACS 保留原绑定；显式链接新 issuer 不改证书或已审核 ACS。"""
-    rows = db.execute('''SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?
-      UNION SELECT user_id FROM oidc_identity_links WHERE issuer=? AND subject=?''',
-      (metadata.get('keycloakIssuer'), metadata.get('keycloakSubject')) * 2).fetchall()
-    return len(rows) == 1 and rows[0]['user_id'] == user_id
+    return owns_subject(db, user_id, metadata.get('keycloakIssuer'), metadata.get('keycloakSubject'))

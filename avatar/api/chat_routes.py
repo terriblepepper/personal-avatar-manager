@@ -31,60 +31,7 @@ def messages(request: Request, channel: str = "assistant", conversation_id: str 
 # 结果与约束：返回默认会话 ID 和列表；摘要需匹配目标当前资料、文件和技能集合日期，显示元数据而不泄露摘要或私人历史。
 @router.get('/conversations')
 def conversations(request: Request, channel: str = 'avatar', personal: bool=False, user=Depends(auth.current_user)):
-    chat = request.app.state.chat
-    account = user['id']
-
-    def listed(db=None):
-        rows = chat.memory.list(account, channel, db=db)
-        if personal:
-            other = 'assistant' if channel=='avatar' else 'avatar'
-            rows += chat.memory.list(account, other, db=db)
-            rows.sort(key=lambda row:row['updated_at'], reverse=True)
-        return rows
-
-    with chat.service.database.connect() as db:
-        status = db.execute("""
-            WITH own_avatar AS (SELECT aic,last_modified_at FROM avatar_records WHERE user_id=?)
-            SELECT avatar_embedding_configured(?) AS embedding_configured,
-                (SELECT aic FROM own_avatar) AS aic,
-                (SELECT greatest(a.last_modified_at,
-                    (SELECT updated_at FROM attachment_collections WHERE user_id=?),
-                    (SELECT updated_at FROM agent_skill_collections WHERE user_id=?)
-                 ) FROM own_avatar a) AS revision
-        """, (account,account,account,account)).fetchone()
-        rows = listed(db)
-    embedding_configured, revision = status['embedding_configured'], status['revision']
-    target = status['aic'] if channel=='avatar' else 'onboarding' if channel=='assistant' else None
-    default_id = chat.memory.default_id(account,channel,target,account,'web') if target is not None else None
-    if not any(row['id']==default_id and row['channel']==channel and row['target_aic']==target for row in rows):
-        default_id = chat.session(account,channel)['id']
-        if not any(row['id']==default_id for row in rows):
-            rows = listed()
-    children = {}
-    selected = any(row.get('selected_aic') for row in rows) and channel == 'assistant' and not personal
-    targets = {t['aic']: t for t in chat.assistant_router.catalog()} if selected else {}
-    if targets:
-        with chat.service.database.connect() as db:
-            children = {(c['parent_id'],c['target_aic']): c for c in db.execute("""
-                SELECT c.parent_id,c.target_aic,c.summary_through,c.summary_profile_modified_at,c.compression_count,
-                    greatest(a.last_modified_at, f.updated_at, s.updated_at) AS revision
-                FROM chat_conversations c JOIN avatar_directory a ON a.aic=c.target_aic
-                LEFT JOIN attachment_collections f ON f.user_id=a.user_id
-                LEFT JOIN agent_skill_collections s ON s.user_id=a.user_id
-                WHERE c.platform='dingdang' AND c.parent_id=ANY(?::text[])""", ([r['id'] for r in rows],))}
-    for row in rows:
-        row['memory_active'] = bool((channel == 'avatar' or personal) and row['summary_through'] and revision
-                                    and row['summary_profile_modified_at'].split('|',1)[0] == revision)
-        row['selected_target'] = None
-        target = targets.get(row.get('selected_aic'))
-        if target:
-            row['selected_target'] = {'aic': target['aic'], 'name': target['name']}
-            child = children.get((row['id'], target['aic']))
-            row['memory_active'] = bool(child and child['summary_through'] and child['summary_profile_modified_at'] == child['revision'])
-            row['compression_count'] = child['compression_count'] if child else 0
-    if personal:
-        default_id = next((row['id'] for row in rows if row['message_count']), default_id)
-    return {'default_id':default_id,'items':rows,'embedding_configured':embedding_configured}
+    return request.app.state.chat.conversations(user['id'], channel, personal)
 
 
 # 职责：为本人新建助手或分身对话会话。
@@ -92,11 +39,7 @@ def conversations(request: Request, channel: str = 'avatar', personal: bool=Fals
 # 结果与约束：调用 session 创建隔离会话并返回 ID、标题；本人分身未创建时不能新建其对话。
 @router.post('/conversations', status_code=201)
 def create_conversation(body: ConversationRequest, request: Request, user=Depends(auth.current_user)):
-    row = request.app.state.chat.session(user['id'],body.channel,create=True,title=body.title)
-    if body.title not in ('新会话','默认会话'):
-        with request.app.state.database.connect(write=True, account_scope=user['id']) as db:
-            db.execute("UPDATE chat_conversations SET title_source='manual' WHERE id=?", (row['id'],))
-    return {'id':row['id'],'title':row['title']}
+    return request.app.state.chat.create_conversation(user['id'], body.channel, body.title)
 
 
 @router.get('/conversations/{conversation_id}/compact')
@@ -111,11 +54,7 @@ async def compact_conversation(conversation_id:str,request:Request,focus:str=Bod
 
 @router.patch('/conversations/{conversation_id}')
 def rename_conversation(conversation_id: str, body: ConversationTitleRequest, request: Request, user=Depends(auth.current_user)):
-    chat = request.app.state.chat
-    row = chat.session(user['id'], 'assistant', conversation_id, personal=True)
-    with chat.service.database.connect(write=True, account_scope=user['id']) as db:
-        db.execute("UPDATE chat_conversations SET title=?,title_source='manual' WHERE id=? AND user_id=?", (body.title,row['id'],user['id']))
-    return {'id':row['id'],'title':body.title}
+    return request.app.state.chat.rename_conversation(user['id'], conversation_id, body.title)
 
 
 # 职责：删除本人会话、消息与关联目标子会话。

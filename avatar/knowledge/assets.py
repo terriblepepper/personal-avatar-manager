@@ -4,7 +4,8 @@ import uuid
 from pathlib import Path
 
 from fastapi import HTTPException
-from avatar.core.db import event, now
+from avatar.contracts.db import AccountScope
+from avatar.core.db import event
 from avatar.core.user_storage import UserBlobs
 from avatar.files.uploads.buffer import recover_removed, staged_removals, upload_work, write_original, upload_buffer
 from avatar.knowledge.media import MAX_ASSET, require_asset_format, validate
@@ -13,32 +14,37 @@ from avatar.files.library.batch import BatchRequest, select
 from avatar.files.library.folders import validate_path, ensure_folders, ensure_filename_available
 from avatar.files.uploads.batches import audit_detail
 from avatar.files.word_pdfs import discard_original
+from avatar.files.rag_repository import lock_source_attachment
 from avatar.knowledge.library import changed, check, result
+from avatar.knowledge.repository import KnowledgeRepository
 
 
 class KnowledgeAssetStore:
     def __init__(self,database,chat):
         self.database,self.chat=database,chat
-        self.directory=UserBlobs(database,'knowledge','knowledge_assets')
+        self.directory=UserBlobs(database.data_dir,'knowledge')
         self.upload_lock=asyncio.Semaphore(2)
-        recover_removed(database,self.directory,'knowledge_assets')
+        recover_removed(database,self.directory,KnowledgeRepository.asset_exists)
 
     def asset(self,user_id,identifier,db=None):
         if db is None:
-            with self.database.connect() as connection:return self.asset(user_id,identifier,connection)
-        row=db.execute('SELECT * FROM knowledge_assets WHERE id=? AND user_id=?',(identifier,user_id)).fetchone()
+            with self.database.read(AccountScope(user_id)) as connection:return self.asset(user_id,identifier,connection)
+        row=KnowledgeRepository.asset(db,user_id,identifier)
         if not row:raise HTTPException(404,'知识库素材不存在')
         return dict(row)
 
     def file(self,user_id,identifier):
-        row=self.asset(user_id,identifier)
+        return self.asset_file(self.asset(user_id,identifier))
+
+    def asset_file(self,row):
+        user_id = row['user_id']
         if not self.directory.available(user_id,row['id']):raise HTTPException(404,'素材原件已不存在')
-        return self.directory.new(user_id,row['id']+'.blob'),row
+        return self.directory.path(user_id,row['id']+'.blob'),row
 
     def upload_budget(self,user_id):
-        with self.database.connect() as db:
-            used, largest = db.execute("""SELECT coalesce(sum(size) FILTER (WHERE source_attachment_id=''),0),
-                coalesce(max(size),0) FROM knowledge_assets WHERE user_id=?""",(user_id,)).fetchone()
+        with self.database.read(AccountScope(user_id)) as db:
+            budget = KnowledgeRepository.storage_budget(db,user_id)
+            used,largest = budget['used'],budget['largest']
         # Even with a full account, an exact duplicate returns the existing asset.
         return min(MAX_ASSET,max(MAX_ASSET-used,largest))
 
@@ -51,13 +57,12 @@ class KnowledgeAssetStore:
         relative_path=validate_path(relative_path or filename)
         if relative_path.rsplit('/',1)[-1]!=filename:raise HTTPException(422,'素材路径必须保留文件名')
         if len(caption)>2000:raise HTTPException(422,'素材说明最多 2000 字')
-        identifier=str(uuid.uuid4());path=self.directory.new(user['id'],identifier+'.blob')
+        identifier=str(uuid.uuid4());path=self.directory.path(user['id'],identifier+'.blob',create=True)
         checksum, _ = write_original(path, data, extension=Path(filename).suffix.lower(), source=source)
         try:
-            with self.database.connect(write=True,account_scope=user['id']) as db:
-                previous=db.execute('SELECT * FROM knowledge_assets WHERE user_id=? AND sha256=?',(user['id'],checksum)).fetchone()
-                if source_attachment_id and not db.execute('SELECT 1 FROM attachments WHERE id=? AND user_id=? AND sha256=? FOR SHARE',
-                                                           (source_attachment_id,user['id'],checksum)).fetchone():
+            with self.database.write(AccountScope(user['id'])) as db:
+                previous=KnowledgeRepository.same_asset(db,user['id'],checksum)
+                if source_attachment_id and not lock_source_attachment(db,user['id'],source_attachment_id,checksum):
                     raise HTTPException(409,'来源资料文件已改变，请重新引用')
                 if previous:
                     location=previous['relative_path'] or previous['filename']
@@ -67,14 +72,15 @@ class KnowledgeAssetStore:
                         event(db,user['id'],user['username'],'上传知识库素材',audit_detail(previous['id'],batch_id),actor_id=user['id'])
                     discard_original(path)
                     return dict(previous)
-                ensure_filename_available(db,user['id'],relative_path,table='knowledge_folders')
-                ensure_folders(db,user['id'],relative_path.rpartition('/')[0],table='knowledge_folders')
+                ensure_filename_available(db,user['id'],relative_path,repository=KnowledgeRepository)
+                ensure_folders(db,user['id'],relative_path.rpartition('/')[0],repository=KnowledgeRepository)
                 if not source_attachment_id:
-                    total=db.execute("SELECT COALESCE(SUM(size),0) FROM knowledge_assets WHERE user_id=? AND source_attachment_id=''",(user['id'],)).fetchone()[0]
+                    total = KnowledgeRepository.storage_budget(db,user['id'])['used']
                     if total+len(data)>MAX_ASSET:
                         raise HTTPException(413,'Soul 独立素材总大小不能超过 10 GiB；可从资料库引用')
-                db.execute('''INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at,relative_path,source_attachment_id)
-                              VALUES(?,?,?,?,?,?,?,?,?,?,?)''',(identifier,user['id'],filename,mime,len(data),checksum,kind,caption,now(),relative_path,source_attachment_id))
+                KnowledgeRepository.insert_asset(db,identifier=identifier,user_id=user['id'],
+                    filename=filename,mime=mime,size=len(data),checksum=checksum,kind=kind,caption=caption,
+                    relative_path=relative_path,source_attachment_id=source_attachment_id)
                 changed(db,user['id'])
                 event(db,user['id'],user['username'],'上传知识库素材',audit_detail(identifier,batch_id),actor_id=user['id'])
                 return self.asset(user['id'],identifier,db)
@@ -98,9 +104,9 @@ class KnowledgeAssetStore:
             return await upload_work(copy)
 
     def edit_caption(self,user,identifier,caption):
-        with self.database.connect(write=True,account_scope=user['id']) as db:
+        with self.database.write(AccountScope(user['id'])) as db:
             previous=self.asset(user['id'],identifier,db)
-            db.execute('UPDATE knowledge_assets SET caption=? WHERE id=? AND user_id=?',(caption,identifier,user['id']))
+            KnowledgeRepository.set_caption(db,user['id'],identifier,caption)
             changed(db,user['id'],analyse=previous['caption']!=caption)
             event(db,user['id'],user['username'],'修改知识库素材说明',actor_id=user['id'])
             return self.asset(user['id'],identifier,db)
@@ -111,16 +117,15 @@ class KnowledgeAssetStore:
     def batch(self,user,body):
         if body.action!='delete':raise HTTPException(422,'Soul 素材始终私有，不支持公开权限')
         with staged_removals() as stage:
-            with self.database.connect(write=True,account_scope=user['id']) as db:
+            with self.database.write(AccountScope(user['id'])) as db:
                 check(db,user,body.last_modified_at)
-                rows,folders=select(db,user['id'],body,knowledge=True)
+                rows,folders=select(db,user['id'],body,repository=KnowledgeRepository)
                 identifiers={row['id'] for row in rows}
-                in_use={r[0] for r in db.execute("SELECT a.value FROM soul_builds b,json_each(b.asset_ids) a WHERE b.user_id=? AND b.status IN ('queued','running','waiting_user','ready','pending')",(user['id'],))}
-                if identifiers & in_use:raise HTTPException(409,'所选素材正在构建或审核，请先取消对应构建；本次未删除任何条目')
-                db.executemany('DELETE FROM knowledge_assets WHERE id=? AND user_id=?',[(i,user['id']) for i in identifiers])
-                db.executemany('DELETE FROM knowledge_folders WHERE user_id=? AND path=?',[(user['id'],p) for p in folders])
+                if KnowledgeRepository.assets_in_use(db,user['id'],sorted(identifiers)):
+                    raise HTTPException(409,'所选素材正在构建或审核，请先取消对应构建；本次未删除任何条目')
+                KnowledgeRepository.delete_selection(db,user['id'],sorted(identifiers),sorted(folders))
                 changed(db,user['id'],analyse=False)
                 event(db,user['id'],user['username'],'批量删除 Soul 素材',str(len(identifiers)),actor_id=user['id'])
                 for identifier in identifiers:
-                    stage(self.directory.new(user['id'],identifier+'.blob'))
+                    stage(self.directory.path(user['id'],identifier+'.blob'))
         return {**result(self,user['id']),'deleted':True,'changed_count':len(identifiers)}

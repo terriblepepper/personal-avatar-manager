@@ -9,18 +9,19 @@ from contextlib import ExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from time import perf_counter
 
-from typing import Annotated
+from typing import Annotated, Callable
 
 from fastapi import HTTPException
+from avatar.contracts.ports import ExecutionAuthorityPort
 from avatar.core.performance import record_duration
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 _validator=ContextVar('execution_validator',default=None)
-_stream_authority = ContextVar('stream_authority', default=None)
+_stream_authority: ContextVar[ExecutionAuthorityPort | None] = ContextVar('stream_authority', default=None)
 
 
 @contextmanager
-def execution_guard(validator, *, stream_authority=None):
+def execution_guard(validator, *, stream_authority: ExecutionAuthorityPort | None = None):
     token = _validator.set(validator)
     stream_token = _stream_authority.set(stream_authority)
     try:
@@ -44,7 +45,7 @@ async def check_execution_async(validate=None):
         await run_blocking(check)
 
 
-async def check_stream_execution(check_writer):
+async def check_stream_execution(check_writer: Callable[[ExecutionAuthorityPort | None], None] | None):
     authority = _stream_authority.get()
     if check_writer is not None and authority is not None:
         await run_blocking(check_writer, authority)

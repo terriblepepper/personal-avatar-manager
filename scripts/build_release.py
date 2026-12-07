@@ -42,7 +42,7 @@ def copy_release_dependencies(staging):
         ('sandbox', ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py',
                      'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py')),
         ('scripts', ('prepare_sandbox.py', 'install_runtime.py', 'manage_accounts.py', 'manage_entities.py',
-                     'init_system_identity.py', 'wit_identity.py')),
+                     'init_system_identity.py', 'wit_identity.py', 'migrate_domain_storage.py')),
     ):
         target = staging / folder
         target.mkdir(exist_ok=True)

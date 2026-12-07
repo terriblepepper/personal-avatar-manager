@@ -11,8 +11,9 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from avatar.contracts.db import AccountScope
 from avatar.files.conversation.resources import scan_input
-from avatar.core.chat_messages import existing_user_table, message_query
+from avatar.files.repository import FilesRepository
 from avatar.core.execution import authorization
 from avatar.files.parsing import PLAIN_TEXT_EXTENSIONS
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
@@ -71,28 +72,15 @@ class SessionFiles:
 
     def _rows(self, db, ids, *, lock=False):
         storage_owner=self.files.session(db, self.owner, self.conversation)['user_id']
-        slots = ','.join('?' for _ in ids)
-        rows = db.execute(f"""SELECT id,filename,sha256,size,content_type,animation_metadata,origin,'chat' AS source
-            FROM chat_files WHERE id IN ({slots}) AND user_id=? AND conversation_id=?
-            AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)"""
-            + (' ORDER BY id FOR SHARE' if lock else ''), (*ids, storage_owner, self.conversation))
-        result = {row['id']: dict(row) for row in rows}
+        rows = FilesRepository.chat_originals(db, storage_owner, self.conversation, list(ids), lock=lock)
+        result = {row['id']: {**row, 'source': 'chat'} for row in rows}
         if storage_owner!=self.owner:
             for row in result.values():row['file_owner']=storage_owner
         if self.grants is not None:
             granted = self.grants(db)
             return {key:row for key,row in result.items() if key in granted and row['sha256']==granted[key]}
-        table = existing_user_table(db, self.owner)
-        if table is None:
-            return result
         # One locked link suffices to keep the exact attachment shared until the answer commits.
-        link_lock = ' FOR SHARE OF l,m' if lock else ''
-        rows = message_query(db, table, f"""SELECT a.id,a.filename,a.sha256,a.size,a.content_type,a.animation_metadata,
-            'material' AS origin,'profile' AS source FROM attachments a
-            WHERE a.id IN ({slots}) AND a.user_id=? AND EXISTS(
-                SELECT 1 FROM chat_message_materials l JOIN {{messages}} m ON m.id=l.message_id
-                WHERE l.attachment_id=a.id AND m.user_id=? AND m.conversation_id=?{link_lock})"""
-            + (' ORDER BY a.id FOR SHARE OF a' if lock else ''), (*ids,self.owner,self.owner,self.conversation))
+        rows = FilesRepository.session_materials(db, self.owner, self.conversation, list(ids), lock=lock)
         for row in rows:
             if row['id'] in result:
                 raise HTTPException(409, '当前会话存在重复文件 ID，请重新添加文件')
@@ -107,7 +95,7 @@ class SessionFiles:
     def _original(self, row):
         identifier = row['id']
         name = identifier+'.blob'
-        path = (self.files.attachments.directory.new(self.owner,name) if row['source']=='profile'
+        path = (self.files.attachments.directory.path(self.owner, name) if row['source']=='profile'
                 else self.files.directory.path(row.get('file_owner',self.owner),self.conversation,name))
         try:
             info = path.lstat()
@@ -128,14 +116,11 @@ class SessionFiles:
 
     def _referenced(self, db, identifiers):
         storage_owner=self.files.session(db,self.owner,self.conversation)['user_id']
-        slots = ','.join('?' for _ in identifiers)
-        return {row['id'] for row in db.execute(f"""SELECT id FROM chat_files
-            WHERE user_id=? AND conversation_id=? AND referenced=1 AND id IN ({slots})""",
-            (storage_owner,self.conversation,*identifiers))}
+        return {row['id'] for row in FilesRepository.chat_selected(db, storage_owner, self.conversation, list(identifiers))}
 
     def validate(self):
         if self.proofs or self.source_checks:
-            with self.files.database.connect() as db:
+            with self.files.database.read(AccountScope(self.owner)) as db:
                 self.validate_in(db)
 
     def validate_in(self, db, *, lock=False):
@@ -178,7 +163,7 @@ class SessionFiles:
         result = self.files.discover(self.owner,self.conversation,query,offset,self.outputs,grants=self.grants)
         ids = [item['id'] for item in result['items'] if item['can_read']]
         if ids:
-            with self.files.database.connect() as db:
+            with self.files.database.read(AccountScope(self.owner)) as db:
                 rows = self._rows(db, ids)
             visible=[]
             for item in result['items']:
@@ -195,7 +180,7 @@ class SessionFiles:
         return {'kind':'directory','has_content':False,**result}
 
     def read(self, identifier, offset, page, *, sandbox, explicit=False, limit=None, vision=False):
-        with self.files.database.connect() as db:
+        with self.files.database.read(AccountScope(self.owner)) as db:
             row = self._rows(db, (identifier,)).get(identifier)
             if explicit and (not row or identifier not in self._referenced(db,(identifier,))):
                 raise HTTPException(409,'本轮明确授权的文件已删除、过期或撤回')

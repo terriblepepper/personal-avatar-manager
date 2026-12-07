@@ -9,10 +9,11 @@ from avatar.models.diagnostics import contextual, transport_failure, check_respo
 from pydantic import BaseModel,ConfigDict,Field,SecretStr,field_validator
 from typing import Literal
 from avatar.models.schemas import ModelConfigInput
+from avatar.contracts.db import AccountScope
 from avatar.core.db import dump,event,now
 from avatar.models.capabilities import automatic
 from avatar.models.model_config import complete, provider_base_url
-from avatar.models import platform_defaults
+from avatar.models import platform_defaults, repository
 from avatar.core.revisions import next_modified_at
 from avatar.core.tokens import estimate
 
@@ -44,8 +45,8 @@ class EmbeddingSettings:
 
     @staticmethod
     def explicit(db, user_id):
-        row = db.execute('SELECT config,updated_at FROM embedding_settings WHERE user_id=?', (user_id,)).fetchone()
-        return (json.loads(row[0]), row[1]) if row else ({}, None)
+        row = repository.account_configuration(db, 'embedding', user_id)
+        return (json.loads(row['config']), row['updated_at']) if row else ({}, None)
 
     @staticmethod
     def current(db, user_id):
@@ -56,11 +57,11 @@ class EmbeddingSettings:
 
     @staticmethod
     def configured(db,user_id):
-        return bool(db.execute('SELECT avatar_embedding_configured(?)', (user_id,)).fetchone()[0])
+        return repository.embedding_configured(db, user_id)
 
     def get(self, user_id, db=None):
         if db is None:
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(user_id)) as db:
                 return self.get(user_id, db)
         config, stamp, default = platform_defaults.account_configs(db, 'embedding', user_id)
         return platform_defaults.user_view('embedding', automatic(db, user_id, config, embedding=True), stamp, default)
@@ -71,9 +72,17 @@ class EmbeddingSettings:
         config = resolve_config(self.vault, body, old, chat)
         return automatic(db,user['id'],config,embedding=True)
 
+    def prepare(self, user, body, *, check_revision=False):
+        with self.database.read(AccountScope(user['id'])) as db:
+            if check_revision:
+                _, stamp = self.explicit(db, user['id'])
+                if body.updated_at != stamp:
+                    raise HTTPException(409, '嵌入配置已变化，请刷新后保存')
+            return self.resolve(db, user, body)
+
     def save(self,user,body,*,validated=None):
         owner = user['id']
-        with self.database.connect(write=True, account_scope=owner) as db:
+        with self.database.write(AccountScope(owner), advisory_lock_key='model-default:embedding') as db:
             explicit, stamp = self.explicit(db, owner)
             if body.updated_at != stamp:
                 raise HTTPException(409,'嵌入配置已变化，请刷新后保存')
@@ -81,24 +90,24 @@ class EmbeddingSettings:
             if body.use_chat_key and not body.api_key:
                 chat, _ = self.models.explicit(db, owner)
                 check_chat_key(config, chat)
-            previous = automatic(db, owner, explicit, embedding=True) if complete(explicit) else platform_defaults.current(db, 'embedding')
+            previous = automatic(db, owner, explicit, embedding=True) if complete(explicit) else platform_defaults.current(db, 'embedding', owner=owner)
             updated = next_modified_at(stamp or '')
-            db.execute('INSERT INTO embedding_settings VALUES(?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at',(owner,dump(config),updated))
+            repository.save_account_configuration(db, 'embedding', owner, dump(config), updated)
             self.changed(db, owner, previous, config)
             event(db, owner, user['username'], '保存嵌入模型配置', actor_id=owner)
         return self.get(owner)
 
     def use_default(self, user, expected=None):
         owner = user['id']
-        with self.database.connect(write=True, account_scope=owner) as db:
+        with self.database.write(AccountScope(owner), advisory_lock_key='model-default:embedding') as db:
             explicit, stamp = self.explicit(db, owner)
             if expected is not None and stamp != expected:
                 raise HTTPException(409, '嵌入配置已变化，请刷新后重试')
             if stamp:
-                db.execute('DELETE FROM embedding_settings WHERE user_id=?', (owner,))
+                repository.delete_account_configuration(db, 'embedding', owner)
                 if complete(explicit):
                     self.changed(db, owner, automatic(db, owner, explicit, embedding=True),
-                                 platform_defaults.current(db, 'embedding'))
+                                 platform_defaults.current(db, 'embedding', owner=owner))
                 event(db, owner, user['username'], '恢复平台默认嵌入模型', actor_id=owner)
             return self.get(owner, db)
 

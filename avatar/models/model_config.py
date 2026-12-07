@@ -1,11 +1,17 @@
 # 模块说明：模型配置与凭据保护：平台建议、配置脱敏及本地主密钥加密，与可公开个人资料分离。
 """Model configuration and encrypted credentials, separate from personal profiles."""
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.core.database_access import database_access
 from avatar.models.effort import levels
 from avatar.models.limits import limits, validate
+from avatar.models.repository import account_configuration, default_configuration, default_reference, encrypted_model_exists
 
 PROVIDERS = {
     "openai": ("OpenAI", "openai", os.getenv("AVATAR_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")),
@@ -58,6 +64,16 @@ def public_config(config):
         "key_configured": bool(config.get("encrypted_key"))}
 
 
+_PLATFORM_KEY_PREFIX = 'avatar-platform:'
+
+
+def model_key(vault, config):
+    value = config['encrypted_key']
+    if value.startswith(_PLATFORM_KEY_PREFIX):
+        return vault.platform_key(value, config)
+    return vault.decrypt(value)
+
+
 # 职责：管理模型 API Key 的本地加密主密钥及配置合并。
 # 输入：使用数据目录中的 model-secrets.key 和 Fernet 对称加密。
 # 结果与约束：与个人资料公开字段分离；数据库和主密钥须配套备份，已有密文时禁止重新生成替代密钥。
@@ -66,14 +82,11 @@ class SecretVault:
     # 输入：data_dir 为受保护数据目录，database 用于检查是否已有加密配置。
     # 结果与约束：已有密文但主密钥缺失时启动失败；首次创建使用排他写入、0600 权限和 fsync，随后初始化加密器。
     def __init__(self, data_dir: Path, database):
+        self.database = database
         path = data_dir / "model-secrets.key"
         if not path.exists():
-            with database.connect() as db:
-                existing = db.execute("SELECT 1 FROM model_settings WHERE model_config LIKE '%encrypted_key%' LIMIT 1").fetchone()
-                if not existing and db.execute("SELECT 1 WHERE to_regclass(format('%I.embedding_settings',current_schema())) IS NOT NULL").fetchone():
-                    existing=db.execute("SELECT 1 FROM embedding_settings WHERE config LIKE '%encrypted_key%' LIMIT 1").fetchone()
-                if not existing and db.execute("SELECT 1 WHERE to_regclass(format('%I.platform_model_defaults',current_schema())) IS NOT NULL").fetchone():
-                    existing = db.execute("SELECT 1 FROM platform_model_defaults WHERE config::jsonb->>'encrypted_key'<>'' LIMIT 1").fetchone()
+            with database.read(ServiceScope('Check stored model keys before creating the vault')) as db:
+                existing = encrypted_model_exists(db)
             if existing:
                 raise RuntimeError("模型加密主密钥缺失，请恢复 data/model-secrets.key，禁止生成新密钥覆盖")
             try:
@@ -101,6 +114,39 @@ class SecretVault:
             return self.cipher.decrypt(value.encode()).decode()
         except (InvalidToken, ValueError):
             raise HTTPException(503, "模型密钥无法解密，请联系管理员恢复加密主密钥")
+
+    def platform_key(self, reference, config):
+        try:
+            _, kind, account_token, version, digest = reference.split(':')
+            if not reference.isascii():
+                raise ValueError('Non-ASCII credential reference')
+            account = bytes.fromhex(account_token).decode()
+        except (ValueError, UnicodeError):
+            raise HTTPException(409, '平台默认模型已变化，请刷新后重试') from None
+        if kind not in ('llm', 'embedding') or not account:
+            raise HTTPException(409, '平台默认模型已变化，请刷新后重试')
+
+        identity, service_access = database_access()
+        if not service_access:
+            if identity is None:
+                raise HTTPException(403, '无权使用该账户的平台模型配置')
+            with self.database.read(AccountScope(identity)) as db:
+                allowed = default_reference(db, account, kind).get('encrypted_key', '')
+            if not hmac.compare_digest(allowed, reference):
+                raise HTTPException(409, '平台默认模型已变化或当前请求无权使用，请刷新后重试')
+
+        with self.database.read(ServiceScope('Resolve the approved model credential for one request'),
+                                repeatable_read=True) as db:
+            row = default_configuration(db, kind)
+            custom = account_configuration(db, kind, account)
+        if not row or not row['is_complete'] or custom and custom['is_complete']:
+            raise HTTPException(409, '平台默认模型已变化，请刷新后重试')
+        expected = hashlib.sha256('\x1f'.join((account, kind, str(row['version']), row['config'])).encode()).hexdigest()
+        actual = json.loads(row['config'])
+        if (version != str(row['version']) or not hmac.compare_digest(digest, expected)
+                or any(config.get(field) != actual.get(field) for field in ('provider','api_format','base_url','model'))):
+            raise HTTPException(409, '平台默认模型已变化，请刷新后重试')
+        return self.decrypt(actual['encrypted_key'])
 
     # 职责：将本次模型配置输入与已有配置合并。
     # 输入：request 为可选 ModelConfigInput，previous 为含旧密文的配置字典。
