@@ -134,8 +134,16 @@ COMPRESSION_COUNT = StatementSpec('conversation_compression_count',
     'SELECT compression_count FROM chat_conversations WHERE user_id=%s AND id=%s')
 CONVERSATION_SETTINGS_REVISION = StatementSpec('conversation_settings_revision',
     'SELECT skills_updated_at,tools_updated_at FROM chat_conversations WHERE user_id=%s AND id=%s')
-TOUCH_CONVERSATION = StatementSpec('conversation_touch',
-    'UPDATE chat_conversations SET updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND id=%s')
+MEMORY_DESTINATION = StatementSpec('conversation_task_memory_destination', """
+    SELECT id FROM chat_conversations
+    WHERE user_id=%s AND platform='web' AND parent_id IS NULL AND channel<>'peer'
+      AND (id=%s OR channel='assistant')
+    ORDER BY CASE WHEN id=%s THEN 0 ELSE 1 END,updated_at DESC LIMIT 1
+""")
+TOUCH_CONVERSATION = StatementSpec('conversation_touch', """
+    UPDATE chat_conversations SET updated_at=coalesce(%s::timestamptz,CURRENT_TIMESTAMP)
+    WHERE user_id=%s AND id=%s
+""")
 SET_INTENT_MESSAGE = StatementSpec('conversation_bind_intent_message',
     'UPDATE agent_intents SET message_id=%s WHERE user_id=%s AND id=%s')
 
@@ -164,8 +172,12 @@ def settings_revision(session, user_id, conversation_id):
     return session.query_one(CONVERSATION_SETTINGS_REVISION, (user_id, conversation_id))
 
 
-def touch_conversation(session, user_id, conversation_id):
-    return session.execute(TOUCH_CONVERSATION, (user_id, conversation_id))
+def memory_destination(session, user_id, source_id):
+    return session.query_one(MEMORY_DESTINATION, (user_id, source_id, source_id))
+
+
+def touch_conversation(session, user_id, conversation_id, *, stamp=None):
+    return session.execute(TOUCH_CONVERSATION, (stamp, user_id, conversation_id))
 
 
 def bind_intent_message(session, user_id, intent_id, message_id):

@@ -1,9 +1,11 @@
 """账户隔离的有界派生缓存；只缓存成功结果，不缓存凭据或失败。"""
 import asyncio
+from collections import OrderedDict
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from itertools import batched
-from weakref import WeakValueDictionary
+from threading import Lock
+from weakref import WeakKeyDictionary, WeakValueDictionary
 import hashlib
 import json
 from avatar.contracts.db import AccountScope
@@ -19,8 +21,17 @@ MAX_ITEMS = 4096
 MAX_BYTES = 64 * 1024 * 1024
 
 
-def prune(db, user_id):
-    repository.trim_cache(db, user_id, MAX_ITEMS, MAX_BYTES)
+_samples = WeakKeyDictionary()
+_samples_lock = Lock()
+
+
+def prune(db, user_id, database):
+    if not repository.cache_over_budget(db, user_id, MAX_ITEMS, MAX_BYTES):
+        return
+    with _samples_lock:
+        recent = [(*key[1:], stamp) for key, stamp in _samples.get(database, {}).items()
+                  if key[0] == user_id]
+    repository.trim_cache(db, user_id, MAX_ITEMS, MAX_BYTES, recent)
 
 
 class ArtifactCache:
@@ -32,7 +43,8 @@ class ArtifactCache:
     def _read(self, user_id, kind, signature, digests):
         found = {}
         stale = []
-        cutoff = datetime.now(UTC) - timedelta(hours=1)
+        stamp = datetime.now(UTC)
+        cutoff = stamp - timedelta(hours=1)
         with self.database.read(AccountScope(user_id)) as db:
             for group in batched(digests, 8):
                 for row in repository.cache_entries(db, user_id, kind, signature, list(group)):
@@ -40,8 +52,15 @@ class ArtifactCache:
                     if row['last_used_at'] < cutoff:
                         stale.append(row['digest'])
         if stale:
-            with self.database.write(AccountScope(user_id)) as db:
-                repository.touch_cache_entries(db, datetime.now(UTC), user_id, kind, signature, sorted(stale), cutoff)
+            # Keep approximate LRU recency without a write transaction on hits.
+            with _samples_lock:
+                recent = _samples.setdefault(self.database, OrderedDict())
+                for digest in stale:
+                    key = (user_id, kind, signature, digest)
+                    recent[key] = max(stamp, recent.get(key, stamp))
+                    recent.move_to_end(key)
+                    if len(recent) > MAX_ITEMS:
+                        recent.popitem(last=False)
         return found
 
     def get(self, user_id, kind, signature, key):
@@ -63,7 +82,7 @@ class ArtifactCache:
                 return
             repository.store_cache_entries(db, rows)
             if trim:
-                prune(db, user_id)
+                prune(db, user_id, self.database)
 
     def put(self, user_id, kind, signature, key, value, source_hash=''):
         self._put_batch(user_id, kind, signature, [(key, value)], source_hash)
@@ -95,7 +114,7 @@ class ArtifactCache:
             wrote = False
             def trim_cache():
                 with self.database.write(AccountScope(user_id)) as db:
-                    prune(db, user_id)
+                    prune(db, user_id, self.database)
             try:
                 for start in range(0, len(items), 8):
                     batch = items[start:start+8]

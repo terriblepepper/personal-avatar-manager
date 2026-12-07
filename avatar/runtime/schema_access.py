@@ -9,6 +9,7 @@ from avatar.files import schema as files
 from avatar.knowledge import schema as knowledge
 from avatar.models import schema as models
 from avatar.profiles import schema as profiles
+from avatar.profiles.identity_repository import verify_public_account_status
 from avatar.protocols import schema as protocols
 from avatar.rag import schema as rag
 from avatar.runtime import ops_schema
@@ -42,8 +43,6 @@ _ROUTINES = (
     RoutineAccess('avatar_aip_retained_delivery(bigint,text)'),
     RoutineAccess('avatar_aip_task_terminal(text,bigint)'),
     RoutineAccess('avatar_approved_soul_style(text,text)', runtime=True),
-    RoutineAccess('avatar_peer_task_exists(text)'),
-    RoutineAccess('avatar_peer_wire_retained(text,text,text)'),
     RoutineAccess('avatar_file_search_key(text)', runtime=True),
     RoutineAccess('avatar_run_file_versions(text,text)', runtime=True),
     RoutineAccess('avatar_run_material_versions(text,text)', runtime=True),
@@ -52,7 +51,6 @@ _ROUTINES = (
     RoutineAccess('avatar_run_skill_fences(text)', runtime=True),
     RoutineAccess('avatar_run_owner_profile_version(text)', runtime=True),
     RoutineAccess('avatar_workspace_messages(text,text,bigint[],boolean)', runtime=True),
-    RoutineAccess('avatar_profile_account_state(text)', runtime=True),
     RoutineAccess('avatar_profile_file_revision(text)', runtime=True),
     RoutineAccess('avatar_profile_recent_calls(text)', runtime=True),
     RoutineAccess('avatar_profile_admin_accounts()'),
@@ -66,7 +64,6 @@ _ROUTINES = (
     RoutineAccess('avatar_migration_external_caller(text)'),
     RoutineAccess('avatar_skills_migration_state(text)'),
     RoutineAccess('avatar_review_souls()'),
-    RoutineAccess('avatar_pending_soul_count()'),
     RoutineAccess('avatar_auth_profile_draft(text)'),
     RoutineAccess('avatar_profile_migration_state(text)'),
     RoutineAccess('avatar_transfer_placeholder_audit(text,text)'),
@@ -147,4 +144,5 @@ def install_target_security(connection, runtime_role, service_role):
 
 
 def verify_target_security(connection, runtime_role, service_role):
+    verify_public_account_status(connection)
     verify_schema_access(connection, runtime_role, service_role, access=_ACCESS, metadata=_METADATA)

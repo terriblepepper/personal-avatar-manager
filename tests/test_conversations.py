@@ -886,7 +886,9 @@ def test_context_reads_owner_overview_within_repeatable_read(provisioned_context
     peer = admin.get('/api/auth/me').json()['user']
     service = app.state.service
     original = service.overview
+    reads = []
     def inspect(owner, *, db=None, **kwargs):
+        reads.append(owner)
         assert db is not None
         assert db.query_one(StatementSpec('test_isolation_level','SHOW transaction_isolation',prepare=False))['transaction_isolation'] == 'repeatable read'
         assert db.query_one(StatementSpec('test_read_only','SHOW transaction_read_only',prepare=False))['transaction_read_only'] == 'on'
@@ -899,6 +901,13 @@ def test_context_reads_owner_overview_within_repeatable_read(provisioned_context
         peer_view, peer_context = app.state.chat.context(peer,ChatRequest(channel='avatar',message='hello'),
                                                      overview['agent'],private_access=True)
     assert not peer_view['_private_context'] and 'completed_agent_tasks' not in peer_context[2]
+
+    conversation = client.post('/api/conversations', json={'channel': 'avatar'}).json()
+    request = ChatRequest(channel='avatar', message='hello', personal=True)
+    reads.clear()
+    with account_database_access(user['id']):
+        asyncio.run(app.state.chat.dispatch(user, request, conversation))
+    assert reads == [user['id']]
 
 
 def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context, monkeypatch):
@@ -972,7 +981,7 @@ def test_model_attachment_catalog_is_bounded_and_public_profile_is_complete(prov
     req = ChatRequest(channel='avatar', message='请介绍 material-79.txt')
     from avatar.conversation.tools.builtin import MERMAID_INSTRUCTIONS
     with account_database_access(user['id']):
-        overview, model = app.state.chat.context(user, req, town=True)
+        overview, model = app.state.chat.context(user, req, temporary=True)
     assert MERMAID_INSTRUCTIONS not in model[2]
     background = json.loads(model[2].split('\n', 1)[1])
     shown = background['attachments']

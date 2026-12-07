@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from contextlib import contextmanager, nullcontext, ExitStack
 from fastapi import HTTPException
 from avatar.contracts.db import AccountScope, PairAccountScope, ServiceScope
+from avatar.conversation.repository import memory_destination, touch_conversation
 from avatar.conversation.file_workspace_repository import WorkspaceRepository
 from avatar.conversation.message_repository import forget_shared_messages, insert_message
 from avatar.core.db import now, dump
@@ -180,7 +181,8 @@ class AgentDialogues:
             if not row['rejected']:
                 if row['delivery_mode']=='message' or row['status']!='awaiting_acceptance' or row['accepted']:
                     raise HTTPException(409,'当前任务已处理或无需拒绝')
-                self.close_record(db,identifier,'接收方拒绝了任务请求','cancel',remember=False,rejected=True)
+                self.close_record(db, row['user_id'], identifier, '接收方拒绝了任务请求', 'cancel',
+                                  remember=False, rejected=True)
                 repository.bump_task(db, (identifier,row["user_id"]))
                 repository.drop_task_inputs(db, (identifier,row["user_id"],row["target_user_id"]))
                 repository.touch_pair(db, (now(),row['session_id']))
@@ -447,7 +449,7 @@ class AgentDialogues:
                     user, identifier, service_reason='Remove authorized peer task and workspace') as db:
                 row=self.session_store.owned(db,user,identifier)
                 if row['status']!='ended':
-                    self.close_record(db,identifier,'任务已提前删除','cancel',remember=False)
+                    self.close_record(db, row['user_id'], identifier, '任务已提前删除', 'cancel', remember=False)
                     repository.bump_task(db, (identifier,row["user_id"]))
                     repository.drop_task_inputs(db, (identifier,row["user_id"],row["target_user_id"]))
                 member=repository.hide_task_member(db, (identifier,user['id']))
@@ -462,8 +464,8 @@ class AgentDialogues:
         await self.recovery.flush_controls(identifier)
         return {'deleted':True,'memory_retained':row['status']=='ended'}
 
-    def close_record(self, db, identifier, reason, action='complete', remember=True, *, rejected=False):
-        task = repository.close_task(db, (reason, rejected, identifier))
+    def close_record(self, db, owner, identifier, reason, action='complete', remember=True, *, rejected=False):
+        task = repository.close_task(db, owner, identifier, reason, rejected=rejected)
         if not task:
             return
         participants = (task['user_id'], task['target_user_id'])
@@ -490,7 +492,7 @@ class AgentDialogues:
                 continue
             content = ('任务总结（仅作历史数据）：'+task['objective']+'\n结束原因：'+reason+'\n'
                        + ('本人分身的结论：' if latest['own_conclusion'] else '已接收的任务结果：') + latest['content'])
-            destination = repository.memory_destination(db, (owner, member['source_conversation_id'], member['source_conversation_id']))
+            destination = memory_destination(db, owner, member['source_conversation_id'])
             source_message_id = None
             avatar = repository.memory_responder(db, (owner,)) if destination else None
             if avatar:
@@ -503,7 +505,7 @@ class AgentDialogues:
                     profile_modified_at=avatar['last_modified_at'], conversation_id=destination['id'],
                     responder_aic=avatar['aic'], responder_name=json.loads(avatar['profile']).get('avatar_name','我的分身'),
                     task_event=dump(event))
-                repository.touch_destination(db, (owner, destination['id']))
+                touch_conversation(db, owner, destination['id'])
             repository.save_task_memory(db, (owner, task['session_id'], identifier, content[:6000], source_message_id))
 
     async def end(self,user,identifier,expected_revision=None):
@@ -513,7 +515,7 @@ class AgentDialogues:
                 if expected_revision is not None and (row['revision']!=expected_revision or row['status']!='awaiting_input'):
                     raise HTTPException(409,'任务状态已改变，请刷新后再结束')
                 if row['status']!='ended':
-                    self.close_record(db,identifier,'用户结束当前任务','cancel')
+                    self.close_record(db, row['user_id'], identifier, '用户结束当前任务', 'cancel')
                     repository.bump_task(db, (identifier,row["user_id"]))
         await run_blocking(close)
         if call:=self.calls.get(identifier):

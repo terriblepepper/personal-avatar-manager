@@ -373,7 +373,7 @@ def test_expired_guest_hidden_before_bounded_cleanup(pg_database, monkeypatch):
 def test_cancelled_town_request_finishes_admission_then_drains_generation(tmp_path, monkeypatch):
     from avatar.core.config import Settings
     service = SimpleNamespace(database=None, attachments=SimpleNamespace(directory=tmp_path))
-    town = PersonalTaskService(SimpleNamespace(service=service), Settings(data_dir=tmp_path, town_public_enabled=True))
+    town = PersonalTaskService(SimpleNamespace(service=service), Settings(data_dir=tmp_path, public_visitor_enabled=True))
     entered, commit = threading.Event(), threading.Event()
     started, stopped = asyncio.Event(), asyncio.Event()
 

@@ -11,6 +11,7 @@ from avatar.contracts.db import AccountScope
 from avatar.conversation import message_repository
 from avatar.conversation.collaboration import intent_repository as store
 from avatar.conversation.message_repository import insert_message
+from avatar.conversation.repository import touch_conversation
 from avatar.conversation.timestamps import iso_time
 from avatar.files.repository import FilesRepository
 from avatar.profiles.repository import ProfileRepository
@@ -275,7 +276,7 @@ class DialogueIntent:
             insert_message(db, row['user_id'], channel=row['channel'], role='assistant', content=text, created_at=now(),
                            profile_modified_at=iso_time(avatar['last_modified_at']) if avatar else '',
                            conversation_id=row['conversation_id'], task_event=event)
-        store.touch_conversation(db, row['user_id'], row['conversation_id'], now())
+        touch_conversation(db, row['user_id'], row['conversation_id'], stamp=now())
 
     def cancel(self, user, identifier):
         """两个确认阶段都能取消；重复取消不重复记忆，也不创建通信任务。"""

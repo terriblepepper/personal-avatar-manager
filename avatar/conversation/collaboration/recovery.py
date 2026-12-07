@@ -211,7 +211,7 @@ class PeerRecovery:
         with self.database.write(ServiceScope('Recover interrupted peer tasks'), advisory_lock_key='peer-recovery') as db:
             # 结构化升级后的未结任务沿用正式收尾流程，包括工作区、回执和双方通知。
             for row in maintenance_repository.historical_completed_tasks(db):
-                self.close_record(db, row['id'], row['state_detail'] or '分身已声明任务完成')
+                self.close_record(db, row['user_id'], row['id'], row['state_detail'] or '分身已声明任务完成')
             for task in maintenance_repository.running_tasks(db):
                 safe = PeerTurn.recoverable(self.executor,db,task)
                 checkpoint = json.loads(task['agent_checkpoint'] or '{}')

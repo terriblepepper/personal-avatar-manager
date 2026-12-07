@@ -1,4 +1,4 @@
-"""Retention and immediate access checks for anonymous town conversations."""
+"""Retention and immediate access checks for anonymous visitor conversations."""
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -28,6 +28,6 @@ def expire_guests(database, memory, batch_size):
         except HTTPException as exc:
             if exc.status_code != 409:
                 raise
-    with database.write(ServiceScope('Prune expired anonymous town tasks')) as db:
+    with database.write(ServiceScope('Prune expired anonymous visitor tasks')) as db:
         old_requests = datetime.now(timezone.utc) - timedelta(days=7)
         PersonalTaskRepository.prune_guests(db, cutoff, current, old_requests, batch_size)

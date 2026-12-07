@@ -33,7 +33,7 @@ _DROP_MESSAGES = StatementSpec('peer.cleanup_dismissed_messages', """
     DELETE FROM agent_dialogue_messages m USING dismissed d WHERE (m.user_id,m.id)=(d.user_id,d.id)
 """)
 _CLOSED_TASKS = StatementSpec('peer.historical_completed_tasks', """
-    SELECT d.id,m.state_detail FROM agent_dialogues d
+    SELECT d.user_id,d.id,m.state_detail FROM agent_dialogues d
     JOIN LATERAL (
         SELECT state,state_detail,task_action,legacy_display_content FROM agent_dialogue_messages
         WHERE user_id=d.user_id AND dialogue_id=d.id ORDER BY id DESC LIMIT 1

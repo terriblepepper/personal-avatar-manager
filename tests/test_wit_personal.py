@@ -141,11 +141,22 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             text, file = result['products'][0]['dataItems']
             assert 'report</html>' in text['text']
             location = urlsplit(file['uri']).path
+            assert location.startswith('/api/task-files/')
             row, token, identifier = location.split('/')[-3:]
+            legacy_delivery = service.files.delivery.with_name('town-products')
+            service.files.delivery.rename(legacy_delivery)
+            service.files.prepare_directories()
+            assert not legacy_delivery.exists() and service.files.delivery.name == 'temp-products'
             downloaded = await browser.get(location)
             assert downloaded.status_code == 200 and downloaded.content == output['data']
             assert downloaded.headers['content-length'] == str(len(output['data']))
             assert downloaded.headers['content-disposition'].endswith("''result.html")
+            old_location = f'/api/town/files/{row}/{token}/{identifier}'
+            assert (await browser.get(old_location)).content == output['data']
+            old_result = await issue('get')
+            old_result['products'][0]['dataItems'][1]['uri'] = service.files.public_url.rstrip('/') + old_location
+            replayed = await service.present({'command':'get'}, old_result)
+            assert 'report</html>' in replayed['products'][0]['dataItems'][0]['text']
             wrong_token = ('1' if token.startswith('0') else '0') + token[1:]
             assert (await browser.get(f'/api/town/files/{row}/{wrong_token}/{identifier}')).status_code == 404
             with service.database.connect() as db:
@@ -204,15 +215,16 @@ def test_town_http_uses_pg_with_either_personal_listener_setting(context, monkey
                                              system_aip_endpoint(public + '/aip/rpc'), identity),
                       aic=new_aic(1), active=True, lastModifiedTime=now())
     validate_registry_acs(registered)
-    limits = '/api/me/town-access-limits'
+    limits = '/api/me/visitor-access-limits'
     unlimited = {'visitor_daily_limit': None, 'total_daily_limit': None}
     limited = {'visitor_daily_limit': 2, 'total_daily_limit': 4}
     assert client.get(limits).json() == unlimited
     saved = client.put(limits, json=limited)
     assert saved.status_code == 200 and saved.json() == limited
     assert client.get(limits).json() == limited and admin.get(limits).json() == unlimited
+    assert client.get('/api/me/town-access-limits').json() == limited
     assert client.put(limits, json={**limited, 'owner_id': other_owner}).status_code == 422
-    settings = replace(app.state.settings, entity_aip_enabled=enabled, town_public_enabled=True)
+    settings = replace(app.state.settings, entity_aip_enabled=enabled, public_visitor_enabled=True)
     monkeypatch.setattr(app.state, 'settings', settings)
     personal = app.state.personal_aip
     service = PersonalTaskService(app.state.chat, settings)
@@ -378,11 +390,11 @@ def test_personal_intent_follows_business_validation_and_failed_audit_rolls_back
 
 
 def test_working_poll_refreshes_envelope_and_reports_safe_stages(monkeypatch):
-    from avatar.protocols.tasks import town_progress
-    from avatar.protocols.tasks.town_progress import WorkingProgress
+    from avatar.protocols.tasks import personal_progress
+    from avatar.protocols.tasks.personal_progress import WorkingProgress
 
     clock = [100.0]
-    monkeypatch.setattr(town_progress, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(personal_progress, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
     stamp = now()
     result = {'id':'writer', 'taskId':'task', 'sessionId':'s', 'sentAt':stamp,
               'status':{'state':'working', 'stateChangedAt':stamp}}
@@ -406,7 +418,7 @@ def test_working_poll_refreshes_envelope_and_reports_safe_stages(monkeypatch):
 def test_anonymous_gateway_limits_concurrent_sessions(endpoint, monkeypatch):
     from dataclasses import replace
     service, owner = endpoint
-    settings = replace(service.settings, town_public_enabled=True)
+    settings = replace(service.settings, public_visitor_enabled=True)
     service.public_authorization.settings = settings
     service.settings = settings
     hold = asyncio.Event()
@@ -427,7 +439,7 @@ def test_anonymous_gateway_limits_concurrent_sessions(endpoint, monkeypatch):
                 await submit('s1', 'b')
             assert same.value.code == -32010
             assert (await submit('s2', 'c'))['status']['state'] == 'accepted'
-            service.settings = replace(settings, town_gateway_concurrency=2)
+            service.settings = replace(settings, visitor_gateway_concurrency=2)
             with pytest.raises(ManagementTaskError) as full:
                 await submit('s3', 'd')
             assert full.value.code == -32010

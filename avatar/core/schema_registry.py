@@ -35,7 +35,7 @@ class SchemaRegistry:
         for statement in statements:
             text = statement.as_string(connection) if isinstance(statement, sql.Composable) else statement
             command = text.lstrip().split(maxsplit=1)[0].upper()
-            if command not in ('CREATE', 'ALTER', 'REVOKE', 'GRANT'):
+            if command not in ('CREATE', 'ALTER', 'REVOKE', 'GRANT', 'DROP'):
                 raise ValueError('Schema objects require a DDL statement')
             connection.execute(statement)
 

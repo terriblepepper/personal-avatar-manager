@@ -8,7 +8,7 @@ interface Limits {
   total_daily_limit: number | null
 }
 
-const endpoint = '/me/town-access-limits'
+const endpoint = '/me/visitor-access-limits'
 const fields = [
   { key: 'visitor_daily_limit', label: '单访客日额度' },
   { key: 'total_daily_limit', label: '总日额度' },
@@ -78,9 +78,9 @@ onMounted(load)
 </script>
 
 <template>
-  <section id="town-access-limits" class="card">
-    <h2>小镇访问额度</h2>
-    <p id="town-access-limits-help" class="sub">
+  <section id="visitor-access-limits" class="card">
+    <h2>访客访问额度</h2>
+    <p id="visitor-access-limits-help" class="sub">
       留空为不限，0 暂停公开问答。每次受理的新提问或追问计一次，每天北京时间 08:00 重置。
     </p>
     <form ref="form" @submit.prevent="save">
@@ -91,7 +91,7 @@ onMounted(load)
             <input
               v-model="values[field.key]" class="form-control" type="text" inputmode="numeric"
               :placeholder="ready ? '不限' : ' '" :aria-invalid="touched[field.key] && !!errors[field.key]"
-              :aria-describedby="touched[field.key] && errors[field.key] ? field.key + '-error' : 'town-access-limits-help'"
+              :aria-describedby="touched[field.key] && errors[field.key] ? field.key + '-error' : 'visitor-access-limits-help'"
               @blur="touched[field.key] = true" @input="status = ''"
             >
             <small v-if="touched[field.key] && errors[field.key]" :id="field.key + '-error'" role="alert">

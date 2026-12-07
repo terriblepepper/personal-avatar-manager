@@ -1,6 +1,6 @@
 """统一审核队列与批量决策，沿用管理员依赖及全局 CSRF 边界。"""
 from typing import Literal
-from fastapi import APIRouter,Depends,Request
+from fastapi import APIRouter,Depends,Query,Request
 from fastapi.responses import FileResponse
 from avatar.api.file_previews import word_pdf
 from pydantic import BaseModel,ConfigDict,Field,StrictBool
@@ -17,9 +17,13 @@ class ReviewItem(BaseModel):
     id:str=Field(min_length=1,max_length=80)
 
 
+class ReviewDecisionItem(ReviewItem):
+    user_id: str | None = Field(default=None, min_length=1, max_length=80)
+
+
 class ReviewBatch(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
-    items:list[ReviewItem]=Field(min_length=1,max_length=100)
+    items:list[ReviewDecisionItem]=Field(min_length=1,max_length=100)
     approve:StrictBool
     reason:str=Field(default='',max_length=1000)
 
@@ -56,16 +60,18 @@ def decide(body:ReviewBatch,request:Request,user=Depends(admin)):
 
 
 @router.get('/{kind}/{identifier}')
-def detail(kind:Literal['profile','teacher_history','soul'],identifier:str,request:Request,user=Depends(admin)):
-    return ReviewQueue(request.app.state.service,request.app.state.knowledge).detail(user,kind,identifier)
+def detail(kind:Literal['profile','teacher_history','soul'],identifier:str,request:Request,user=Depends(admin),
+           user_id: str | None = Query(None, min_length=1, max_length=80)):
+    return ReviewQueue(request.app.state.service,request.app.state.knowledge).detail(user,kind,identifier,user_id=user_id)
 
 
 @router.get('/soul/{identifier}/assets/{asset_id}')
-def soul_source(identifier:str,asset_id:str,request:Request,user=Depends(admin),preview_pdf:bool=False):
+def soul_source(identifier:str,asset_id:str,request:Request,user=Depends(admin),preview_pdf:bool=False,
+                user_id: str | None = Query(None, min_length=1, max_length=80)):
     knowledge = request.app.state.knowledge
 
     def resolve():
-        return knowledge.review_source(user, identifier, asset_id)
+        return knowledge.review_source(user, identifier, asset_id, user_id=user_id)
 
     if preview_pdf:
         return word_pdf(resolve)

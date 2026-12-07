@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 
 from avatar.accounts.auth import require_admin
+from avatar.accounts.profile_projection_repository import profile_account_state
 from avatar.accounts.repository import AccountRepository
 from avatar.contracts.db import AccountScope, PublicReadScope, ServiceScope, StatementSpec
 from avatar.core.db import now
@@ -14,20 +15,19 @@ _AVATAR_AIC = StatementSpec('profile.avatar_aic', 'SELECT aic,last_modified_at F
 _AVATAR_REVISION = StatementSpec('profile.avatar_revision', 'SELECT last_modified_at FROM avatars WHERE user_id=%s')
 _AVATAR = StatementSpec('profile.avatar', 'SELECT * FROM avatars WHERE user_id=%s')
 _AVATAR_ACS = StatementSpec('profile.avatar_acs', 'SELECT acs_document FROM avatars WHERE user_id=%s')
-_AVATAR_PROTOCOL_TARGET = StatementSpec('profile.protocol_target', """SELECT a.*,u.username,avatar_account_status(a.user_id) AS account_status
+_AVATAR_PROTOCOL_TARGET = StatementSpec('profile.protocol_target', """SELECT a.*,u.username
     FROM avatars a CROSS JOIN LATERAL avatar_usernames(ARRAY[a.user_id]) u
-    WHERE a.user_id=%s AND a.aic=%s AND a.identity_status='active' AND avatar_account_status(a.user_id)='active'""")
+    WHERE a.user_id=%s AND a.aic=%s AND a.identity_status='active' AND a.account_status='active'""")
 _OWNER_OVERVIEW = StatementSpec('profile.owner_overview', """WITH owner AS (SELECT %s::text AS id)
     SELECT (SELECT to_jsonb(p) FROM profiles p WHERE p.user_id=owner.id) AS profile,
         (SELECT to_jsonb(a) - ARRAY['public_summary_json','version','is_published'] FROM avatars a
             WHERE a.user_id=owner.id) AS agent,
-        account.is_admin, coalesce(avatar_profile_file_revision(owner.id),'') AS files_modified_at,
+        coalesce(avatar_profile_file_revision(owner.id),'') AS files_modified_at,
         avatar_embedding_configured(owner.id) AS embedding_configured,
         coalesce((SELECT jsonb_agg(to_jsonb(s) ORDER BY s.submitted_at DESC,s.id DESC)
             FROM profile_submissions s WHERE s.user_id=owner.id),'[]') AS history,
-        recent.calls,account.bindings,account.registration
-    FROM owner CROSS JOIN LATERAL avatar_profile_account_state(owner.id) account
-               CROSS JOIN LATERAL avatar_profile_recent_calls(owner.id) recent""", prepare=False)
+        recent.calls
+    FROM owner CROSS JOIN LATERAL avatar_profile_recent_calls(owner.id) recent""", prepare=False)
 _PUBLIC_PROFILE = StatementSpec('profile.public_profile', """SELECT user_id,profile
     FROM avatar_public_identity(%s,false) WHERE aic=%s""")
 _EVENT_FIELDS = 'e.id,e.user_id,e.actor,e.action,e.detail,e.created_at,e.actor_id'
@@ -56,9 +56,9 @@ _MARK_RETRY = StatementSpec('profile.mark_retry', """UPDATE profiles
     )""")
 _IDENTITY_ACTIVE = StatementSpec('profile.identity_active', """SELECT id FROM avatar_identity_jobs
     WHERE user_id=%s AND status IN ('queued','running','waiting')""")
-_PENDING_COUNT = StatementSpec('profile.pending_review_count', """SELECT
-    (SELECT count(*) FROM profile_submissions WHERE status='pending')
-    +avatar_pending_soul_count() AS total""")
+_PENDING_COUNT = StatementSpec('profile.pending_review_count', """
+    SELECT count(*) AS total FROM profile_submissions WHERE status='pending'
+""")
 _PROFILE_CACHE_NAMESPACE = StatementSpec('profile.review_cache_namespace', """SELECT current_database() AS database,
     current_user AS username,current_setting('search_path') AS search_path,current_schemas(true)::text AS schemas""")
 _ADMIN_OPERATION_COUNT = StatementSpec('profile.admin_operation_count', """SELECT count(*) AS total
@@ -84,8 +84,7 @@ _ADMIN_COUNTS = StatementSpec('profile.admin_counts', """SELECT
     avatar_profile_admin_user_count() AS users,
     (SELECT count(*) FROM avatars) AS agents,
     (SELECT count(*) FROM avatar_profile_provision_jobs() WHERE status='failed') AS failed,
-    (SELECT count(*) FROM profile_submissions WHERE status='pending')
-      + avatar_pending_soul_count() AS pending""")
+    (SELECT count(*) FROM profile_submissions WHERE status='pending') AS pending""")
 _ADMIN_AVATAR = StatementSpec('profile.admin_avatar', """SELECT a.*, u.username
     FROM avatars a JOIN avatar_profile_admin_accounts() u ON u.id=a.user_id WHERE a.user_id=%s""")
 _DISMISS_ROW = StatementSpec('profile.dismiss_row', """INSERT INTO record_dismissals
@@ -161,6 +160,7 @@ class ProfileRepository:
     @staticmethod
     def owner_overview(db, user_id):
         row = db.query_one(_OWNER_OVERVIEW, (user_id,))
+        row.update(profile_account_state(db, user_id))
         row['profile'] = _draft_dates(row['profile'])
         row['files_modified_at'] = _modified_text(row['files_modified_at'])
         if row['agent']:
@@ -257,9 +257,9 @@ class ProfileRepository:
         offset = min(offset, (max(total, 1)-1)//10*10)
         return db.query_all(_ADMIN_OPERATION_PAGE, (search, search, offset)), total, offset
 
-    def administrative_counts(self):
-        with self.database.read(ServiceScope('Count records for administrator overview')) as session:
-            return session.query_one(_ADMIN_COUNTS)
+    @staticmethod
+    def administrative_counts(db):
+        return db.query_one(_ADMIN_COUNTS)
 
     def administrative_avatar(self, user_id):
         with self.database.read(ServiceScope('Read administrator avatar detail')) as session:

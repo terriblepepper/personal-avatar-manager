@@ -16,7 +16,7 @@ _ENQUEUE = StatementSpec('profile.enqueue_identity_job', """INSERT INTO avatar_i
     ON CONFLICT DO NOTHING RETURNING *""")
 _DUE_RENEWALS = StatementSpec('profile.expiring_certificates', """SELECT a.user_id,a.aic,a.cert_id AS fingerprint
     FROM avatars a
-    WHERE a.identity_status='active' AND a.account_status='active' AND avatar_account_status(a.user_id)='active' AND a.aic NOT LIKE 'DEMO-%%'
+    WHERE a.identity_status='active' AND a.account_status='active' AND a.aic NOT LIKE 'DEMO-%%'
       AND a.cert_expires_at<=CURRENT_TIMESTAMP+interval '1 day' AND a.cert_id IS NOT NULL
       AND NOT EXISTS (SELECT FROM avatar_identity_jobs j WHERE j.user_id=a.user_id
           AND (j.status IN ('queued','waiting','running') OR (j.action='renew' AND j.status='failed'
@@ -52,6 +52,27 @@ _REPLACE_IDENTITY = StatementSpec('profile.replace_identity', """UPDATE avatars 
     identity_status=%s,account_status=%s,avatar_name=%s,public_summary_json=%s::jsonb,acs_version=%s,
     environment=%s,is_published=%s,cert_id=%s,cert_expires_at=%s,cert_mode=%s,
     version=version+1,updated_at=CURRENT_TIMESTAMP WHERE user_id=%s""")
+
+
+def verify_public_account_status(connection):
+    valid, = connection.execute("""
+        SELECT EXISTS (
+            SELECT FROM pg_constraint
+            WHERE conrelid='avatars'::regclass AND confrelid='users'::regclass
+              AND conname='avatars_account_status_fkey' AND contype='f'
+              AND convalidated AND NOT condeferrable AND confupdtype='c' AND confdeltype='c'
+              AND conkey=ARRAY[
+                  (SELECT attnum FROM pg_attribute WHERE attrelid=conrelid AND attname='user_id'),
+                  (SELECT attnum FROM pg_attribute WHERE attrelid=conrelid AND attname='account_status')
+              ]
+              AND confkey=ARRAY[
+                  (SELECT attnum FROM pg_attribute WHERE attrelid=confrelid AND attname='id'),
+                  (SELECT attnum FROM pg_attribute WHERE attrelid=confrelid AND attname='account_status')
+              ]
+        )
+    """).fetchone()
+    if not valid:
+        raise RuntimeError('Avatar account status projection is missing. Run avatar.runtime.schema')
 
 
 class IdentityRepository:

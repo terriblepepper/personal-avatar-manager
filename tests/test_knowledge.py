@@ -1187,11 +1187,17 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         revision = target.get('/api/me/knowledge/builds/'+build_id).raise_for_status().json()
         assert revision['status']=='pending',revision['error']
         assert revision['document']==doc and len(revision['asset_ids'])==3 and target_asset['id'] in revision['asset_ids']
-        details = admin.get('/api/admin/review-queue/soul/'+build_id).raise_for_status().json()
+        detail_url = '/api/admin/review-queue/soul/' + build_id
+        details = admin.get(detail_url, params={'user_id': target_id}).raise_for_status().json()
         assert details['origin']=='import' and any(item['caption']=='素材说明' for item in details['assets'])
-        review_asset = f'/api/admin/review-queue/soul/{build_id}/assets/{word_id}'
+        assert admin.get(detail_url, params={'user_id': source_id}).status_code == 404
+        review_asset = f'{detail_url}/assets/{word_id}'
         assert admin.get(review_asset).raise_for_status().content == word
-        assert target.get(review_asset).status_code == 403
+        asset_url = next(item['download_url'] for item in details['assets'] if item['id'] == word_id)
+        assert asset_url == f'{review_asset}?user_id={target_id}'
+        assert admin.get(asset_url).raise_for_status().content == word
+        assert admin.get(review_asset, params={'user_id': source_id}).status_code == 404
+        assert target.get(asset_url).status_code == 403
         missing_asset = f'/api/admin/review-queue/soul/{build_id}/assets/{source_asset["id"]}'
         assert admin.get(missing_asset).status_code == 404
         target_owner,_ = state.knowledge.memory.scope(target_id)
@@ -1200,7 +1206,9 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
             assert db.execute("SELECT cardinality(embedding) FROM everos_vectors WHERE owner_hash=? AND kind='episode'",(target_owner,)).fetchone()[0]==128
         queued = admin.get('/api/admin/review-queue?category=soul').raise_for_status().json()['items']
         assert any(item['id']==build_id for item in queued)
-        update = {'items':[{'kind':'soul','id':build_id}],'approve':True}
+        update = {'items':[{'kind':'soul','id':build_id,'user_id':source_id}],'approve':True}
+        assert admin.post('/api/admin/review-queue/batch', json=update).status_code == 409
+        update['items'][0]['user_id'] = target_id
         admin.post('/api/admin/review-queue/batch',json=update).raise_for_status()
         assert target.get('/api/me/knowledge').json()['active_build_id']==build_id
         with state.database.connect() as db:

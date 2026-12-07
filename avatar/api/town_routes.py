@@ -2,34 +2,18 @@
 import asyncio
 import secrets
 from types import SimpleNamespace
-from urllib.parse import quote
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from avatar.accounts.auth import current_user
 from avatar.core.text_budget import AgentText
-from avatar.protocols.tasks.town_access import TownAccessService
-from avatar.protocols.tasks.visitor_quota import TownAccessLimits
-from avatar.protocols.tasks.town_files import NONCE
+from avatar.protocols.tasks.public_avatar_access import PublicAvatarAccess
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.core.db import now
 
 router = APIRouter(prefix='/api/town', tags=['小镇公开接入'])
-account_router = APIRouter(prefix='/api/me', tags=['小镇访问额度'])
 
 
-@account_router.get('/town-access-limits')
-def own_access_limits(request: Request, user=Depends(current_user)):
-    return town_access(request).own_limits(user['id'])
-
-
-@account_router.put('/town-access-limits')
-def update_access_limits(body: TownAccessLimits, request: Request, user=Depends(current_user)):
-    return town_access(request).update_limits(user['id'], body)
-
-
-def town_access(request):
-    return TownAccessService(request.app.state.database)
+def public_access(request):
+    return PublicAvatarAccess(request.app.state.database)
 
 
 def service(request):
@@ -37,7 +21,7 @@ def service(request):
 
 
 def target_row(request, target):
-    return town_access(request).target(target)
+    return public_access(request).target(target)
 
 
 def context(request, aic='', visitor_session=''):
@@ -57,7 +41,7 @@ async def own_avatar(request: Request):
     except ManagementTaskError as exc:
         raise failure(exc) from None
     if principal.get('anonymous'):raise HTTPException(401,'识别本人分身需要登录；访客可直接访问公开分身')
-    return await asyncio.to_thread(town_access(request).bound_avatar, principal)
+    return await asyncio.to_thread(public_access(request).bound_avatar, principal)
 
 
 @router.get('/avatars/{target}')
@@ -68,13 +52,13 @@ def public_avatar(target: str, request: Request):
     public = request.app.state.service.public_avatar(row['aic']) if available else {'aic': row['aic'], 'profile': {}}
     return {**public, 'public_id': row['user_id'], 'identity_status': row['identity_status'],
             'available': available, 'serving': available and runtime['serving'],
-            'public_chat_enabled': request.app.state.settings.town_public_enabled and available,
+            'public_chat_enabled': request.app.state.settings.public_visitor_enabled and available,
             'endpoint': runtime['endpoint'] if available else None}
 
 
 @router.get('/avatars/{target}/acs')
 def completed_acs(target: str, request: Request):
-    return town_access(request).completed_acs(target)
+    return public_access(request).completed_acs(target)
 
 
 class PublicTaskRequest(BaseModel):
@@ -93,33 +77,10 @@ class PublicTaskRequest(BaseModel):
         return self
 
 
-class TownFileResponse(StreamingResponse):
-    def __init__(self, stream, item):
-        self.stream = stream
-        super().__init__(iter(lambda:stream.read(256*1024),b''),media_type=item['mimeType'],headers={
-            'Content-Length':str(item['size']),
-            'Content-Disposition':"attachment; filename*=UTF-8''"+quote(item['name'],safe=''),
-            'Content-Security-Policy':"sandbox; default-src 'none'",
-        })
-
-    async def __call__(self, scope, receive, send):
-        try:
-            await super().__call__(scope,receive,send)
-        finally:
-            self.stream.close()
-
-
-@router.get('/files/{rowid}/{token}/{identifier}', include_in_schema=False)
-def download_file(request: Request, rowid: int = Path(gt=0,le=2**63-1), token: str = Path(pattern='^'+NONCE+'$'),
-                  identifier: str = Path(pattern=r'^[0-9a-f-]{36}$')):
-    stream, item = service(request).download(rowid,token,identifier)
-    return TownFileResponse(stream,item)
-
-
 @router.post('/avatars/{target}/tasks')
 async def public_task(target: str, body: PublicTaskRequest, request: Request, response: Response):
     row = await asyncio.to_thread(target_row,request,target)
-    if not request.app.state.settings.town_public_enabled:
+    if not request.app.state.settings.public_visitor_enabled:
         raise HTTPException(403, '小镇公开访客对话尚未启用')
     visitor=request.cookies.get('avatar_visitor','')
     if not visitor or len(visitor)>128:

@@ -160,9 +160,10 @@ class FilesRepository:
         return wire_row(db.query_one(statement, (user_id, identifier)))
 
     @staticmethod
-    def review_attachment(db, identifier):
-        statement = StatementSpec('review_attachment', 'SELECT * FROM attachments WHERE id=%s')
-        return wire_row(db.query_one(statement, (identifier,)))
+    def attachment_owner(db, identifier):
+        statement = StatementSpec('attachment_owner_for_review', 'SELECT user_id FROM attachments WHERE id=%s')
+        row = db.query_one(statement, (identifier,))
+        return row['user_id'] if row else None
 
     @staticmethod
     def published_attachment(db, user_id, identifier, *, lock=False):

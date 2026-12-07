@@ -103,7 +103,7 @@ CLOSE_TASK = StatementSpec('peer_close_task', """
         ended_at=CURRENT_TIMESTAMP,end_reason=%s,
         expires_at=CASE WHEN delivery_mode='message' THEN NULL ELSE CURRENT_TIMESTAMP+interval '7 days' END,
         active_speaker='',error='',waiting_reason='',confirmation_required=0,rejected=%s,updated_at=CURRENT_TIMESTAMP
-    WHERE id=%s AND status<>'ended' RETURNING *
+    WHERE user_id=%s AND id=%s AND status<>'ended' RETURNING *
 """)
 REQUEST_CONTROL = StatementSpec('peer_request_control', """
     INSERT INTO agent_protocol_controls(user_id,task_id,action)
@@ -122,17 +122,8 @@ TASK_CONCLUSION = StatementSpec('peer_task_last_conclusion', """
     WHERE m.user_id=%s AND m.dialogue_id=%s AND m.id>%s
     ORDER BY own_conclusion DESC,m.id DESC LIMIT 1
 """)
-MEMORY_DESTINATION = StatementSpec('peer_memory_destination', """
-    SELECT id FROM chat_conversations
-    WHERE user_id=%s AND platform='web' AND parent_id IS NULL AND channel<>'peer'
-      AND (id=%s OR channel='assistant')
-    ORDER BY CASE WHEN id=%s THEN 0 ELSE 1 END,updated_at DESC LIMIT 1
-""")
 MEMORY_RESPONDER = StatementSpec('peer_memory_responder', """
     SELECT aic,profile,last_modified_at FROM avatar_public_identity(%s,true)
-""")
-TOUCH_DESTINATION = StatementSpec('peer_touch_memory_destination', """
-    UPDATE chat_conversations SET updated_at=CURRENT_TIMESTAMP WHERE user_id=%s AND id=%s
 """)
 SAVE_TASK_MEMORY = StatementSpec('peer_save_task_memory', """
     INSERT INTO agent_task_memories(user_id,session_id,task_id,content,created_at,source_message_id)
@@ -337,8 +328,8 @@ def clear_session_memories(db, params):
     return db.execute(_CLEAR_SESSION_MEMORIES, params)
 
 
-def close_task(db, params):
-    return db.query_one(CLOSE_TASK, params)
+def close_task(db, owner, identifier, reason, *, rejected=False):
+    return db.query_one(CLOSE_TASK, (reason, rejected, owner, identifier))
 
 
 def detach_task_workspace(db, params):
@@ -395,10 +386,6 @@ def locked_transport_task(db, params):
 
 def mark_input_applied(db, params):
     return db.execute(MARK_INPUT_APPLIED, params)
-
-
-def memory_destination(db, params):
-    return db.query_one(MEMORY_DESTINATION, params)
 
 
 def memory_responder(db, params):
@@ -503,10 +490,6 @@ def task_expired_card(db, params):
 
 def task_summary(db, params):
     return db.query_one(_TASK_SUMMARY, params)
-
-
-def touch_destination(db, params):
-    return db.execute(TOUCH_DESTINATION, params)
 
 
 def touch_pair(db, params):

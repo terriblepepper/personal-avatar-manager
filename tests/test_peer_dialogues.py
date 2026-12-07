@@ -240,8 +240,13 @@ def supplemented_task(context,monkeypatch):
 
 
 def test_peer_time_retention_preserves_referenced_commands(supplemented_task):
-    from avatar.protocols.transport.delegated import prune_peer_command_times
-    service, _, task_id = supplemented_task
+    from avatar.contracts.db import ServiceScope
+    from avatar.conversation.collaboration.repository import close_task
+    from avatar.runtime.personal_aip import prune_peer_command_times
+
+    service, users, task_id = supplemented_task
+    with service.database.write(ServiceScope('Verify task owner prevents an unrelated close')) as db:
+        assert close_task(db, users[1]['id'], task_id, 'wrong owner') is None
     seed_wire_identities(service.database, 'L', 'P')
     old = '2000-01-01T00:00:00+00:00'
     with service.database.connect(write=True) as db:
@@ -261,7 +266,7 @@ def test_peer_time_retention_preserves_referenced_commands(supplemented_task):
 
 
 def test_prune_old_delegated_snapshots_and_unreferenced_timestamps(supplemented_task):
-    from avatar.protocols.transport.delegated import prune_peer_command_times
+    from avatar.runtime.personal_aip import prune_peer_command_times
     service, _, linked = supplemented_task
     seed_wire_identities(service.database, 'L', 'other')
     old = '2000-01-01T00:00:00+00:00'
@@ -363,7 +368,7 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
     import time
     from uuid import uuid4
     from avatar.conversation.loop.store import RunStore
-    from avatar.conversation.loop.town import bind_town_tools
+    from avatar.conversation.loop.temporary_tools import bind_temporary_tools
     from avatar.core.db import now
     from avatar.protocols.repository import PersonalTaskRepository
     from avatar.protocols.tasks.personal import PersonalTaskService
@@ -397,7 +402,7 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
     async def run():
         async with files.workspace() as slot:
             config = {'_run_store':store}
-            await bind_town_tools(chat, (config,'key','test\n{}',[]), {'id':owner,'aic':'peer-1'}, 'town',
+            await bind_temporary_tools(chat, (config,'key','test\n{}',[]), {'id':owner,'aic':'peer-1'}, 'town',
                                   {'id':'town-session'}, slot, store, None, {})
             turn = config['_tool_turn']
             assert {'search_materials', 'deliver_materials'} <= turn.tools.keys()

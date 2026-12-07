@@ -927,8 +927,13 @@ def test_review_badge_tracks_transaction_and_session(context):
 
 
 def test_cache_outage_uses_database(context, tmp_path):
-    from avatar.profiles.pending_reviews import PendingReviews
+    from avatar.runtime.pending_reviews import PendingReviews
     app, user, admin = context
+    with app.state.database.connect() as db:
+        assert db.execute("""
+            SELECT to_regprocedure('avatar_profile_account_state(text)') IS NULL
+               AND to_regprocedure('avatar_pending_soul_count()') IS NULL
+        """).fetchone()[0]
     cache = PendingReviews(app.state.database, str(tmp_path / "absent.sock"))
     try:
         cache.invalidate()
@@ -972,7 +977,7 @@ def test_overview_push_uses_committed_owner_scope(pg_database, redis_socket):
     asyncio.run(check())
 
 def test_redis_hit_and_concurrent_invalidation(context, monkeypatch, redis_socket):
-    from avatar.profiles.pending_reviews import PendingReviews
+    from avatar.runtime.pending_reviews import PendingReviews
     app, user, admin = context
     cache = PendingReviews(app.state.database, redis_socket)
     monkeypatch.setattr(app.state, 'pending_reviews', cache)
@@ -1002,7 +1007,7 @@ def test_redis_hit_and_concurrent_invalidation(context, monkeypatch, redis_socke
 def test_same_socket_isolates_different_schemas(context, postgres_schema, redis_socket):
     from contextlib import closing
     from avatar.core.db import Database
-    from avatar.profiles.pending_reviews import PendingReviews
+    from avatar.runtime.pending_reviews import PendingReviews
     app, user, _ = context
     database = app.state.database
     submit(user)

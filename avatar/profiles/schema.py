@@ -1,7 +1,9 @@
 """Physical PostgreSQL schema for the profiles domain."""
 
 from avatar.core.schema_access import RelationAccess
-from avatar.core.schema_registry import SchemaDefinition
+from psycopg import sql
+
+from avatar.core.schema_registry import SchemaDefinition, SchemaRegistry
 
 
 SCHEMA = SchemaDefinition(
@@ -169,6 +171,20 @@ SCHEMA = SchemaDefinition(
         """ALTER TABLE record_dismissals ADD FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE""",
     ),
 )
+
+
+def install_public_account_status(connection):
+    schema = SchemaRegistry.namespace(connection)
+    SchemaRegistry.install_objects(connection, sql.SQL("""
+        CREATE UNIQUE INDEX IF NOT EXISTS users_id_account_status ON {s}.users (id,account_status);
+        ALTER TABLE {s}.avatars DROP CONSTRAINT IF EXISTS avatars_user_id_fkey,
+            DROP CONSTRAINT IF EXISTS avatars_account_status_fkey;
+        UPDATE {s}.avatars a SET account_status=u.account_status
+        FROM {s}.users u WHERE a.user_id=u.id AND a.account_status<>u.account_status;
+        ALTER TABLE {s}.avatars ADD CONSTRAINT avatars_account_status_fkey
+            FOREIGN KEY (user_id,account_status) REFERENCES {s}.users (id,account_status)
+            ON UPDATE CASCADE ON DELETE CASCADE;
+    """).format(s=schema))
 
 
 ACCESS = (

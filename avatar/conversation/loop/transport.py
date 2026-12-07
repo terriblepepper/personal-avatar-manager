@@ -6,8 +6,8 @@ from fastapi import HTTPException
 from avatar.contracts.ports import RunConflict
 from avatar.conversation.loop.runtime import prepare_checkpoint, resume_safe
 from avatar.conversation.loop.store import RunStore
-from avatar.conversation.loop.town import bind_town_tools
-from avatar.conversation.loop.town_turn import answer_town
+from avatar.conversation.loop.temporary_tools import bind_temporary_tools
+from avatar.conversation.loop.temporary_turn import answer_temporary
 from avatar.conversation.repository import ConversationRepository
 from avatar.conversation.tools.reply_artifacts import without_source_footer
 
@@ -15,8 +15,8 @@ from avatar.conversation.tools.reply_artifacts import without_source_footer
 class TurnExecution:
     prepare_checkpoint = staticmethod(prepare_checkpoint)
     resume_safe = staticmethod(resume_safe)
-    bind_town_tools = staticmethod(bind_town_tools)
-    run_town_turn = staticmethod(answer_town)
+    bind_temporary_tools = staticmethod(bind_temporary_tools)
+    run_temporary_turn = staticmethod(answer_temporary)
     open_run = staticmethod(RunStore)
     inspect_run = staticmethod(RunStore.inspect_in)
     archive_reader = staticmethod(RunStore.archive_reader_in)

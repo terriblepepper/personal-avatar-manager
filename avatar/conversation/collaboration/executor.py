@@ -471,6 +471,6 @@ class PeerTurnExecutor:
                 store.queue_next(db, (job['user_id'],job['id']))
             elif done:
                 reason='双方分身已完成本轮聊天' if ordinary else waiting or '分身判断当前委派任务已完成'
-                self.close_record(db,job['id'],reason,'cancel' if explicit_stop else 'complete')
+                self.close_record(db, job['user_id'], job['id'], reason, 'cancel' if explicit_stop else 'complete')
             touch_pair(db, (now(),job['session_id'],speaker['user_id']))
         return done and not pending

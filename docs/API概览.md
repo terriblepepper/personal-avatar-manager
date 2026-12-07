@@ -87,7 +87,7 @@
 - `GET /api/me/attachments/{attachment_id}`、`PATCH /api/me/attachments/{attachment_id}`、`DELETE /api/me/attachments/{attachment_id}`
 - `PATCH /api/me/attachments/{attachment_id}/name` 接收包含原扩展名的 `new_name`，保留扩展名大小写。修改成功后后台自动更新该文件索引。
 - `POST /api/me/upload-batches/{batch_id}/complete`
-- `GET /api/admin/attachments/{attachment_id}`、`GET /api/avatars/{aic}/attachments/{attachment_id}`
+- `GET /api/admin/attachments/{attachment_id}`、`GET /api/avatars/{aic}/attachments/{attachment_id}`。管理链接携带 `user_id` 核对附件归属。
 
 **模型设置**
 
@@ -235,7 +235,7 @@
 - `POST /api/admin/agents/{user_id}/identity/{action}`、`POST /api/admin/agents/identity-jobs/{job_id}/refresh`
 - `GET /api/admin/identity-migration`、`POST /api/admin/identity-migration/preview`、`POST /api/admin/identity-migration/commit`
 - `GET /api/admin/review-queue/{kind}/{identifier}`、`GET /api/admin/review-queue/soul/{identifier}/assets/{asset_id}`
-- `GET /api/admin/review-queue`、`POST /api/admin/review-queue/batch|delete|delete-all`
+- `GET /api/admin/review-queue`、`POST /api/admin/review-queue/batch|delete|delete-all`。Soul 详情、素材下载和批量决定可用 `user_id` 核对审核对象的归属。
 - `GET /api/admin/soul-question-bank`、`POST /api/admin/soul-question-bank/import|categories|questions`、`PUT /api/admin/soul-question-bank/categories/{identifier}`、`PUT /api/admin/soul-question-bank/questions/{identifier}`
 
 ## 小镇公开访问（`town_routes.py`，前缀 `/api/town`）
@@ -269,6 +269,6 @@
 - 模型配置的可选字段 `reasoning_effort` 接受 `null` 或当前模型支持的等级。登录后可用 `GET /api/model-providers/effort-levels` 按 `provider`、`api_format`、`model` 查询等级。
 - `GET /api/conversations/{id}/reasoning-effort` 返回模型标识 `model`、本会话选择 `selected`、账户默认值 `default` 和可选 `levels`。同路径 PATCH 接受 `{"reasoning_effort":"high"}`，传 `null` 恢复跟随账户设置。分身间会话使用本方的资源会话 ID。其他账户访问返回 404，处理中修改返回 409，等级不兼容返回 422。
 
-### 小镇公开访问额度
+### 访客访问额度
 
-`GET /api/me/town-access-limits` 读取当前账户的 `visitor_daily_limit` 和 `total_daily_limit`。同路径 PUT 提交这两个字段，接受非负整数或 `null`。`null` 表示不限，`0` 暂停公开问答。由已登录的分身所有者保存，按 UTC 日计算当日已受理请求。
+`GET /api/me/visitor-access-limits` 读取当前账户的 `visitor_daily_limit` 和 `total_daily_limit`。同路径 PUT 提交这两个字段。旧路径 `/api/me/town-access-limits` 兼容原调用。两者均接受非负整数或 `null`。`null` 表示不限，`0` 暂停公开问答。由已登录的分身所有者保存，按 UTC 日计算当日已受理请求。

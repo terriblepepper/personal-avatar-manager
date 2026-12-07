@@ -1,4 +1,4 @@
-"""小镇负责注册/登录流程；本模块仅校验请求令牌及目标访问权限，不引导登录或创建账户。"""
+"""接入平台负责注册/登录流程；本模块仅校验请求令牌及目标访问权限，不引导登录或创建账户。"""
 from fastapi import HTTPException
 from avatar.contracts.db import AccountScope
 from avatar.core.database_access import account_database_access
@@ -8,10 +8,10 @@ from avatar.protocols.transport.endpoints import entity_oidc_identity
 from avatar.protocols.tasks.store import ManagementTaskError
 
 
-# 职责：校验小镇通过 Authorization 转发的 access token，并绑定不可变 OIDC 主体。
+# 职责：校验接入平台通过 Authorization 转发的 access token，并绑定不可变 OIDC 主体。
 # 调用固定 issuer 的 UserInfo；不信任明文用户名/请求体、不记录或持久化 Bearer token。
 # 当前只开放本人分身；其他用户即使传入同名声明也不能访问该端点的私有资料。
-class TownUserAuthorization:
+class PersonalOwnerAuthorization:
     # 保存固定 issuer 与 OIDC 客户端；构造不联网、不创建本地登录会话。
     def __init__(self, database, settings):
         self.database, self.settings = database, settings

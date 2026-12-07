@@ -102,12 +102,12 @@ class Settings:
     entity_aip_port: int = 10001
     entity_aip_port_end: int = 15000
 
-    town_public_enabled: bool = False
-    town_oidc_issuer: str = ''
-    town_oidc_audiences: tuple[str, ...] = ()
+    public_visitor_enabled: bool = False
+    visitor_oidc_issuer: str = ''
+    visitor_oidc_audiences: tuple[str, ...] = ()
     database_url: str = field(default="", repr=False)
     redis_socket: str = ""
-    town_oidc_client_id: str = ""
+    visitor_oidc_client_id: str = ""
     kafka_bootstrap: str = ""
     enable_api_docs: bool = field(default_factory=lambda: os.getenv("AVATAR_ENABLE_API_DOCS") == "1")
     trusted_proxies: tuple = field(default_factory=lambda: tuple(
@@ -141,7 +141,7 @@ class Settings:
     sandbox_pool_scale_window: float = 300
     sandbox_ready_timeout: float = 45
 
-    town_gateway_concurrency: int = 4
+    visitor_gateway_concurrency: int = 4
     amp_heartbeat_kafka_brokers: tuple[str, ...] = ()
     database_service_url: str = field(default="", repr=False)
     log_retention_days: int = 30
@@ -149,8 +149,8 @@ class Settings:
     def __post_init__(self):
         if not 1 <= self.log_retention_days <= 3650:
             raise ValueError('AVATAR_LOG_RETENTION_DAYS 须为 1 至 3650')
-        if not 1 <= self.town_gateway_concurrency <= 8:
-            raise ValueError('小镇匿名网关并发须为 1 至 8')
+        if not 1 <= self.visitor_gateway_concurrency <= 8:
+            raise ValueError('访客匿名网关并发须为 1 至 8')
         if self.amp_heartbeat_interval != 0 and not 5 <= self.amp_heartbeat_interval <= 300:
             raise ValueError('AMP 心跳周期须为 0 或 5 至 300 秒')
         if self.amp_heartbeat_log_max_bytes < 1 or not 0 <= self.amp_heartbeat_log_backups <= 100:
@@ -233,12 +233,12 @@ class Settings:
                    os.getenv('AVATAR_ENTITY_AIP_ENABLED', '0') == '1',
                    int(os.getenv('AVATAR_ENTITY_AIP_PORT', '10001')),
                    int(os.getenv('AVATAR_ENTITY_AIP_PORT_END', '15000')),
-                   os.getenv('AVATAR_TOWN_PUBLIC_ENABLED', '0') == '1',
-                   os.getenv('AVATAR_TOWN_OIDC_ISSUER', '').rstrip('/'),
-                   tuple(v.strip() for v in os.getenv('AVATAR_TOWN_OIDC_AUDIENCES', '').split(',') if v.strip()),
+                   os.getenv('AVATAR_PUBLIC_VISITOR_ENABLED', os.getenv('AVATAR_TOWN_PUBLIC_ENABLED', '0')) == '1',
+                   os.getenv('AVATAR_VISITOR_OIDC_ISSUER', os.getenv('AVATAR_TOWN_OIDC_ISSUER', '')).rstrip('/'),
+                   tuple(v.strip() for v in os.getenv('AVATAR_VISITOR_OIDC_AUDIENCES', os.getenv('AVATAR_TOWN_OIDC_AUDIENCES', '')).split(',') if v.strip()),
                    require_database_url(os.getenv('DATABASE_URL')),
                    os.getenv('AVATAR_REDIS_SOCKET', 'redis/redis.sock').strip(),
-                   os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '').strip(),
+                   os.getenv('AVATAR_VISITOR_OIDC_CLIENT_ID', os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '')).strip(),
                    bootstrap,
                    **cls.sandbox_options(),
                    amp_heartbeat_interval=float(interval),
@@ -248,4 +248,4 @@ class Settings:
                    amp_kafka_brokers=brokers,
                    amp_heartbeat_kafka_brokers=heartbeat_brokers,
                    database_service_url=os.getenv("AVATAR_PG_SERVICE_URL", ""),
-                   town_gateway_concurrency=int(os.getenv('AVATAR_TOWN_GATEWAY_CONCURRENCY') or 4))
+                   visitor_gateway_concurrency=int(os.getenv('AVATAR_VISITOR_GATEWAY_CONCURRENCY', os.getenv('AVATAR_TOWN_GATEWAY_CONCURRENCY')) or 4))

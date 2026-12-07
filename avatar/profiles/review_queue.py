@@ -22,10 +22,10 @@ class ReviewQueue:
             rows, total, offset = ReviewRepository.page(db, user['id'], category, status, search, offset)
         return {'items': rows, 'total': total, 'offset': offset, 'limit': 10}
 
-    def detail(self,user,kind,identifier):
+    def detail(self,user,kind,identifier,*,user_id=None):
         require_admin(user)
         if kind == 'soul':
-            return self.knowledge.review_detail(user, identifier)
+            return self.knowledge.review_detail(user, identifier, user_id=user_id)
         with self.database.read(ServiceScope('Read authorized review detail'), repeatable_read=True) as db:
             if kind == 'profile':
                 row, job = ReviewRepository.profile_detail(db, identifier)
@@ -40,13 +40,15 @@ class ReviewQueue:
 
     def decide(self,user,items,decision):
         require_admin(user)
-        identifiers=list(dict.fromkeys((item.kind,item.id) for item in items))
+        identifiers = {}
+        for item in items:
+            identifiers.setdefault((item.kind, item.id), item.user_id)
         if not 1<=len(identifiers)<=100:raise HTTPException(422,'请选择 1～100 项待审核记录')
         with self.database.write(ServiceScope('Record authorized review decisions')) as db:
             require_admin({'role': AccountRepository.role(db, user['id'])})
-            for kind,identifier in identifiers:
+            for (kind, identifier), owner in identifiers.items():
                 if kind=='profile':self.service.review(user,identifier,decision,db=db)
-                elif kind=='soul':self.knowledge.review(user,identifier,decision,db)
+                elif kind=='soul':self.knowledge.review(user,identifier,decision,db,user_id=owner)
                 else:raise HTTPException(422,'只能处理待审核记录')
         return {'updated':len(identifiers)}
 

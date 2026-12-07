@@ -1013,7 +1013,7 @@ def test_session_pdf_images_follow_requested_page_and_resume(context):
 def test_town_scan_reads_first_page_without_a_sandbox(tmp_path):
     import hashlib
     from PIL import Image
-    from avatar.conversation.loop.town import TemporarySessionFiles
+    from avatar.conversation.loop.temporary_tools import TemporarySessionFiles
 
     path = tmp_path / 'scan'
     Image.new('RGB', (30, 40), 'red').save(path, format='PDF')

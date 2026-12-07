@@ -1,4 +1,4 @@
-"""Narrow read access for protocol receipt retention."""
+"""Collaboration metadata access and predicates for wire retention."""
 from avatar.core.schema_registry import SchemaRegistry
 from psycopg import sql
 
@@ -6,21 +6,8 @@ from psycopg import sql
 def install_peer_retention_access(connection):
     schema = SchemaRegistry.namespace(connection)
     SchemaRegistry.install_objects(connection, sql.SQL("""
-        CREATE OR REPLACE FUNCTION avatar_peer_task_exists(task text)
-        RETURNS boolean LANGUAGE sql STABLE STRICT SECURITY INVOKER
-        SET search_path TO {schema}, pg_temp AS $body$
-            SELECT EXISTS (SELECT 1 FROM agent_dialogues WHERE id=$1)
-        $body$;
-
-        CREATE OR REPLACE FUNCTION avatar_peer_wire_retained(local_identity text, peer_identity text, command text)
-        RETURNS boolean LANGUAGE sql STABLE STRICT SECURITY INVOKER
-        SET search_path TO {schema}, pg_temp AS $body$
-            SELECT EXISTS (
-                SELECT 1 FROM agent_dialogues
-                WHERE ($1,$2) IN ((own_aic,target_aic),(target_aic,own_aic))
-                AND (status<>'ended' OR $3 IN (resume_wire,unconfirmed_wire))
-            )
-        $body$;
+        DROP FUNCTION IF EXISTS {schema}.avatar_peer_task_exists(text);
+        DROP FUNCTION IF EXISTS {schema}.avatar_peer_wire_retained(text,text,text);
 
         CREATE OR REPLACE FUNCTION avatar_conversation_metadata_allowed(actor text, target text,
                 active_aic text, allow_pending boolean)
@@ -33,6 +20,16 @@ def install_peer_retention_access(connection):
                       AND (p.left_user_id,p.right_user_id)=(least($1,$2),greatest($1,$2)))
         $body$;
 
-        REVOKE EXECUTE ON FUNCTION avatar_peer_task_exists(text),
-            avatar_peer_wire_retained(text,text,text), avatar_conversation_metadata_allowed(text,text,text,boolean) FROM PUBLIC
+        REVOKE EXECUTE ON FUNCTION avatar_conversation_metadata_allowed(text,text,text,boolean) FROM PUBLIC
     """).format(schema=schema))
+
+def peer_task_present(task_id):
+    return f"EXISTS (SELECT FROM agent_dialogues WHERE id={task_id})"
+
+
+def peer_wire_retained(local_identity, peer_identity, command_id):
+    return f"""EXISTS (
+        SELECT FROM agent_dialogues
+        WHERE ({local_identity},{peer_identity}) IN ((own_aic,target_aic),(target_aic,own_aic))
+          AND (status<>'ended' OR {command_id} IN (resume_wire,unconfirmed_wire))
+    )"""

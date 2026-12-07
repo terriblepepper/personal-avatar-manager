@@ -1,4 +1,4 @@
-"""小镇个人任务的执行权、恢复条件和原子协议回执。"""
+"""分身临时任务的执行权、恢复条件和原子协议回执。"""
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json

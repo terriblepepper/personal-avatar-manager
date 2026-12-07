@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 from urllib.parse import urlsplit
+from avatar.conversation.collaboration.access_repository import peer_task_present, peer_wire_retained
 from avatar.core.database_access import account_database_access
 from avatar.core.dispatch import begin_work, wait_work
 from avatar.core.execution import finish_on_cancel, run_blocking
@@ -23,6 +24,7 @@ from wit_acps_task_runtime.authorization import AipAuthorization
 from wit_acps_amp import EMITTER
 from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
 from avatar.protocols.identity.document import LocalEntityDirectory
+from avatar.protocols.repository import peer_receipt_retention
 from avatar.protocols.tasks.personal import PersonalTaskService
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.core.db import now
@@ -107,6 +109,9 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
             raise DirectRpcError({'code': exc.code, 'message': exc.message}) from None
 
 
+prune_peer_command_times = peer_receipt_retention(peer_task_present, peer_wire_retained)
+
+
 # 职责：为每个个人 Endpoint 装配原生独占端口监听器；拓扑变化先关入口再重建。
 # 证书仍由账户独立 ATR 目录维护；不能通过消息或路径覆盖 TLS 选定的目标所有者。
 class PersonalAipRuntime:
@@ -117,7 +122,7 @@ class PersonalAipRuntime:
         self.settings, self.database = settings, chat.service.database
         self.endpoint_repository = PersonalEndpointRepository(self.database)
         self.tasks = PersonalTaskService(chat, settings, peer_dialogues=peer_dialogues,
-                                         turn_execution=turn_execution)
+                                         turn_execution=turn_execution, prune_peer_receipts=prune_peer_command_times)
         self.instances, self.failures = {}, {}
         self.directories = {}
         self.failure_reasons = {}

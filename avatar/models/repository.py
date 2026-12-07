@@ -46,8 +46,11 @@ _USAGE = StatementSpec('insert_model_usage', """INSERT INTO model_calls
     VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)""")
 _CACHE_READ = StatementSpec('model_cache_entries', """SELECT digest,value,last_used_at FROM model_artifact_cache
     WHERE user_id=%s AND kind=%s AND signature=%s AND digest=ANY(%s::text[])""")
-_CACHE_TOUCH = StatementSpec('touch_stale_model_cache_entries', """UPDATE model_artifact_cache SET last_used_at=%s
-    WHERE user_id=%s AND kind=%s AND signature=%s AND digest=ANY(%s::text[]) AND last_used_at<%s""")
+_CACHE_TOUCH = StatementSpec('touch_stale_model_cache_entries', """UPDATE model_artifact_cache c
+    SET last_used_at=sample.stamp
+    FROM unnest(%s::text[],%s::text[],%s::text[],%s::timestamptz[]) AS sample(kind,signature,digest,stamp)
+    WHERE c.user_id=%s AND (c.kind,c.signature,c.digest)=(sample.kind,sample.signature,sample.digest)
+      AND c.last_used_at<sample.stamp-interval '1 hour'""")
 CACHE_UPSERT = StatementSpec('upsert_model_cache_entries', """INSERT INTO model_artifact_cache
     (user_id,kind,signature,digest,source_hash,value,updated_at) VALUES(%s,%s,%s,%s,%s,%s,%s)
     ON CONFLICT(user_id,kind,signature,digest) DO UPDATE SET
@@ -143,18 +146,20 @@ def cache_entries(db, user_id, kind, signature, digests):
     return db.query_all(_CACHE_READ, (user_id, kind, signature, digests))
 
 
-def touch_cache_entries(db, stamp, user_id, kind, signature, digests, cutoff):
-    db.execute(_CACHE_TOUCH, (stamp, user_id, kind, signature, digests, cutoff))
-
-
 def store_cache_entries(db, rows):
     db.executemany(CACHE_UPSERT, rows)
 
 
-def trim_cache(db, user_id, max_items, max_bytes):
+def cache_over_budget(db, user_id, max_items, max_bytes):
     budget = db.query_one(_CACHE_SIZE, (user_id,))
-    if budget['items'] > max_items or budget['bytes'] > max_bytes:
-        db.execute(_CACHE_TRIM, (user_id, user_id, max_items, max_bytes))
+    return budget['items'] > max_items or budget['bytes'] > max_bytes
+
+
+def trim_cache(db, user_id, max_items, max_bytes, recent):
+    if recent:
+        kinds, signatures, digests, stamps = map(list, zip(*recent, strict=True))
+        db.execute(_CACHE_TOUCH, (kinds, signatures, digests, stamps, user_id))
+    db.execute(_CACHE_TRIM, (user_id, user_id, max_items, max_bytes))
 
 
 def capability(db, user_id, signature, digest):
