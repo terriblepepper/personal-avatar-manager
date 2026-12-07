@@ -9,6 +9,7 @@ import uuid
 from contextlib import nullcontext
 from datetime import datetime
 from typing import Literal
+from urllib.parse import urlencode
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from avatar.accounts.roles import ADMIN_ROLES
@@ -191,7 +192,7 @@ class AttachmentService:
         scope = ServiceScope('Read review attachment metadata') if admin else AccountScope(user_id)
         with self.database.read(scope) as db:
             rows = FilesRepository.attachments(db, user_id, sorted({ref['id'] for ref in references}))
-            by_id = {row['id']: self._summary(row, admin) for row in rows}
+            by_id = {row['id']: self._summary(row, admin, user_id) for row in rows}
         return self.resolve_refs(by_id, references)
 
     @staticmethod
@@ -210,12 +211,14 @@ class AttachmentService:
         return FilesRepository.attachment_summaries(db, owners)
 
     @staticmethod
-    def _summary(row, admin=False):
+    def _summary(row, admin=False, user_id=None):
         item = dict(row)
         item.update(json.loads(item.pop('animation_metadata')))
         item.update(relative_path=item['relative_path'] or item['filename'],
                     visibility_override=bool(item['visibility_override']), lifecycle='saved' if item['saved_at'] else 'staged',
                     download_url=('/api/admin/attachments/' if admin else '/api/me/attachments/') + item['id'])
+        if admin:
+            item['download_url'] += '?' + urlencode({'user_id': user_id or row['user_id']})
         return item
 
     @staticmethod
@@ -249,7 +252,7 @@ class AttachmentService:
     def inventory(self, user_id, admin=False, db=None):
         scope = ServiceScope('Read administrator attachment inventory') if admin else AccountScope(user_id)
         with (nullcontext(db) if db is not None else self.database.read(scope)) as db:
-            return [self._summary(row, admin) for row in FilesRepository.attachments(db, user_id)]
+            return [self._summary(row, admin, user_id) for row in FilesRepository.attachments(db, user_id)]
 
     # 职责：保存单文件说明和公开性，立即供后续检索或下载使用。
     # 输入：user 为所有人，identifier 为文件 ID，request 含选填说明、可选可见性及文件并发日期。
@@ -276,14 +279,14 @@ class AttachmentService:
     # 职责：授权本人或管理员读取不可变文件原件。
     # 输入：user 为当前账户，identifier 为文件 ID，admin 仅由管理权限路由设为 True。
     # 结果与约束：普通路径不能读取他人文件，返回 404 避免枚举；原件始终作为下载附件响应。
-    def file_for(self, user, identifier, admin=False):
+    def file_for(self, user, identifier, admin=False, *, user_id=None):
         review = admin and user['role'] in ADMIN_ROLES
         scope = ServiceScope('Download an attachment for review') if review else AccountScope(user['id'])
         with self.database.read(scope) as db:
-            if review:
-                row = FilesRepository.review_attachment(db, identifier)
-            else:
-                row = FilesRepository.attachment(db, user['id'], identifier)
+            owner = user_id if review else user['id']
+            if owner is None:
+                owner = FilesRepository.attachment_owner(db, identifier)
+            row = FilesRepository.attachment(db, owner, identifier) if owner is not None else None
         if not row:
             raise HTTPException(404, '附件不存在')
         return self._original(row)

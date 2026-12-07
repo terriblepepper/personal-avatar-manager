@@ -4,7 +4,7 @@ import { computed, reactive, watch } from 'vue'
 import { ElButton, ElInput, ElMessage } from 'element-plus'
 import { request, notifyError } from '../api/client'
 import { useSessionStore } from '../stores/session'
-import TownAccessLimits from '../components/TownAccessLimits.vue'
+import VisitorAccessLimits from '../components/VisitorAccessLimits.vue'
 import { isAdministrator } from '../utils/accountRole'
 const confirmAction = useConfirmation()
 const session = useSessionStore(),
@@ -61,7 +61,7 @@ async function savePassword() {
     <h1>账户设置</h1>
     <p class="sub">{{ user?.auth_source==='oidc' ? '登录身份由 Keycloak 管理，个人资料与登录联系方式分别保存。' : '管理本地账户密码。' }}</p>
   </div>
-  <TownAccessLimits v-if="user && user.access_scope!=='profile'" />
+  <VisitorAccessLimits v-if="user && user.access_scope!=='profile'" />
   <section v-if="user && isAdministrator(user)" class="card">
     <h2>管理权限</h2>
     <p class="sub">{{ user.is_root ? '根管理员 admin 保留管理权限。可通过页面右上角切换个人中心与管理控制台。' : '管理员和超级管理员均可管理平台。本人可取消管理权限并恢复为普通用户。' }}</p>

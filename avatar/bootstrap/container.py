@@ -16,7 +16,7 @@ from avatar.knowledge.service import KnowledgeService
 from avatar.knowledge.repository import soul_queue_depth
 from avatar.models.probes import CapabilityProbes
 from avatar.profiles.entity_lifecycle import EntityLifecycleService
-from avatar.profiles.pending_reviews import PendingReviews
+from avatar.runtime.pending_reviews import PendingReviews
 from avatar.profiles.repository import ProfileRepository, identity_queue_depth
 from avatar.rag.stores.repository import rag_queue_depth
 from avatar.protocols.tasks.dialogues import PeerDialogueTasks

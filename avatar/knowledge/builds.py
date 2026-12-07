@@ -13,7 +13,7 @@ from avatar.profiles.repository import ProfileRepository
 from avatar.core.db import dump, event, now
 from avatar.knowledge import everos_gc, model_refresh
 from avatar.knowledge.media import require_asset_format, supports_asset
-from avatar.knowledge.repository import KnowledgeRepository, finish_review, lock_review, revise_build
+from avatar.knowledge.repository import KnowledgeRepository, finish_review, revise_build
 from avatar.knowledge import repository
 from avatar.knowledge.soul_document import FIELDS, decode_build, matches_revision, utc_stamp
 from avatar.models.model_config import require_complete
@@ -259,15 +259,15 @@ class SoulBuildService:
             event(db,user['id'],user['username'],'停用分身 soul',actor_id=user['id'])
         return {'active_build_id':None}
 
-    def review(self,admin,identifier,decision,db):
+    def review(self,admin,identifier,decision,db,*,user_id=None):
         require_admin(admin)
         require_admin({'role':AccountRepository.role(db,admin['id'])})
-        row=lock_review(db,identifier)
+        owner = KnowledgeRepository.review_owner(db, identifier) if user_id is None else user_id
+        row = repository.owned_build(db, owner, identifier, lock=True) if owner is not None else None
         if not row or row['status']!='pending':
             raise HTTPException(409,'soul 审核状态已变更')
         if not decision.approve and not decision.reason.strip():
             raise HTTPException(422,'退回时请填写原因')
-        owner=row['user_id']
         profile=ProfileRepository.avatar(db,owner)
         if decision.approve and (not profile or json.loads(profile['profile'])!=json.loads(row['profile_snapshot'])):
             raise HTTPException(409,'构建后个人资料已经改变，请退回后重新构建')

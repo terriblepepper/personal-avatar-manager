@@ -86,11 +86,26 @@ it('keeps review selections across pages and sends one atomic batch',async()=>{
 
 it('shows soul review evidence and an authorized source preview entry',async()=>{
   const {default:ReviewsPanel}=await import('../src/components/admin/ReviewsPanel.vue')
-  request.mockImplementation(async(path:string)=>path?.includes('?')?{items:[{id:'b',kind:'soul',name:'Alice',username:'alice',avatar_name:'A',category:'soul',status:'pending',created_at:''}],total:1,offset:0}:path==='/admin/review-queue/soul/b'?{kind:'soul',prompt:'素材提示',document:{voice:'温和'},snapshot:{name:'Alice'},notes:[{coverage:'文本'}],interview:[{question:'问',answer:'答'}],memory_tree:{edits:[]},assets:[{id:'f',filename:'source.txt'}]}:{})
+  const detailUrl='/admin/review-queue/soul/b?user_id=u'
+  const sourceUrl='/api/admin/review-queue/soul/b/assets/f?user_id=u'
+  request.mockImplementation(async(path:string)=>{
+    if(path?.startsWith('/admin/review-queue?')){
+      return {items:[{id:'b',user_id:'u',kind:'soul',name:'Alice',username:'alice',avatar_name:'A',category:'soul',status:'pending',created_at:''}],total:1,offset:0}
+    }
+    if(path===detailUrl){
+      return {kind:'soul',prompt:'素材提示',document:{voice:'温和'},snapshot:{name:'Alice'},
+        notes:[{coverage:'文本'}],interview:[{question:'问',answer:'答'}],memory_tree:{edits:[]},
+        assets:[{id:'f',filename:'source.txt',download_url:sourceUrl}]}
+    }
+    return {}
+  })
   const wrapper=mount(ReviewsPanel,{attachTo:document.body});await flushPromises()
   await wrapper.findAll('button').find(button=>button.text()==='查看 / 审核')!.trigger('click');await flushPromises()
+  expect(request).toHaveBeenCalledWith(detailUrl)
   expect(document.body.textContent).toContain('素材提示');expect(document.body.textContent).toContain('风格问答记录');expect(document.body.textContent).toContain('查看原料 · source.txt')
-  expect(document.body.textContent).toContain('温和');wrapper.unmount()
+  expect(document.body.textContent).toContain('温和')
+  expect(document.querySelector('a[download="source.txt"]')?.getAttribute('href')).toBe(sourceUrl)
+  wrapper.unmount()
 })
 
 it('keeps the memory tree and saved revision scoped to the open build', async () => {

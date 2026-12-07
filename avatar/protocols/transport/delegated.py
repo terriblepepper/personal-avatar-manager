@@ -1,12 +1,12 @@
 """协作发送方只在业务 PostgreSQL 保存变更命令、结果和当前状态。"""
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from avatar.contracts.db import AccountScope
 from avatar.core.database_access import account_database_access
 from avatar.core.db import now
-from avatar.protocols.repository import WireRepository, prune_peer_receipts
+from avatar.protocols.repository import WireRepository
 
 
 def _fingerprint(payload):
@@ -88,8 +88,3 @@ def record_result(database, owner_id, context, message):
             key = (context.local_aic, context.peer_aic, context.group_id or '',
                    message.get('sessionId') or '', message['taskId'])
             WireRepository.replace_delegated(db, owner_id, key, message, _stamp(message.get('sentAt')))
-
-
-def prune_peer_command_times(database):
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-    prune_peer_receipts(database, cutoff)

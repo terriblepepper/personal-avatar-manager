@@ -1,6 +1,7 @@
 """Private knowledge workspace and its account overview."""
 
 import json
+from urllib.parse import urlencode
 
 from fastapi import HTTPException
 
@@ -41,26 +42,29 @@ class KnowledgeService(SoulBuildService):
         with self.database.read(AccountScope(user['id'])) as db:
             return KnowledgeRepository.assets(db, user['id'])
 
-    def review_source(self, reviewer, identifier, asset_id):
+    def review_source(self, reviewer, identifier, asset_id, *, user_id=None):
         require_admin(reviewer)
         with self.database.read(ServiceScope('Download Soul review source')) as db:
-            asset = KnowledgeRepository.review_source(db, identifier, asset_id)
+            owner = KnowledgeRepository.review_owner(db, identifier) if user_id is None else user_id
+            asset = KnowledgeRepository.review_source(db, owner, identifier, asset_id) if owner is not None else None
         if asset is None:
             raise HTTPException(404, '审核素材不存在')
         return self.assets.asset_file(asset)
 
-    def review_detail(self, reviewer, identifier):
+    def review_detail(self, reviewer, identifier, *, user_id=None):
         require_admin(reviewer)
         with self.database.read(ServiceScope('Read Soul review detail'), repeatable_read=True) as db:
-            row = KnowledgeRepository.review_build(db, identifier)
+            owner = KnowledgeRepository.review_owner(db, identifier) if user_id is None else user_id
+            row = KnowledgeRepository.review_build(db, owner, identifier) if owner is not None else None
             if row is None:
                 raise HTTPException(404, '审核记录不存在')
             item = self.decode(row)
             ids = item['asset_ids']
-            assets = {asset['id']: asset for asset in KnowledgeRepository.review_assets(db, row['user_id'], ids)}
+            assets = {asset['id']: asset for asset in KnowledgeRepository.review_assets(db, owner, ids)}
         prefix = f'/api/admin/review-queue/soul/{identifier}/assets/'
+        owner_query = urlencode({'user_id': owner})
         return {'kind': 'soul', **item, 'snapshot': json.loads(row['profile_snapshot']),
-                'assets': [{**assets[asset_id], 'download_url': prefix + asset_id}
+                'assets': [{**assets[asset_id], 'download_url': f'{prefix}{asset_id}?{owner_query}'}
                            for asset_id in ids if asset_id in assets]}
 
     @staticmethod

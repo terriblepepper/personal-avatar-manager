@@ -1,25 +1,29 @@
 """Account-owned projections used by profile and review pages."""
 from psycopg import sql
 
+from avatar.contracts.db import StatementSpec
 from avatar.core.schema_registry import SchemaRegistry
+
+
+_PROFILE_ACCOUNT_STATE = StatementSpec('account.profile_state', """
+    SELECT coalesce((SELECT role IN ('admin','super_admin') FROM users WHERE id=%s),false) AS is_admin,
+           coalesce((SELECT jsonb_agg(to_jsonb(b)) FROM (
+               SELECT platform,account_id,created_at FROM account_platform_bindings WHERE user_id=%s
+           ) b),'[]') AS bindings,
+           (SELECT to_jsonb(j) FROM (
+               SELECT registration_phase,error,status FROM account_provision_jobs
+               WHERE user_id=%s ORDER BY updated_at DESC,id DESC LIMIT 1
+           ) j) AS registration
+""")
+
+
+def profile_account_state(db, user_id):
+    return db.query_one(_PROFILE_ACCOUNT_STATE, (user_id, user_id, user_id))
 
 
 def install_account_profile_projections(connection):
     schema = SchemaRegistry.namespace(connection)
     SchemaRegistry.install_objects(connection, sql.SQL("""
-        CREATE OR REPLACE FUNCTION avatar_profile_account_state(owner text)
-        RETURNS TABLE(is_admin boolean,bindings jsonb,registration jsonb)
-        LANGUAGE sql STABLE SECURITY INVOKER AS $body$
-            SELECT coalesce((SELECT u.role IN ('admin','super_admin') FROM {s}.users u WHERE u.id=$1),false),
-              coalesce((SELECT jsonb_agg(to_jsonb(b)) FROM (
-                  SELECT platform,account_id,created_at FROM {s}.account_platform_bindings WHERE user_id=$1
-              ) b),'[]'),
-              (SELECT to_jsonb(j) FROM (
-                  SELECT registration_phase,error,status FROM {s}.account_provision_jobs
-                  WHERE user_id=$1 ORDER BY updated_at DESC,id DESC LIMIT 1
-              ) j)
-        $body$;
-
         CREATE OR REPLACE FUNCTION avatar_profile_admin_accounts()
         RETURNS TABLE(id text,username text,teacher_id text,person_type text,account_status text,
                       account_reason text,created_at timestamptz,identity_username text)
@@ -34,6 +38,6 @@ def install_account_profile_projections(connection):
         CREATE OR REPLACE FUNCTION avatar_profile_provision_jobs() RETURNS SETOF {s}.account_provision_jobs
         LANGUAGE sql STABLE SECURITY INVOKER AS $body$ SELECT j.* FROM {s}.account_provision_jobs j $body$;
 
-        REVOKE ALL ON FUNCTION avatar_profile_account_state(text),
-            avatar_profile_admin_accounts(),avatar_profile_admin_user_count(),avatar_profile_provision_jobs() FROM PUBLIC
+        DROP FUNCTION IF EXISTS {s}.avatar_profile_account_state(text);
+        REVOKE ALL ON FUNCTION avatar_profile_admin_accounts(),avatar_profile_admin_user_count(),avatar_profile_provision_jobs() FROM PUBLIC
     """).format(s=schema))

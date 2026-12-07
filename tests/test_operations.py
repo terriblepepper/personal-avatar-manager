@@ -1428,7 +1428,7 @@ def test_town_guest_cookie_uses_deployment_tls_setting(monkeypatch):
     async def handle(*args):
         return {}
     app.state.personal_aip = SimpleNamespace(tasks=SimpleNamespace(handle=handle))
-    app.state.settings = SimpleNamespace(town_public_enabled=True, secure_cookie=True)
+    app.state.settings = SimpleNamespace(public_visitor_enabled=True, secure_cookie=True)
     monkeypatch.setattr(town_routes, 'target_row', lambda *_: {'aic':'sample', 'user_id':'guest'})
     app.include_router(town_routes.router)
     client = TestClient(app, base_url='http://proxy.example')

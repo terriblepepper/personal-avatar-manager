@@ -14,6 +14,7 @@ import MarkdownContent from '../MarkdownContent.vue'
 import { request, notifyError } from '../../api/client'
 interface Review {
   id: string
+  user_id: string
   kind: string
   name: string
   username: string
@@ -100,17 +101,16 @@ const assets = computed(() => {
   )
     return []
   return detail.value.assets.filter(
-    (item: unknown): item is { id: string; filename: string; caption?: string } =>
+    (item: unknown): item is { id: string; filename: string; caption?: string; download_url: string } =>
       !!item &&
       typeof item === 'object' &&
       'id' in item &&
       typeof item.id === 'string' &&
       'filename' in item &&
-      typeof item.filename === 'string'
-  ).map(asset => ({
-    ...asset,
-    url: '/api/admin/review-queue/soul/' + encodeURIComponent(row.id) + '/assets/' + encodeURIComponent(asset.id)
-  }))
+      typeof item.filename === 'string' &&
+      'download_url' in item &&
+      typeof item.download_url === 'string'
+  ).map(asset => ({ ...asset, url: asset.download_url }))
 })
 function selectRow(row: Review, value: boolean) {
   const key = `${row.kind}:${row.id}`
@@ -149,8 +149,9 @@ async function load() {
 async function open(row: Review) {
   const current = ++detailTicket
   try {
+    const owner = row.kind === 'soul' ? '?' + new URLSearchParams({ user_id: row.user_id }) : ''
     const result = await request(
-      `/admin/review-queue/${encodeURIComponent(row.kind)}/${encodeURIComponent(row.id)}`
+      `/admin/review-queue/${encodeURIComponent(row.kind)}/${encodeURIComponent(row.id)}${owner}`
     )
     if (current === detailTicket) {
       detail.value = result
@@ -175,7 +176,7 @@ async function submit() {
   busy.value = true
   try {
     await request('/admin/review-queue/batch', 'POST', {
-      items: chosen.value.map(({ kind, id }) => ({ kind, id })),
+      items: chosen.value.map(({ kind, id, user_id }) => kind === 'soul' ? { kind, id, user_id } : { kind, id }),
       approve: decision.value,
       reason: reason.value
     })

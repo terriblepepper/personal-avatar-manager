@@ -1,5 +1,6 @@
 """Protocol request, wire receipt and retention SQL."""
 import json
+from datetime import datetime, timedelta, timezone
 
 from avatar.contracts.db import ServiceScope, StatementSpec
 from avatar.contracts.ports import RunConflict
@@ -12,53 +13,59 @@ PRUNE_PEER_HISTORY = StatementSpec('wire.prune_peer_history', f"""DELETE FROM ag
         SELECT {_DELEGATED_KEY} FROM agent_wire_delegated_results
         WHERE NOT is_latest AND sent_at<%s ORDER BY sent_at,user_id,result_id LIMIT 200 FOR UPDATE SKIP LOCKED
     )""")
-PRUNE_PEER_TERMINAL = StatementSpec('wire.prune_peer_terminal', f"""DELETE FROM agent_wire_delegated_results
-    WHERE ({_DELEGATED_KEY}) IN (
-        SELECT r.user_id,r.local_aic,r.peer_aic,r.group_id,r.result_id FROM agent_wire_delegated_results r
-        WHERE r.is_latest AND r.sent_at<%s AND r.state IN ('completed','canceled','failed','rejected')
-          AND NOT avatar_peer_task_exists(r.task_id)
-          AND NOT EXISTS (SELECT 1 FROM agent_wire_delegated_results history
-            WHERE (history.user_id,history.local_aic,history.peer_aic,history.group_id,history.session_id,history.task_id)
-                =(r.user_id,r.local_aic,r.peer_aic,r.group_id,r.session_id,r.task_id) AND NOT history.is_latest)
-        ORDER BY r.sent_at,r.user_id,r.result_id LIMIT %s FOR UPDATE OF r SKIP LOCKED
-    )""")
-PRUNE_PEER_COMMANDS = StatementSpec('wire.prune_peer_commands', """WITH expired AS (
-        SELECT t.user_id,t.local_aic,t.peer_aic,t.command_id FROM agent_wire_command_times t
-        WHERE t.sent_at<%s AND NOT coalesce(avatar_peer_task_exists(t.task_id),false)
-          AND NOT EXISTS (SELECT 1 FROM agent_wire_delegated_results r WHERE r.is_latest
-            AND (r.user_id,r.local_aic,r.peer_aic,r.task_id)=(t.user_id,t.local_aic,t.peer_aic,t.task_id))
-          AND NOT EXISTS (SELECT 1 FROM agent_wire_receipts r
-            WHERE (r.local_aic,r.peer_aic,r.command_id)=(t.peer_aic,t.local_aic,t.command_id))
-          AND NOT EXISTS (SELECT 1 FROM agent_wire_results r
-            WHERE (r.local_aic,r.peer_aic,r.command_id)=(t.peer_aic,t.local_aic,t.command_id))
-          AND (t.task_id IS NOT NULL OR NOT avatar_peer_wire_retained(t.local_aic,t.peer_aic,t.command_id))
-        ORDER BY t.sent_at,t.user_id,t.command_id LIMIT 200 FOR UPDATE OF t SKIP LOCKED)
-    DELETE FROM agent_wire_command_times t USING expired e
-    WHERE (t.user_id,t.local_aic,t.peer_aic,t.command_id)=(e.user_id,e.local_aic,e.peer_aic,e.command_id)
-""")
 
 
-def prune_peer_receipts(database, cutoff):
-    with database.write(ServiceScope('Retain peer commands referenced by active tasks')) as db:
-        # Keep the current snapshot as a fence for any live or retained collaboration.
-        old = db.execute(PRUNE_PEER_HISTORY, (cutoff,))
-        db.execute(PRUNE_PEER_TERMINAL, (cutoff, 200 - old))
-        db.execute(PRUNE_PEER_COMMANDS, (cutoff,))
+def peer_receipt_retention(task_present, wire_retained):
+    prune_terminal = StatementSpec('wire.prune_peer_terminal', f"""DELETE FROM agent_wire_delegated_results
+        WHERE ({_DELEGATED_KEY}) IN (
+            SELECT r.user_id,r.local_aic,r.peer_aic,r.group_id,r.result_id FROM agent_wire_delegated_results r
+            WHERE r.is_latest AND r.sent_at<%s AND r.state IN ('completed','canceled','failed','rejected')
+              AND NOT {task_present("r.task_id")}
+              AND NOT EXISTS (SELECT 1 FROM agent_wire_delegated_results history
+                WHERE (history.user_id,history.local_aic,history.peer_aic,history.group_id,history.session_id,history.task_id)
+                    =(r.user_id,r.local_aic,r.peer_aic,r.group_id,r.session_id,r.task_id) AND NOT history.is_latest)
+            ORDER BY r.sent_at,r.user_id,r.result_id LIMIT %s FOR UPDATE OF r SKIP LOCKED
+        )""")
+    prune_commands = StatementSpec('wire.prune_peer_commands', f"""WITH expired AS (
+            SELECT t.user_id,t.local_aic,t.peer_aic,t.command_id FROM agent_wire_command_times t
+            WHERE t.sent_at<%s AND NOT {task_present("t.task_id")}
+              AND NOT EXISTS (SELECT 1 FROM agent_wire_delegated_results r WHERE r.is_latest
+                AND (r.user_id,r.local_aic,r.peer_aic,r.task_id)=(t.user_id,t.local_aic,t.peer_aic,t.task_id))
+              AND NOT EXISTS (SELECT 1 FROM agent_wire_receipts r
+                WHERE (r.local_aic,r.peer_aic,r.command_id)=(t.peer_aic,t.local_aic,t.command_id))
+              AND NOT EXISTS (SELECT 1 FROM agent_wire_results r
+                WHERE (r.local_aic,r.peer_aic,r.command_id)=(t.peer_aic,t.local_aic,t.command_id))
+              AND (t.task_id IS NOT NULL OR NOT {wire_retained("t.local_aic", "t.peer_aic", "t.command_id")})
+            ORDER BY t.sent_at,t.user_id,t.command_id LIMIT 200 FOR UPDATE OF t SKIP LOCKED)
+        DELETE FROM agent_wire_command_times t USING expired e
+        WHERE (t.user_id,t.local_aic,t.peer_aic,t.command_id)=(e.user_id,e.local_aic,e.peer_aic,e.command_id)
+    """)
 
-_TOWN_LIMITS = StatementSpec('town_access_limits', """SELECT visitor_daily_limit,total_daily_limit
+    def prune_peer_command_times(database):
+        cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+        with database.write(ServiceScope('Retain peer commands referenced by active tasks')) as db:
+            # Keep the task existence checks in the same statement as the delete.
+            old = db.execute(PRUNE_PEER_HISTORY, (cutoff,))
+            db.execute(prune_terminal, (cutoff, 200 - old))
+            db.execute(prune_commands, (cutoff,))
+
+    return prune_peer_command_times
+
+
+_VISITOR_LIMITS = StatementSpec('visitor.access_limits', """SELECT visitor_daily_limit,total_daily_limit
     FROM town_access_limits WHERE user_id=%s""")
-_SAVE_TOWN_LIMITS = StatementSpec('save_town_access_limits', """INSERT INTO town_access_limits(
+_SAVE_VISITOR_LIMITS = StatementSpec('visitor.save_access_limits', """INSERT INTO town_access_limits(
     user_id,visitor_daily_limit,total_daily_limit) VALUES(%s,%s,%s)
     ON CONFLICT(user_id) DO UPDATE SET visitor_daily_limit=excluded.visitor_daily_limit,
     total_daily_limit=excluded.total_daily_limit""")
 
 
-def town_limits(db, owner):
-    return db.query_one(_TOWN_LIMITS, (owner,))
+def visitor_limits(db, owner):
+    return db.query_one(_VISITOR_LIMITS, (owner,))
 
 
-def save_town_limits(db, owner, limits):
-    db.execute(_SAVE_TOWN_LIMITS, (owner, limits.visitor_daily_limit, limits.total_daily_limit))
+def save_visitor_limits(db, owner, limits):
+    db.execute(_SAVE_VISITOR_LIMITS, (owner, limits.visitor_daily_limit, limits.total_daily_limit))
 
 
 _TASK_COLUMNS = """t.user_id,t.task_number,t.local_aic,t.peer_aic,t.group_id,t.session_id,t.task_id,
@@ -111,16 +118,16 @@ _PRUNE_GUESTS = StatementSpec('aip.prune_guests', """WITH expired AS (
     ORDER BY t.sent_at,t.task_number LIMIT %s FOR UPDATE SKIP LOCKED
 )
 DELETE FROM avatar_aip_tasks t USING expired e WHERE (t.user_id,t.task_number)=(e.user_id,e.task_number)""")
-_PRUNE_REQUESTS = StatementSpec('town.prune_requests', """WITH expired AS (
+_PRUNE_REQUESTS = StatementSpec('visitor.prune_requests', """WITH expired AS (
     SELECT user_id,request_id FROM town_visitor_requests WHERE created_at<%s
     ORDER BY created_at,user_id,request_id LIMIT %s FOR UPDATE SKIP LOCKED
 )
 DELETE FROM town_visitor_requests r USING expired e WHERE (r.user_id,r.request_id)=(e.user_id,e.request_id)""")
-_VISITOR_USAGE = StatementSpec('town.visitor_usage', """SELECT count(*) FILTER (WHERE visitor_id=%s) AS visitor,
+_VISITOR_USAGE = StatementSpec('visitor.visitor_usage', """SELECT count(*) FILTER (WHERE visitor_id=%s) AS visitor,
     count(*) AS total FROM town_visitor_requests WHERE user_id=%s AND created_at>=(%s::date::timestamp AT TIME ZONE 'UTC')""")
-_ADD_VISIT = StatementSpec('town.add_visit', """INSERT INTO town_visitor_requests(
+_ADD_VISIT = StatementSpec('visitor.add_visit', """INSERT INTO town_visitor_requests(
     user_id,visitor_id,created_at) VALUES(%s,%s,%s)""")
-_VISITOR_BUSY = StatementSpec('town.visitor_busy', """SELECT count(*)>=%s OR coalesce(bool_or(
+_VISITOR_BUSY = StatementSpec('visitor.visitor_busy', """SELECT count(*)>=%s OR coalesce(bool_or(
     coalesce(nullif(session_id,''),visitor_session)=nullif(%s,'')),false) AS busy
     FROM avatar_aip_tasks WHERE user_id=%s AND local_aic=%s AND peer_aic=%s
     AND (state='working' OR writer_id IS NOT NULL) AND deadline>to_timestamp(%s)""")

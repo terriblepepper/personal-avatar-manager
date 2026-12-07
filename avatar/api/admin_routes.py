@@ -11,7 +11,7 @@ from avatar.profiles.schemas import ReviewRequest
 from avatar.core.platform_settings import PlatformSettings
 from avatar.accounts.schemas import AccountRoleRequest
 from avatar.api.dependencies import PageOffset, ShortPageSearch, admin
-from avatar.profiles.admin_reads import agent_detail, counts, operations, settings_view
+from avatar.profiles.admin_reads import agent_detail, operations, settings_view
 from avatar.profiles.records import dismiss_records, record_page
 
 
@@ -25,7 +25,7 @@ def pending_review_count(request: Request, user=Depends(admin)):
 
 @router.get('/admin/overview')
 def admin_overview(request: Request, user=Depends(admin)):
-    return {'counts': counts(request.app.state.database)}
+    return {'counts': request.app.state.pending_reviews.administrative_counts()}
 
 
 @router.get('/admin/settings')

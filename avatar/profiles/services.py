@@ -382,6 +382,7 @@ class AvatarService:
     # 结果与约束：保存更新后的证书和事件并返回证书；Demo 元数据可同步续期；正式证书拒绝此同步接口，必须使用独立配置的 wit 工具。
     def renew(self, user, user_id):
         with self.database.write(ServiceScope('Renew demo avatar certificate')) as db:
+            AccountRepository.lock_oidc_account(db, user_id)
             row = ProfileRepository.avatar(db, user_id)
             if not row:
                 raise HTTPException(404, "分身不存在")

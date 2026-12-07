@@ -17,9 +17,6 @@ _EDIT = StatementSpec('peer.intent.edit', """
 _CANCEL = StatementSpec('peer.intent.cancel', """
     UPDATE agent_intents SET status='cancelled' WHERE user_id=%s AND id=%s
 """)
-_TOUCH = StatementSpec('peer.intent.touch_conversation', """
-    UPDATE chat_conversations SET updated_at=%s WHERE user_id=%s AND id=%s
-""")
 
 
 def save(db, identifier, owner, conversation, document, message_id, stamp):
@@ -36,7 +33,3 @@ def edit(db, owner, identifier, document):
 
 def cancel(db, owner, identifier):
     db.execute(_CANCEL, (owner, identifier))
-
-
-def touch_conversation(db, owner, identifier, stamp):
-    db.execute(_TOUCH, (stamp, owner, identifier))

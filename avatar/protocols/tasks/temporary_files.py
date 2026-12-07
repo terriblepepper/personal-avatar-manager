@@ -23,18 +23,34 @@ from avatar.files.library.public import PublicMaterials
 
 log = logging.getLogger(__name__)
 NONCE = r'[0-9a-f]{32}'
+TASK_FILES_PATH = '/api/task-files'
+LEGACY_TASK_FILES_PATH = '/api/town/files'
 
 
-class TownFiles:
+class TemporaryTaskFiles:
     def __init__(self, chat, settings):
         self.database = chat.service.database
         self.originals = chat.service.attachments.directory
-        self.scratch = settings.data_dir / 'town-workspaces'
-        self.delivery = settings.data_dir / 'town-products'
+        self.scratch = settings.data_dir / 'temp-workspaces'
+        self.delivery = settings.data_dir / 'temp-products'
         self.public_url = settings.oidc_public_url
         self.idle = []
         self.writing = set()
         self.lock = Lock()
+
+    def prepare_directories(self):
+        # Upgrade before the worker accepts tasks so live deliveries retain their files.
+        directories = ((self.scratch.with_name('town-workspaces'), self.scratch),
+                       (self.delivery.with_name('town-products'), self.delivery))
+        for legacy, destination in directories:
+            for path in (legacy, destination):
+                if path.is_symlink() or path.exists() and not path.is_dir():
+                    raise RuntimeError(f'Invalid temporary task directory: {path}')
+            if legacy.exists() and destination.exists():
+                raise RuntimeError(f'Cannot migrate temporary task directory: both {legacy} and {destination} exist')
+        for legacy, destination in directories:
+            if legacy.exists():
+                legacy.rename(destination)
 
     @staticmethod
     def empty(path):
@@ -47,14 +63,14 @@ class TownFiles:
     @asynccontextmanager
     async def workspace(self):
         if self.scratch.is_symlink():
-            raise RuntimeError('Invalid town workspace directory')
+            raise RuntimeError('Invalid temporary task workspace directory')
         if self.idle:
             slot = self.idle.pop()
         else:
             slot = self.scratch / ('slot-' + uuid.uuid4().hex)
             slot.mkdir(parents=True, mode=0o700)
         if slot.is_symlink() or not slot.is_dir():
-            raise RuntimeError('Invalid town workspace slot')
+            raise RuntimeError('Invalid temporary task workspace slot')
         try:
             yield slot
         finally:
@@ -62,13 +78,13 @@ class TownFiles:
             try:
                 await run_blocking(self.empty, slot)
             except OSError:
-                log.error('Could not clean a temporary town workspace')
+                log.error('Could not clean a temporary task workspace')
             else:
                 self.idle.append(slot)
 
     def clear_scratch(self):
         if self.scratch.is_symlink():
-            raise RuntimeError('Invalid town workspace directory')
+            raise RuntimeError('Invalid temporary task workspace directory')
         if self.scratch.is_dir():
             for path in self.scratch.iterdir():
                 if re.fullmatch('slot-'+NONCE,path.name) and not path.is_symlink() and path.is_dir():
@@ -92,10 +108,10 @@ class TownFiles:
 
     def folder(self, rowid, token):
         if not re.fullmatch(NONCE,token) or self.delivery.is_symlink():
-            raise RuntimeError('Invalid town file delivery directory')
+            raise RuntimeError('Invalid temporary task file delivery directory')
         folder = self.delivery / f'{int(rowid)}-{token}'
         if folder.is_symlink():
-            raise RuntimeError('Invalid town file delivery directory')
+            raise RuntimeError('Invalid temporary task file delivery directory')
         return folder
 
     def write(self, rowid, token, outputs):
@@ -138,22 +154,26 @@ class TownFiles:
             items.append({'id':item['id'], 'name':row['filename'], 'mimeType':row['content_type'],
                           'size':row['size'], 'sha256':row['sha256'], 'original':item})
         record = {'token':delivery['token'], 'files':items, 'owner':owner}
-        root = self.public_url.rstrip('/') + f'/api/town/files/{rowid}/{delivery["token"]}'
+        root = self.public_url.rstrip('/') + f'{TASK_FILES_PATH}/{rowid}/{delivery["token"]}'
         return record, [{'type':'file', 'name':item['name'], 'mimeType':item['mimeType'],
                          'uri':root+'/'+item['id'], 'metadata':{'size':item['size'], 'sha256':item['sha256'],
                             **({'inlineHtml':True} if 'original' not in item and item['mimeType']=='text/html' else {})}}
                         for item in items]
 
     def with_html_body(self, result):
-        prefix = self.public_url.rstrip('/') + '/api/town/files/'
+        prefixes = tuple(self.public_url.rstrip('/') + path + '/'
+                         for path in (TASK_FILES_PATH, LEGACY_TASK_FILES_PATH))
         for product in (result.get('products') or ()):
             items = product['dataItems']
             blocks = []
             for item in items:
-                if (item['type']!='file' or not (item.get('metadata') or {}).get('inlineHtml')
-                        or not item['uri'].startswith(prefix)):
+                if item['type'] != 'file' or not (item.get('metadata') or {}).get('inlineHtml'):
                     continue
-                rowid,token,identifier = item['uri'][len(prefix):].split('/')
+                uri = item['uri']
+                prefix = next((prefix for prefix in prefixes if uri.startswith(prefix)), None)
+                if prefix is None:
+                    continue
+                rowid, token, identifier = uri[len(prefix):].split('/')
                 try:
                     source = self.download(int(rowid),token,identifier)[0]
                     with source:
@@ -209,7 +229,7 @@ class TownFiles:
         with self.lock:
             if (rowid, token) in self.writing:
                 return
-        with self.database.read(ServiceScope('Check whether a town delivery is retained')) as db:
+        with self.database.read(ServiceScope('Check whether a temporary task delivery is retained')) as db:
             if self.live(db, rowid, token):
                 return
         try:
@@ -222,7 +242,7 @@ class TownFiles:
             try:
                 self.discard_closed(rowid,delivery['token'])
             except Exception:
-                log.warning('Could not release a town file delivery after task settlement')
+                log.warning('Could not release a temporary task file delivery after task settlement')
 
     def reap(self):
         if not self.delivery.is_dir():
@@ -236,6 +256,6 @@ class TownFiles:
             try:
                 await run_blocking(self.reap)
             except Exception:
-                log.exception('Could not clean stale town files')
+                log.exception('Could not clean stale temporary task files')
             await asyncio.sleep(30)
 

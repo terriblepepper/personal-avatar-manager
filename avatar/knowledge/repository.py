@@ -8,13 +8,14 @@ _LIST_ASSETS = StatementSpec('knowledge_list_assets', """
 _REVIEW_SOURCE = StatementSpec('soul_review_source', """
     SELECT a.* FROM soul_builds b
     JOIN knowledge_assets a ON a.user_id = b.user_id AND a.id = %s
-    WHERE b.id = %s AND b.status IN ('pending', 'approved', 'rejected')
+    WHERE b.user_id = %s AND b.id = %s AND b.status IN ('pending', 'approved', 'rejected')
       AND b.asset_ids::jsonb ? a.id
 """)
 _REVIEW_BUILD = StatementSpec('soul_review_build', """
-    SELECT * FROM soul_builds WHERE id = %s
+    SELECT * FROM soul_builds WHERE user_id = %s AND id = %s
       AND status IN ('pending', 'approved', 'rejected')
 """)
+_REVIEW_OWNER = StatementSpec('soul_review_owner', 'SELECT user_id FROM soul_builds WHERE id=%s')
 _REVIEW_ASSETS = StatementSpec('soul_review_assets', """
     SELECT id, filename, mime, caption FROM knowledge_assets
     WHERE user_id = %s AND id = ANY(%s::text[])
@@ -182,12 +183,17 @@ class KnowledgeRepository:
         return db.query_all(_LIST_ASSETS, (user_id,))
 
     @staticmethod
-    def review_source(db, identifier, asset_id):
-        return db.query_one(_REVIEW_SOURCE, (asset_id, identifier))
+    def review_source(db, user_id, identifier, asset_id):
+        return db.query_one(_REVIEW_SOURCE, (asset_id, user_id, identifier))
 
     @staticmethod
-    def review_build(db, identifier):
-        return db.query_one(_REVIEW_BUILD, (identifier,))
+    def review_owner(db, identifier):
+        row = db.query_one(_REVIEW_OWNER, (identifier,))
+        return row['user_id'] if row else None
+
+    @staticmethod
+    def review_build(db, user_id, identifier):
+        return db.query_one(_REVIEW_BUILD, (user_id, identifier))
 
     @staticmethod
     def review_assets(db, user_id, ids):
@@ -387,9 +393,6 @@ def recover_builds(db):
     db.execute(_CLEAR_STOPPED_LEARNING)
 
 
-_REVIEW_LOCK = StatementSpec('soul_lock_review', """
-    SELECT * FROM soul_builds WHERE id=%s FOR UPDATE
-""")
 _REVIEW_DECISION = StatementSpec('soul_review_decision', """
     UPDATE soul_builds SET status=%s,stage=%s,reviewer=%s,reason=%s,
         reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
@@ -409,10 +412,6 @@ _REVISE_COLUMNS = frozenset((
     'analyzed_answers','bank_answers','followup_rounds','parent_build','origin','memory_context',
     'memory_fingerprint','memory_tree','chat_samples','rebuild',
 ))
-
-
-def lock_review(db, identifier):
-    return db.query_one(_REVIEW_LOCK, (identifier,))
 
 
 def finish_review(db, owner, identifier, *, approve, reviewer, reason, document):

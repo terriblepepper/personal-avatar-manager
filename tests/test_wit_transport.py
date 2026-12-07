@@ -408,7 +408,7 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
     identity = Identity(entity_identity_paths(tmp_path, 'owner'), new_aic(3), ca, 'owner')
     settings = Settings(data_dir=tmp_path, entity_aip_enabled=True, entity_aip_port=identity.port,
                         entity_aip_port_end=identity.port, system_aip_bind_address='127.0.0.1',
-                        system_aip_public_url='https://127.0.0.1:10000/aip/rpc', town_public_enabled=True)
+                        system_aip_public_url='https://127.0.0.1:10000/aip/rpc', public_visitor_enabled=True)
     chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
     from avatar.conversation.loop.transport import TurnExecution
     runtime = PersonalAipRuntime(settings, chat, turn_execution=TurnExecution())

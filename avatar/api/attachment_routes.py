@@ -136,11 +136,16 @@ def own_attachment(attachment_id: str, request: Request, user=Depends(auth.curre
 # 输入：attachment_id 为快照引用文件，user 必须通过 admin 依赖。
 # 结果与约束：管理员可核验私密材料，普通账户及临时资料会话不能访问管理路径。
 @router.get('/admin/attachments/{attachment_id}')
-def review_attachment(attachment_id: str, request: Request, user=Depends(admin), preview_pdf: bool=False):
+def review_attachment(attachment_id: str, request: Request, user=Depends(admin), preview_pdf: bool=False,
+                      user_id: str | None = Query(None, min_length=1, max_length=80)):
     files = request.app.state.service.attachments
+
+    def resolve():
+        return files.file_for(user, attachment_id, admin=True, user_id=user_id)
+
     if preview_pdf:
-        return word_pdf(lambda: files.file_for(user, attachment_id, admin=True))
-    path, row = files.file_for(user, attachment_id, admin=True)
+        return word_pdf(resolve)
+    path, row = resolve()
     return FileResponse(path, media_type=row['content_type'], filename=row['filename'], headers={'Content-Security-Policy': "sandbox; default-src 'none'"})
 
 

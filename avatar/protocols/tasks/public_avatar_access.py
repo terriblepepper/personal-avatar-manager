@@ -1,4 +1,4 @@
-"""Read a public identity and manage the caller's town quota."""
+"""Read a public identity and manage the caller's visitor quota."""
 import json
 
 from fastapi import HTTPException
@@ -10,7 +10,7 @@ from avatar.profiles.repository import ProfileRepository
 from avatar.protocols.tasks.visitor_quota import get_limits, save_limits
 
 
-class TownAccessService:
+class PublicAvatarAccess:
     def __init__(self, database):
         self.database = database
         self.accounts = AccountRepository(database)

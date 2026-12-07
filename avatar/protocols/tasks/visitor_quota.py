@@ -1,18 +1,18 @@
-"""Per-account daily admission limits for public town conversations."""
+"""Per-account daily admission limits for public visitor conversations."""
 import time
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from avatar.core.db import now
-from avatar.protocols.repository import PersonalTaskRepository, save_town_limits, town_limits
+from avatar.protocols.repository import PersonalTaskRepository, save_visitor_limits, visitor_limits
 from avatar.protocols.tasks.store import ManagementTaskError
 
 
 DailyLimit = Annotated[int, Field(strict=True, ge=0, le=2**53-1)]
 
 
-class TownAccessLimits(BaseModel):
+class VisitorAccessLimits(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     visitor_daily_limit: DailyLimit | None
@@ -20,14 +20,14 @@ class TownAccessLimits(BaseModel):
 
 
 def get_limits(db, owner):
-    row = town_limits(db, owner)
+    row = visitor_limits(db, owner)
     if row:
-        return TownAccessLimits(**dict(row))
-    return TownAccessLimits(visitor_daily_limit=None, total_daily_limit=None)
+        return VisitorAccessLimits(**dict(row))
+    return VisitorAccessLimits(visitor_daily_limit=None, total_daily_limit=None)
 
 
 def save_limits(db, owner, limits):
-    save_town_limits(db, owner, limits)
+    save_visitor_limits(db, owner, limits)
 
 
 def check_quota(db, owner, visitor, day):

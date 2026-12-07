@@ -9,11 +9,8 @@ from redis.retry import Retry
 
 
 from avatar.contracts.db import ServiceScope
+from avatar.knowledge.review_projection_repository import pending_soul_count
 from avatar.profiles.repository import ProfileRepository
-
-
-def pending_count(db):
-    return ProfileRepository.pending_count(db)
 
 
 def _cache_key(database):
@@ -33,8 +30,14 @@ class PendingReviews:
                             retry=Retry(NoBackoff(), 0), max_connections=16) if socket_path else None
 
     def _read(self):
-        with self.database.read(ServiceScope('Read pending review count')) as db:
-            return pending_count(db)
+        with self.database.read(ServiceScope('Read pending review count'), repeatable_read=True) as db:
+            return ProfileRepository.pending_count(db) + pending_soul_count(db)
+
+    def administrative_counts(self):
+        with self.database.read(ServiceScope('Count records for administrator overview'), repeatable_read=True) as db:
+            counts = ProfileRepository.administrative_counts(db)
+            counts['pending'] += pending_soul_count(db)
+            return counts
 
     def get(self):
         if self.client is None:

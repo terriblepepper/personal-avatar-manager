@@ -2,15 +2,18 @@
 from avatar.core.schema_registry import SchemaRegistry
 from psycopg import sql
 
+from avatar.profiles.schema import install_public_account_status
+
 
 def install_profile_projections(connection):
+    install_public_account_status(connection)
     schema = SchemaRegistry.namespace(connection)
     SchemaRegistry.install_objects(connection, sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_public_identity(target text, owner_only boolean)
         RETURNS TABLE(user_id text,aic text,identity_status text,account_status text,
                       profile text,last_modified_at timestamptz)
         LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
-            SELECT a.user_id,a.aic,a.identity_status::text,avatar_account_status(a.user_id),
+            SELECT a.user_id,a.aic,a.identity_status::text,a.account_status,
                    a.public_summary_json::text,a.last_modified_at
             FROM avatars a
             WHERE a.user_id=$1 OR (NOT $2 AND a.aic=$1)
@@ -25,7 +28,7 @@ def install_profile_projections(connection):
                    a.public_summary_json::text,a.last_modified_at
             FROM avatars a
             WHERE (nullif(current_setting('avatar.user_id',true),'') IS NOT NULL OR session_user=current_user)
-              AND ($1='' OR a.aic=$1) AND a.identity_status='active' AND avatar_account_status(a.user_id)='active'
+              AND ($1='' OR a.aic=$1) AND a.identity_status='active' AND a.account_status='active'
             ORDER BY a.aic
         $body$;
 
@@ -34,7 +37,7 @@ def install_profile_projections(connection):
         LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
             SELECT a.acs_document FROM avatars a
             WHERE a.user_id=$1 AND a.aic=$2 AND a.is_published AND a.identity_status='active'
-              AND avatar_account_status(a.user_id)='active' AND a.aic NOT LIKE 'DEMO-%'
+              AND a.account_status='active' AND a.aic NOT LIKE 'DEMO-%'
         $body$;
 
         CREATE OR REPLACE FUNCTION avatar_public_directory_page(search_text text,start_offset integer,page_size integer)
@@ -49,7 +52,7 @@ def install_profile_projections(connection):
                 )) AS item
                 FROM avatars a
                 WHERE a.account_status='active' AND a.identity_status='active'
-                  AND a.is_published AND avatar_account_status(a.user_id)='active' AND a.aic NOT LIKE 'DEMO-%'
+                  AND a.is_published AND a.aic NOT LIKE 'DEMO-%'
             ), matches AS MATERIALIZED (
                 SELECT aic,item FROM items
                 WHERE $1='' OR EXISTS (

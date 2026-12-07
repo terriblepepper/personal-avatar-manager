@@ -19,10 +19,6 @@ from avatar.models.model_config import public_config
 from avatar.models.platform_defaults import current as platform_model, public_view
 
 
-def counts(database):
-    return ProfileRepository(database).administrative_counts()
-
-
 def settings_view(state):
     keys = tuple(PlatformSettings.model_fields)
     rows = state.service.system_settings.settings(keys)

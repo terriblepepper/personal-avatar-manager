@@ -441,12 +441,13 @@ def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
             with db.connect() as tx:
                 return tx.execute("SELECT last_used_at FROM model_artifact_cache WHERE user_id='cache-user' AND digest=?",
                                   (artifact_cache.fingerprint('a'),)).fetchone()[0]
-        refreshed = last_touch()
-        assert refreshed > datetime(2020, 1, 1, tzinfo=UTC)
+        aged = datetime(2020, 1, 1, tzinfo=UTC)
+        assert last_touch() == aged
         assert cache.get('cache-user', 'test', 's', 'a') == '你好'
-        assert last_touch() == refreshed
+        assert last_touch() == aged
         cache.put('cache-user', 'test', 's', 'c', 3)
         assert cache.get('cache-user', 'test', 's', 'b') is None
+        assert last_touch() > aged
         with db.connect() as tx:
             assert tx.execute("""SELECT bool_and(byte_size=octet_length(value)), count(*)
                 FROM model_artifact_cache WHERE user_id='cache-user'""").fetchone()[:] == (True, 2)
@@ -1078,7 +1079,7 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
     from avatar.accounts.repository import AccountRepository
     from avatar.api.admin_routes import router as records_router
     from avatar.api.town_routes import router as town_router
-    from avatar.protocols.tasks.town_public import TownPublicAuthorization
+    from avatar.protocols.tasks.visitor_authorization import PublicVisitorAuthorization
     from avatar.contracts.db import AccountScope, PublicReadScope, ServiceScope, StatementSpec
     from avatar.conversation.message_repository import insert_message
     from avatar.core.config import Settings
@@ -1112,9 +1113,9 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                            ('rls-b','b','fixture','user',%s,'student',NULL),
                            ('rls-c','c','fixture','admin',%s,'teacher','RECORD-TEACHER')""", (stamp, stamp, stamp))
                 admin.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,
-                    created_at,updated_at,identity_status,public_summary_json,is_published,avatar_name)
+                    created_at,updated_at,identity_status,public_summary_json,is_published,avatar_name,account_status)
                     VALUES ('rls-a','public-identity','private certificate','{"email":"private@example.test"}',
-                            %s,%s,%s,'active','{"name":"Public Name"}',true,'Public Name')""", (stamp, stamp, stamp))
+                            %s,%s,%s,'active','{"name":"Public Name"}',true,'Public Name','disabled')""", (stamp, stamp, stamp))
                 admin.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,
                     platform,title,created_at,updated_at) VALUES
                     ('a-thread','rls-a','assistant','','rls-a','web','fixture',%s,%s),
@@ -1220,6 +1221,23 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                     assert db.query_all(query('SELECT id FROM attachments')) == [{'id': 'public-file'}]
                     identity = db.query_one(query("SELECT profile FROM avatar_public_identity('rls-a',true)"))
                     assert json.loads(identity['profile']) == {'name': 'Public Name'}
+                    directory = query("SELECT total FROM avatar_public_directory_page('',0,10)")
+                    assert db.query_one(directory) == {'total': 1}
+                admin.execute("UPDATE users SET account_status='disabled' WHERE id='rls-a'")
+                try:
+                    with database.read(PublicReadScope()) as db:
+                        assert db.query_one(directory) == {'total': 0}
+                        assert db.query_one(query(
+                            "SELECT account_status FROM avatar_public_identity('rls-a',true)"
+                        )) == {'account_status': 'disabled'}
+                    with account_database_access('rls-a'), database.write(AccountScope('rls-a')) as db:
+                        with pytest.raises(psycopg.errors.ForeignKeyViolation), db.connection.transaction():
+                            db.execute(query("UPDATE avatars SET account_status='active' WHERE user_id='rls-a'"))
+                    assert admin.execute("SELECT account_status FROM avatars WHERE user_id='rls-a'").fetchone() == ('disabled',)
+                finally:
+                    admin.execute("UPDATE users SET account_status='active' WHERE id='rls-a'")
+                with database.read(PublicReadScope()) as db:
+                    assert db.query_one(directory) == {'total': 1}
                 with database.read(ServiceScope('Verify service-role scope')) as db:
                     assert db.query_one(query('SELECT session_user AS role')) == {'role': service}
                     assert db.query_all(query('SELECT content FROM chat_messages ORDER BY content')) == [
@@ -1249,9 +1267,9 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                     assert result.json() == {'deleted': 1}
 
                 issuer = 'https://town-oidc.example.test'
-                town = TownPublicAuthorization(database, Settings(
-                    town_public_enabled=True, town_oidc_issuer=issuer, town_oidc_client_id='town-fixture',
-                    town_oidc_audiences=('town-api',),
+                town = PublicVisitorAuthorization(database, Settings(
+                    public_visitor_enabled=True, visitor_oidc_issuer=issuer, visitor_oidc_client_id='town-fixture',
+                    visitor_oidc_audiences=('town-api',),
                 ))
                 key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
                 jwk = {**jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True), 'kid': 'fixture'}

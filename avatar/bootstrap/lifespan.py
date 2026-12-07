@@ -38,7 +38,9 @@ def enforce_resources(resources):
 async def lifespan(app):
     state = app.state
     settings = state.settings
-    town = state.personal_aip.tasks
+    personal_tasks = state.personal_aip.tasks
+    if state.runtime.run_worker:
+        await asyncio.to_thread(personal_tasks.files.prepare_directories)
     tasks = []
 
     def start(coroutine, name):
@@ -60,8 +62,8 @@ async def lifespan(app):
             await state.chat.sandbox.start(pressure_provider=lambda: state.rag_resources.pressure)
         stack.push_async_callback(asyncio.to_thread, text_worker.close)
         stack.push_async_callback(asyncio.to_thread, state.pending_reviews.close)
-        for service in (state.chat.model_client, state.oidc, town.authorization.oidc,
-                        town.public_authorization.oidc):
+        for service in (state.chat.model_client, state.oidc, personal_tasks.authorization.oidc,
+                        personal_tasks.public_authorization.oidc):
             if (pool := getattr(service, 'http_pool', None)) is not None:
                 await stack.enter_async_context(pool.lifespan())
         stack.push_async_callback(state.capability_probes.close)
@@ -69,8 +71,8 @@ async def lifespan(app):
         stack.push_async_callback(state.runtime.stop)
         stack.push_async_callback(state.system_aip.stop)
         stack.push_async_callback(state.system_registration.stop)
-        if state.runtime.run_worker and settings.town_public_enabled and not settings.entity_aip_enabled:
-            stack.push_async_callback(town.stop)
+        if state.runtime.run_worker and settings.public_visitor_enabled and not settings.entity_aip_enabled:
+            stack.push_async_callback(personal_tasks.stop)
         stack.push_async_callback(stop_tasks, tasks)
 
         start(logs.maintain(), 'avatar-runtime-log-retention')
@@ -94,12 +96,12 @@ async def lifespan(app):
             start(state.chat.rag.run(), 'avatar-file-rag')
             start(state.dialogues.recovery.run(), 'avatar-dialogues')
             start(state.entity_lifecycle.run(), 'avatar-identity-maintenance')
-            start(town.maintenance(), 'avatar-maintenance')
-            if settings.entity_aip_enabled or settings.town_public_enabled:
-                await asyncio.to_thread(town.files.clear_scratch)
-                start(town.files.janitor(), 'avatar-town-files')
+            start(personal_tasks.maintenance(), 'avatar-maintenance')
+            if settings.entity_aip_enabled or settings.public_visitor_enabled:
+                await asyncio.to_thread(personal_tasks.files.clear_scratch)
+                start(personal_tasks.files.janitor(), 'avatar-temporary-files')
             if settings.entity_aip_enabled:
                 start(state.personal_aip.run(), 'avatar-personal-aip')
-            elif settings.town_public_enabled:
-                await asyncio.to_thread(town.recover)
+            elif settings.public_visitor_enabled:
+                await asyncio.to_thread(personal_tasks.recover)
         yield

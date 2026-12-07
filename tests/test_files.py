@@ -146,6 +146,12 @@ def test_material_folder_rename_and_review_download_are_scoped(context):
     assert user.get(review).status_code == 403
     result = admin.get(review)
     assert result.status_code == 200 and result.content == b'draft.txt'
+    owner = current_user_id(user)
+    scoped_review = context[0].state.service.attachments.inventory(owner, admin=True)[0]['download_url']
+    assert scoped_review == f'{review}?user_id={owner}'
+    assert admin.get(scoped_review).content == b'draft.txt'
+    assert admin.get(review, params={'user_id': current_user_id(admin)}).status_code == 404
+    assert user.get(scoped_review).status_code == 403
     assert admin.patch(rename, json={'new_name': 'revised.txt'}).status_code == 404
     revised = user.patch(rename, json={'new_name': 'revised.txt'})
     assert revised.status_code == 200, revised.text

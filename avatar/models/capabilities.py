@@ -31,7 +31,7 @@ def remember(database,user_id,config,rows,*,on_change):
             for row in rows
         ])
         repository.trim_capabilities(db, user_id)
-        prune(db,user_id)
+        prune(db,user_id,database)
         refresh_saved(db,user_id,on_change)
 
 

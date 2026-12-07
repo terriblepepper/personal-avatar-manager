@@ -1,4 +1,4 @@
-"""持续学习只开放给本人完整 Web 会话，访客与小镇临时入口不能操作。"""
+"""持续学习只开放给本人完整 Web 会话，访客与外部平台临时入口不能操作。"""
 from fastapi import APIRouter,Depends,Request
 from pydantic import BaseModel,ConfigDict,StrictBool
 from avatar.api.dependencies import owner

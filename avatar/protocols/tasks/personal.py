@@ -17,18 +17,17 @@ from avatar.contracts.db import AccountScope, ServiceScope
 from avatar.contracts.ports import RunConflict, TurnExecutionPort
 from avatar.profiles.repository import ProfileRepository
 from avatar.protocols.repository import PersonalExecutionAuthority, PersonalTaskRepository
-from avatar.protocols.transport.delegated import prune_peer_command_times
 from avatar.protocols.identity.ontology import AVATAR_SKILL_IDS
 from avatar.protocols.tasks import personal_turns as turns
 from avatar.protocols.tasks.personal_direct import PersonalDirect, prune_direct
 from avatar.protocols.tasks.store import ManagementTaskError
-from avatar.protocols.tasks.town_auth import TownUserAuthorization
-from avatar.protocols.tasks.town_public import TownPublicAuthorization
-from avatar.protocols.tasks.town_files import TownFiles
+from avatar.protocols.tasks.personal_authorization import PersonalOwnerAuthorization
+from avatar.protocols.tasks.visitor_authorization import PublicVisitorAuthorization
+from avatar.protocols.tasks.temporary_files import TemporaryTaskFiles
 from avatar.protocols.tasks.visitor_quota import charge_visitor, visitor_busy
 from avatar.protocols.tasks.guest_maintenance import expire_guests, expired_guest, guest_cutoff
-from avatar.protocols.tasks.town_answer import answer_town
-from avatar.protocols.tasks.town_progress import WORKING_TIMEOUT, WorkingProgress, working_snapshot
+from avatar.protocols.tasks.temporary_answer import answer_temporary
+from avatar.protocols.tasks.personal_progress import WORKING_TIMEOUT, WorkingProgress, working_snapshot
 
 
 log = logging.getLogger('uvicorn.error.' + __name__)
@@ -41,20 +40,22 @@ class PersonalTaskService:
     # 职责：保存领域服务与跨分身模型并发上限。
     # 输入：chat 为现有问答服务，settings 提供固定 OIDC 配置。
     # 结果与约束：复用原记忆压缩及 BYOK，最多同时生成 8 条协议回答；用户必须通过独立 OIDC 鉴权。
-    def __init__(self, chat, settings, *, turn_execution: TurnExecutionPort | None = None, peer_dialogues=None):
+    def __init__(self, chat, settings, *, turn_execution: TurnExecutionPort | None = None, peer_dialogues=None,
+                 prune_peer_receipts=None):
         self.chat, self.database = chat, chat.service.database
         self.turn_execution = turn_execution or getattr(chat, 'turn_execution', None)
         self.peer_dialogues = peer_dialogues
+        self.prune_peer_receipts = prune_peer_receipts
         self.limit = asyncio.Semaphore(8)
         self.admission_locks = WeakValueDictionary()
         self.accepting = set()
         self.running = set()
         self.pending = {}
         self.progress = {}
-        self.authorization = TownUserAuthorization(self.database, settings)
-        self.public_authorization = TownPublicAuthorization(self.database, settings)
+        self.authorization = PersonalOwnerAuthorization(self.database, settings)
+        self.public_authorization = PublicVisitorAuthorization(self.database, settings)
         self.settings = settings
-        self.files = TownFiles(chat, settings)
+        self.files = TemporaryTaskFiles(chat, settings)
         self.direct = PersonalDirect(self)
 
     def download(self, rowid, token, identifier):
@@ -64,9 +65,12 @@ class PersonalTaskService:
         expire_guests(self.database, self.chat.memory, batch_size)
 
     async def maintenance(self):
+        actions = [(prune_auth_limits, (self.database,)),
+                   (prune_direct, (self.database, self.turn_execution)), (self.expire_guests, ())]
+        if self.prune_peer_receipts:
+            actions.append((self.prune_peer_receipts, (self.database,)))
         while True:
-            for action, args in ((prune_auth_limits, (self.database,)), (prune_direct, (self.database, self.turn_execution)), (self.expire_guests, ()),
-                                 (prune_peer_command_times, (self.database,))):
+            for action, args in actions:
                 try:
                     await run_blocking(action, *args)
                 except Exception:
@@ -299,7 +303,7 @@ class PersonalTaskService:
                  *, receipt_accepted_at=None):
         scope_peer = scope[1]
         row = self.task_row(db, scope, user_id, replace_expired=(operation == 'start'))
-        max_concurrent = self.settings.town_gateway_concurrency if public and principal.get('shared_gateway') else 1
+        max_concurrent = self.settings.visitor_gateway_concurrency if public and principal.get('shared_gateway') else 1
         run = {}
         deliveries = []
         restarting = False
@@ -355,7 +359,7 @@ class PersonalTaskService:
             answers=[item for item in items if item.get('type')=='data' and isinstance(item.get('data'),dict)
                      and set(item['data'])=={'question_id'}]
             if answers:
-                raise ManagementTaskError(-32009,'小镇会话不支持中途提问，请补充信息并重新发起任务')
+                raise ManagementTaskError(-32009,'临时会话不支持中途提问，请补充信息并重新发起任务')
             question = self.question(items, self.approved_skills(target, selected), selected=selected)
             inputs = [*run.get('inputs', ()), question]
             if sum(len(text) + 8 for text in inputs) > 16000:
@@ -501,4 +505,4 @@ class PersonalTaskService:
         return bool(self.peer_dialogues and self.peer_dialogues.is_existing_task(command, user_id))
 
     async def answer(self, target, context, session, **options):
-        return await answer_town(self.turn_execution, self.chat, self.files, target, context, session, **options)
+        return await answer_temporary(self.turn_execution, self.chat, self.files, target, context, session, **options)

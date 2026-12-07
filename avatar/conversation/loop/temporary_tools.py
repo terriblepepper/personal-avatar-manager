@@ -95,7 +95,7 @@ class TemporarySessionFiles(SessionFiles):
         return inputs
 
 
-async def bind_town_tools(chat, model, actor, caller, conversation, path, store, progress, previous):
+async def bind_temporary_tools(chat, model, actor, caller, conversation, path, store, progress, previous):
     config, key, system, history = model
     state = await run_blocking(store.load)
     await restore_files(store,state,config)
