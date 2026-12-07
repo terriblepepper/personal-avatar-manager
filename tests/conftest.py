@@ -1,5 +1,5 @@
 """所有 pytest 临时数据库和文件位于 data/test，每个用例及整次运行结束后清理。"""
-from avatar.runtime.schema import install_schema
+from avatar.runtime.schema import has_existing_account, install_schema
 import sys
 sys.dont_write_bytecode=True
 import os
@@ -66,9 +66,19 @@ def postgres_url(postgres_schema):
 def pg_database(tmp_path, postgres_url):
     from contextlib import closing
     from avatar.core.db import Database
-    with closing(Database(tmp_path, postgres_url, schema=install_schema)) as database:
+    from avatar.profiles.provision_repository import audit_profile_event
+    with closing(Database(tmp_path, postgres_url, schema=install_schema,
+                          existing_account=has_existing_account, audit=audit_profile_event)) as database:
         database.initialize()
         yield database
+
+
+@pytest.fixture(autouse=True)
+def expose_fixture_sql(monkeypatch):
+    from avatar.core.postgres import PostgresDatabase
+    from tests.db_fixture import connect_fixture
+
+    monkeypatch.setattr(PostgresDatabase, 'connect', connect_fixture, raising=False)
 
 
 @pytest.fixture(autouse=True)

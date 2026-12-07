@@ -3,8 +3,9 @@ import asyncio
 import json
 import pytest
 from fastapi import HTTPException
+from avatar.core.database_access import account_database_access
 from avatar.conversation.schemas import ChatRequest
-from avatar.core.chat_messages import existing_user_table, insert_message, message_query, table_name_for
+from avatar.conversation.message_repository import insert_message
 from tests.support import current_user_id, saved_file, upload_profile
 
 
@@ -17,7 +18,8 @@ def jobs(context):
     owner=current_user_id(user)
     stranger=current_user_id(other)
     cid=user.post('/api/conversations',json={'channel':'assistant','title':'durable jobs'}).json()['id']
-    return GenerationStore(app.state.database),{'id':owner},stranger,cid
+    with account_database_access(owner):
+        yield GenerationStore(app.state.database),{'id':owner},stranger,cid
 
 
 def request(cid,rid,text='hello'):
@@ -49,7 +51,7 @@ def test_stream_reports_writer_conflict_as_409_and_releases_lease(monkeypatch, c
 
     chat = SimpleNamespace(
         session=lambda *_, **__: session, locks={}, dispatch=dispatch, prepare=prepare,
-        service=SimpleNamespace(database=SimpleNamespace(connect=nullcontext)),
+        service=SimpleNamespace(database=SimpleNamespace(read=lambda *_: nullcontext())),
         memory=SimpleNamespace(acquire=lambda *_, **__: 42,
                                release=lambda cid, lease, *, owner: released.append((cid, lease, owner))),
         rag=SimpleNamespace(stream=model_stream),
@@ -92,10 +94,11 @@ def test_busy_and_cross_account_boundaries(jobs):
     store.submit(user,request(cid,'one'))
     with pytest.raises(HTTPException) as error:store.submit(user,request(cid,'two'))
     assert error.value.status_code==409
-    assert store.get(stranger,'one') is None
-    assert store.latest(stranger,cid) is None
-    with pytest.raises(HTTPException) as error:store.submit({'id':stranger},request(cid,'foreign'))
-    assert error.value.status_code==404
+    with account_database_access(stranger):
+        assert store.get(stranger,'one') is None
+        assert store.latest(stranger,cid) is None
+        with pytest.raises(HTTPException) as error:store.submit({'id':stranger},request(cid,'foreign'))
+        assert error.value.status_code==404
 
 
 def test_restart_marks_started_job_indeterminate_and_unlocks_session(jobs):
@@ -121,10 +124,10 @@ def test_restart_releases_generation_lease(jobs):
     store,user,_,cid=jobs
     store.submit(user,request(cid,'lease'));store.claim()
     with store.database.connect(write=True) as db:
-        db.execute('UPDATE chat_conversations SET lease_until=? WHERE id=?',(time.time()+1000,cid))
+        db.execute('UPDATE chat_conversations SET lease_until=to_timestamp(?) WHERE id=?',(time.time()+1000,cid))
     store.recover()
     with store.database.connect() as db:
-        assert db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(cid,)).fetchone()[0]==0
+        assert db.execute('SELECT extract(epoch FROM lease_until) FROM chat_conversations WHERE id=?',(cid,)).fetchone()[0]==0
 
 
 def test_history_commit_finishes_job_and_rejects_late_save(context):
@@ -133,58 +136,47 @@ def test_history_commit_finishes_job_and_rejects_late_save(context):
     app,client,_=context;user=client.get('/api/auth/me').json()['user']
     cid=client.post('/api/conversations',json={'channel':'assistant'}).json()['id']
     store=GenerationStore(app.state.database);body=request(cid,'atomic')
-    store.submit(user,body);job=store.claim()[0]
-    overview={'agent':None}
-    with generation_scope(job):app.state.chat.save(user,body,overview,'saved')
-    assert store.get(user['id'],'atomic')['done']
-    with pytest.raises(HTTPException),generation_scope(job):app.state.chat.save(user,body,overview,'late')
+    with account_database_access(user['id']):
+        store.submit(user,body);job=store.claim()[0]
+        overview={'agent':None}
+        with generation_scope(job):app.state.chat.save(user,body,overview,'saved')
+        assert store.get(user['id'],'atomic')['done']
+        with pytest.raises(HTTPException),generation_scope(job):app.state.chat.save(user,body,overview,'late')
     with app.state.database.connect() as db:
-        table = existing_user_table(db, user['id'])
-        assert message_query(db, table, 'SELECT count(*) FROM {messages} WHERE conversation_id=?', (cid,)).fetchone()[0] == 2
+        assert db.execute('SELECT count(*) FROM chat_messages WHERE user_id=? AND conversation_id=?',
+                          (user['id'],cid)).fetchone()[0] == 2
 
 
 
 def test_messages_are_physically_isolated_by_account(context):
-    import re
-    from psycopg.errors import CheckViolation, ForeignKeyViolation
+    from psycopg.errors import ForeignKeyViolation
 
     app, first, second = context
     users = [client.get('/api/auth/me').json()['user'] for client in (first, second)]
     conversations = [client.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
                      for client in (first, second)]
     for user, cid in zip(users, conversations):
-        app.state.chat.save(user, request(cid, 'isolation', cid), {'agent': None}, 'saved')
+        with account_database_access(user['id']):
+            app.state.chat.save(user, request(cid, 'isolation', cid), {'agent': None}, 'saved')
 
     database = app.state.database
     with database.connect() as db:
-        assert db.execute("SELECT to_regclass('chat_messages')").fetchone()[0] is None
-        tables = {row['user_id']: row['table_name'] for row in
-                  db.execute('SELECT user_id,table_name FROM chat_message_tables')}
-        assert set(tables) == {user['id'] for user in users}
-        assert len(set(tables.values())) == 2
-
-    with database.connect() as db:
+        assert db.execute("""SELECT count(*) FROM pg_inherits
+            WHERE inhparent='chat_messages'::regclass""").fetchone()[0] == 32
         for user, cid in zip(users, conversations):
-            table = tables[user['id']]
-            assert table == table_name_for(user['id'])
-            assert re.fullmatch(r'chat_messages_u_[0-9a-f]{24}', table)
-            rows = message_query(db, table, 'SELECT user_id,conversation_id,content FROM {messages} ORDER BY id').fetchall()
+            rows = db.execute("""SELECT user_id,conversation_id,content FROM chat_messages
+                WHERE user_id=? AND conversation_id=? ORDER BY id""",(user['id'],cid)).fetchall()
             assert [tuple(row) for row in rows] == [(user['id'], cid, cid), (user['id'], cid, 'saved')]
-
-    table = tables[users[0]['id']]
-    for user_id, cid, violation in (
-        (users[1]['id'], None, CheckViolation),
-        (users[0]['id'], conversations[1], ForeignKeyViolation),
-    ):
-        with pytest.raises(violation), database.connect(write=True) as db:
-            message_query(db, table, """INSERT INTO {messages}(user_id,conversation_id,channel,role,content,created_at)
-                VALUES(?,?,'assistant','user','foreign','')""", (user_id, cid))
+    assert second.get(f'/api/chat?channel=assistant&conversation_id={conversations[0]}').status_code == 404
+    with pytest.raises(ForeignKeyViolation), database.connect(write=True) as db:
+        insert_message(db, users[0]['id'], conversation_id=conversations[1], channel='assistant',
+                       role='user', content='foreign', created_at='2026-12-07T00:00:00+00:00')
 
 
 def test_clear_forgets_job_content_and_does_not_resurrect_it(context,jobs):
     store,user,_,cid=jobs
     store.submit(user,request(cid,'forgotten'));store.finish(user['id'],'forgotten','succeeded',{'reply':'private'})
-    context[0].state.chat.memory.remove(cid,clear=True)
+    context[0].state.chat.memory.remove(cid, clear=True, owner=user['id'])
     assert store.latest(user['id'],cid) is None
     assert store.get(user['id'],'forgotten')['state']=='cancelled'
     assert 'private' not in str(store.get(user['id'],'forgotten'))
@@ -200,8 +192,8 @@ def test_queued_generation_ignores_paused_skills(context, jobs, previously_insta
     message = '$archived-skill'
     if activation == 'session':
         with store.database.connect(write=True) as db:
-            db.execute('INSERT INTO chat_session_skills(conversation_id,skill_id,authorized) VALUES(?,?,1)',
-                       (cid, previously_installed_skill))
+            db.execute('INSERT INTO chat_session_skills(user_id,conversation_id,skill_id,authorized) VALUES(?,?,?,TRUE)',
+                       (user['id'], cid, previously_installed_skill))
         message = '继续'
     store.submit(user, request(cid, 'scoped', message))
     job = store.claim()[0]
@@ -216,12 +208,12 @@ def test_changed_configuration_fails_without_calling_model(context,jobs):
     app,_,_=context;store,user,_,cid=jobs
     store.submit(user,request(cid,'config-changed'))
     with store.database.connect(write=True) as db:
-        db.execute("INSERT INTO model_settings(user_id,model_config,updated_at) VALUES(?,?,'changed') ON CONFLICT(user_id,id) DO UPDATE SET model_config=excluded.model_config,updated_at=excluded.updated_at",(user['id'],'{"model":"changed"}'))
+        db.execute("INSERT INTO account_model_settings(user_id,kind,config,updated_at) VALUES(?,'llm',?,now()) ON CONFLICT(user_id,kind) DO UPDATE SET config=excluded.config,updated_at=excluded.updated_at",(user['id'],'{"model":"changed"}'))
     class Chat:
         async def stream(self,*args):
             raise AssertionError('Changed configuration must not invoke model')
             yield
-    asyncio.run(GenerationRunner(Chat(),store.database).execute(store.claim()[0]))
+    asyncio.run(GenerationRunner(Chat(),store.database).run_claim(store.claim()[0]))
     saved=store.get(user['id'],'config-changed')
     assert saved['state']=='failed' and '模型配置已改变' in saved['error']
 
@@ -242,10 +234,9 @@ def test_platform_model_change_revalidates_queued_and_paused_runs(provisioned_co
                'model': 'default-chat', 'encrypted_key': app.state.service.vault.encrypt('fixture-key')}
     with app.state.database.connect(write=True) as db:
         if not custom:
-            db.execute('DELETE FROM model_settings WHERE user_id=?', (owner,))
-            db.execute('DELETE FROM embedding_settings WHERE user_id=?', (owner,))
-        db.execute("INSERT INTO platform_model_defaults(kind,config,updated_at) VALUES('llm',?,'initial')", (dump(default),))
-        db.execute("INSERT INTO platform_model_defaults(kind,config,updated_at) VALUES('embedding',?,'initial')",
+            db.execute('DELETE FROM account_model_settings WHERE user_id=?', (owner,))
+        db.execute("INSERT INTO platform_model_defaults(kind,config,updated_at,is_complete) VALUES('llm',?,now(),TRUE)", (dump(default),))
+        db.execute("INSERT INTO platform_model_defaults(kind,config,updated_at,is_complete) VALUES('embedding',?,now(),TRUE)",
                    (dump({**default, 'model': 'default-embedding', 'dimensions': 64}),))
         versions = capture_authorization(db, owner, request(cid, 'pending'))
         sources = source_snapshot(db, owner, cid, owner, aic)
@@ -258,12 +249,12 @@ def test_platform_model_change_revalidates_queued_and_paused_runs(provisioned_co
     assert effort['model'] == expected_model
     assert bool(effort['levels']) is not custom
     detail = admin.get(f'/api/admin/agents/{owner}/detail').json()['model_config']
-    listed = admin.get('/api/records/agents?scope=admin').json()['items'][0]['model_config']
+    listed = admin.get('/api/admin/records/agents').json()['items'][0]['model_config']
     assert detail == listed
     assert listed['model'] == expected_model
     assert ('base_url' in listed) is custom
     with app.state.database.connect(write=True) as db:
-        db.execute("UPDATE platform_model_defaults SET config=?,updated_at='revised' WHERE kind='embedding'",
+        db.execute("UPDATE platform_model_defaults SET config=?,updated_at=clock_timestamp(),version=version+1 WHERE kind='embedding'",
                    (dump({**default, 'model': 'updated-embedding', 'dimensions': 64}),))
         assert (protocol_revision == source_revision(db, owner, aic)) is custom
         if custom:
@@ -282,19 +273,22 @@ def test_real_runtime_releases_session_before_title_work(context,monkeypatch):
     from avatar.conversation.jobs.store import GenerationStore
     app,client,_=context;user=client.get('/api/auth/me').json()['user']
     cid=client.post('/api/conversations',json={'channel':'assistant'}).json()['id']
-    store=GenerationStore(app.state.database);store.submit(user,request(cid,'real'))
+    store=GenerationStore(app.state.database)
+    with account_database_access(user['id']):
+        store.submit(user,request(cid,'real'))
     observed=[]
     async def title(chat,uid,conversation_id,*args):
         with store.database.connect() as db:
-            observed.append(db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(conversation_id,)).fetchone()[0])
+            observed.append(db.execute('SELECT extract(epoch FROM lease_until) FROM chat_conversations WHERE id=?',(conversation_id,)).fetchone()[0])
         assert store.get(uid,'real')['done']
     monkeypatch.setattr('avatar.conversation.jobs.runner.generate_title',title)
     async def check():
         runner=GenerationRunner(app.state.runtime,app.state.database)
-        await runner.execute(store.claim()[0])
+        await runner.run_claim(store.claim()[0])
     asyncio.run(check())
     assert observed==[0]
-    assert store.get(user['id'],'real')['done']
+    with account_database_access(user['id']):
+        assert store.get(user['id'],'real')['done']
 
 
 @pytest.mark.parametrize('cleanup_failure',[False,True])
@@ -307,7 +301,8 @@ def test_bad_job_does_not_stop_generation_runner(context,cleanup_failure,corrupt
     app,user,_=context;uid=current_user_id(user);store=GenerationStore(app.state.database)
     bad=user.post('/api/conversations',json={'channel':'assistant'}).json()['id']
     good=user.post('/api/conversations',json={'channel':'assistant'}).json()['id']
-    store.submit({'id':uid},request(bad,'bad'));store.submit({'id':uid},request(good,'good'))
+    with account_database_access(uid):
+        store.submit({'id':uid},request(bad,'bad'));store.submit({'id':uid},request(good,'good'))
     with app.state.database.connect(write=True) as db:db.execute("UPDATE chat_generation_jobs SET payload='{}' WHERE request_id='bad'")
     if corrupt_snapshot:
         with app.state.database.connect(write=True) as db:db.execute("UPDATE chat_generation_jobs SET snapshot='invalid' WHERE request_id='bad'")
@@ -336,7 +331,8 @@ def test_bad_job_does_not_stop_generation_runner(context,cleanup_failure,corrupt
         finally:
             worker.cancel()
             with suppress(asyncio.CancelledError):await worker
-    asyncio.run(check())
+    with account_database_access(uid):
+        asyncio.run(check())
     assert calls==['good']
 
 
@@ -363,14 +359,14 @@ def test_revoked_generation_cannot_commit_history(context, jobs, revocation, sta
                 scope = json.loads(job['authorization'])
                 scope['skills'] = {'archived-skill-id': 'previous-revision'}
                 job['authorization'] = json.dumps(scope)
-                db.execute('UPDATE chat_generation_jobs SET authorization=? WHERE task_id=?',
+                db.execute('UPDATE chat_generation_jobs SET "authorization"=? WHERE task_id=?',
                            (job['authorization'], job['task_id']))
     with pytest.raises(HTTPException) as error, generation_scope(job):
         app.state.chat.save(user, body, {'agent': None}, 'late')
     assert error.value.status_code == status and reason in error.value.detail
     with store.database.connect() as db:
-        table = existing_user_table(db, user['id'])
-        assert message_query(db, table, 'SELECT count(*) FROM {messages} WHERE conversation_id=?', (cid,)).fetchone()[0] == 0
+        assert db.execute('SELECT count(*) FROM chat_messages WHERE user_id=? AND conversation_id=?',
+                          (user['id'],cid)).fetchone()[0] == 0
 
 
 def test_revoked_account_cannot_start_model_request(jobs,monkeypatch):
@@ -391,9 +387,9 @@ def test_success_commit_releases_lease_before_generator_closes(context,jobs):
     from avatar.conversation.jobs.pipeline import generation_scope
     app,_,_=context;store,user,_,cid=jobs;body=request(cid,'commit-lease')
     store.submit(user,body);job=store.claim()[0]
-    with store.database.connect(write=True) as db:db.execute('UPDATE chat_conversations SET lease_until=? WHERE id=?',(time.time()+480,cid))
+    with store.database.connect(write=True) as db:db.execute('UPDATE chat_conversations SET lease_until=to_timestamp(?) WHERE id=?',(time.time()+480,cid))
     with generation_scope(job):app.state.chat.save(user,body,{'agent':None},'complete')
-    with store.database.connect() as db:assert db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(cid,)).fetchone()[0]==0
+    with store.database.connect() as db:assert db.execute('SELECT extract(epoch FROM lease_until) FROM chat_conversations WHERE id=?',(cid,)).fetchone()[0]==0
 
 
 def test_sandbox_zip_upload_stays_in_the_authorized_chat(context, tmp_path, monkeypatch):
@@ -554,7 +550,8 @@ def test_chat_generation_survives_refresh_and_bounded_queue(context, disconnect,
             await iterator.aclose()
             worker.cancel()
             await asyncio.gather(worker,return_exceptions=True)
-    asyncio.run(check())
+    with account_database_access(actor["id"]):
+        asyncio.run(check())
 
 
 def test_delete_conversation_and_paused_skill_http(context, jobs, previously_installed_skill):
@@ -566,22 +563,22 @@ def test_delete_conversation_and_paused_skill_http(context, jobs, previously_ins
     with app.state.database.connect(write=True) as db:
         insert_message(db, user['id'], conversation_id=cid, channel='assistant',
                        role='user', content='retained until deletion', created_at=now())
-        db.execute('INSERT INTO chat_session_skills(conversation_id,skill_id,authorized) VALUES(?,?,1)',
-                   (cid, previously_installed_skill))
+        db.execute('INSERT INTO chat_session_skills(user_id,conversation_id,skill_id,authorized) VALUES(?,?,?,TRUE)',
+                   (user['id'], cid, previously_installed_skill))
     path = f'/api/conversations/{cid}'
     denied = owner.patch(f'{path}/skills/{previously_installed_skill}', json={'enabled': False})
     assert denied.status_code == 403 and denied.json()['detail'] == PAUSE_NOTICE, denied.text
     with app.state.database.connect() as db:
-        assert db.execute('SELECT authorized FROM chat_session_skills WHERE conversation_id=? AND skill_id=?',
-                          (cid, previously_installed_skill)).fetchone()[0] == 1
+        assert db.execute('SELECT authorized FROM chat_session_skills WHERE user_id=? AND conversation_id=? AND skill_id=?',
+                          (user['id'], cid, previously_installed_skill)).fetchone()[0] == 1
     scope = {'channel': 'assistant', 'personal': 'true'}
     assert other.delete(path, params=scope).status_code == 404
     deleted = owner.delete(path, params=scope)
     assert deleted.status_code == 200 and deleted.json() == {'message': '会话及记忆已删除'}, deleted.text
     with app.state.database.connect() as db:
         assert db.execute('SELECT 1 FROM chat_conversations WHERE id=?', (cid,)).fetchone() is None
-        table = existing_user_table(db, user['id'])
-        assert message_query(db, table, 'SELECT 1 FROM {messages} WHERE conversation_id=?', (cid,)).fetchone() is None
+        assert db.execute('SELECT 1 FROM chat_messages WHERE user_id=? AND conversation_id=?',
+                          (user['id'],cid)).fetchone() is None
 
 
 def test_chat_stream_compact_and_stop_active_job_http(provisioned_context, monkeypatch):
@@ -639,7 +636,17 @@ def test_chat_stream_compact_and_stop_active_job_http(provisioned_context, monke
         worker = asyncio.create_task(app.state.generations.run())
         try:
             async with client(owner) as actor, client(other) as stranger, asyncio.timeout(45):
-                streamed = await actor.post('/api/chat/stream', json=body)
+                overview_reads = []
+                original_overview = app.state.service.overview
+
+                def overview(account, **kwargs):
+                    overview_reads.append(account)
+                    return original_overview(account, **kwargs)
+
+                with monkeypatch.context() as initial_request:
+                    initial_request.setattr(app.state.service, 'overview', overview)
+                    streamed = await actor.post('/api/chat/stream', json=body)
+                assert overview_reads == [owner_id]
                 assert streamed.status_code == 200, streamed.text
                 assert streamed.headers['content-type'].startswith('text/event-stream')
                 events = [json.loads(line[6:]) for line in streamed.text.splitlines() if line.startswith('data: ')]
@@ -653,8 +660,8 @@ def test_chat_stream_compact_and_stop_active_job_http(provisioned_context, monke
                 # A recent complete turn fills the retained window so an older pair can be summarized.
                 recent = '当前完整上下文。' * 430
                 with app.state.database.connect(write=True) as db:
-                    table = existing_user_table(db, owner_id)
-                    stamp = message_query(db, table, 'SELECT profile_modified_at FROM {messages} WHERE conversation_id=? ORDER BY id DESC LIMIT 1', (cid,)).fetchone()[0]
+                    stamp = db.execute('''SELECT profile_modified_at FROM chat_messages
+                        WHERE user_id=? AND conversation_id=? ORDER BY id DESC LIMIT 1''', (owner_id,cid)).fetchone()[0]
                     for role, message in (('user', recent), ('assistant', '保留近期回答。')):
                         insert_message(db, owner_id, conversation_id=cid, channel='assistant', role=role,
                                        content=message, profile_modified_at=stamp, created_at=now())
@@ -668,9 +675,8 @@ def test_chat_stream_compact_and_stop_active_job_http(provisioned_context, monke
                 assert compressed.status_code == 200 and compressed.json()['compressed'] is True, compressed.text
                 with app.state.database.connect() as db:
                     assert db.execute('SELECT summary FROM chat_conversations WHERE id=?', (cid,)).fetchone()[0] == summary
-                    table = existing_user_table(db, owner_id)
-                    assert [row[0] for row in message_query(
-                        db, table, 'SELECT content FROM {messages} WHERE conversation_id=? ORDER BY id', (cid,),
+                    assert [row[0] for row in db.execute(
+                        'SELECT content FROM chat_messages WHERE user_id=? AND conversation_id=? ORDER BY id', (owner_id,cid),
                     )] == [body['message'], answer, recent, '保留近期回答。']
 
                 blocking = True
@@ -762,41 +768,66 @@ def test_dispatch_title_and_save_respect_thread_and_account_boundaries(context, 
     from threading import get_ident
     from unittest.mock import AsyncMock
     from avatar.conversation.jobs.titles import generate_title
+    from avatar.contracts.db import AccountScope, PairAccountScope
 
     app, client, admin = context
     chat = app.state.chat
     user = client.get('/api/auth/me').json()['user']
     peer = current_user_id(admin)
     cid = client.post('/api/conversations',json={'channel':'assistant'}).json()['id']
-    parent = chat.session(user['id'],'assistant',cid)
+    with account_database_access(user['id']):
+        parent = chat.session(user['id'],'assistant',cid)
     body = ChatRequest(channel='assistant',conversation_id=cid,message='选分身')
-    original = chat.service.database.connect
+    database = chat.service.database
+    original_read, original_write = database.read, database.write
     accesses = []
-    def connect(*args, **kwargs):
-        accesses.append((get_ident(),kwargs.get('write'),kwargs.get('account_scope')))
-        return original(*args,**kwargs)
-    monkeypatch.setattr(chat.service.database,'connect',connect)
+
+    def read(scope, **kwargs):
+        accesses.append((get_ident(), False, scope))
+        return original_read(scope, **kwargs)
+
+    def write(scope, **kwargs):
+        accesses.append((get_ident(), True, scope))
+        return original_write(scope, **kwargs)
+
+    monkeypatch.setattr(database, 'read', read)
+    monkeypatch.setattr(database, 'write', write)
     monkeypatch.setattr(chat.dialogues,'trigger',AsyncMock(return_value={
         'action':'select_avatar','arguments':{'query':'missing'}}))
+    original_overview = chat.service.overview
+    overview_reads = []
+
+    def overview(account, **kwargs):
+        overview_reads.append(account)
+        result = original_overview(account, **kwargs)
+        return {**result, 'embedding_configured': True}
+
+    monkeypatch.setattr(chat.service, 'overview', overview)
     async def check():
         await chat.dispatch(user,body,parent)
         await generate_title(chat,user['id'],cid,'主题','回复')
-    asyncio.run(check())
+    with account_database_access(user['id']):
+        asyncio.run(check())
+    assert overview_reads == [user['id']]
     assert accesses and all(thread != get_ident() for thread, _, _ in accesses)
-    assert {scope for _, write, scope in accesses if write} == {user['id']}
+    assert {scope for _, write, scope in accesses if write} == {AccountScope(user['id'])}
     for owner in (user['id'], peer):
         accesses.clear()
-        chat.save(user,body,{'_target':{'aic':'example','name':'target'},
-            'agent':{'last_modified_at':'v1','user_id':owner,'model_config':{'provider':'test','model':'test'}}},'reply')
-        assert [scope for _, write, scope in accesses if write] == [user['id'] if owner==user['id'] else None]
-    with pytest.raises(HTTPException) as denied:
+        with account_database_access(user['id']):
+            chat.save(user,body,{'_target':{'aic':'example','name':'target'},
+                'agent':{'last_modified_at':'2026-12-07T00:00:00+00:00','user_id':owner,'model_config':{'provider':'test','model':'test'}}},'reply')
+        expected = AccountScope(owner) if owner == user['id'] else PairAccountScope(user['id'], owner)
+        assert [scope for _, write, scope in accesses if write] == [expected]
+    with account_database_access(peer), pytest.raises(HTTPException) as denied:
         chat.save({'id':peer},body,{'agent':None},'foreign message')
     assert denied.value.status_code == 404
 
 
 def test_pause_settlement_locks_the_accounts_being_billed(jobs):
+    from avatar.contracts.db import StatementSpec
     from avatar.conversation.pause_state import settlement_write
-    from avatar.core.postgres import ACCOUNT_WRITE_LOCK
+    from avatar.core.database_access import account_database_access
+    from avatar.core.postgres import ACCOUNT_WRITE_LOCK, WRITE_LOCK
 
     store, user, peer, cid = jobs
     caller = user['id']
@@ -804,18 +835,52 @@ def test_pause_settlement_locks_the_accounts_being_billed(jobs):
         db.execute("INSERT INTO chat_agent_pauses(conversation_id,user_id,pause_id,document) VALUES(?,?,'pause',?)",
                    (cid, caller, json.dumps({'run_id': 'held'})))
         for run, payer in [('own', caller), ('held', peer)]:
-            db.execute("""INSERT INTO agent_loop_runs(owner,scope,scope_id,run_id,writer,state)
+            db.execute("""INSERT INTO agent_loop_runs(user_id,scope,scope_id,run_id,writer,state)
                 VALUES(?,'chat',?,?,'writer',?::jsonb)""",
                 (caller, cid, run, json.dumps({'binding': {'owner': payer}})))
-    for run, account_only in [('own', True), ('held', False), (None, False)]:
-        with settlement_write(store.database, caller, cid, run) as db:
-            locked = db.execute("""SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid=pg_backend_pid()
-                AND locktype='advisory' AND classid=?::oid AND mode='ExclusiveLock' AND granted)""",
-                (ACCOUNT_WRITE_LOCK,)).fetchone()[0]
-            assert locked == account_only
+    lockset = StatementSpec('settlement_lockset', """SELECT
+        ARRAY(SELECT owner FROM unnest(%s::text[]) AS owner
+              WHERE EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid()
+                            AND locktype='advisory' AND classid=%s::oid AND granted
+                            AND objid=hashtext(current_schema() || ':' || owner)::oid
+                            AND mode='ExclusiveLock') ORDER BY owner) AS accounts,
+        EXISTS(SELECT FROM pg_locks WHERE pid=pg_backend_pid() AND locktype='advisory'
+              AND classid=%s::oid AND mode='ExclusiveLock' AND granted) AS global_write
+    """, prepare=False)
+    for run, owners in [('own', [caller]), ('held', sorted((caller, peer))), (None, sorted((caller, peer)))]:
+        with account_database_access(caller), settlement_write(store.database, caller, cid, run) as db:
+            assert db.query_one(lockset, ([caller, peer], ACCOUNT_WRITE_LOCK, WRITE_LOCK)) == {
+                'accounts': owners, 'global_write': False,
+            }
+
+
+
+def test_web_conversation_list_ignores_a_child_with_another_caller(provisioned_context):
+    app, client, admin = provisioned_context
+    owner = current_user_id(client)
+    peer = current_user_id(admin)
+    parent = client.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
+    with app.state.database.connect(write=True, account_scope=owner) as db:
+        avatar = db.execute('SELECT aic,last_modified_at FROM avatars WHERE user_id=?', (owner,)).fetchone()
+        db.execute('UPDATE chat_conversations SET selected_aic=? WHERE id=? AND user_id=?',
+                   (avatar['aic'], parent, owner))
+        db.execute("""INSERT INTO chat_conversations(
+            id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at,
+            parent_id,summary_through,summary_profile_modified_at,compression_count)
+            VALUES (?,?,'assistant',?,?,'dingdang','internal',?,?,?,?,?,?)""",
+                   ('foreign-caller-child', owner, avatar['aic'], peer, avatar['last_modified_at'],
+                    avatar['last_modified_at'], parent, 8, avatar['last_modified_at'], 7))
+    result = client.get('/api/conversations?channel=assistant')
+    assert result.status_code == 200, result.text
+    row = next(item for item in result.json()['items'] if item['id'] == parent)
+    assert row['selected_target']['aic'] == avatar['aic']
+    assert row['compression_count'] == 0
+    assert row['memory_active'] is False
 
 
 def test_context_reads_owner_overview_within_repeatable_read(provisioned_context, monkeypatch):
+    from avatar.core.database_access import account_database_access
+    from avatar.contracts.db import StatementSpec
     app, client, admin = provisioned_context
     user = client.get('/api/auth/me').json()['user']
     peer = admin.get('/api/auth/me').json()['user']
@@ -823,13 +888,15 @@ def test_context_reads_owner_overview_within_repeatable_read(provisioned_context
     original = service.overview
     def inspect(owner, *, db=None, **kwargs):
         assert db is not None
-        assert db.execute('SHOW transaction_isolation').fetchone()[0] == 'repeatable read'
-        assert db.execute('SHOW transaction_read_only').fetchone()[0] == 'on'
+        assert db.query_one(StatementSpec('test_isolation_level','SHOW transaction_isolation',prepare=False))['transaction_isolation'] == 'repeatable read'
+        assert db.query_one(StatementSpec('test_read_only','SHOW transaction_read_only',prepare=False))['transaction_read_only'] == 'on'
         return original(owner,db=db,**kwargs)
     monkeypatch.setattr(service,'overview',inspect)
-    overview, _ = app.state.chat.context(user,ChatRequest(channel='avatar',message='hello'),private_access=True)
+    with account_database_access(user['id']):
+        overview, _ = app.state.chat.context(user,ChatRequest(channel='avatar',message='hello'),private_access=True)
     assert overview['_private_context']
-    peer_view, peer_context = app.state.chat.context(peer,ChatRequest(channel='avatar',message='hello'),
+    with account_database_access(peer['id']):
+        peer_view, peer_context = app.state.chat.context(peer,ChatRequest(channel='avatar',message='hello'),
                                                      overview['agent'],private_access=True)
     assert not peer_view['_private_context'] and 'completed_agent_tasks' not in peer_context[2]
 
@@ -837,7 +904,8 @@ def test_context_reads_owner_overview_within_repeatable_read(provisioned_context
 def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context, monkeypatch):
     from psycopg.errors import ForeignKeyViolation
     from avatar.core.db import dump, now
-    from avatar.core.postgres import Connection
+    from avatar.core.database_access import account_database_access
+    from avatar.core.db_session import PostgresSession
 
     app, client, admin = context
     owner = current_user_id(client)
@@ -850,7 +918,7 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
         for task, source, peer in [('owned',owner,other),('foreign',other,owner)]:
             db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
                        objective,request_id,created_at,updated_at,status,error,retry_until,session_id,delivery_mode)
-                       VALUES(?,?,'a',?,'b','例',?,?,?,'failed',?,1,'history-pair','message')""",(task,source,peer,task,now(),now(),source))
+                       VALUES(?,?,'a',?,'b','例',?,?,?,'failed',?,to_timestamp(1),'history-pair','message')""",(task,source,peer,task,now(),now(),source))
         message_ids = [insert_message(db, owner, conversation_id=cid, channel='assistant', role='assistant',
                                       content='', created_at=now(), task_event=dump({'kind':'start','task_id':task}))
                        for task in ('owned', 'owned', 'foreign')]
@@ -861,17 +929,21 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     data=b'history original'
     own_copy=upload_profile(client,'copy.txt',data).json()['id']
     upload_profile(admin,'other-copy.txt',data)
-    generated=asyncio.run(app.state.chat.chat_files.upload(current,cid,'answer.txt',data,origin='generated'))['file_id']
+    with account_database_access(owner):
+        generated=asyncio.run(app.state.chat.chat_files.upload(current,cid,'answer.txt',data,origin='generated'))['file_id']
     with app.state.database.connect(write=True) as db:
         db.execute('UPDATE chat_files SET generated_message_id=? WHERE id=?', (message_ids[0],generated))
-    original = Connection.execute
+    original = PostgresSession.query_all
     task_queries = []
-    def execute(db, sql, params=()):
-        if 'FROM agent_dialogues' in sql:
-            task_queries.append(sql)
-        return original(db,sql,params)
-    monkeypatch.setattr(Connection,'execute',execute)
-    rows = app.state.chat.history(owner,'assistant',cid,personal=True)
+
+    def query_all(db, statement, params=()):
+        if statement.name == 'conversation_thread_task_states':
+            task_queries.append(statement.name)
+        return original(db, statement, params)
+
+    monkeypatch.setattr(PostgresSession, 'query_all', query_all)
+    with account_database_access(owner):
+        rows = app.state.chat.history(owner, 'assistant', cid, personal=True)
     assert len(task_queries) == 1
     assert len(rows) == 3 and all(row['user_id']==owner for row in rows)
     assert [r['task_event'].get('reason') for r in rows] == [owner,owner,None]
@@ -879,10 +951,12 @@ def test_history_batches_owner_task_cards_and_excludes_foreign_messages(context,
     assert [(row['task_event'].get('session_id'),row['task_event'].get('mode')) for row in rows] == [
         ('history-pair','message'),('history-pair','message'),(None,None)]
     assert rows[0]['attachments'][0]['promoted_id']==own_copy
-    assert app.state.chat.chat_files.list(owner,cid)[0]['promoted_id']==own_copy
+    with account_database_access(owner):
+        assert app.state.chat.chat_files.list(owner,cid)[0]['promoted_id']==own_copy
 
 
 def test_model_attachment_catalog_is_bounded_and_public_profile_is_complete(provisioned_context):
+    from avatar.core.database_access import account_database_access
     from avatar.core.db import now
     from avatar.core.tokens import estimate
 
@@ -897,7 +971,8 @@ def test_model_attachment_catalog_is_bounded_and_public_profile_is_complete(prov
                  'public' if i < 80 else 'private', f'material-{i}.txt'))
     req = ChatRequest(channel='avatar', message='请介绍 material-79.txt')
     from avatar.conversation.tools.builtin import MERMAID_INSTRUCTIONS
-    overview, model = app.state.chat.context(user, req, town=True)
+    with account_database_access(user['id']):
+        overview, model = app.state.chat.context(user, req, town=True)
     assert MERMAID_INSTRUCTIONS not in model[2]
     background = json.loads(model[2].split('\n', 1)[1])
     shown = background['attachments']

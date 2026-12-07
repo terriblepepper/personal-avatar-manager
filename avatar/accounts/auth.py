@@ -7,10 +7,11 @@ from psycopg import IntegrityError
 import time
 import uuid
 from fastapi import HTTPException, Request
+from avatar.accounts.repository import AccountRepository
 from avatar.accounts.sessions import issue_session
 from avatar.accounts.roles import ADMIN_ROLES, can_view_ops
-from avatar.core.chat_messages import ensure_user_table
-from avatar.core.database_access import account_database_access, service_database_access
+from avatar.contracts.db import ServiceScope
+from avatar.core.database_access import account_database_access
 from avatar.core.db import event, now, dump
 from avatar.core.execution import run_blocking
 from avatar.core.performance import measure
@@ -38,103 +39,91 @@ def verify_password(password, hashed):
 # 职责：首次初始化根管理员及其个人资料草稿。
 # 输入：database 为数据库，data_dir 用于保存首次随机密码文件。
 # 结果与约束：仅在不存在根管理员时创建 admin，初始密码文件设为 0600；重启不覆盖已有根账户。
-def bootstrap(database, data_dir):
-    with database.connect() as db:
-        if db.execute("SELECT 1 FROM users WHERE is_root=1").fetchone():
+def bootstrap(database, data_dir, *, initialize_profile):
+    with database.read(ServiceScope('Check root account at startup')) as db:
+        if AccountRepository.root_actor(db):
             return
     password = secrets.token_urlsafe(18)
     password_hash = hash_password(password)
-    with database.connect(write=True) as db:
-        if not db.execute("SELECT 1 FROM users WHERE is_root=1").fetchone():
-            user_id = str(uuid.uuid4())
-            db.execute("INSERT INTO users(id,username,password,role,created_at,is_root) VALUES(?,?,?,?,?,1)", (user_id, "admin", password_hash, "admin", now()))
-            ensure_user_table(db, user_id)
-            modified = now()
-            db.execute('INSERT INTO profile_records(user_id,draft,last_modified_at,updated_at) VALUES(?,?,?,?)', (user_id,dump({'person_type':'student','student_id':''}),modified,modified))
-            path = data_dir / "initial-admin.txt"
-            with path.open("w") as out:
-                out.write(f"username: admin\npassword: {password}\n")
-            path.chmod(0o600)
+    with database.write(ServiceScope('Bootstrap root account'), advisory_lock_key='root-account-bootstrap') as db:
+        if AccountRepository.root_actor(db):
+            return
+        user_id = str(uuid.uuid4())
+        AccountRepository.create_root(db, user_id, password_hash)
+        initialize_profile(db, user_id, dump({'person_type': 'student', 'student_id': ''}))
+        path = data_dir / 'initial-admin.txt'
+        with path.open('w') as out:
+            out.write(f'username: admin\npassword: {password}\n')
+        path.chmod(0o600)
 
 
 # 职责：注册普通学生或教师账户并初始化资料。
 # 输入：credentials 为已校验的注册请求，包含登录联系方式、身份及可选平台入口令牌。
 # 结果与约束：学生与教师注册后均激活；平台绑定在同一事务中完成，失败整体回滚；返回用户 ID，唯一性冲突返回 409。
-@service_database_access()
-def create_user(database, credentials):
+def _contact_alias(username):
+    try:
+        return normalize_phone(username)
+    except ValueError:
+        return username
+
+
+def create_user(database, credentials, *, initialize_profile):
     user_id = str(uuid.uuid4())
-    # Reject existing contact conflicts cheaply; recheck under the write lock after hashing.
-    with database.connect() as db:
+    with database.read(ServiceScope('Check registration contact availability')) as db:
         _check_contact_conflicts(db, credentials.email, credentials.phone, user_id, credentials.username)
     password_hash = hash_password(credentials.password)
     try:
-        with database.connect(write=True) as db:
+        with database.write(ServiceScope('Register local account')) as db:
+            AccountRepository.lock_contact_aliases(db, (_contact_alias(credentials.username), credentials.phone))
             _check_contact_conflicts(db, credentials.email, credentials.phone, user_id, credentials.username)
-            db.execute("INSERT INTO users(id,username,password,role,created_at,person_type,student_id,teacher_id,email,phone,onboarding_stage) VALUES(?,?,?,?,?,?,?,?,?,?,'welcome')",
-                       (user_id, credentials.username, password_hash, "user", now(), credentials.person_type, credentials.student_id or None, None, credentials.email, credentials.phone or None))
-            ensure_user_table(db, user_id)
-            modified = now()
-            db.execute("INSERT INTO profile_records(user_id,draft,last_modified_at,updated_at) VALUES(?,?,?,?)", (user_id, dump({"person_type": credentials.person_type, "student_id": credentials.student_id, "name": credentials.name.strip(), "email": credentials.email, "phone": credentials.phone}), modified,modified))
-            event(db, user_id, credentials.username, "账户注册", actor_id=user_id)
+            AccountRepository.create_local_account(
+                db, user_id, credentials.username, password_hash, credentials.person_type,
+                credentials.student_id, credentials.email, credentials.phone,
+            )
+            initialize_profile(db, user_id, dump({
+                'person_type': credentials.person_type, 'student_id': credentials.student_id,
+                'name': credentials.name.strip(), 'email': credentials.email, 'phone': credentials.phone,
+            }))
+            event(db, user_id, credentials.username, '账户注册', actor_id=user_id)
             if credentials.platform_entry_token:
-                PlatformBindingService(database).bind_in_transaction(db,user_id,credentials.platform_entry_token)
+                PlatformBindingService(database).bind_in_transaction(db, user_id, credentials.platform_entry_token)
     except IntegrityError:
-        raise HTTPException(409, "用户名、邮箱或手机号已存在，请登录已有账户或联系管理员关联平台身份")
+        raise HTTPException(409, '用户名、邮箱或手机号已存在，请登录已有账户或联系管理员关联平台身份') from None
     return user_id
 
 
-def _login_user(db, username, identifier, *, lock=False):
-    suffix = ' FOR UPDATE' if lock else ''
-    return db.execute("SELECT * FROM users WHERE id=avatar_find_login_account(?,?)" + suffix,
-                      (username, identifier)).fetchone()
+def issue_profile_session(database, user_id):
+    with database.write(ServiceScope('Issue account entry session')) as db:
+        return issue_session(db, user_id, 1800, 'profile')
 
 
-def _rate_limit(db, table, key, current, owner=None):
-    if owner:
-        row = db.execute("""SELECT auth_attempts AS attempts,auth_expires AS reset_at FROM avatar_user_data
-            WHERE user_id=? AND record_kind='account_auth_limits' AND auth_limit_kind=? AND auth_limit_key=? AND auth_expires>?""",
-                         (owner, table, key, current)).fetchone()
-        if row:
-            return row
-    return db.execute(f"SELECT attempts,reset_at FROM {table} WHERE key=? AND reset_at>?", (key, current)).fetchone()
+def advance_onboarding(database, user_id, stage):
+    row = AccountRepository(database).advance_onboarding(user_id, stage)
+    if row is None:
+        raise HTTPException(401, '账户不存在')
+    return {'stage': row['onboarding_stage'] if row['role'] == 'user' else 'done'}
 
 
-def _save_rate_limit(db, table, key, attempts, reset, owner=None):
-    if not owner:
-        db.execute(f"""INSERT INTO {table}(key,attempts,reset_at) VALUES(?,?,?)
-            ON CONFLICT(key) DO UPDATE SET attempts=excluded.attempts,reset_at=excluded.reset_at""",
-                   (key, attempts, reset))
-        return
-    db.execute(f"DELETE FROM {table} WHERE key=?", (key,))
-    db.execute("""INSERT INTO avatar_user_data(id,user_id,record_kind,auth_limit_kind,auth_limit_key,auth_attempts,auth_expires)
-        VALUES(nextval('avatar_user_record_id_seq'),?,'account_auth_limits',?,?,?,?)
-        ON CONFLICT(user_id,auth_limit_kind,auth_limit_key) WHERE record_kind='account_auth_limits'
-        DO UPDATE SET auth_attempts=EXCLUDED.auth_attempts,auth_expires=EXCLUDED.auth_expires""",
-        (owner, table, key, attempts, reset))
+def revoke_session(database, user_id, session_token):
+    AccountRepository(database).revoke_session(user_id, hashlib.sha256(session_token.encode()).hexdigest())
 
 
 def _login_limit(db, key, current, owner=None):
-    row = _rate_limit(db, 'login_limits', key, current, owner)
-    if row and row["attempts"] >= 10:
-        raise HTTPException(429, "登录尝试过多，请 15 分钟后重试")
+    row = AccountRepository.rate_limit(db, 'login_limits', key, current, owner)
+    if row is None and owner is not None:
+        row = AccountRepository.rate_limit(db, 'login_limits', key, current)
+    if row and row['attempts'] >= 10:
+        raise HTTPException(429, '登录尝试过多，请 15 分钟后重试')
     return row
 
 
-@service_database_access()
 def prune_auth_limits(database):
-    current = time.time()
-    with database.connect(write=True) as db:
-        db.execute("DELETE FROM login_limits WHERE reset_at<=?", (current,))
-        db.execute("DELETE FROM avatar_user_data WHERE record_kind='account_auth_limits' AND auth_expires<=?", (current,))
-        db.execute("DELETE FROM recovery_limits WHERE reset_at<=?", (current,))
-        db.execute("DELETE FROM sessions WHERE expires<=?", (current,))
-        db.execute("DELETE FROM oidc_login_states WHERE expires<=?", (current,))
+    AccountRepository(database).prune_expired_auth()
 
 
 # 职责：按用户名、邮箱或手机号验证密码并签发完整会话。
 # 输入：credentials 为登录请求，ip 用于限流，root_only 表示仅根账户可用本地密码；登录标识按联系方式规范化。
 # 结果与约束：成功返回会话三元组；失败计入 15 分钟限流，用户名优先匹配，错误统一返回 401，未知账户仍计算虚拟密码哈希；统一认证启用后仅根账号可使用本地密码；关闭时预关联的旧账号仍可本地登录。
-@service_database_access()
 def login(database, credentials, ip, root_only=False, *, ops_only=False):
     identifier = credentials.username.strip()
     try:
@@ -143,8 +132,8 @@ def login(database, credentials, ip, root_only=False, *, ops_only=False):
         identifier = credentials.username.strip()
     username = credentials.username.strip()
     alias_key = ip + ":" + identifier
-    with database.connect() as db:
-        snapshot = _login_user(db, username, identifier)
+    with database.read(ServiceScope('Resolve login account')) as db:
+        snapshot = AccountRepository.lookup_login(db, username, identifier)
         owner = snapshot['id'] if snapshot else None
         key = ip + ":" + (owner or identifier)
         _login_limit(db, alias_key, time.time())
@@ -153,25 +142,24 @@ def login(database, credentials, ip, root_only=False, *, ops_only=False):
     # 未知账号同样执行一次 PBKDF2；虚拟盐和摘要不对应任何可登录账户。
     stored = snapshot['password'] if snapshot else '00' * 16 + '$' + '00' * 32
     valid = verify_password(credentials.password, stored)
-    with database.connect(write=True, account_scope=snapshot['id'] if snapshot else 'login:' + key) as db:
+    with database.write(ServiceScope('Verify credentials and update login limits'),
+                        advisory_lock_key='login:' + key) as db:
         current = time.time()
         if key != alias_key:
             _login_limit(db, alias_key, current)
         limit = _login_limit(db, key, current, owner)
-        user = _login_user(db, username, identifier, lock=True)
+        user = AccountRepository.lookup_login(db, username, identifier, lock=True)
         if (valid and snapshot and user and user['id'] == snapshot['id'] and user['password'] == stored
                 and user['account_status'] == 'active' and (not root_only or user['is_root'])
                 and (not ops_only or can_view_ops(user))):
-            db.execute("DELETE FROM login_limits WHERE key=?", (key,))
-            db.execute("""DELETE FROM avatar_user_data WHERE user_id=? AND record_kind='account_auth_limits'
-                AND auth_limit_kind='login_limits' AND auth_limit_key=?""", (owner, key))
+            AccountRepository.clear_rate_limit(db, 'login_limits', key, owner)
             return issue_session(db, user['id'])
         if owner and (not user or user['id'] != owner):
             owner, key = None, alias_key
             limit = _login_limit(db, key, current)
         attempts = limit["attempts"] + 1 if limit else 1
         reset = limit["reset_at"] if limit else current + 900
-        _save_rate_limit(db, 'login_limits', key, attempts, reset, owner)
+        AccountRepository.save_rate_limit(db, 'login_limits', key, attempts, reset, owner)
     raise HTTPException(401, "登录账号或密码不正确")
 
 
@@ -194,21 +182,19 @@ async def current_profile_user(request: Request):
     return await authenticate_request(request, include_profile=True)
 
 
-@service_database_access()
 def _authenticated_user(request: Request, *, include_profile=False):
     token = request.cookies.get("avatar_session")
     if not token:
         raise HTTPException(401, "请先登录")
     token_hash = hashlib.sha256(token.encode()).hexdigest()
-    with request.app.state.database.connect() as db:
-        row = db.execute("SELECT * FROM avatar_read_session(?,?,?,?)", (
-            token_hash, time.time(), request.app.state.settings.oidc_issuer.rstrip('/'), int(include_profile),
-        )).fetchone()
-        if not row:
-            raise HTTPException(401, "请先登录")
-        if request.method not in ("GET", "HEAD", "OPTIONS"):
-            if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), row["csrf"]):
-                raise HTTPException(403, "会话校验失败，请刷新页面")
+    row = AccountRepository(request.app.state.database).read_authenticated_session(
+        token_hash, time.time(), request.app.state.settings.oidc_issuer.rstrip('/'), include_profile,
+    )
+    if not row:
+        raise HTTPException(401, "请先登录")
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), row["csrf"]):
+            raise HTTPException(403, "会话校验失败，请刷新页面")
     user = dict(row)
     if user['role'] in ADMIN_ROLES:
         user['onboarding_stage'] = 'done'
@@ -244,22 +230,21 @@ def require_admin(user):
 
 
 def _verified_hash(database, user_id, password):
-    with database.connect() as db:
-        row = db.execute("SELECT password FROM users WHERE id=?", (user_id,)).fetchone()
+    with database.read(ServiceScope('Verify current account password')) as db:
+        row = AccountRepository.password(db, user_id)
     if not row or not verify_password(password, row['password']):
         raise HTTPException(400, "当前密码不正确")
     return row['password']
 
 
 def _check_credential(db, user_id, stored):
-    if not db.execute("SELECT 1 FROM users WHERE id=? AND password=? AND account_status='active' FOR UPDATE", (user_id, stored)).fetchone():
+    if not AccountRepository.current_credential(db, user_id, stored):
         raise HTTPException(400, "当前密码不正确")
 
 
 # 职责：验证当前密码后修改本人密码。
 # 输入：user 为已登录账户，body 含当前密码与新密码。
 # 结果与约束：拒绝错误旧密码及相同新密码；事务内撤销全部会话和未使用入口并记事件，返回重新登录提示。
-@service_database_access()
 def change_password(database, user, body):
     if user.get('auth_source') == 'oidc':
         raise HTTPException(403, '登录凭据由 Keycloak 管理，请前往统一账户中心修改')
@@ -267,49 +252,32 @@ def change_password(database, user, body):
     if body.current_password == body.new_password:
         raise HTTPException(422, "新密码不能与当前密码相同")
     password_hash = hash_password(body.new_password)
-    with database.connect(write=True, account_scope=user['id']) as db:
+    with database.write(ServiceScope('Change verified account password')) as db:
         _check_credential(db, user['id'], stored)
-        _replace_password(db, user["id"], password_hash)
+        AccountRepository.replace_password(db, user["id"], password_hash)
         event(db, user["id"], user["username"], "修改账户密码", actor_id=user['id'])
     return {"message": "密码已修改，请使用新密码重新登录"}
-
-
-# 职责：在调用方事务内更新密码并撤销旧认证凭据。
-# 输入：db 为写事务连接，user_id 为目标账户，password_hash 为事务外计算的新密码哈希。
-# 结果与约束：存入新哈希，删除该用户全部会话，消费未使用的已绑定入口，并清理按账户限流记录；不单独提交事务。
-def _replace_password(db, user_id, password_hash):
-    db.execute("UPDATE users SET password=? WHERE id=?", (password_hash, user_id))
-    db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
-    db.execute('UPDATE platform_entry_tokens SET used_at=? WHERE issued_for_user_id=? AND used_at IS NULL',(now(),user_id))
-    # 改密后清理按账户累计的登录限制，使持有人可使用新密码重新登录。
-    db.execute("DELETE FROM login_limits WHERE key LIKE ?", ("%:"+user_id,))
-    db.execute("""DELETE FROM avatar_user_data WHERE user_id=? AND record_kind='account_auth_limits'
-        AND auth_limit_kind='login_limits'""", (user_id,))
 
 
 # 职责：检查登录邮箱、手机号及用户名别名是否冲突。
 # 输入：db 为事务连接；email、phone 为规范化联系方式，user_id 排除本人，username 为可选注册用户名。
 # 结果与约束：冲突返回 409，防止手机号及其国际格式与用户名指向不同账户；无冲突不修改数据。
 def _check_contact_conflicts(db, email, phone, user_id, username=None):
-    if db.execute("SELECT 1 FROM users WHERE id<>? AND (email=? OR (?<>'' AND phone=?))", (user_id, email, phone, phone)).fetchone():
+    if AccountRepository.contact_conflict(db, user_id, email, phone):
         raise HTTPException(409, "邮箱或手机号已被其他账户使用")
     if phone:
-        aliases = (phone, "+86"+phone, "0086"+phone)
-        if db.execute("SELECT 1 FROM users WHERE id<>? AND username IN (?,?,?)", (user_id, *aliases)).fetchone():
+        aliases = [phone, '+86' + phone, '0086' + phone]
+        if AccountRepository.phone_username_conflict(db, user_id, aliases):
             raise HTTPException(409, "手机号与已有用户名冲突，请使用其他联系方式")
     if username:
-        try:
-            alias = normalize_phone(username)
-        except ValueError:
-            alias = username
-        if db.execute("SELECT 1 FROM users WHERE phone=?", (alias,)).fetchone():
+        alias = _contact_alias(username)
+        if AccountRepository.username_phone_conflict(db, alias):
             raise HTTPException(409, "用户名与已有手机号冲突")
 
 
 # 职责：验证当前密码并更新本人登录联系方式。
 # 输入：user 为当前账户，body 含规范化邮箱、可选手机号及当前密码。
 # 结果与约束：检查唯一性与别名冲突后更新 users 并记事件；不会同步覆盖个人资料公开联系方式。
-@service_database_access()
 def change_contacts(database, user, body):
     if user.get('auth_source') == 'oidc':
         raise HTTPException(403, '登录手机号由 Keycloak 管理，请前往统一账户中心换绑')
@@ -317,10 +285,11 @@ def change_contacts(database, user, body):
         raise HTTPException(403, '根管理员使用本地账号，不绑定手机号')
     stored = _verified_hash(database, user["id"], body.current_password)
     try:
-        with database.connect(write=True) as db:
-            _check_credential(db, user["id"], stored)
+        with database.write(ServiceScope('Change verified login contacts')) as db:
+            AccountRepository.lock_contact_aliases(db, (body.phone,))
+            _check_credential(db, user['id'], stored)
             _check_contact_conflicts(db, body.email, body.phone, user["id"])
-            db.execute("UPDATE users SET email=?,phone=? WHERE id=?", (body.email, body.phone or None, user["id"]))
+            AccountRepository.update_contacts(db, user['id'], body.email, body.phone)
             event(db, user["id"], user["username"], "修改登录联系方式", actor_id=user['id'])
     except IntegrityError:
         raise HTTPException(409, "邮箱或手机号已被其他账户使用")

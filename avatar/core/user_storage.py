@@ -13,21 +13,33 @@ def user_root(data_dir,user_id):
 
 
 class UserBlobs:
-    def __init__(self,database,kind,table):self.database,self.kind,self.table=database,kind,table
+    def __init__(self, data_dir, kind):
+        self.data_dir, self.kind = Path(data_dir), kind
+
+    def path(self, owner, filename, *, create=False):
+        if not filename or Path(filename).name != filename or filename in ('.', '..'):
+            raise ValueError('Invalid original name')
+        folder = user_root(self.data_dir, owner) / self.kind
+        if folder.is_symlink():
+            raise ValueError('Symlink original directory')
+        if create:
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = folder / filename
+        if path.is_symlink():
+            raise ValueError('Symlink original')
+        return path
+
     def folder(self,owner):
-        path=user_root(self.database.data_dir,owner)/self.kind
+        path=user_root(self.data_dir,owner)/self.kind
         if path.is_symlink():raise ValueError('Symlink original directory')
         path.mkdir(parents=True,exist_ok=True,mode=0o700)
         return path
-    def new(self,owner,name):
-        if Path(name).name!=name:raise ValueError('Invalid original name')
-        return self.folder(owner)/name
     def available(self, owner, identifier, size=None):
         """Check the authorized blob without creating directories or reading its contents."""
         if not identifier or Path(identifier).name != identifier:
             return False
         try:
-            folder = user_root(self.database.data_dir, owner) / self.kind
+            folder = user_root(self.data_dir, owner) / self.kind
             if folder.is_symlink():
                 return False
             info = (folder / (identifier + '.blob')).lstat()
@@ -35,24 +47,13 @@ class UserBlobs:
             return False
         return stat.S_ISREG(info.st_mode) and (size is None or info.st_size == size)
 
-    def mkdir(self,**kwargs):pass
-    def chmod(self,*args):pass
     def glob(self,pattern):
-        users = self.database.data_dir/'users'
-        if self.database.data_dir.is_symlink() or users.is_symlink():
+        users = self.data_dir/'users'
+        if self.data_dir.is_symlink() or users.is_symlink():
             return
         for folder in users.glob('*/'+self.kind):
             if not folder.parent.is_symlink() and not folder.is_symlink() and folder.is_dir():
                 yield from folder.glob(pattern)
-    def __truediv__(self,name):
-        if Path(name).name!=name:raise ValueError('Invalid original name')
-        identifier=(name[len('.removed-'):] if name.startswith('.removed-') else name)[:36]
-        with self.database.connect() as db:row=db.execute('SELECT user_id FROM '+self.table+' WHERE id=?',(identifier,)).fetchone()
-        if row:return self.folder(row['user_id'])/name
-        matches=list(self.glob(name))
-        if len(matches)>1:raise ValueError('Ambiguous original owner')
-        if matches:return matches[0]
-        return self.database.data_dir/'users'/'.missing'/self.kind/name
 
 
 class ConversationBlobs:

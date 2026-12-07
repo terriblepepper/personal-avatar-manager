@@ -1,7 +1,13 @@
 """Coordinate index invalidation with the transaction that saves model settings."""
 from avatar.knowledge.model_refresh import schedule, visual_identity
+from avatar.knowledge.repository import active_soul_owners
 from avatar.models.embedding import index_identity
 from avatar.rag.invalidation import invalidate, modalities
+from avatar.rag.stores.repository import indexed_owners
+
+
+def derived_owners(db):
+    return set(indexed_owners(db)) | set(active_soul_owners(db))
 
 
 def model_changed(db, owner, previous, current, *, embedding=False, embedding_key_changed=False):

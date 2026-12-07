@@ -6,7 +6,9 @@ from weakref import WeakValueDictionary
 from wit.acps.aip.base import AipContext
 from wit_acps_task_runtime import TASK_AUDIT
 
+from avatar.contracts.db import AccountScope, ServiceScope
 from avatar.core.execution import run_blocking
+from avatar.protocols.repository import WireRepository
 
 
 class PeerAudit:
@@ -14,39 +16,18 @@ class PeerAudit:
         self.database = database
         self.locks = WeakValueDictionary()
 
-    @staticmethod
-    def enqueue(db, command, context, state):
-        db.execute("""INSERT INTO agent_wire_audits(local_aic,peer_aic,command_id,task_id,session_id,
-            group_id,operation,outcome) VALUES(?,?,?,?,?,?,?,?)""",
-            (context.local_aic, context.peer_aic, command['id'], command['taskId'], command['sessionId'],
-             getattr(context, 'group_id', None), command['command'], None if state == 'working' else state))
+    enqueue = staticmethod(WireRepository.enqueue_audit)
+    unstarted = staticmethod(WireRepository.unstarted_audit)
+    track_existing = staticmethod(WireRepository.track_legacy_audit)
 
-    @staticmethod
-    def unstarted(db, key):
-        return db.execute("""SELECT 1 FROM agent_wire_audits WHERE local_aic=? AND peer_aic=? AND command_id=?
-            AND NOT started AND outcome IS NULL""", key).fetchone() is not None
-
-    def claim(self, key):
+    def claim(self, owner, key):
         # Before the first model call, distinguish a signed command from one already attempted.
-        with self.database.connect(write=True) as db:
-            return db.execute("""UPDATE agent_wire_audits SET started=TRUE WHERE local_aic=? AND peer_aic=? AND command_id=?
-                AND NOT started AND NOT intent_pending AND outcome IS NULL""", key).rowcount > 0
-
-    @staticmethod
-    def track_existing(db, row):
-        # A working receipt created before AMP has no stored operation or signed intent.
-        db.execute("""INSERT INTO agent_wire_audits(local_aic,peer_aic,command_id,task_id,session_id,operation,intent_pending,started)
-            SELECT ?,?,?,?,?,CASE WHEN command_id=? THEN 'start' ELSE 'continue' END,FALSE,TRUE
-            FROM agent_wire_results WHERE local_aic=? AND peer_aic=? AND task_id=? AND session_id=?
-            AND NOT EXISTS (SELECT 1 FROM agent_wire_audits a WHERE (a.local_aic,a.peer_aic,a.command_id)=(?,?,?))
-            ORDER BY result_number LIMIT 1""",
-            (row['local_aic'], row['peer_aic'], row['command_id'], row['task_id'], row['session_id'], row['command_id'],
-             row['local_aic'], row['peer_aic'], row['task_id'], row['session_id'],
-             row['local_aic'], row['peer_aic'], row['command_id']))
+        with self.database.write(AccountScope(owner)) as db:
+            return WireRepository.claim_audit(db, owner, key)
 
     def pending_entities(self):
-        with self.database.connect() as db:
-            return {row[0] for row in db.execute('SELECT DISTINCT local_aic FROM agent_wire_audits WHERE intent_pending OR outcome IS NOT NULL')}
+        with self.database.read(ServiceScope('Find identities with pending signed task audits')) as db:
+            return WireRepository.pending_entities(db)
 
     async def retry(self, instances):
         if not instances:
@@ -60,20 +41,12 @@ class PeerAudit:
                     logging.getLogger(__name__).warning('Peer task audit pending: aic=%s error=%s', aic, type(error).__name__)
 
     def pending(self, aic, scope):
-        with self.database.connect() as db:
-            query = 'SELECT * FROM agent_wire_audits WHERE local_aic=? AND (intent_pending OR outcome IS NOT NULL)'
-            params = (aic,)
-            if scope:
-                query += ' AND peer_aic=? AND task_id=? AND session_id=?'
-                params += scope[1:]
-            return [dict(row) for row in db.execute(query, params)]
+        with self.database.read(ServiceScope('Read pending signed peer task audits')) as db:
+            return WireRepository.pending_peer_audits(db, aic, scope)
 
-    def acknowledge(self, key, phase):
-        with self.database.connect(write=True) as db:
-            if phase == 'intent':
-                db.execute('UPDATE agent_wire_audits SET intent_pending=FALSE WHERE local_aic=? AND peer_aic=? AND command_id=?', key)
-            else:
-                db.execute('DELETE FROM agent_wire_audits WHERE local_aic=? AND peer_aic=? AND command_id=?', key)
+    def acknowledge(self, owner, key, phase):
+        with self.database.write(ServiceScope('Acknowledge a sent peer task audit')) as db:
+            WireRepository.acknowledge_peer_audit(db, owner, key, phase)
 
     async def flush(self, aic, audit, scope=None):
         async with self.locks.setdefault(aic, asyncio.Lock()):
@@ -84,7 +57,7 @@ class PeerAudit:
                 command = dict(id=row['command_id'], taskId=row['task_id'], sessionId=row['session_id'], command=row['operation'])
                 if row['intent_pending']:
                     await audit(command, context, 'intent')
-                    await run_blocking(self.acknowledge, key, 'intent')
+                    await run_blocking(self.acknowledge, row['user_id'], key, 'intent')
                 if row['outcome'] is not None:
                     await audit(command, context, 'outcome', row['outcome'])
-                    await run_blocking(self.acknowledge, key, 'outcome')
+                    await run_blocking(self.acknowledge, row['user_id'], key, 'outcome')

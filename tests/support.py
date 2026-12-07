@@ -150,8 +150,8 @@ def previously_installed_skill(context):
     stamp = now()
     manifest = json.dumps([{'path': 'SKILL.md', 'size': len(body)}])
     with database.connect(write=True) as db:
-        db.execute('INSERT INTO agent_skills(id,user_id,name,description,instructions,manifest,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                   (identifier, uid, 'archived-skill', 'Archived skill', body.decode(), manifest, 1, stamp, stamp))
+        db.execute('INSERT INTO agent_skills(id,user_id,name,description,instructions,manifest,enabled,created_at,updated_at) VALUES(?,?,?,?,?,?,TRUE,?,?)',
+                   (identifier, uid, 'archived-skill', 'Archived skill', body.decode(), manifest, stamp, stamp))
         db.execute('INSERT INTO agent_skill_collections(user_id,updated_at) VALUES(?,?)', (uid, stamp))
     return identifier
 

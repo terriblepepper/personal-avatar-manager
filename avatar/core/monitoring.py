@@ -7,7 +7,6 @@ from time import time
 
 import psutil
 from psycopg import Error
-from psycopg.types.json import Jsonb
 from redis.exceptions import RedisError
 
 from avatar.core.execution import run_blocking
@@ -18,19 +17,6 @@ from avatar.core.performance import snapshot as timings_snapshot
 
 
 WINDOWS = {'1h': (60, 1), '24h': (1440, 10), '7d': (10080, 60)}
-QUEUES = {
-    'chat': ('chat_generation_jobs', 'state'),
-    'peer': ('agent_dialogues', 'status'),
-    'controls': ('agent_protocol_controls', 'status'),
-    'index': ('file_rag_documents', 'status'),
-    'soul': ('soul_builds', 'status'),
-    'provision': ('provision_jobs', 'status'),
-    'identity': ('avatar_identity_jobs', 'status'),
-}
-QUEUE_COUNTS = " UNION ALL ".join(
-    f"SELECT '{key}', count(*) FILTER (WHERE {column}='queued'), "
-    f"count(*) FILTER (WHERE {column}='running') FROM {table} WHERE {column} IN ('queued','running')"
-    for key, (table, column) in QUEUES.items())
 TIMINGS = ('event_loop_lag', 'db_pool_acquire', 'db_write_lock', 'dispatch_poll', 'document_image_process_start')
 
 
@@ -39,9 +25,9 @@ def iso_stamp(epoch):
 
 
 class PlatformMonitor:
-    def __init__(self, database, changes, redis, heartbeat=None):
+    def __init__(self, repository, changes, redis, heartbeat=None):
         self.heartbeat = heartbeat
-        self.database = database
+        self.repository = repository
         self.changes = changes
         self.redis = redis
         self.http = HttpMetrics()
@@ -53,45 +39,7 @@ class PlatformMonitor:
         self.services = None
 
     def _rollup(self, rows, minute, restore):
-        pool = getattr(self.database, 'service_pool', None) or self.database.pool
-        with pool.connection(timeout=.75) as connection:
-            connection.execute("SET LOCAL statement_timeout='1s'")
-            history = connection.execute(
-                'SELECT minute, metrics - %s::text FROM ops_metric_minutes WHERE minute >= %s ORDER BY minute',
-                (ROUTE_HISTOGRAMS, minute - HISTORY_MINUTES)).fetchall() if restore else ()
-            if rows:
-                with connection.cursor() as cursor:
-                    cursor.executemany("""
-                        INSERT INTO ops_metric_minutes(minute,metrics) VALUES (%s,%s)
-                        ON CONFLICT(minute) DO UPDATE SET metrics=EXCLUDED.metrics
-                    """, [(key, Jsonb(metrics)) for key, metrics in rows])
-                connection.execute('DELETE FROM ops_metric_minutes WHERE minute < %s',
-                                   (minute - HISTORY_MINUTES,))
-        return history
-
-    def _postgres(self):
-        pool_stats = self.database.pool.get_stats()
-        metrics_pool = getattr(self.database, "service_pool", None) or self.database.pool
-        pool = {key: pool_stats.get(key, 0) for key in
-                ('pool_size', 'pool_available', 'requests_waiting', 'requests_queued', 'requests_errors')}
-        try:
-            with metrics_pool.connection(timeout=.75) as connection:
-                connection.execute("SET LOCAL statement_timeout='1s'")
-                backends, commits, rollbacks, deadlocks = connection.execute("""
-                    SELECT numbackends,xact_commit,xact_rollback,deadlocks
-                    FROM pg_stat_database WHERE datname=current_database()
-                """).fetchone()
-                waiting = connection.execute("""
-                    SELECT count(*) FROM pg_stat_activity
-                    WHERE datname=current_database() AND wait_event_type='Lock'
-                """).fetchone()[0]
-                pending = connection.execute("SELECT count(*) FROM avatar_dispatch_events").fetchone()[0]
-                queues = {key: {'queued': queued, 'running': running}
-                          for key, queued, running in connection.execute(QUEUE_COUNTS)}
-            return ({'state': 'ready', 'pool': pool, 'connections': backends, 'commits': commits,
-                     'rollbacks': rollbacks, 'deadlocks': deadlocks, 'lock_waits': waiting}, queues, pending)
-        except (Error, OSError):
-            return ({'state': 'unavailable', 'pool': pool}, None, None)
+        return self.repository.rollup_metrics(rows, minute, restore)
 
     def _redis(self):
         if self.redis is None:
@@ -108,7 +56,7 @@ class PlatformMonitor:
             return {'state': 'unavailable'}
 
     def _resources(self, health):
-        postgres, queues, pending = self._postgres()
+        postgres, queues, pending = self.repository.postgres_status()
         try:
             process = {'cpu_percent': self.process.cpu_percent(), 'memory_bytes': self.process.memory_info().rss,
                        'threads': self.process.num_threads()}
@@ -178,15 +126,7 @@ class PlatformMonitor:
                 for minute, metrics in self.history if lower <= minute < start + count]
 
     def _read_routes(self, lower, upper, route):
-        pool = getattr(self.database, 'service_pool', None) or self.database.pool
-        with pool.connection(timeout=.75) as connection:
-            connection.execute("SET LOCAL statement_timeout='1s'")
-            rows = connection.execute(
-                """SELECT metrics -> %s::text -> %s::text FROM ops_metric_minutes
-                   WHERE minute >= %s AND minute < %s""",
-                (ROUTE_HISTOGRAMS, route, lower, upper),
-            ).fetchall()
-        observed = [sample for (sample,) in rows if sample is not None]
+        observed = self.repository.route_histograms(lower, upper, route)
         if not observed:
             return []
         summary = RouteSample()

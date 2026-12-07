@@ -116,7 +116,7 @@ class ToolRegistry:
                 previous = seen[identity]
                 return ToolOutcome.error(f'相同参数已在第 {previous} 步取得回执。请复用结果或调整参数。'), identity
             with self.trace.step('act', {'tool':name,'step':step}) as output:
-                raw = await spec.execute(parsed)
+                raw = await spec.invoke(parsed)
                 outcome = raw if isinstance(raw, ToolOutcome) else ToolOutcome(
                     raw, isinstance(raw, dict) and (bool(raw.get('error')) or raw.get('status')=='error'))
                 output['retry_required'] = outcome.is_error

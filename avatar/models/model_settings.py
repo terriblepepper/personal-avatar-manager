@@ -4,12 +4,13 @@ import asyncio
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 from avatar.models.schemas import ModelConfigInput
+from avatar.contracts.db import AccountScope
 from avatar.core.revisions import ModifiedAt, next_modified_at
-from avatar.models.model_config import complete, require_complete
+from avatar.models.model_config import complete, model_key, require_complete
 from avatar.core.db import dump, event
 from avatar.models.capabilities import automatic
 from avatar.models import embedding as embedding_api
-from avatar.models import platform_defaults
+from avatar.models import platform_defaults, repository
 
 
 async def verify_api(client,config,vault,*,embedding=False):
@@ -17,7 +18,7 @@ async def verify_api(client,config,vault,*,embedding=False):
     require_complete(config)
     try:
         async with asyncio.timeout(45):
-            key=vault.decrypt(config['encrypted_key'])
+            key=model_key(vault, config)
             if embedding:
                 await embedding_api.embed(client,config,key,['API availability check'])
             else:
@@ -46,17 +47,18 @@ class ModelSettingsService:
     # 职责：组合模型设置存储与保险库。
     # 输入：database 和 vault 为共享应用实例。
     # 结果与约束：不创建新的主密钥，不调用模型或注册服务。
-    def __init__(self, database, vault, on_change):
+    def __init__(self, database, vault, on_change, *, dependent_owners=None):
         self.database, self.vault = database, vault
         self.on_change = on_change
+        self.dependent_owners = dependent_owners
 
     # 职责：在已有事务内读取目标所有人的当前加密模型配置。
     # 输入：db 为事务，user_id 必须由认证账户或已授权分身目标确定。
     # 结果与约束：无配置返回空对象；内部返回密文配置，仅模型协调器可解密使用。
     @staticmethod
     def explicit(db, user_id):
-        row = db.execute('SELECT model_config,updated_at FROM model_settings WHERE user_id=?', (user_id,)).fetchone()
-        return (json.loads(row['model_config']), row['updated_at']) if row else ({}, None)
+        row = repository.account_configuration(db, 'llm', user_id)
+        return (json.loads(row['config']), row['updated_at']) if row else ({}, None)
 
     @staticmethod
     def resolve_current(db, user_id):
@@ -74,7 +76,7 @@ class ModelSettingsService:
     # 结果与约束：只返回配置摘要及修改日期，隐藏 Key 明文和密文，不依赖个人资料是否审核。
     def get(self, user_id, db=None):
         if db is None:
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(user_id)) as db:
                 return self.get(user_id, db)
         config, stamp, default = platform_defaults.account_configs(db, 'llm', user_id)
         return platform_defaults.user_view('llm', automatic(db, user_id, config), stamp, default)
@@ -89,32 +91,44 @@ class ModelSettingsService:
             raise HTTPException(409, '模型配置已变化，请刷新后重新保存')
         config = automatic(db, owner, resolved if resolved is not None else self.vault.resolve(input_config, explicit))
         require_complete(config)
-        previous = automatic(db, owner, explicit) if complete(explicit) else platform_defaults.current(db, 'llm')
+        previous = automatic(db, owner, explicit) if complete(explicit) else platform_defaults.current(db, 'llm', owner=owner)
         modified = next_modified_at(stamp or '')
-        db.execute('INSERT INTO model_settings(user_id,model_config,updated_at) VALUES(?,?,?) ON CONFLICT(user_id,id) DO UPDATE SET model_config=excluded.model_config,updated_at=excluded.updated_at', (owner,dump(config),modified))
+        repository.save_account_configuration(db, 'llm', owner, dump(config), modified)
         self.on_change(db, owner, previous, config)
         event(db, owner, user['username'], '保存模型配置（立即生效）', actor_id=owner)
 
     # 职责：独立保存用户模型配置并返回可显示结果。
     # 输入：user 为当前账户，request 为 ModelSettingsRequest。
     # 结果与约束：资料处于待审核或执行状态时也可保存，既有审核通过任务不会回滚新 Key；修改仅影响后续模型请求。
+    def prepare_save(self, user_id, request):
+        with self.database.read(AccountScope(user_id)) as db:
+            previous, baseline = self.explicit(db, user_id)
+            if request.updated_at is not None and request.updated_at != baseline:
+                raise HTTPException(409, '模型配置已变化，请刷新后重新保存')
+            return baseline, self.vault.resolve(request.model_config_input, previous)
+
+    def resolve_options(self, user_id, request):
+        with self.database.read(AccountScope(user_id)) as db:
+            previous, _ = self.explicit(db, user_id)
+        return self.vault.resolve(request, previous)
+
     def save(self, user, request, *, validated=None, baseline=None):
-        with self.database.connect(write=True, account_scope=user['id']) as db:
+        with self.database.write(AccountScope(user['id']), advisory_lock_key='model-default:llm') as db:
             if validated is not None:
-                row=db.execute('SELECT updated_at FROM model_settings WHERE user_id=?',(user['id'],)).fetchone()
-                if (row[0] if row else None)!=baseline:raise HTTPException(409,'校验期间模型配置已变化，请刷新后重新保存')
+                row = repository.account_configuration(db, 'llm', user['id'])
+                if (row['updated_at'] if row else None)!=baseline:raise HTTPException(409,'校验期间模型配置已变化，请刷新后重新保存')
             self.save_in_transaction(db,user,request.model_config_input,request.updated_at,resolved=validated)
         return self.get(user['id'])
 
     def use_default(self, user, expected=None):
         owner = user['id']
-        with self.database.connect(write=True, account_scope=owner) as db:
+        with self.database.write(AccountScope(owner), advisory_lock_key='model-default:llm') as db:
             explicit, stamp = self.explicit(db, owner)
             if expected is not None and stamp != expected:
                 raise HTTPException(409, '模型配置已变化，请刷新后重试')
             if stamp:
-                db.execute('DELETE FROM model_settings WHERE user_id=?', (owner,))
+                repository.delete_account_configuration(db, 'llm', owner)
                 if complete(explicit):
-                    self.on_change(db, owner, automatic(db, owner, explicit), platform_defaults.current(db, 'llm'))
+                    self.on_change(db, owner, automatic(db, owner, explicit), platform_defaults.current(db, 'llm', owner=owner))
                 event(db, owner, user['username'], '恢复平台默认聊天模型', actor_id=owner)
             return self.get(owner, db)

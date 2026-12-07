@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from avatar.runtime.ops_repository import SystemManagementRepository
 from tests.support import current_user_id, login, upload_profile, word_document
 
 
@@ -623,7 +624,8 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
         'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'requirements.txt'}
     for name in ('run.sh', 'service.sh', 'deploy/personal-avatar.service.in', 'deploy/env.sh',
                  'scripts/prepare_sandbox.py', 'scripts/install_runtime.py', 'scripts/manage_accounts.py',
-                 'scripts/manage_entities.py', 'scripts/init_system_identity.py', 'scripts/wit_identity.py'):
+                 'scripts/manage_entities.py', 'scripts/init_system_identity.py', 'scripts/wit_identity.py',
+                 'scripts/migrate_domain_storage.py'):
         assert (tmp_path / name).is_file(), f'Release 缺少 {name}'
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
@@ -930,31 +932,150 @@ def test_source_checkout_without_build_keeps_api_available(tmp_path):
 # 模块边界和隔离解析入口
 
 def internal_dependencies(path):
-    tree = ast.parse(path.read_text())
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.startswith('avatar.'):
-                yield node.module
-        elif isinstance(node, ast.Import):
+    package = path.relative_to(ROOT).parts[:-1]
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
             yield from (alias.name for alias in node.names if alias.name.startswith('avatar.'))
+        elif isinstance(node, ast.ImportFrom):
+            parts = package[:len(package) - node.level + 1] if node.level else ()
+            module = '.'.join(filter(None, (*parts, node.module)))
+            if module.startswith('avatar.'):
+                yield module
+            if module == 'avatar' or module.startswith('avatar.'):
+                for alias in node.names:
+                    target = ROOT.joinpath(*module.split('.'), alias.name)
+                    if target.with_suffix('.py').is_file() or target.is_dir():
+                        yield module + '.' + alias.name
+
+
+def test_postgres_unit_of_work_checks_scope_and_prepares_named_queries(pg_database):
+    from avatar.contracts.db import AccountScope, PublicReadScope, ServiceScope, StatementSpec
+    from avatar.core.database_access import account_database_access
+
+    prepared = StatementSpec('plus_one', 'SELECT %s::integer + 1 AS answer')
+    check = StatementSpec('prepared_count', """SELECT count(*) AS count FROM pg_prepared_statements
+        WHERE statement='SELECT $1::integer + 1 AS answer'""", prepare=False)
+    with pg_database.read(ServiceScope('Verify prepared queries'), repeatable_read=True) as db:
+        assert db.query_one(prepared, (41,)) == {'answer': 42}
+        assert db.query_one(check) == {'count': 1}
+    with pytest.raises(ValueError), pg_database.write(PublicReadScope()):
+        pytest.fail('Public scope started a write transaction')
+    with account_database_access('authenticated-account'):
+        with pytest.raises(PermissionError), pg_database.write(AccountScope('different-account')):
+            pytest.fail('Untrusted account scope started a write transaction')
 
 
 def test_application_packages_follow_one_way_dependencies():
+    import re
+    from graphlib import CycleError, TopologicalSorter
+
     edges = set()
     violations = []
     root = ROOT / 'avatar'
-    for path in root.rglob('*.py'):
-        package = path.relative_to(root).parts[0]
+    forbidden = re.compile(
+        r"\b(?:avatar_user_data|avatar_system_records|avatar_user_record_keys|record_kind|"
+        r"force_generic_plan|xmin|row_version)\b|"
+        r"\b(?:avatar_system_write_|account_record_|chat_messages_u_)|"
+        r"\bsys\._getframe\b|\bINSERT\s+OR\s+(?:IGNORE|REPLACE)\b|"
+        r"\b(?:json_each|json_extract|json_valid)\s*\(|\bdatetime\(\s*'now'",
+        re.IGNORECASE,
+    )
+    relation_owners = {
+        table: owner for owner, tables in {
+            'accounts': """users account_sessions account_oidc_identities account_oidc_links account_platform_bindings
+                account_platform_entry_tokens account_provision_jobs account_auth_rate_limits
+                account_oidc_login_states account_login_devices account_identity_migration_previews""",
+            'profiles': """profiles avatars profile_submissions account_reviews avatar_identity_jobs
+                avatar_identity_changes avatar_entity_ports audit_events record_dismissals""",
+            'models': 'account_model_settings platform_model_defaults model_artifact_cache model_calls',
+            'skills': 'agent_skills agent_skill_collections',
+            'files': """material_folders attachments attachment_collections chat_files
+                chat_file_links chat_file_usages chat_message_materials conversation_diagrams""",
+            'rag': """file_rag_documents file_rag_publications file_rag_nodes file_rag_vectors
+                file_rag_epochs file_rag_gc rag_schedule_users""",
+            'knowledge': """knowledge_folders knowledge_collections knowledge_assets knowledge_asset_updates
+                soul_builds active_souls style_learning_settings style_learning_runs style_learning_memory
+                soul_question_categories soul_questions everos_queue everos_vectors everos_vector_stage
+                everos_archive_rows everos_archive_blobs""",
+            'conversation': """chat_conversations chat_messages chat_generation_jobs chat_agent_pauses
+                chat_session_skills agent_loop_runs agent_loop_chunks agent_peer_sessions agent_session_members
+                agent_dialogues agent_dialogue_messages agent_dialogue_preferences agent_dialogue_controls
+                agent_protocol_controls agent_peer_auto_accept agent_shared_workspaces agent_task_members
+                agent_task_files agent_task_memories agent_intents agent_request_receipts agent_pending_inputs
+                agent_notifications agent_activity_cursors""",
+            'protocols': """avatar_aip_tasks avatar_aip_task_commands avatar_direct_receipts agent_wire_results
+                agent_wire_receipts agent_wire_audits agent_wire_command_times agent_wire_delegated_results
+                protocol_message_versions town_visitor_requests town_access_limits""",
+            'runtime': """system_settings ops_metric_minutes system_management_tasks
+                system_management_continuations system_management_receipts avatar_dispatch_events""",
+        }.items() for table in tables.split()
+    }
+    query = re.compile(r'\b(?:SELECT|INSERT|UPDATE|DELETE|MERGE)\b', re.IGNORECASE)
+    relation = re.compile(r'\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:ONLY\s+)?(?:"?\w+"?\.)?"?(\w+)"?',
+                          re.IGNORECASE)
+    for path in sorted(root.rglob('*.py')):
+        relative = path.relative_to(root)
+        package = relative.parts[0].removesuffix('.py')
+        sql_allowed = (package == 'core' or 'stores' in relative.parts[:-1]
+                       or re.fullmatch(r'(?:\w+_)?repository\.py', path.name))
         for dependency in internal_dependencies(path):
             target = dependency.split('.')[1]
+            if package == 'api' and dependency == 'avatar.core.database_access':
+                violations.append(f'{relative} -> {dependency}')
             if target == package:
                 continue
             edges.add((package, target))
-            if (package == 'core' or package == 'models' and target not in ('core', 'contracts')
+            if (package == 'contracts' or package == 'core' and target != 'contracts'
+                    or package == 'models' and target not in ('core', 'contracts')
                     or package == 'files' and target in ('conversation', 'rag', 'knowledge')
-                    or package == 'rag' and target == 'conversation'):
-                violations.append(f'{path.relative_to(ROOT)} -> {dependency}')
+                    or package == 'rag' and target == 'conversation'
+                    or package == 'profiles' and target == 'protocols'
+                    or package == 'protocols' and target == 'conversation'):
+                violations.append(f'{relative} -> {dependency}')
+        for node in ast.walk(ast.parse(path.read_text())):
+            found = None
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+                receiver = node.func.value
+                # These ports run commands or work items without submitting SQL.
+                command_execution = (
+                    name == 'execute' and isinstance(receiver, ast.Attribute)
+                    and (package, receiver.attr) in {
+                        ('sandbox', 'sandbox'),
+                        ('runtime', 'tasks'),
+                        ('runtime', 'direct'),
+                        ('rag', 'work'),
+                    }
+                )
+                if name in ('execute', 'executemany', 'query_one', 'query_all') and not (sql_allowed or command_execution):
+                    found = f'.{name}() outside persistence layer'
+                if package == 'api' and name in ('connect', 'service_database_access'):
+                    found = f'.{name}() at API boundary'
+                if name == '_getframe' and isinstance(node.func.value, ast.Name) and node.func.value.id == 'sys':
+                    found = 'sys._getframe'
+            elif isinstance(node, ast.ImportFrom) and package == 'api':
+                if any(alias.name in ('database_access', 'service_database_access') for alias in node.names):
+                    found = 'database access import at API boundary'
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                match = forbidden.search(node.value)
+                if match:
+                    found = match.group()
+                if query.search(node.value) and path.name != 'schema.py':
+                    for match in relation.finditer(node.value):
+                        table = match.group(1).lower()
+                        owner = relation_owners.get(table)
+                        if owner and owner != package:
+                            violations.append(f'{relative}:{node.lineno}: {table} belongs to {owner}')
+            if found:
+                violations.append(f'{relative}:{node.lineno}: {found}')
     cycles = sorted((left, right) for left, right in edges if left < right and (right, left) in edges)
+    sorter = TopologicalSorter()
+    for source, target in sorted(edges):
+        sorter.add(source, target)
+    try:
+        tuple(sorter.static_order())
+    except CycleError as exc:
+        violations.append('Package cycle: ' + ' -> '.join(exc.args[1]))
     assert not violations, '\n'.join(violations)
     assert not cycles, cycles
 
@@ -1560,7 +1681,6 @@ def test_system_management_binding_rejects_generated_credentials_and_links(model
 
 
 def test_system_management_model_turns_preserve_scope_and_public_data(pg_database, tmp_path, monkeypatch):
-    from avatar.core.chat_messages import ensure_user_table
     import asyncio
     from wit.acps.aip.direct.protocol import validate_result
     from avatar.core.db import now
@@ -1572,18 +1692,21 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
     profile = {'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
                'organization': '私密机构', 'visibility': {'organization': 'private'}}
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO settings (key,value) VALUES ('public_url',?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
+        db.execute("INSERT INTO system_settings (key,value) VALUES ('public_url',?) ON CONFLICT (key) DO UPDATE SET value=excluded.value",
                    (json.dumps('https://configured-platform.test'),))
         for owner, aic, account, identity in (
             ('public', 'AIC-public', 'active', 'active'),
             ('inactive', 'AIC-inactive', 'inactive', 'active'),
-            ('pending', 'AIC-pending', 'active', 'pending'),
+            ('pending', 'AIC-pending', 'active', 'retired'),
         ):
             db.execute('INSERT INTO users (id,username,password,role,created_at,account_status) VALUES (?,?,?,?,?,?)',
                        (owner, owner, 'unused', 'user', 'now', account))
-            ensure_user_table(db, owner)
-            db.execute('''INSERT INTO avatar_records (user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
-                          VALUES (?,?,?,?,?,?,?,?)''', (owner, aic, '{}', json.dumps(profile), 'now', 'now', 'now', identity))
+            db.execute('''INSERT INTO avatars (user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status,
+                public_summary_json,is_published,account_status,avatar_name)
+                          VALUES (?,?,?,?,?,?,?,?,?::jsonb,TRUE,?,?)''',
+                       (owner, aic, '{}', json.dumps(profile), 'now', 'now', 'now', identity,
+                        json.dumps({k: v for k, v in profile.items() if k not in ('organization','visibility')}),
+                        account, profile['avatar_name']))
 
     async def check():
         started, respond, canceled = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -1617,7 +1740,7 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
         service = management.SystemManagementService(pg_database, 'https://platform.test',
             SimpleNamespace(generate=generate), SimpleNamespace(decrypt=lambda _: 'model-key'))
         audit = AsyncMock()
-        runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+        runtime = SystemTaskStore(service, 'system', audit, AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
         await runtime.open()
         context = AipContext('system', 'peer')
         task = {'type': 'task-command', 'sentAt': now(), 'senderRole': 'leader', 'senderId': context.peer_aic,
@@ -1653,7 +1776,7 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
             assert data['text'] == '公开分身研究数值分析。'
 
             await runtime.close()
-            runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+            runtime = SystemTaskStore(service, 'system', audit, AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
             await runtime.open()
             continuation = {**task, 'id': 'next', 'command': 'continue', 'dataItems': [{'type': 'text', 'text': '怎么提交？'}]}
             accepted = await runtime.execute(continuation, context)
@@ -1694,7 +1817,7 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
             await runtime.execute(shutdown, context)
             await asyncio.wait_for(started.wait(), 3)
             await runtime.close()
-            runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+            runtime = SystemTaskStore(service, 'system', audit, AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
             await runtime.open()
             assert (await get('shutdown'))['status']['state'] == 'failed'
             assert any(call.args[0]['id'] == 'shutdown' and call.args[-1] == 'interrupted' for call in audit.await_args_list)

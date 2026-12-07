@@ -25,7 +25,7 @@ def endpoint(context):
     owner = current_user_id(client)
     service = PersonalTaskService(app.state.chat, app.state.settings)
     with service.database.connect(write=True) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
                     VALUES(?, 'local','{}','{}',?,?,?,'active')""", (owner,now(),now(),now()))
     return service, owner
 
@@ -36,7 +36,7 @@ async def allow(*args):
 
 async def send(service, owner, message, *, identity='first', audit=allow, authorize=allow):
     wire = AipContext('local','leader',None)
-    return await service.direct.execute(message, wire, owner, service.target(owner,'local'),
+    return await service.direct.execute_command(message, wire, owner, service.target(owner,'local'),
                                         {'visitor_id':identity}, authorize, audit)
 
 
@@ -76,7 +76,7 @@ def test_pg_replay_is_owned_and_preserves_the_original_receipt(endpoint, monkeyp
         assert stages.count((start['id'],'intent',None)) == 1
         assert stages.count((start['id'],'outcome','awaiting-completion')) == 1
         with service.database.connect() as db:
-            assert db.execute("SELECT count(*) FROM town_visitor_requests WHERE owner_id=?", (owner,)).fetchone()[0] == 1
+            assert db.execute("SELECT count(*) FROM town_visitor_requests WHERE user_id=?", (owner,)).fetchone()[0] == 1
             assert db.execute("SELECT count(*) FROM avatar_direct_receipts").fetchone()[0] == 2
     asyncio.run(run())
 
@@ -91,7 +91,7 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
     service = PersonalTaskService(app.state.chat, app.state.settings)
     monkeypatch.setattr(app.state.personal_aip, 'tasks', service)
     with service.database.connect(write=True) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
                     VALUES(?, 'local','{}','{}',?,?,?,'active')""", (owner,now(),now(),now()))
     output = {'id':str(uuid4()), 'filename':'result.html', 'data':b'<!doctype html><html>report</html>'}
     model = {'provider':'openai','model':'test','_direct_chat':True,'_generated_files':[output]}
@@ -131,7 +131,7 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             with pytest.raises(ManagementTaskError, match='该访客已有请求正在处理'):
                 await issue('start', taskId='duplicate', sessionId='other-session')
             with service.database.connect() as db:
-                session = db.execute("SELECT id,lease_until FROM chat_conversations WHERE user_id=? AND platform='town-public'", (owner,)).fetchone()
+                session = db.execute("SELECT id,extract(epoch FROM lease_until) AS lease_until FROM chat_conversations WHERE user_id=? AND platform='town-public'", (owner,)).fetchone()
                 assert session['lease_until'] > 0
             unblock.set()
             await asyncio.gather(*tuple(service.running))
@@ -149,8 +149,8 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             wrong_token = ('1' if token.startswith('0') else '0') + token[1:]
             assert (await browser.get(f'/api/town/files/{row}/{wrong_token}/{identifier}')).status_code == 404
             with service.database.connect() as db:
-                bill = db.execute('SELECT user_id,caller_id FROM model_calls WHERE conversation_id=?',(session['id'],)).fetchone()
-                assert (bill['user_id'],bill['caller_id'])==(owner,'visitor:first')
+                bill = db.execute('SELECT user_id,caller_id,caller_user_id FROM model_calls WHERE conversation_id=?',(session['id'],)).fetchone()
+                assert (bill['user_id'], bill['caller_id'], bill['caller_user_id']) == (owner, 'visitor:first', None)
             issued.clear()
             unblock.clear()
             continued = await issue('continue')
@@ -166,9 +166,9 @@ def test_personal_lease_billing_poll_and_cleanup(context, tmp_path, monkeypatch)
             assert closed['status']['state']=='canceled' and await send(service,owner,cancel)==closed
             assert changed(continued) < changed(closed)
             with service.database.connect() as db:
-                assert db.execute('SELECT lease_until FROM chat_conversations WHERE id=?',(session['id'],)).fetchone()[0] == 0
-                assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE owner_id=?', (owner,)).fetchone()[0] == 2
-                assert db.execute("SELECT count(*) FROM agent_loop_runs WHERE owner=? AND scope='protocol'",(owner,)).fetchone()[0] == 0
+                assert db.execute('SELECT extract(epoch FROM lease_until) FROM chat_conversations WHERE id=?',(session['id'],)).fetchone()[0] == 0
+                assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE user_id=?', (owner,)).fetchone()[0] == 2
+                assert db.execute("SELECT count(*) FROM agent_loop_runs WHERE user_id=? AND scope='protocol'",(owner,)).fetchone()[0] == 0
             assert (await browser.get(location)).status_code == 404
             service.files.reap()
             assert not service.files.folder(int(row), token).exists()
@@ -223,9 +223,9 @@ def test_town_http_uses_pg_with_either_personal_listener_setting(context, monkey
         monkeypatch.setitem(personal.instances, owner, ('local', object(), SimpleNamespace(serving=True), endpoint))
     profile = {'avatar_name': '公开分身', 'email': 'hidden@example.test', 'visibility': {'email': 'private'}}
     with service.database.connect(write=True) as db:
-        db.executemany('''INSERT INTO avatar_records
-            (user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status,acs_document)
-            VALUES(?,?,'{}',?,?,?,?,'active',?)''', [
+        db.executemany('''INSERT INTO avatars
+            (user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status,acs_document,is_published,public_summary_json)
+            VALUES(?,?,'{}',?,?,?,?,'active',?,TRUE,jsonb_build_object('avatar_name','公开分身'))''', [
                 (owner, 'local', dump(profile), now(), now(), now(), '{}'),
                 (other_owner, registered['aic'], '{}', now(), now(), now(), dump(registered)),
             ])
@@ -318,13 +318,13 @@ def test_omitted_session_alias_and_expired_receipt_retention(endpoint, monkeypat
         old = (datetime.now(UTC) - timedelta(days=31)).isoformat()
         with service.database.connect(write=True) as db:
             doc = {**final,'sentAt':old}
-            db.execute('UPDATE avatar_aip_tasks SET document=? WHERE direct_peer=?',(dump(doc),'leader'))
+            db.execute('UPDATE avatar_aip_tasks SET document=?,sent_at=?::timestamptz,finished_at=?::timestamptz WHERE direct_peer=?',(dump(doc),doc['sentAt'],doc['sentAt'],'leader'))
             db.execute("UPDATE avatar_direct_receipts SET outcome='completed' WHERE command_id=?", (control['id'],))
-        prune_direct(service.database)
+        prune_direct(service.database, service.turn_execution)
         with service.database.connect() as db:
             assert db.execute('SELECT count(*) FROM avatar_direct_receipts').fetchone()[0] == 2
         await service.direct.flush('local',allow)
-        prune_direct(service.database)
+        prune_direct(service.database, service.turn_execution)
         with service.database.connect() as db:
             assert db.execute('SELECT count(*) FROM avatar_direct_receipts').fetchone()[0] == 0
         with pytest.raises(ManagementTaskError) as expired:
@@ -355,7 +355,7 @@ def test_personal_intent_follows_business_validation_and_failed_audit_rolls_back
         audit.assert_not_awaited()
 
         with service.database.connect(write=True) as db:
-            db.execute('INSERT INTO town_access_limits(owner_id, visitor_daily_limit) VALUES(?,0)', (owner,))
+            db.execute('INSERT INTO town_access_limits(user_id, visitor_daily_limit) VALUES(?,0)', (owner,))
         start = command('start', taskId='another')
         with pytest.raises(ManagementTaskError) as quota:
             await send(service, owner, start, audit=audit)
@@ -363,13 +363,13 @@ def test_personal_intent_follows_business_validation_and_failed_audit_rolls_back
         audit.assert_not_awaited()
 
         with service.database.connect(write=True) as db:
-            db.execute('DELETE FROM town_access_limits WHERE owner_id=?', (owner,))
+            db.execute('DELETE FROM town_access_limits WHERE user_id=?', (owner,))
         audit.side_effect = OSError('temporary audit failure')
         with pytest.raises(OSError):
             await send(service, owner, start, audit=audit)
         with service.database.connect() as db:
             assert db.execute("SELECT 1 FROM avatar_aip_tasks WHERE task_id='another'").fetchone() is None
-            assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE owner_id=?',
+            assert db.execute('SELECT count(*) FROM town_visitor_requests WHERE user_id=?',
                               (owner,)).fetchone()[0] == 1
         assert (await send(service, owner, start))['status']['state'] == 'accepted'
         await asyncio.gather(*tuple(service.running))
@@ -418,7 +418,7 @@ def test_anonymous_gateway_limits_concurrent_sessions(endpoint, monkeypatch):
         wire = AipContext('local', 'gateway', headers={'x-avatar-visitor-session':cookie} if cookie else {})
         principal = await service.public_authorization.authorize(wire)
         start = command('start', sessionId=session, taskId=task, senderId='gateway')
-        return await service.direct.execute(start, wire, owner, service.target(owner,'local'), principal, allow, allow)
+        return await service.direct.execute_command(start, wire, owner, service.target(owner,'local'), principal, allow, allow)
 
     async def run():
         try:
@@ -436,7 +436,7 @@ def test_anonymous_gateway_limits_concurrent_sessions(endpoint, monkeypatch):
                 await submit('s5', 'f', 'one')
             assert individual.value.code == -32010
             with service.database.connect(write=True) as db:
-                db.execute('INSERT INTO town_access_limits(owner_id,total_daily_limit) VALUES(?,3)', (owner,))
+                db.execute('INSERT INTO town_access_limits(user_id,total_daily_limit) VALUES(?,3)', (owner,))
             with pytest.raises(ManagementTaskError, match='额度') as quota:
                 await submit('s6', 'g', 'two')
             assert quota.value.code == -32010

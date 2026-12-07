@@ -9,15 +9,23 @@ from avatar.protocols.registration.base import RegistrationProvider, build_provi
 from avatar.accounts.auth import bootstrap
 from avatar.sandbox.factory import create_sandbox_backend
 from avatar.conversation.chat import AvatarChat
+from avatar.conversation.identity_repository import ConversationIdentityRepository
 from avatar.core.config import Settings
 from avatar.core.db import Database
 from avatar.core.database_access import service_database_access
-from avatar.runtime.schema import install_schema
-from avatar.runtime.model_changes import model_changed
+from avatar.core.resource_budget import ResourceController
+from avatar.runtime.schema import has_existing_account, install_schema, verify_schema
+from avatar.runtime.model_changes import derived_owners, model_changed
+from avatar.rag.stores.repository import drop_files_in, refresh_description_in, refresh_file_in, register_file_in
+from avatar.knowledge.repository import detach_source_attachments, knowledge_original_locations
+from avatar.runtime.ops_repository import OpsRepository
 from avatar.conversation.memory import MemoryPolicy
 from avatar.models.model_config import SecretVault
 from avatar.accounts.platform_binding import PlatformBindingService
 from avatar.profiles.services import AvatarService
+from avatar.profiles.repository import ProfileRepository
+from avatar.profiles.provision_repository import ProfileProvisionLifecycle, audit_profile_event
+from avatar.protocols.registration.lifecycle import RegistrationLifecycle
 from avatar.runtime.worker import ProvisionWorker
 
 # 服务名是本系统内部契约，不与正式 ACPS 身份、模型 Key 或浏览器可声明的身份混用。
@@ -52,18 +60,30 @@ class ApplicationServices:
     # 结果与约束：返回共享服务对象；兼容初始化数据库与根账户，不启动任务、不发起正式注册或模型请求。
     @classmethod
     @service_database_access()
-    def create(cls, settings: Settings, provider=None, model_client=None, sandbox=None):
+    def create(cls, settings: Settings, provider=None, model_client=None, sandbox=None, *, dialogue_dispatch=None):
         database = Database(settings.data_dir, settings.database_url, schema=install_schema,
-                            service_url=settings.database_service_url)
+                            service_url=settings.database_service_url, verify_schema=verify_schema,
+                            existing_account=has_existing_account, audit=audit_profile_event)
         database.initialize()
         try:
-            bootstrap(database, settings.data_dir)
+            bootstrap(database, settings.data_dir, initialize_profile=ProfileRepository.initial_draft)
             provider = provider or build_provider(settings.provider, settings, database)
             vault = SecretVault(settings.data_dir, database)
             model_client = model_client or ModelClient(
                 proxy=settings.model_proxy, resolver=ModelResolver(settings.model_dns_aliases))
-            profiles = AvatarService(database, provider, vault, model_changed)
-            chat = AvatarChat(profiles, model_client, sandbox if sandbox is not None else create_sandbox_backend(settings))
+            operations = OpsRepository(database)
+            registration = RegistrationLifecycle(
+                database, provider, settings, setting=operations.setting,
+            )
+            profiles = AvatarService(
+                database, provider, vault, model_changed, identity_registration=registration,
+                system_settings=operations,
+                dependent_owners=derived_owners, refresh_index=refresh_description_in,
+                register_file=register_file_in, drop_files=drop_files_in, refresh_file=refresh_file_in,
+                detach_source_attachments=detach_source_attachments, knowledge_original_locations=knowledge_original_locations,
+            )
+            chat = AvatarChat(profiles, model_client, sandbox if sandbox is not None else create_sandbox_backend(settings),
+                              dialogues=dialogue_dispatch, resources=ResourceController(operations.resource_policy()))
             controller = chat.rag.resources
             budget = controller.policy.sandbox or chat.sandbox.policy
             if 'concurrency' not in budget.model_fields_set:
@@ -74,7 +94,7 @@ class ApplicationServices:
                 recent_messages=settings.memory_recent_messages)
             return cls(database, vault, provider, model_client, profiles,
                        AccountManagement(database), PlatformBindingService(database), chat,
-                       ProvisionWorker(database, provider))
+                       ProvisionWorker(database, registration, ProfileProvisionLifecycle(database, ConversationIdentityRepository())))
         except BaseException:
             database.close()
             raise

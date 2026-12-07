@@ -5,14 +5,16 @@ import json
 from fastapi import HTTPException
 
 from avatar.models.usage import insert_usage
+from avatar.contracts.db import AccountScope, PairAccountScope
+from avatar.conversation import pause_repository
 from avatar.core.db import dump, now
+from avatar.files.pause_repository import saved_outputs
 from avatar.conversation.loop.store import RunStore
 from avatar.files.conversation.resources import original_hashes
 
 
 def pending(db, user_id, parent_id):
-    row = db.execute("""SELECT p.document FROM chat_agent_pauses p JOIN chat_conversations c
-        ON c.id=p.conversation_id WHERE c.user_id=? AND c.id=?""", (user_id,parent_id)).fetchone()
+    row = pause_repository.pending(db, user_id, parent_id)
     return json.loads(row['document']) if row else None
 
 
@@ -34,11 +36,7 @@ def checked(db, user_id, request):
 
 
 def available_outputs(chat, db, user_id, parent_id, ids):
-    if not ids:return []
-    files=[dict(row) for row in db.execute("""SELECT id,filename,size,sha256,animation_metadata::jsonb->>'html_mode' AS html_mode FROM chat_files WHERE user_id=? AND
-        conversation_id=? AND generated_message_id IS NULL AND origin='generated' AND
-        (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP) AND id IN ("""+
-        ','.join('?' for _ in ids)+')',(user_id,parent_id,*ids))]
+    files = saved_outputs(db, user_id, parent_id, ids)
     available=[]
     for item in files:
         path=chat.chat_files.directory.path(user_id,parent_id,item['id']+'.blob')
@@ -55,18 +53,13 @@ def available_outputs(chat, db, user_id, parent_id, ids):
 
 @contextmanager
 def settlement_write(database, user_id, parent_id, run_id=None):
-    with database.connect(write=True, account_scope=user_id) as db:
-        other_payer = db.execute("""SELECT 1 FROM agent_loop_runs
-            WHERE owner=? AND scope='chat' AND scope_id=?
-              AND run_id=COALESCE(?::text, (SELECT document::jsonb->>'run_id'
-                  FROM chat_agent_pauses WHERE conversation_id=?))
-              AND state #>> '{binding,owner}' <> ?""",
-            (user_id, parent_id, run_id, parent_id, user_id)).fetchone()
-        if not other_payer:
-            yield db
-            return
-    # Release the account lock before taking the cross-account write barrier.
-    with database.connect(write=True) as db:
+    account = AccountScope(user_id)
+    with database.read(account) as db:
+        payer = pause_repository.payer(db, user_id, parent_id, run_id)
+    scope = PairAccountScope(user_id, payer) if payer and payer != user_id else account
+    with database.write(scope) as db:
+        if pause_repository.payer(db, user_id, parent_id, run_id) != payer:
+            raise HTTPException(409, '任务计费归属已变化，请重试')
         yield db
 
 

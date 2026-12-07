@@ -4,15 +4,13 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from avatar.accounts.auth import current_user
 from avatar.api.dependencies import PageOffset, ShortPageSearch
-from avatar.core.database_access import service_database_access
 
 router = APIRouter(prefix='/api/admin/identity-migration')
 
 async def migration_root(user=Depends(current_user)):
     if not user['is_root']:
         raise HTTPException(403, '需要根管理员权限')
-    with service_database_access():
-        yield user
+    return user
 
 
 

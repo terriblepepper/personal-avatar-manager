@@ -4,9 +4,11 @@ import re
 from pathlib import Path
 from fastapi import HTTPException
 
+from avatar.contracts.db import AccountScope
 from avatar.core.db import dump
 from avatar.core.user_storage import user_root
 from avatar.skills.policy import PAUSE_NOTICE
+from avatar.skills.repository import collection_revision, get_skill, list_skills
 
 
 class UserSkills:
@@ -14,13 +16,13 @@ class UserSkills:
         self.database = database
 
     def list(self, user_id):
-        with self.database.connect() as db:
-            rows = db.execute('SELECT id,name,description,manifest,enabled,created_at,updated_at FROM agent_skills WHERE user_id=? ORDER BY created_at,id',(user_id,)).fetchall()
+        with self.database.read(AccountScope(user_id)) as db:
+            rows = list_skills(db, user_id)
         return [{**dict(row),'manifest':json.loads(row['manifest']),'enabled':bool(row['enabled'])} for row in rows]
 
     def get(self, user_id, skill_id):
-        with self.database.connect() as db:
-            row = db.execute('SELECT * FROM agent_skills WHERE id=? AND user_id=?',(skill_id,user_id)).fetchone()
+        with self.database.read(AccountScope(user_id)) as db:
+            row = get_skill(db, user_id, skill_id)
         if not row:
             raise HTTPException(404,'技能不存在')
         return dict(row)
@@ -43,9 +45,9 @@ class UserSkills:
 
     def collection_date(self, user_id, db=None):
         if db is None:
-            with self.database.connect() as connection:
+            with self.database.read(AccountScope(user_id)) as connection:
                 return self.collection_date(user_id, connection)
-        row = db.execute('SELECT updated_at FROM agent_skill_collections WHERE user_id=?', (user_id,)).fetchone()
+        row = collection_revision(db, user_id)
         return row['updated_at'] if row else ''
 
     def context(self, user_id, question, db, *, config=None):

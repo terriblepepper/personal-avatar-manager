@@ -1,4 +1,8 @@
 """Account-scoped Soul bundles. ZIP paths are identifiers, never extraction destinations."""
+from avatar.contracts.db import AccountScope
+from avatar.knowledge.active_soul_repository import approved_soul_id
+from avatar.knowledge import repository
+from avatar.knowledge.repository import KnowledgeRepository
 import hashlib
 import json
 import os
@@ -24,7 +28,7 @@ from avatar.files.word_pdfs import discard_original
 from avatar.knowledge.library import changed
 from avatar.knowledge.media import MAX_ASSET, supports_asset, validate
 from avatar.knowledge.memory_files import parse_file, project_directory, read_episodes
-from avatar.knowledge.soul_document import FIELDS, decode_build
+from avatar.knowledge.soul_document import FIELDS, decode_build, utc_stamp
 from avatar.knowledge.style_traits import ProfileInit
 from avatar.models.embedding import EmbeddingSettings, require_embedding
 
@@ -374,19 +378,17 @@ def _export_memory(directory, owner, redact):
 
 def export_package(knowledge,user,build_id,include_assets):
     uid = user['id']
-    with knowledge.database.connect() as db:
+    with knowledge.database.read(AccountScope(uid),repeatable_read=True) as db:
         if build_id is None:
-            active = db.execute('SELECT build_id FROM active_souls WHERE user_id=?',(uid,)).fetchone()
-            build_id = active[0] if active else None
-        row = db.execute('SELECT * FROM soul_builds WHERE id=? AND user_id=?',(build_id,uid)).fetchone()
+            build_id = approved_soul_id(db,uid)
+        row = repository.owned_build(db,uid,build_id)
         if not row:
             raise HTTPException(404,'未找到可导出的 Soul')
         if row['status'] != 'approved':
             raise HTTPException(409,'仅审核通过的 Soul 可导出')
         row = decode_build(row)
-        originals = {asset['id']:dict(asset) for asset in db.execute(
-            'SELECT * FROM knowledge_assets WHERE user_id=? AND id=ANY(?::text[])',(uid,row['asset_ids']))} if include_assets else {}
-        captions = dict(db.execute('SELECT path,caption FROM knowledge_folders WHERE user_id=?',(uid,))) if originals else {}
+        originals = {asset['id']:asset for asset in repository.owned_assets(db,uid,row['asset_ids'])} if include_assets else {}
+        captions = {folder['path']:folder['caption'] for folder in repository.knowledge_folders(db,uid)} if originals else {}
     owner, root = knowledge.memory.scope(uid)
     directory = project_directory(root,owner,knowledge.memory.project(row))
     redact = lambda value: _redact(value,uid,owner,row['id'])
@@ -430,7 +432,7 @@ def export_package(knowledge,user,build_id,include_assets):
                     checksum = hashlib.sha256()
                     size = 0
                     try:
-                        source = knowledge.directory.new(uid,identifier+'.blob').open('rb')
+                        source = knowledge.directory.path(uid,identifier+'.blob').open('rb')
                     except FileNotFoundError:
                         missing.append(redact(asset['filename'])[:200])
                         continue
@@ -485,7 +487,7 @@ def export_package(knowledge,user,build_id,include_assets):
             bundle.writestr('manifest.json',manifest_bytes)
         if output.stat().st_size > MAX_SOUL_PACKAGE:
             raise HTTPException(413,'Soul 包不能超过 512 MiB，可取消包含素材后重试')
-        with knowledge.database.connect(write=True,account_scope=uid) as db:
+        with knowledge.database.write(AccountScope(uid)) as db:
             event(db,uid,user['username'],'导出分身 soul',build_id,actor_id=uid)
         name = re.sub(r'[^\w-]+','-',title).strip('-')[:48] or 'avatar'
         return output, f'soul-{name}-{datetime.now(timezone.utc):%Y%m%d}.zip'
@@ -508,10 +510,10 @@ def import_package(knowledge,user,upload):
         paths = []
         payload = None
         try:
-            with knowledge.database.connect(write=True,account_scope=uid) as db:
+            with knowledge.database.write(AccountScope(uid)) as db:
                 profile = knowledge.admit(db,uid)
                 require_embedding(EmbeddingSettings.current(db,uid))
-                total = db.execute("SELECT coalesce(sum(size),0) FROM knowledge_assets WHERE user_id=? AND source_attachment_id=''",(uid,)).fetchone()[0]
+                total = KnowledgeRepository.storage_budget(db,uid)['used']
                 mapped = {}
                 paths_in_use = set()
 
@@ -519,7 +521,7 @@ def import_package(knowledge,user,upload):
                     if relative_path in paths_in_use:
                         return True
                     try:
-                        ensure_filename_available(db,uid,relative_path,table='knowledge_folders')
+                        ensure_filename_available(db,uid,relative_path,repository=KnowledgeRepository)
                     except HTTPException as error:
                         if error.status_code != 409:
                             raise
@@ -529,7 +531,7 @@ def import_package(knowledge,user,upload):
 
                 reused = 0
                 for asset,ext,mime,kind in assets:
-                    existing = db.execute('SELECT id FROM knowledge_assets WHERE user_id=? AND sha256=?',(uid,asset.sha256)).fetchone()
+                    existing = KnowledgeRepository.same_asset(db,uid,asset.sha256)
                     if existing:
                         if not knowledge.directory.available(uid,existing['id'],asset.size):
                             raise HTTPException(409,'目标账户的同内容素材缺失，请清理后重试')
@@ -543,21 +545,21 @@ def import_package(knowledge,user,upload):
                     filename = relative_path.rsplit('/',1)[-1]
                     parent = relative_path.rpartition('/')[0]
                     try:
-                        ensure_folders(db,uid,parent,table='knowledge_folders')
+                        ensure_folders(db,uid,parent,repository=KnowledgeRepository)
                     except HTTPException as error:
                         if error.status_code != 409:
                             raise
                         raise HTTPException(409,f'Soul 素材的目标目录与已有文件冲突：{parent}') from None
                     for item in asset.folder_captions:
-                        db.execute("UPDATE knowledge_folders SET caption=? WHERE user_id=? AND path=? AND caption=''",
-                                   (item.description,uid,item.path))
+                        repository.folder_caption(db,uid,item.path,item.description,override=False)
                     target_id = str(uuid.uuid4())
-                    path = knowledge.directory.new(uid,target_id+'.blob')
+                    path = knowledge.directory.path(uid,target_id+'.blob',create=True)
                     with (scratch / asset.export_id).open('rb') as original, upload_buffer(original) as data:
                         write_original(path,data,extension=ext)
                     paths.append(path)
-                    db.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at,relative_path,source_attachment_id)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,'')""",(target_id,uid,filename,mime,asset.size,asset.sha256,kind,asset.caption,now(),relative_path))
+                    KnowledgeRepository.insert_asset(db,identifier=target_id,user_id=uid,filename=filename,
+                        mime=mime,size=asset.size,checksum=asset.sha256,kind=kind,caption=asset.caption,
+                        relative_path=relative_path,source_attachment_id='')
                     mapped[asset.export_id] = target_id
                     paths_in_use.add(relative_path)
                 asset_ids = list(mapped.values())
@@ -586,12 +588,15 @@ def import_package(knowledge,user,upload):
                 status = 'queued' if has_memory else 'pending'
                 stage = '等待导入记忆并重建索引' if has_memory else '导入完成，等待管理员审核'
                 stamp = now()
-                db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,asset_captions,profile_snapshot,profile_revision,status,stage,
-                    created_at,updated_at,document,notes,observations,interview,interview_rounds,phase,progress,origin,memory_tree)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?,'import',?)""",
-                    (identifier,uid,soul.prompt,dump(asset_ids),dump(captions),profile['profile'],profile['last_modified_at'],
-                     status,stage,stamp,stamp,dump(soul.document),dump(notes),dump(soul.observations),
-                     dump([item.model_dump() for item in soul.interview]),soul.interview_rounds,0 if has_memory else 100,dump(tree)))
+                repository.revise_build(db,uid,identifier,{
+                    'id':identifier,'user_id':uid,'prompt':soul.prompt,'asset_ids':dump(asset_ids),
+                    'asset_captions':dump(captions),'profile_snapshot':profile['profile'],
+                    'profile_revision':utc_stamp(profile['last_modified_at']),'status':status,'stage':stage,
+                    'created_at':stamp,'updated_at':stamp,'document':dump(soul.document),'notes':dump(notes),
+                    'observations':dump(soul.observations),'interview':dump([item.model_dump() for item in soul.interview]),
+                    'interview_rounds':soul.interview_rounds,'phase':'draft','progress':0 if has_memory else 100,
+                    'origin':'import','memory_tree':dump(tree),
+                },create=True)
                 event(db,uid,user['username'],'导入分身 soul',identifier,actor_id=uid)
                 if not has_memory:
                     event(db,uid,'system','soul 构建完成，等待审核',identifier)

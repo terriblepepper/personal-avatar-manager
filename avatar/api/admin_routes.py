@@ -12,7 +12,7 @@ from avatar.core.platform_settings import PlatformSettings
 from avatar.accounts.schemas import AccountRoleRequest
 from avatar.api.dependencies import PageOffset, ShortPageSearch, admin
 from avatar.profiles.admin_reads import agent_detail, counts, operations, settings_view
-from avatar.profiles.records import dismiss_all_records, dismiss_records, record_page
+from avatar.profiles.records import dismiss_records, record_page
 
 
 router = APIRouter()
@@ -25,8 +25,7 @@ def pending_review_count(request: Request, user=Depends(admin)):
 
 @router.get('/admin/overview')
 def admin_overview(request: Request, user=Depends(admin)):
-    with request.app.state.database.connect() as db:
-        return {'counts': counts(db)}
+    return {'counts': counts(request.app.state.database)}
 
 
 @router.get('/admin/settings')
@@ -42,10 +41,7 @@ def agent_operations(request: Request, offset: PageOffset = 0,
 
 @router.get('/admin/agents/{user_id}/detail')
 def admin_agent_detail(user_id: str, request: Request, user=Depends(admin)):
-    with request.app.state.database.connect() as db:
-        row = db.execute('SELECT a.*,u.username FROM avatar_records a JOIN users u ON u.id=a.user_id WHERE a.user_id=?',
-                         (user_id,)).fetchone()
-    return agent_detail(request.app.state, row)
+    return agent_detail(request.app.state, user_id)
 
 
 @router.post('/admin/agents/{user_id}/health')
@@ -118,15 +114,29 @@ class RecordSelection(BaseModel):
 
 
 @router.post('/records/{collection}/delete')
-def delete_records(collection:Literal['model_calls','identity_jobs','jobs','history','events'],body:RecordSelection,request:Request,user=Depends(auth.current_user)):
-    if body.all:
-        if body.ids:raise HTTPException(422,'全部删除不能同时指定记录 ID')
-        return dismiss_all_records(request.app.state,user,collection)
-    return dismiss_records(request.app.state,user,collection,body.ids)
+def delete_records(collection: Literal['model_calls', 'history', 'events'], body: RecordSelection,
+                   request: Request, user=Depends(auth.current_user)):
+    return dismiss_records(request.app.state, user, collection, body.ids, all_records=body.all)
+
+
+@router.post('/admin/records/{collection}/delete')
+def delete_admin_records(collection: Literal['identity_jobs', 'jobs', 'events'], body: RecordSelection,
+                         request: Request, user=Depends(admin)):
+    return dismiss_records(request.app.state, user, collection, body.ids, all_records=body.all, admin=True)
 
 
 @router.get('/records/{collection}')
-def records(collection: Literal['history','submissions','events','model_calls','dialogues','agents','jobs','identity_jobs','registrations','account_reviews'],request: Request,
-            scope: Literal['user','admin']='user',offset: PageOffset = 0,
-            search: ShortPageSearch = '',status: Literal['all','pending','approved','rejected','reviewed']='all',user=Depends(auth.current_user)):
-    return record_page(request.app.state,user,collection,scope,offset,search,status)
+def records(collection: Literal['history', 'events', 'model_calls', 'dialogues'], request: Request,
+            offset: PageOffset = 0, search: ShortPageSearch = '',
+            status: Literal['all', 'pending', 'approved', 'rejected', 'reviewed'] = 'all',
+            user=Depends(auth.current_user)):
+    return record_page(request.app.state, user, collection, 'user', offset, search, status)
+
+
+@router.get('/admin/records/{collection}')
+def admin_records(collection: Literal['submissions', 'events', 'agents', 'jobs', 'identity_jobs',
+                                      'registrations', 'account_reviews'], request: Request,
+                  offset: PageOffset = 0, search: ShortPageSearch = '',
+                  status: Literal['all', 'pending', 'approved', 'rejected', 'reviewed'] = 'all',
+                  user=Depends(admin)):
+    return record_page(request.app.state, user, collection, 'admin', offset, search, status)

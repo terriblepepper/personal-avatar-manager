@@ -2,16 +2,14 @@
 import hashlib
 import uuid
 
+from avatar.contracts.db import AccountScope
 from avatar.core.db import dump
 from avatar.models.embedding import index_identity
+from avatar.rag.stores.repository import has_updating_documents, invalidate_documents
 
 
 def invalidate(db,user_id,*,force=False):
-    if force:
-        epoch=uuid.uuid4().hex
-        db.execute('INSERT INTO file_rag_epochs(user_id,epoch) VALUES(?,?) ON CONFLICT(user_id,id) DO UPDATE SET epoch=excluded.epoch',(user_id,epoch))
-        db.execute("UPDATE file_rag_documents SET cache_epoch=?,force_rebuild=1 WHERE user_id=?",(epoch,user_id))
-    db.execute("UPDATE file_rag_documents SET status='queued',error='',generation=generation+1 WHERE user_id=?",(user_id,))
+    invalidate_documents(db,user_id,epoch=uuid.uuid4().hex if force else None)
 
 
 def signature(embedding,model):
@@ -23,7 +21,6 @@ def modalities(config):
 
 
 def index_status(database, owner, result):
-    with database.connect() as db:
-        updating = db.execute("""SELECT 1 FROM file_rag_documents
-            WHERE user_id=? AND status IN ('queued','running') LIMIT 1""", (owner,)).fetchone()
+    with database.read(AccountScope(owner)) as db:
+        updating = has_updating_documents(db,owner)
     return {**result, 'index_updating': bool(updating)}

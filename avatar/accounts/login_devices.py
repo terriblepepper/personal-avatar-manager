@@ -2,7 +2,8 @@
 import hashlib
 import ipaddress
 import re
-from avatar.core.db import dump,event,now
+from avatar.accounts.repository import AccountRepository
+from avatar.core.db import dump, event
 
 
 # User-Agent 只用于展示环境，不参与认证；不信任客户端提供的转发 IP 头。
@@ -35,10 +36,6 @@ def device_context(request,identifier):
 # 与已验签账号建会话共用事务；首次识别该浏览器才提醒，重试/并发登录由唯一键去重。
 def record_device(db,user_id,device):
     if not device:return
-    stamp=now()
-    inserted=db.execute('''INSERT OR IGNORE INTO login_devices
-      (user_id,device_hash,os,browser,webview,ip,first_seen,last_seen) VALUES(?,?,?,?,?,?,?,?)''',
-      (user_id,device['hash'],device['os'],device['browser'],device['webview'],device['ip'],stamp,stamp)).rowcount
-    db.execute('UPDATE login_devices SET os=?,browser=?,webview=?,ip=?,last_seen=? WHERE user_id=? AND device_hash=?',
-      (device['os'],device['browser'],device['webview'],device['ip'],stamp,user_id,device['hash']))
-    if inserted:event(db,user_id,'keycloak','统一认证登录',dump({key:device[key] for key in ('os','browser','webview','ip')}))
+    if AccountRepository.record_login_device(db, user_id, device):
+        event(db, user_id, 'keycloak', '统一认证登录',
+              dump({key: device[key] for key in ('os', 'browser', 'webview', 'ip')}))

@@ -60,8 +60,8 @@ class AvatarRuntime:
     # 职责：创建本地服务集合，准备尚未启动的 wit 运行时。
     # 输入：settings、provider、run_worker、model_client 与 create_app 的注入参数一致。
     # 结果与约束：初始化持久化数据但不启动任务，不安装正式 ATR/AIP；服务重构不覆盖原账户与分身。
-    def __init__(self, settings, provider=None, run_worker=True, model_client=None):
-        self.services = ApplicationServices.create(settings, provider, model_client)
+    def __init__(self, settings, provider=None, run_worker=True, model_client=None, *, dialogue_dispatch=None):
+        self.services = ApplicationServices.create(settings, provider, model_client, dialogue_dispatch=dialogue_dispatch)
         self.run_worker = run_worker
         self.agent = None
         self.handles = ()

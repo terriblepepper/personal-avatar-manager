@@ -1,6 +1,5 @@
 """小镇公开接口；浏览器登录与动画由小镇承担，服务端不创建访客账号。"""
 import asyncio
-import json
 import secrets
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -9,11 +8,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from avatar.accounts.auth import current_user
 from avatar.core.text_budget import AgentText
-from avatar.protocols.tasks.visitor_quota import TownAccessLimits, get_limits, save_limits
+from avatar.protocols.tasks.town_access import TownAccessService
+from avatar.protocols.tasks.visitor_quota import TownAccessLimits
 from avatar.protocols.tasks.town_files import NONCE
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.core.db import now
-from avatar.core.database_access import service_database_access
 
 router = APIRouter(prefix='/api/town', tags=['小镇公开接入'])
 account_router = APIRouter(prefix='/api/me', tags=['小镇访问额度'])
@@ -21,15 +20,16 @@ account_router = APIRouter(prefix='/api/me', tags=['小镇访问额度'])
 
 @account_router.get('/town-access-limits')
 def own_access_limits(request: Request, user=Depends(current_user)):
-    with request.app.state.database.connect() as db:
-        return get_limits(db,user['id'])
+    return town_access(request).own_limits(user['id'])
 
 
 @account_router.put('/town-access-limits')
 def update_access_limits(body: TownAccessLimits, request: Request, user=Depends(current_user)):
-    with request.app.state.database.connect(write=True,account_scope=user['id']) as db:
-        save_limits(db,user['id'],body)
-    return body
+    return town_access(request).update_limits(user['id'], body)
+
+
+def town_access(request):
+    return TownAccessService(request.app.state.database)
 
 
 def service(request):
@@ -37,12 +37,7 @@ def service(request):
 
 
 def target_row(request, target):
-    with request.app.state.database.connect() as db:
-        row = db.execute('''SELECT user_id,aic,identity_status,account_status
-                            FROM avatar_directory WHERE aic=? OR user_id=?''', (target, target)).fetchone()
-    if not row:
-        raise HTTPException(404, '公开分身不存在')
-    return dict(row)
+    return town_access(request).target(target)
 
 
 def context(request, aic='', visitor_session=''):
@@ -62,21 +57,7 @@ async def own_avatar(request: Request):
     except ManagementTaskError as exc:
         raise failure(exc) from None
     if principal.get('anonymous'):raise HTTPException(401,'识别本人分身需要登录；访客可直接访问公开分身')
-    return await asyncio.to_thread(bound_avatar,request.app.state.database,principal)
-
-
-def bound_avatar(database,principal):
-    # 已验签的外部主体尚无平台账户上下文，只按 issuer 和 subject 查找其绑定。
-    with service_database_access(), database.connect() as db:
-        owners = db.execute('''SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?
-          UNION SELECT user_id FROM oidc_identity_links WHERE issuer=? AND subject=?''',
-          (principal['issuer'], principal['subject'], principal['issuer'], principal['subject'])).fetchall()
-        if len(owners) != 1:
-            raise HTTPException(404, '当前统一身份尚未绑定分身；未自动创建账户')
-        row = db.execute('SELECT aic,identity_status FROM avatar_directory WHERE user_id=?', (owners[0]['user_id'],)).fetchone()
-    if not row:
-        raise HTTPException(404, '当前账户尚未创建分身')
-    return {'avatar_user_id': owners[0]['user_id'], 'avatar_aic': row['aic'], 'identity_status': row['identity_status']}
+    return await asyncio.to_thread(town_access(request).bound_avatar, principal)
 
 
 @router.get('/avatars/{target}')
@@ -93,23 +74,7 @@ def public_avatar(target: str, request: Request):
 
 @router.get('/avatars/{target}/acs')
 def completed_acs(target: str, request: Request):
-    """直接实体返回经核验的 Registry ACS；旧实体仍明确标记本地补齐来源。"""
-    row = target_row(request, target)
-    if row['identity_status'] != 'active' or row['account_status'] != 'active' or row['aic'].startswith('DEMO-'):
-        raise HTTPException(409, '正式分身当前不可用')
-    with service_database_access(), request.app.state.database.connect() as db:
-        published = db.execute('SELECT acs_document FROM avatar_published_acs WHERE user_id=? AND aic=?',
-                               (row['user_id'], row['aic'])).fetchone()
-    if not published:
-        raise HTTPException(409, '正式分身当前不可用')
-    from wit.acps.identity.acs import validate_registry_acs, AcsContractError
-    try:
-        document = json.loads(published['acs_document'])
-        validate_registry_acs(document)
-    except (AcsContractError, json.JSONDecodeError):
-        raise HTTPException(503, '本地完整 ACS 尚未就绪') from None
-    direct=document.get('entityMeta',{}).get('registrationMode')=='direct'
-    return {'source':'registry-verified' if direct else 'local-validated-copy','registry_updated':direct,'acs':document}
+    return town_access(request).completed_acs(target)
 
 
 class PublicTaskRequest(BaseModel):

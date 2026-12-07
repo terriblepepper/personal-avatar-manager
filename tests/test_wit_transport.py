@@ -268,6 +268,8 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
     from dataclasses import replace
 
     from avatar.profiles.entity_lifecycle import EntityLifecycleService
+    from avatar.conversation.identity_repository import ConversationIdentityRepository
+    from avatar.protocols.registration.lifecycle import RegistrationLifecycle
     from avatar.protocols.errors import RegistrationPending
     from avatar.protocols.identity.atr_config import read_atr_config
     from avatar.protocols.identity.document import LocalEntityDirectory
@@ -296,8 +298,8 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
     app.state.platform_certificate = platform
 
     with db.connect(write=True, account_scope=uid) as conn:
-        conn.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-                      VALUES(?,'DEMO-fixture','{}','{}','now','now','now')""", (uid,))
+        conn.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                      VALUES(?,'DEMO-fixture','{}','{}',now(),now(),now())""", (uid,))
 
     async def renew(config, aic, action, *, expected_certificate):
         assert config.paths.acs_path == system.paths.acs
@@ -321,7 +323,8 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
         }
 
     monkeypatch.setattr('avatar.runtime.platform_certificate.maintain_registered', renew)
-    lifecycle = EntityLifecycleService(db, settings, runner=SimpleNamespace(advance=register))
+    lifecycle = EntityLifecycleService(db, settings, RegistrationLifecycle(db, settings=settings),
+                                       ConversationIdentityRepository(), runner=SimpleNamespace(advance=register))
     app.state.entity_lifecycle = lifecycle
 
     def job(identifier):
@@ -384,7 +387,7 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
             assert tuple(job(identifier)) == ('done', 2)
             assert len(registration_calls) == 2
             with db.connect() as conn:
-                row = conn.execute('SELECT aic,certificate FROM avatar_records WHERE user_id=?', (uid,)).fetchone()
+                row = conn.execute('SELECT aic,certificate FROM avatars WHERE user_id=?', (uid,)).fetchone()
             assert row['aic'] == personal.aic
             assert json.loads(row['certificate'])['id'] == personal.state['active']['client']
 
@@ -392,13 +395,10 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
 
 
 def add_personal_identity(db, identity, owner):
-    from avatar.core.chat_messages import ensure_user_table
-
-    db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user','now')", (owner, owner))
-    ensure_user_table(db, owner)
-    db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-                  VALUES(?,?,'{}','{}','now','now','now')""", (owner, identity.aic))
-    db.execute("""INSERT INTO oidc_identities(issuer,subject,user_id,username)
+    db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user',now())", (owner, owner))
+    db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                  VALUES(?,?,'{}','{}',now(),now(),now())""", (owner, identity.aic))
+    db.execute("""INSERT INTO account_oidc_identities(issuer,subject,user_id,username)
                   VALUES('https://issuer.example.test',?,?,?)""", (owner, owner, owner))
     db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
 
@@ -410,12 +410,14 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
                         entity_aip_port_end=identity.port, system_aip_bind_address='127.0.0.1',
                         system_aip_public_url='https://127.0.0.1:10000/aip/rpc', town_public_enabled=True)
     chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
-    runtime = PersonalAipRuntime(settings, chat)
+    from avatar.conversation.loop.transport import TurnExecution
+    runtime = PersonalAipRuntime(settings, chat, turn_execution=TurnExecution())
     with pg_database.connect(write=True) as db:
         add_personal_identity(db, identity, 'owner')
 
     async def answer(*args, commit, **kwargs):
-        with pg_database.connect(write=True, account_scope='owner') as db:
+        from avatar.contracts.db import AccountScope
+        with pg_database.write(AccountScope('owner')) as db:
             commit(db, 'Synthetic response')
 
     monkeypatch.setattr(runtime.tasks, 'answer', answer)
@@ -472,7 +474,7 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
                     WHERE local_aic=? AND task_id='personal-task'""", (identity.aic,)).fetchone()
                 assert row['direct_peer'] == identity.aic
                 assert json.loads(row['document'])['status']['state'] == 'awaiting-completion'
-                db.execute("UPDATE oidc_identities SET username='renamed' WHERE user_id='owner'")
+                db.execute("UPDATE account_oidc_identities SET username='renamed' WHERE user_id='owner'")
             await runtime.sync()
             assert runtime.instances['owner'][1] is not agent
             assert runtime.instances['owner'][2].serving
@@ -524,9 +526,9 @@ def test_revoked_certificate_preserves_peer_audit_and_other_endpoints(tmp_path, 
                         entity_aip_port_end=max(first.port, second.port), system_aip_bind_address='127.0.0.1',
                         system_aip_public_url='https://127.0.0.1:10000/aip/rpc')
     chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
-    runtime = PersonalAipRuntime(settings, chat)
-    peer = PeerDialogueTasks(SimpleNamespace(database=pg_database), settings)
-    runtime.tasks.peer_dialogues = peer
+    dialogues = SimpleNamespace(database=pg_database, protocol_task=lambda *_: None)
+    peer = PeerDialogueTasks(dialogues, settings)
+    runtime = PersonalAipRuntime(settings, chat, peer_dialogues=peer)
     with pg_database.connect(write=True) as db:
         add_personal_identity(db, first, 'first')
 
@@ -535,9 +537,9 @@ def test_revoked_certificate_preserves_peer_audit_and_other_endpoints(tmp_path, 
             await runtime.sync()
             assert 'first' in runtime.instances
             with pg_database.connect(write=True) as db:
-                db.execute("""INSERT INTO agent_wire_results(command_id,local_aic,peer_aic,session_id,task_id,state,document)
-                              VALUES('cmd',?,?,'session','peer-task','working','{}')""", (first.aic, second.aic))
-                db.execute("UPDATE avatar_records SET identity_status='revoked' WHERE user_id='first'")
+                db.execute("""INSERT INTO agent_wire_results(command_id,local_aic,peer_aic,session_id,task_id,state,document,user_id)
+                              VALUES('cmd',?,?,'session','peer-task','working','{}','first')""", (first.aic, second.aic))
+                db.execute("UPDATE avatars SET identity_status='retired' WHERE user_id='first'")
                 add_personal_identity(db, second, 'second')
             first.state['certificates'][0]['status'] = 'revoked'
             (first.paths.certificates / 'atr-state.json').write_text(json.dumps(first.state))
@@ -556,7 +558,7 @@ def test_revoked_certificate_preserves_peer_audit_and_other_endpoints(tmp_path, 
 
             first.rotate()
             with pg_database.connect(write=True) as db:
-                db.execute("UPDATE avatar_records SET identity_status='active' WHERE user_id='first'")
+                db.execute("UPDATE avatars SET identity_status='active' WHERE user_id='first'")
             async def storage_offline(*args):
                 raise OSError('temporary test store failure')
             with monkeypatch.context() as patch:

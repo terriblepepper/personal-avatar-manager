@@ -97,7 +97,8 @@
 
 **通用记录**
 
-- `GET /api/records/{collection}`、`POST /api/records/{collection}/delete`。按 ID 或全选删除创建任务仅限已完成记录；身份维护仅限已完成或失败记录，跨状态混选不会部分删除。
+- `GET /api/records/{collection}` 读取本人记录。`POST /api/records/{collection}/delete` 隐藏本人选中的记录。
+- `GET /api/admin/records/{collection}` 和 `POST /api/admin/records/{collection}/delete` 要求管理员会话。创建任务仅能隐藏已完成记录，身份维护仅能隐藏已完成或失败记录。包含不符合条件记录的批次会整批拒绝。
 
 **管理后台**
 

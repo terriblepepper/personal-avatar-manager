@@ -8,7 +8,8 @@ from contextlib import nullcontext
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from avatar.contracts.profile_fields import public_profile
+from avatar.contracts.db import PublicReadScope, ServiceScope
+from avatar.profiles.repository import ProfileRepository
 from avatar.core.execution import run_blocking
 from avatar.models.effort import visible_output_config
 from avatar.models.platform_defaults import current as platform_model
@@ -49,7 +50,6 @@ GUIDANCE = {
         {'资料文件': '/files', '模型配置': '/models'},
     ),
 }
-DIRECTORY_FIELDS = ('name', 'avatar_name', 'bio', 'organization', 'specialty')
 UNSAFE_REPLY = re.compile(
     r'https?://|www\.|\]\s*\(|/platform-entry\b|[?&#](?:token|code|access_token|id_token)\s*=|'
     r'\bBearer\s+[\w.-]{8,}', re.I,
@@ -84,7 +84,7 @@ class SystemManagementService:
     def model(self, db=None):
         if self.model_client is None or self.vault is None:
             return {}
-        with (nullcontext(db) if db is not None else self.database.connect()) as connection:
+        with (nullcontext(db) if db is not None else self.database.read(ServiceScope('Read system model settings'))) as connection:
             return platform_model(connection, 'llm')
 
     @staticmethod
@@ -143,29 +143,14 @@ class SystemManagementService:
             paths = dict(reversed(tuple(paths.items())))
         base_url = self.base_url
         if db is not None or self.database is not None:
-            with (nullcontext(db) if db is not None else self.database.connect()) as connection:
+            with (nullcontext(db) if db is not None else self.database.read(PublicReadScope())) as connection:
                 base_url = public_base_url(connection, fallback=base_url).rstrip('/')
         links = {label: base_url + path for label, path in paths.items()}
         return {'text': text, 'webAppUrl': next(iter(links.values())), 'links': links}
 
     def directory(self, command, *, db=None):
-        with (nullcontext(db) if db is not None else self.database.connect()) as connection:
-            rows = connection.execute("""SELECT a.aic,a.profile FROM avatar_directory a JOIN users u ON u.id=a.user_id
-                WHERE a.identity_status='active' AND u.account_status='active' AND a.aic NOT LIKE 'DEMO-%'
-                ORDER BY a.aic""").fetchall()
-        query = command.query.casefold()
-        items, total = [], 0
-        for row in rows:
-            profile = public_profile(json.loads(row['profile']))
-            fields = {key: profile[key] for key in DIRECTORY_FIELDS if isinstance(profile.get(key), str)}
-            fields.setdefault('name', '')
-            fields.setdefault('avatar_name', '')
-            item = {'aic': row['aic'], **fields}
-            if query and not any(query in value.casefold() for value in item.values()):
-                continue
-            if command.offset <= total < command.offset + command.limit:
-                items.append({key: value[:500] for key, value in item.items()})
-            total += 1
+        items, total = ProfileRepository(self.database).public_directory_page(
+            command.query, command.offset, command.limit, db=db)
         text = '\n'.join(f"{item['name']} / {item['avatar_name']}（{item['aic']}）" for item in items)
         return {'text': text or '本页没有符合条件的公开分身。', 'items': items, 'total': total}
 

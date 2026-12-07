@@ -12,6 +12,7 @@ from avatar.profiles.schemas import SubmitRequest
 from avatar.contracts.profile_fields import catalog
 from avatar.core.performance import measure
 from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
 
 
 router = APIRouter()
@@ -41,7 +42,7 @@ def overview(request: Request, user=Depends(auth.current_user)):
     with measure('handler'):
         overview = request.app.state.service.overview(user["id"], access_scope=user["access_scope"])
     with measure('profile_serialize'):
-        return JSONResponse(overview)
+        return JSONResponse(jsonable_encoder(overview))
 
 
 # 职责：保存当前账户的个人资料草稿。

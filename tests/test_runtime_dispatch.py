@@ -4,6 +4,7 @@ import threading
 from types import SimpleNamespace
 
 from avatar.core.dispatch import Changes
+from avatar.runtime.ops_repository import OpsRepository, take_dispatch_batch
 from avatar.core.http_metrics import Minute
 from avatar.core.monitoring import PlatformMonitor
 from avatar.protocols.tasks.personal import PersonalTaskService
@@ -20,7 +21,7 @@ def test_dispatch_listens_for_commit_and_drains_preexisting_work(pg_database, mo
     unavailable.bind(('127.0.0.1', 0))
     bootstrap = f'127.0.0.1:{unavailable.getsockname()[1]}'
     invalidated = threading.Event()
-    changes = Changes(pg_database, str(tmp_path / 'absent.sock'), bootstrap, invalidated.set)
+    changes = Changes(pg_database, str(tmp_path / 'absent.sock'), bootstrap, invalidated.set, take_batch=take_dispatch_batch)
 
     def pending():
         with pg_database.connect() as db:
@@ -72,7 +73,7 @@ def test_dispatch_listens_for_commit_and_drains_preexisting_work(pg_database, mo
         assert not await asyncio.to_thread(pending)
         # Simulate an event committed by the previous process before it could acknowledge it.
         seed_backlog('index')
-        restarted = Changes(pg_database, '', '', lambda: None)
+        restarted = Changes(pg_database, '', '', lambda: None, take_batch=take_dispatch_batch)
         forward = restarted._forward
         batches = []
         async def lose_first_connection(payloads):
@@ -105,6 +106,7 @@ def test_updates_reauthenticates_and_stops_before_emitting_if_access_changes(mon
 
     from avatar.accounts.auth import current_user
     from avatar.api import update_routes
+    from avatar.contracts.db import ServiceScope
     from avatar.core.database_access import database_access
 
     initial_actor = dict(id='owner', role='admin', subject=None, verified_at=None,
@@ -115,9 +117,11 @@ def test_updates_reauthenticates_and_stops_before_emitting_if_access_changes(mon
     now = 0.
 
     @contextmanager
-    def connect():
-        scopes.append(database_access())
-        yield SimpleNamespace(execute=lambda *_: SimpleNamespace(fetchone=lambda: actor))
+    def read(scope):
+        scopes.append((database_access()[0], scope))
+        yield SimpleNamespace(query_one=lambda *_: actor)
+
+    authentication = ServiceScope("Authenticate session cookie")
 
     async def wait_for_event_or_timeout(event, timeout):
         nonlocal now
@@ -129,10 +133,10 @@ def test_updates_reauthenticates_and_stops_before_emitting_if_access_changes(mon
     monkeypatch.setattr(update_routes, 'asyncio',
                         SimpleNamespace(get_running_loop=lambda: loop, to_thread=asyncio.to_thread))
     monkeypatch.setattr(update_routes, 'wait_change', wait_for_event_or_timeout)
-    changes = Changes(None, '', '', lambda: None)
+    changes = Changes(None, '', '', lambda: None, take_batch=take_dispatch_batch)
     changes.set_ready('postgres', True)
     app = SimpleNamespace(state=SimpleNamespace(
-        changes=changes, database=SimpleNamespace(connect=connect),
+        changes=changes, database=SimpleNamespace(read=read),
         settings=SimpleNamespace(oidc_enabled=False, oidc_issuer=''),
     ))
     request = Request({'type': 'http', 'method': 'GET', 'path': '/api/updates', 'app': app,
@@ -153,7 +157,7 @@ def test_updates_reauthenticates_and_stops_before_emitting_if_access_changes(mon
                     changes.mark(('inbox', 'owner'))
                     assert await anext(stream) == 'event: change\ndata: ["inbox"]\n\n'
                     assert database_access() == ('owner', False)
-                    assert scopes == [(None, True), ('owner', True)]
+                    assert scopes == [(None, authentication), ('owner', authentication)]
                     changes.mark(('reviews',))
                     assert await anext(stream) == 'event: change\ndata: ["reviews"]\n\n'
 
@@ -162,7 +166,7 @@ def test_updates_reauthenticates_and_stops_before_emitting_if_access_changes(mon
                         changes.mark(('reviews',))
                     with pytest.raises(StopAsyncIteration):
                         await anext(stream)
-                    assert scopes == [(None, True)] + [('owner', True)] * 3
+                    assert scopes == [(None, authentication)] + [('owner', authentication)] * 3
                 assert not changes.watchers
             assert database_access() == (None, False)
 
@@ -191,12 +195,12 @@ def test_pure_postgres_http_lifespan_delivers_commits_and_stops(tmp_path, postgr
             changes.work['provision'].clear()
             with changes.watch(('reviews',), ('overview', 'owner')) as owner, changes.watch(('overview', 'other')) as other:
                 with database.connect(write=True) as db:
-                    db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2026')")
+                    db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user',now())")
                     db.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
-                                  VALUES('submission','owner','2026','{}','pending','2026')""")
+                                  VALUES('submission','owner',now(),'{}','pending',now())""")
                     db.execute("UPDATE profile_submissions SET status='approved' WHERE id='submission'")
-                    db.execute("""INSERT INTO provision_jobs(id,submission_id,status,updated_at)
-                                  VALUES('job','submission','queued','2026')""")
+                    db.execute("""INSERT INTO account_provision_jobs(id,user_id,submission_id,status,updated_at)
+                                  VALUES('job','owner','submission','queued',now())""")
                     await asyncio.sleep(.05)
                     assert not reviews.is_set() and not owner.is_set() and not changes.work['provision'].is_set()
                 await asyncio.wait_for(changes.work['provision'].wait(), 1)
@@ -209,7 +213,7 @@ def test_pure_postgres_http_lifespan_delivers_commits_and_stops(tmp_path, postgr
                 # A separately opened WIT/CLI pool discovers this schema's listener.
                 changes.work['provision'].clear()
                 with pg_database.connect(write=True) as db:
-                    db.execute("UPDATE provision_jobs SET status='waiting' WHERE id='job'")
+                    db.execute("UPDATE account_provision_jobs SET status='waiting' WHERE id='job'")
                     await asyncio.sleep(.05)
                     assert not changes.work['provision'].is_set() and not owner.is_set()
                 async with asyncio.timeout(1):
@@ -228,7 +232,7 @@ def test_standalone_wit_writes_no_outbox_and_relay_start_observes_commit(tmp_pat
 
     services = ApplicationServices.create(
         Settings(data_dir=tmp_path, database_url=postgres_url, kafka_bootstrap='127.0.0.1:1'))
-    relay = Changes(pg_database, '', '', lambda: None)
+    relay = Changes(pg_database, '', '', lambda: None, take_batch=take_dispatch_batch)
 
     async def check():
         listener = None
@@ -263,7 +267,7 @@ def test_standalone_wit_writes_no_outbox_and_relay_start_observes_commit(tmp_pat
 def test_monitor_restored_minute_is_counted_once(pg_database, monkeypatch):
     from avatar.core import monitoring
     monkeypatch.setattr(monitoring, 'time', lambda: 6000)
-    monitor = PlatformMonitor(pg_database, None, None)
+    monitor = PlatformMonitor(OpsRepository(pg_database), None, None)
     old = Minute()
     monitor._rollup([(99, old.totals())], 100, False)
     monitor.pending_until = 98
@@ -277,7 +281,7 @@ def test_monitor_restored_minute_is_counted_once(pg_database, monkeypatch):
     asyncio.run(monitor.persist_completed())
     assert [(key, value['requests']) for key, value in monitor.history] == [(99, 3)]
 
-    restarted = PlatformMonitor(pg_database, None, None)
+    restarted = PlatformMonitor(OpsRepository(pg_database), None, None)
     asyncio.run(restarted.persist_completed())
     assert [(key, value['requests']) for key, value in restarted.history] == [(99, 3)]
     rows = asyncio.run(restarted.read_routes(99, 1, 'GET /api/me'))
@@ -288,14 +292,48 @@ def test_monitor_restored_minute_is_counted_once(pg_database, monkeypatch):
 
 
 def test_empty_provision_claim_runs_off_loop(pg_database, monkeypatch):
-    original = pg_database.connect
-    caller_threads = []
-    def connect(*args, **kwargs):
-        caller_threads.append(threading.get_ident())
-        return original(*args, **kwargs)
-    monkeypatch.setattr(pg_database, 'connect', connect)
-    assert asyncio.run(ProvisionWorker(pg_database, None).once()) is False
-    assert caller_threads and threading.get_ident() not in caller_threads
+    transactions = []
+
+    def track(entry, method):
+        def call(*args, **kwargs):
+            writes = entry == 'write' or (entry == 'connect' and kwargs.get('write', False))
+            transactions.append((threading.get_ident(), writes))
+            return method(*args, **kwargs)
+        return call
+
+    for entry in ('connect', 'read', 'write'):
+        monkeypatch.setattr(pg_database, entry, track(entry, getattr(pg_database, entry)))
+    from avatar.conversation.identity_repository import ConversationIdentityRepository
+    from avatar.profiles.provision_repository import ProfileProvisionLifecycle
+
+    profiles = ProfileProvisionLifecycle(pg_database, ConversationIdentityRepository())
+    assert asyncio.run(ProvisionWorker(pg_database, None, profiles).once()) is False
+    assert transactions
+    assert all(thread != threading.get_ident() for thread, _ in transactions)
+    assert not any(writes for _, writes in transactions)
+
+
+def test_provision_claim_skips_an_account_locked_by_another_transaction(pg_database):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from avatar.conversation.identity_repository import ConversationIdentityRepository
+    from avatar.profiles.provision_repository import ProfileProvisionLifecycle
+
+    lifecycle = ProfileProvisionLifecycle(pg_database, ConversationIdentityRepository())
+    with pg_database.pool.connection() as connection:
+        for owner, seconds in (('first', 2), ('second', 1)):
+            connection.execute("""INSERT INTO users(id,username,password,role,created_at)
+                VALUES(%s,%s,'fixture','user',now())""", (owner, owner))
+            connection.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
+                VALUES(%s,%s,now(),'{}','approved',now())""", (owner, owner))
+            connection.execute("""INSERT INTO account_provision_jobs(id,user_id,submission_id,status,updated_at)
+                VALUES(%s,%s,%s,'queued',now()-(%s * interval '1 second'))""", (owner, owner, owner, seconds))
+    with ThreadPoolExecutor() as worker, pg_database.pool.connection() as connection:
+        connection.execute("SELECT id FROM users WHERE id='first' FOR UPDATE")
+        job, _ = worker.submit(lifecycle.claim_provisioning).result(timeout=3)
+        assert job['user_id'] == 'second'
+        first, second = connection.execute("SELECT status FROM account_provision_jobs ORDER BY id").fetchall()
+        assert (first, second) == (('queued',), ('running',))
 
 
 def test_expired_guest_hidden_before_bounded_cleanup(pg_database, monkeypatch):
@@ -315,16 +353,16 @@ def test_expired_guest_hidden_before_bounded_cleanup(pg_database, monkeypatch):
 
     monkeypatch.setattr(memory, 'remove', remove_after_new_turn)
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2000')")
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-            VALUES ('owner','owner','{}','{}','x','x','x')""")
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2000-01-01T00:00:00Z')")
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES ('owner','owner','{}','{}',now(),now(),now())""")
         for session in ('stale', 'refreshed'):
             db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
-                VALUES(?,'owner','acps','owner','visitor','town-guest','guest','2000','2000')""", (session,))
+                VALUES(?,'owner','acps','owner',NULL,'town-guest','guest','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z')""", (session,))
         for task in ('one', 'two', 'three'):
-            db.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
-                VALUES('owner','town-http#guest:key','','session',?,?,'{"sentAt":"2000-01-01"}')""", (task, task))
-        row = service.task_row(db, ('owner','town-http#guest:key','','session','two'))
+            db.execute("""INSERT INTO avatar_aip_tasks(user_id,local_aic,peer_aic,group_id,session_id,task_id,command_id,document,is_guest,sent_at)
+                VALUES('owner','owner','town-http#guest:key','','session',?,?,'{"sentAt":"2000-01-01T00:00:00Z"}',true,'2000-01-01T00:00:00Z')""", (task, task))
+        row = service.task_row(db, ('owner','town-http#guest:key','','session','two'), 'owner')
         assert row is None
     service.expire_guests(batch_size=2)
     with pg_database.connect() as db:
@@ -398,7 +436,7 @@ def test_committed_certificate_request_wakes_worker_after_client_disconnect(monk
 
 def test_provision_worker_retries_startup_recovery(monkeypatch):
     from psycopg import OperationalError
-    worker = ProvisionWorker(object(), None)
+    worker = ProvisionWorker(object(), None, None)
     attempts = []
     resumed = asyncio.Event()
 

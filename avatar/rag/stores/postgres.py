@@ -1,143 +1,97 @@
-"""Owner-scoped PostgreSQL vector storage and hybrid document retrieval."""
-from collections import Counter, OrderedDict, defaultdict
+"""Stage document chunks and rank only current authorized publications."""
+from collections import Counter, defaultdict
 from contextlib import nullcontext
 import hashlib
-import heapq
 import json
-from threading import Lock
-from time import monotonic
-from weakref import WeakValueDictionary
-from sys import getsizeof
-from itertools import chain, groupby
-from math import log
 
-import numpy as np
 from psycopg.types.json import Jsonb
+
+from avatar.contracts.db import AccountScope, StatementSpec
+from avatar.rag.access import read_scope
+from avatar.files.formats import TYPES
 from avatar.rag.stores.tokenization import tokens
 
 
-def _cache_bytes(value):
-    """Conservative size for cached tuples, JSON, BM25 state and owning NumPy arrays."""
-    size = getsizeof(value)
-    if isinstance(value, dict):
-        size += sum(_cache_bytes(k) + _cache_bytes(v) for k, v in value.items())
-    elif isinstance(value, (tuple, list)):
-        size += sum(_cache_bytes(v) for v in value)
-    return size
+_STAGE_DIMENSION = StatementSpec('rag_stage_dimension', """
+    SELECT cardinality(embedding) AS dimension FROM file_rag_vector_stage
+    WHERE user_id=%s AND collection=%s AND embedding IS NOT NULL LIMIT 1
+""")
+_STAGE_VECTORS = StatementSpec('rag_stage_vectors', """
+    INSERT INTO file_rag_vector_stage
+        (user_id,collection,record_id,source,file_id,vector_document,vector_metadata,embedding)
+    SELECT %s,%s,node_id,source,file_id,document,metadata,embedding
+    FROM jsonb_to_recordset(%s::jsonb) AS v(
+        node_id text,source text,file_id text,document text,metadata jsonb,embedding real[]
+    )
+    ON CONFLICT(user_id,collection,record_id) DO UPDATE SET
+        vector_document=excluded.vector_document,vector_metadata=excluded.vector_metadata,
+        embedding=excluded.embedding,version=file_rag_vector_stage.version+1
+    WHERE file_rag_vector_stage.embedding IS NULL
+""")
+_STAGE_DELETE = StatementSpec('rag_stage_delete_vectors', """
+    DELETE FROM file_rag_vector_stage
+    WHERE user_id=%s AND collection=%s AND record_id=ANY(%s::text[])
+""")
+_STAGE_CONTAINS = StatementSpec('rag_stage_contains_vectors', """
+    SELECT count(*) AS found FROM file_rag_vector_stage
+    WHERE user_id=%s AND collection=%s AND embedding IS NOT NULL AND record_id=ANY(%s::text[])
+""")
+_COMPLETE = StatementSpec('rag_complete_publications', """
+    SELECT n.source,n.file_id
+    FROM file_rag_nodes n JOIN file_rag_documents d USING (user_id,source,file_id)
+    LEFT JOIN file_rag_vectors v ON v.user_id=n.user_id AND v.publication_id=d.active_publication
+        AND v.node_id=n.record_id AND v.source=n.source AND v.file_id=n.file_id
+    WHERE n.user_id=%s AND d.status='ready' AND d.collection<>''
+    GROUP BY n.source,n.file_id
+    HAVING min(n.ordinal)=0 AND max(n.ordinal)=count(*)-1 AND
+        bool_and(n.collection=d.collection AND v.embedding IS NOT NULL AND v.lexical_text IS NOT NULL)
+""")
+_PUBLISHED = """
+    FROM file_rag_vectors v
+    JOIN file_rag_publications p ON (p.user_id,p.id)=(v.user_id,v.publication_id)
+    JOIN file_rag_documents d ON (d.user_id,d.source,d.file_id)=(p.user_id,p.source,p.file_id)
+    WHERE v.user_id=%s AND p.collection=%s AND v.node_id=ANY(%s::text[])
+      AND (p.source,p.file_id)=(v.source,v.file_id) AND d.active_publication=p.id
+      AND d.status IN ('ready','partial') AND p.lexical_ready
+"""
+_METADATA = "coalesce(v.vector_metadata,v.lexical_metadata::jsonb)"
+_TEXT = "coalesce(v.vector_document,v.lexical_text)"
 
 
-class _SearchCorpus:
-    """Inverted postings and dense block positions for one previously authorized snapshot."""
-
-    def __init__(self, rows, versions):
-        self.rows = rows
-        stamps = {key: (vector, lexical) for key, vector, lexical in versions}
-        self.versions = {row['id']: (i, *stamps[row['id']]) for i, row in enumerate(rows)}
-        postings = defaultdict(list)
-        lengths = []
-        for index, row in enumerate(rows):
-            terms = row.pop('tokens')
-            words = (terms.split() if terms is not None else
-                     tokens(row['metadata']['filename'] + ' ' + row['metadata']['section'] + ' ' + row['text']))
-            words = words or ['_']
-            lengths.append(len(words))
-            for word, count in Counter(words).items():
-                postings[word].append((index, count))
-        self.lengths = np.asarray(lengths, dtype=np.int64)
-        self.postings = {word: np.asarray(entries, dtype=np.int32) for word, entries in postings.items()}
-
-    def select(self, versions):
-        indices = []
-        for key, vector, lexical in versions:
-            entry = self.versions.get(key)
-            if entry is None or entry[1] != vector or entry[2] != lexical:
-                return None
-            indices.append(entry[0])
-        return sorted(indices)
-
-    def lexical_ranks(self, indices, queries):
-        # BM25Plus with delta=0. Document frequencies and average length belong to this exact scope.
-        count = len(indices)
-        lengths = self.lengths[indices]
-        normalizer = 1.5 * (0.25 + 0.75 * lengths / (int(lengths.sum()) / count))
-        positions = None
-        if count != len(self.rows):
-            positions = np.full(len(self.rows), -1, dtype=np.intp)
-            positions[indices] = np.arange(count)
-        for query in queries:
-            scores = np.zeros(count)
-            for word in tokens(query):
-                posting = self.postings.get(word)
-                if posting is None:
-                    continue
-                docs, freq = posting.T
-                if positions is not None:
-                    docs = positions[docs]
-                    visible = docs >= 0
-                    docs, freq = docs[visible], freq[visible]
-                    if not len(docs):
-                        continue
-                scores[docs] += log((count + 1) / len(docs)) * (freq * 2.5 / (normalizer[docs] + freq))
-            ranked = np.argsort(-scores, kind='stable')[:36]
-            yield [self.rows[indices[i]]['id'] for i in ranked if scores[i] > 0]
+def _metadata_filter(plan):
+    clauses, params = [], []
+    if plan.file_ids:
+        clauses.append('v.file_id=ANY(%s::text[])')
+        params.append(plan.file_ids)
+    if plan.source:
+        clauses.append('v.source=%s')
+        params.append(plan.source)
+    for key in ('filename', 'section'):
+        value = getattr(plan, key)
+        if value:
+            clauses.append(f"strpos(lower({_METADATA}->>'{key}'),lower(%s))>0")
+            params.append(value)
+    if plan.file_type:
+        allowed = [ext[1:] for ext, mime in TYPES.items()
+                   if plan.file_type in (ext[1:], mime.partition('/')[0])]
+        clauses.append(f"lower(regexp_replace({_METADATA}->>'filename','^.*[.]',''))=ANY(%s::text[])")
+        params.append(allowed)
+    page = f"nullif(({_METADATA}->>'page')::integer,0)"
+    if plan.page_start:
+        clauses.append(page + '>=%s')
+        params.append(plan.page_start)
+    if plan.page_end:
+        clauses.append(page + '<=%s')
+        params.append(plan.page_end)
+    return ''.join(' AND ' + clause for clause in clauses), params
 
 
 class PostgresFiles:
     def __init__(self, database):
         self.database = database
-        self._cache = OrderedDict()
-        self._bytes = 0
-        self._peak_bytes = 0
-        self._corpus_lookups = 0
-        self._corpus_hits = 0
-        self._lock = Lock()
-        self._loads = WeakValueDictionary()
 
     def close(self):
-        with self._lock:
-            self._cache.clear()
-            self._bytes = 0
-
-    def cache_stats(self):
-        with self._lock:
-            return {'bytes': self._bytes, 'peak_bytes': self._peak_bytes,
-                    'corpus_lookups': self._corpus_lookups, 'corpus_hits': self._corpus_hits}
-
-    def _lookup(self, key):
-        with self._lock:
-            entry = self._cache.get(key)
-            fresh = entry is not None and monotonic() - entry[0] < 300
-            if key[0] == 'corpus' and len(key) == 4:
-                self._corpus_lookups += 1
-                self._corpus_hits += int(fresh)
-            if fresh:
-                self._cache.move_to_end(key)
-                return entry[1]
         return None
-
-    def _load_lock(self, key):
-        # Concurrent cold requests share the build; idle scopes retain no locks.
-        with self._lock:
-            lock = self._loads.get(key)
-            if lock is None:
-                lock = self._loads[key] = Lock()
-            return lock
-
-    def _remember(self, key, data, size):
-        budget = 96 * 1024**2
-        size += _cache_bytes(key) + 256
-        if size > budget:
-            return
-        with self._lock:
-            previous = self._cache.pop(key, None)
-            if previous is not None:
-                self._bytes -= previous[2]
-            while self._bytes + size > budget:
-                _, (_, _, removed) = self._cache.popitem(last=False)
-                self._bytes -= removed
-            self._cache[key] = (monotonic(), data, size)
-            self._bytes += size
-            self._peak_bytes = max(self._peak_bytes, self._bytes)
 
     @staticmethod
     def pack(source,file_id,filename,rows,vectors,coverage):
@@ -158,159 +112,106 @@ class PostgresFiles:
         dimension = len(vectors[0])
         if not dimension or any(len(vector) != dimension for vector in vectors):
             raise ValueError('Inconsistent embedding dimension')
-        with self.database.connect(write=True, account_scope=user_id) as db:
-            previous = db.execute("""SELECT cardinality(embedding) FROM rag_vector_records
-                WHERE user_id=? AND collection=? LIMIT 1""", (user_id, name)).fetchone()
-            if previous and previous[0] != dimension:
+        values = [
+            {'node_id': key, 'document': text, 'source': meta['source'], 'file_id': meta['file_id'],
+             'metadata': meta, 'embedding': list(map(float, vector))}
+            for key, meta, text, vector in zip(ids, metadata, documents, vectors, strict=True)
+        ]
+        with self.database.write(AccountScope(user_id)) as db:
+            previous = db.query_one(_STAGE_DIMENSION, (user_id, name))
+            if previous is not None and previous['dimension'] != dimension:
                 raise ValueError('Embedding dimension differs from existing collection')
-            with db.raw.cursor() as cursor:
-                cursor.executemany("""INSERT INTO account_record_rag_vector_records
-                    (user_id,collection,record_id,document,metadata,embedding)
-                    VALUES(%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
-                    ((user_id, name, key, text, Jsonb(meta), [float(value) for value in vector])
-                     for key, meta, text, vector in zip(ids, metadata, documents, vectors, strict=True)))
+            db.execute(_STAGE_VECTORS, (user_id, name, Jsonb(values)))
 
-    def delete_in(self, db, user_id, name, ids):
+    @staticmethod
+    def delete_in(db, user_id, name, ids):
         if ids:
-            db.execute("""DELETE FROM rag_vector_records WHERE user_id=? AND collection=?
-                AND record_id=ANY(?::text[])""", (user_id, name, ids))
+            db.execute(_STAGE_DELETE, (user_id, name, ids))
 
-    def records(self, user_id, name, ids, connection=None):
-        if not ids:
-            return []
-        with (nullcontext(connection) if connection is not None else self.database.connect()) as db:
-            rows = db.execute("""SELECT v.record_id,v.document,v.metadata,l.tokens,v.xmin::text FROM account_record_rag_vector_records v
-                LEFT JOIN account_record_rag_lexical_records l USING (user_id,collection,record_id)
-                WHERE v.user_id=? AND v.collection=? AND v.record_id=ANY(?::text[]) ORDER BY v.record_id""",
-                (user_id, name, list(ids)))
-            return [dict(id=key, text=text, metadata=meta, tokens=terms, version=version)
-                    for key, text, meta, terms, version in rows]
-
-    def complete_publications(self, db, owner):
-        """Return documents with a contiguous manifest and all of its stored vectors."""
-        return {tuple(row) for row in db.execute("""SELECT n.source,n.file_id
-            FROM file_rag_nodes n JOIN file_rag_documents d USING (source,file_id,user_id)
-            LEFT JOIN rag_vector_records v ON (v.user_id,v.collection,v.record_id)=(n.user_id,n.collection,n.record_id)
-            WHERE n.user_id=? AND d.status='ready' AND d.collection<>''
-            GROUP BY n.source,n.file_id
-            HAVING min(n.ordinal)=0 AND max(n.ordinal)=count(*)-1
-                AND bool_and(n.collection=d.collection AND v.record_id IS NOT NULL)""", (owner,))}
+    @staticmethod
+    def complete_publications(db, owner):
+        return {(row['source'], row['file_id']) for row in db.query_all(_COMPLETE, (owner,))}
 
     def contains(self, user_id, name, ids, connection=None):
         if not name or not ids:
             return False
-        with (nullcontext(connection) if connection is not None else self.database.connect()) as db:
-            found = db.execute("""SELECT count(*) FROM rag_vector_records WHERE user_id=?
-                AND collection=? AND record_id=ANY(?::text[])""", (user_id, name, list(ids))).fetchone()[0]
+        with (nullcontext(connection) if connection is not None else self.database.read(read_scope())) as db:
+            found = db.query_one(_STAGE_CONTAINS, (user_id, name, list(ids)))['found']
         return found == len(set(ids))
 
-    @staticmethod
-    def _read_dense_block(db, user_id, name, ids):
-        # Each non-null one-dimensional REAL[] has a 20-byte wire header, then (length, value) pairs.
-        cell = np.dtype([('length', '>i4'), ('value', '>f4')])
-        with db.raw.cursor(binary=True) as cursor:
-            cursor.execute("""SELECT record_id,array_send(embedding) FROM rag_vector_records
-                WHERE user_id=%s AND collection=%s AND record_id=ANY(%s::text[])""", (user_id, name, ids))
-            batch = dict(cursor.fetchall())
-        matrix = np.array([np.frombuffer(batch[key], dtype=cell, offset=20)['value']
-                           for key in ids], dtype=np.float32)
-        return ids, matrix, np.sqrt(np.einsum('ij,ij->i', matrix, matrix, dtype=np.float64))
-
-    def _dense_block(self, db, user_id, name, rows, indices):
-        key = (user_id, name, tuple((row['id'], row['version']) for row in rows))
-        block = self._lookup(key)
-        if len(indices) < len(rows):
-            if block is not None:
-                ids, matrix, norms = block
-                return [ids[i] for i in indices], matrix[indices], norms[indices]
-            # Never load a row outside the active snapshot's allowlist and metadata filter.
-            rows = [rows[i] for i in indices]
-            key = (user_id, name, tuple((row['id'], row['version']) for row in rows))
-            block = self._lookup(key)
-        if block is None:
-            with self._load_lock(key):
-                block = self._lookup(key)
-                if block is None:
-                    block = self._read_dense_block(db, user_id, name, [row['id'] for row in rows])
-                    self._remember(key, block, _cache_bytes(block))
-        return block
-
-    def _dense_ranks(self, db, user_id, name, corpus, indices, vectors):
-        if not vectors:
+    def search(self, user_id, name, identifiers, queries, vectors, plan, limit=12, *, connection=None):
+        if not identifiers:
             return []
-        queries = np.asarray(vectors, dtype=np.float64)
-        ranks = [[] for _ in vectors]
-        for block_number, selected in groupby(indices, key=lambda i: i // 256):
-            start = block_number * 256
-            local = [i - start for i in selected]
-            ids, matrix, norms = self._dense_block(db, user_id, name, corpus.rows[start:start + 256], local)
-            dots = np.einsum('ij,kj->ki', matrix, queries, dtype=np.float64)
-            scores = np.divide(dots, norms, out=np.zeros_like(dots), where=norms!=0)
-            for index, values in enumerate(scores):
-                ranks[index] = heapq.nsmallest(36, chain(ranks[index], zip(-values, ids)))
-        return [[key for _, key in ranking] for ranking in ranks]
+        with (nullcontext(connection) if connection is not None else self.database.read(read_scope())) as db:
+            return self.search_in(db, user_id, name, identifiers, queries, vectors, plan, limit)
 
-    def _corpus(self, db, user_id, name, identifiers):
-        with db.raw.cursor() as cursor:
-            cursor.execute("""SELECT v.record_id, v.xmin::text, l.xmin::text FROM account_record_rag_vector_records v
-                LEFT JOIN account_record_rag_lexical_records l USING (user_id,collection,record_id)
-                WHERE v.user_id=%s AND v.collection=%s AND v.record_id=ANY(%b::text[]) ORDER BY v.record_id""",
-                (user_id, name, list(identifiers)))
-            versions = cursor.fetchall()
-        if not versions:
-            return None, []
-        # The latest superset handles narrowed permissions; exact scopes also survive alternating conversations.
-        recent = ('recent-corpus', user_id, name)
-        latest = self._lookup(recent)
-        key = ('corpus', user_id, name, hash(tuple(versions)))
-        candidates = (latest, key) if latest is not None and latest != key else (key,)
-        for candidate in candidates:
-            corpus = self._lookup(candidate)
-            if corpus is not None:
-                indices = corpus.select(versions)
-                if indices is not None:
-                    if candidate != latest:
-                        self._remember(recent, candidate, _cache_bytes(candidate))
-                    return corpus, indices
-        with self._load_lock(key):
-            current = self._lookup(key)
-            if current is not None:
-                indices = current.select(versions)
-                if indices is not None:
-                    return current, indices
-            rows = self.records(user_id, name, [row[0] for row in versions], db)
-            corpus = _SearchCorpus(rows, versions)
-            self._remember(key, corpus, _cache_bytes(vars(corpus)))
-            self._remember(recent, key, _cache_bytes(key))
-            return corpus, list(range(len(rows)))
-
-    def search(self, user_id, name, identifiers, queries, vectors, plan, limit=12):
-        with self.database.connect() as db:
-            db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-            corpus, indices = self._corpus(db, user_id, name, identifiers)
-            if not indices:
-                return []
-            if plan.model_dump(exclude={'query', 'alternatives'}, exclude_defaults=True):
-                indices = [i for i in indices if plan.matches(corpus.rows[i]['metadata'])]
-                if not indices:
-                    return []
-            ranks = self._dense_ranks(db, user_id, name, corpus, indices, vectors)
-        ranks.extend(corpus.lexical_ranks(indices, queries))
-        allowed = {corpus.rows[i]['id']: corpus.rows[i] for i in indices}
-        parent_sizes = Counter((row['metadata']['file_id'], row['metadata']['parent']) for row in allowed.values())
-        scores = defaultdict(float)
-        for rank in ranks:
-            for position,identifier in enumerate(rank,1):scores[identifier]+=1/(60+position)
-        parent_hits = Counter((allowed[i]['metadata']['file_id'], allowed[i]['metadata']['parent']) for i in scores)
-        chosen=[];parents=set();seen=set()
-        for identifier in sorted(scores,key=scores.get,reverse=True):
-            row=allowed[identifier];metadata=row['metadata'];parent=(metadata['file_id'],metadata['parent'])
-            if parent in parents:continue
-            parents.add(parent)
+    @staticmethod
+    def search_in(db, user_id, name, identifiers, queries, vectors, plan, limit):
+        metadata_sql, metadata_params = _metadata_filter(plan)
+        base = (user_id, name, list(identifiers), *metadata_params)
+        rank_sets = []
+        for query in queries:
+            terms = ' | '.join(dict.fromkeys(tokens(query)[:64]))
+            if not terms:
+                continue
+            lexical = StatementSpec('rag_rank_passages', f"""
+                SELECT v.node_id AS id,v.publication_id,{_TEXT} AS text,{_METADATA} AS metadata,
+                    ts_rank_cd(v.tsv,to_tsquery('simple',%s)) AS score
+                {_PUBLISHED}{metadata_sql} AND v.tsv @@ to_tsquery('simple',%s)
+                ORDER BY score DESC,v.node_id LIMIT 36
+            """)
+            rank_sets.append(db.query_all(lexical, (terms, *base, terms)))
+        by_metadata = _PUBLISHED.replace('    WHERE', """
+    CROSS JOIN (SELECT %s::real[] AS vector) query
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(sum(a::double precision * b) / NULLIF(sqrt(
+            sum(a::double precision * a) * sum(b::double precision * b)),0),0) AS score
+        FROM unnest(v.embedding, query.vector) parts(a,b)
+    ) ranks
+    WHERE""", 1)
+        dense = StatementSpec('rag_rank_vectors', f"""
+            SELECT v.node_id AS id,v.publication_id,{_TEXT} AS text,{_METADATA} AS metadata,ranks.score
+            {by_metadata}{metadata_sql} AND cardinality(v.embedding)=cardinality(query.vector)
+            ORDER BY ranks.score DESC,v.node_id LIMIT 36
+        """)
+        for vector in vectors:
+            rank_sets.append(db.query_all(dense, (list(vector), *base)))
+        allowed, scores = {}, defaultdict(float)
+        for rank in rank_sets:
+            for position,row in enumerate(rank, 1):
+                allowed[row['id']] = row
+                scores[row['id']] += 1/(60+position)
+        if not scores:
+            return []
+        parents = {(row['publication_id'], row['metadata']['parent']) for row in allowed.values()}
+        grouped = StatementSpec('rag_rank_parent_sizes', f"""
+            SELECT v.publication_id,{_METADATA}->>'parent' AS parent,count(*) AS count
+            {_PUBLISHED}{metadata_sql}
+            AND (v.publication_id,{_METADATA}->>'parent') IN (SELECT * FROM unnest(%s::text[],%s::text[]))
+            GROUP BY v.publication_id,{_METADATA}->>'parent'
+        """)
+        publications, parent_ids = map(list, zip(*parents, strict=True))
+        sizes = {(item['publication_id'], item['parent']): item['count']
+                 for item in db.query_all(grouped, (*base, publications, parent_ids))}
+        hits = Counter((row['publication_id'],row['metadata']['parent']) for row in allowed.values())
+        chosen, seen_parents, seen = [], set(), set()
+        for identifier in sorted(scores, key=scores.get, reverse=True):
+            row = allowed[identifier]
+            metadata = row['metadata']
+            parent = (row['publication_id'], metadata['parent'])
+            if parent in seen_parents:
+                continue
+            seen_parents.add(parent)
             # 同一父块多数子块命中时提升为父块，否则扩展到相邻子块上下文。
-            text=metadata['parent_text'] if parent_sizes[parent]>1 and parent_hits[parent]/parent_sizes[parent]>=.6 else metadata['context']
-            identity=(metadata['file_id'],text)
-            if identity in seen:continue
-            seen.add(identity);chosen.append({'text':text,'metadata':{**metadata,'chunk':metadata['ordinal'],'score':scores[identifier],'matched_text':row['text'],'retrieval':'postgres_bm25_rrf'}})
-            if len(chosen)>=limit:break
+            size = sizes.get(parent, 1)
+            source = 'parent_text' if size>1 and hits[parent]/size>=.6 else 'context'
+            text = metadata[source]
+            identity = (metadata['file_id'], text)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            chosen.append({'text':text,'metadata':{**metadata,'chunk':metadata['ordinal'],
+                'score': scores[identifier], 'matched_text':row['text'],'retrieval':'postgres_fts_rrf'}})
+            if len(chosen)>=limit:
+                break
         return chosen

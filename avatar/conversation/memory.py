@@ -5,7 +5,11 @@ import logging
 import asyncio
 import json
 from contextlib import ExitStack, nullcontext
-from avatar.core.chat_messages import existing_user_table, message_query
+from avatar.contracts.db import AccountScope, PairAccountScope, ServiceScope
+from avatar.conversation import repository as repo
+from avatar.conversation.repository import ConversationRepository
+from avatar.conversation.timestamps import iso_time, lease_time
+from avatar.conversation import message_repository
 from avatar.core.execution import run_blocking, check_execution_async, check_execution
 from avatar.core.tokens import estimate
 from avatar.models.usage import insert_usage
@@ -20,6 +24,8 @@ from avatar.core.db import now, dump
 from avatar.core.user_storage import ConversationBlobs
 from avatar.conversation.loop.store import RunStore
 from avatar.files.conversation.attachments import ChatFiles
+from avatar.files.repository import FilesRepository
+from avatar.profiles.identity_repository import previous_aics
 from avatar.models.client import accumulate_usage
 
 
@@ -52,7 +58,7 @@ class ConversationMemory:
     # 输入：user_id、channel、target_aic、caller_id、platform 定义作用域；conversation_id 指定已有会话，create 控制新建。
     # 结果与约束：返回会话字典；范围不符统一 404，默认会话 ID 稳定，限制每账户 200 个会话；未来协议调用者必须已认证。
     def scope(self, user_id, channel, target_aic, conversation_id=None, *,
-              caller_id=None, platform='web', title='新会话', create=False):
+              caller_id=None, platform='web', title='新会话', title_source='pending', create=False):
         # 未来协议适配器必须传入已经认证的调用者身份；
         # 不能直接信任未经核验 HTTP 请求中的 caller_id 或 platform。
         caller_id = caller_id or user_id
@@ -60,15 +66,12 @@ class ConversationMemory:
         conversation_id = conversation_id or (self.default_id(user_id,channel,target_aic,caller_id,platform)
                                                if default else str(uuid.uuid4()))
         def lookup(db):
-            row = db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?', (conversation_id,user_id)).fetchone()
+            row = repo.conversation(db, user_id, conversation_id)
             if not row and default:
                 # 多次正式重注册仍沿迁移链寻找原默认会话；UNION 去重也避免异常循环。
-                for previous in db.execute('''WITH RECURSIVE previous(old_aic) AS (
-                    SELECT old_aic FROM avatar_identity_changes WHERE user_id=? AND new_aic=?
-                    UNION SELECT c.old_aic FROM avatar_identity_changes c JOIN previous p ON c.new_aic=p.old_aic
-                    WHERE c.user_id=?) SELECT old_aic FROM previous''', (user_id,target_aic,user_id)):
-                    previous_id = self.default_id(user_id,channel,previous['old_aic'],caller_id,platform)
-                    row = db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?', (previous_id,user_id)).fetchone()
+                for previous in previous_aics(db, user_id, target_aic):
+                    previous_id = self.default_id(user_id,channel,previous,caller_id,platform)
+                    row = repo.conversation(db, user_id, previous_id)
                     if row:
                         break
             if row:
@@ -76,26 +79,25 @@ class ConversationMemory:
                     raise HTTPException(404, '会话不存在')
             return row
 
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(user_id)) as db:
             row = lookup(db)
         if row:
             return dict(row)
         if not (default or create):
             raise HTTPException(404, '会话不存在')
-        with self.database.connect(write=True, account_scope=user_id) as db:
+        with self.database.write(AccountScope(user_id)) as db:
             row = lookup(db)
             if row:
                 return dict(row)
-            if db.execute("SELECT COUNT(*) FROM chat_conversations WHERE user_id=? AND channel!='peer' AND platform=?", (user_id,platform)).fetchone()[0] >= 200:
+            if repo.platform_conversation_count(db, user_id, platform) >= 200:
                 raise HTTPException(409, '会话已达 200 个，请删除不需要的会话')
-            db.execute('INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
-                       (conversation_id,user_id,channel,target_aic,caller_id,platform,'默认会话' if default else title,now(),now()))
+            caller_user_id = caller_id if platform in ('web', 'dingdang') else None
+            row = repo.create_conversation(db, (
+                conversation_id, user_id, channel, target_aic, caller_id, caller_user_id, platform,
+                '默认会话' if default else title, title_source,
+            ))
             if default and platform == 'web' and caller_id == user_id:
-                table = existing_user_table(db, user_id)
-                if table is not None:
-                    message_query(db, table, 'UPDATE {messages} SET conversation_id=? WHERE channel=? AND conversation_id IS NULL',
-                                  (conversation_id,channel))
-            row = db.execute('SELECT * FROM chat_conversations WHERE id=? AND user_id=?', (conversation_id,user_id)).fetchone()
+                message_repository.rehome_messages(db, user_id, channel, conversation_id)
             if platform=='web' and row['parent_id'] is None:
                 ConversationBlobs(self.database).workspace(user_id,conversation_id,create=True)
         return dict(row)
@@ -104,101 +106,81 @@ class ConversationMemory:
     # 输入：user_id 为当前账户，channel 为已确定的对话频道。
     # 结果与约束：按更新时间返回会话元数据及父子消息总数，排除摘要正文与租约；内部平台子会话不列为公共会话。
     def list(self, user_id, channel, *, db=None):
-        with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            table = existing_user_table(db, user_id)
-            if table is None:
-                rows = db.execute("""SELECT c.*,0 AS message_count FROM chat_conversations c
-                    WHERE user_id=? AND channel=? AND platform='web' AND caller_id=? ORDER BY updated_at DESC""",
-                    (user_id,channel,user_id)).fetchall()
-            else:
-                rows = message_query(db, table, """
-                    WITH conversations AS MATERIALIZED (
-                        SELECT * FROM chat_conversations
-                        WHERE user_id=? AND channel=? AND platform='web' AND caller_id=?
-                    ), sources AS (
-                        SELECT id AS parent,id AS child FROM conversations
-                        UNION ALL
-                        SELECT c.id,s.id FROM conversations c JOIN chat_conversations s ON s.parent_id=c.id
-                        WHERE s.user_id=?
-                    ), counts AS (
-                        SELECT s.parent, count(*) AS messages FROM sources s JOIN {messages} m ON m.conversation_id=s.child
-                        WHERE (m.task_event::jsonb->>'kind') IS DISTINCT FROM 'superseded' GROUP BY s.parent
-                    )
-                    SELECT c.*,coalesce(n.messages,0) AS message_count
-                    FROM conversations c LEFT JOIN counts n ON n.parent=c.id ORDER BY c.updated_at DESC
-                """, (user_id,channel,user_id,user_id)).fetchall()
+        with (nullcontext(db) if db is not None else self.database.read(AccountScope(user_id))) as db:
+            rows = message_repository.list_conversations(db, user_id, channel)
         return [{k:v for k,v in dict(row).items() if k not in ('summary','lease_until')} for row in rows]
 
     # 职责：原子获取会话处理租约以阻止重叠回答。
     # 输入：conversation_id 为已验证归属的会话 ID。
     # 结果与约束：只有过期租约可更新为未来 480 秒；认领失败返回 409，调用方必须在 finally 中释放。
-    def acquire(self, conversation_id, *, owner=None):
-        with self.database.connect(write=True, account_scope=owner) as db:
+    def acquire(self, conversation_id, *, owner):
+        with self.database.write(AccountScope(owner)) as db:
             current = time.time()
-            lease = current + 480
-            if not db.execute('UPDATE chat_conversations SET lease_until=? WHERE id=? AND lease_until<?', (lease,conversation_id,current)).rowcount:
+            row = repo.acquire_lease(db, owner, conversation_id, current + 480, current)
+            if not row:
                 raise HTTPException(409, '本会话上一条消息仍在处理，请等待完成')
-        return lease
+            return row['lease']
 
     # 职责：释放完成、失败或取消请求占用的会话租约。
     # 输入：conversation_id 为本次已成功获取租约的会话 ID。
     # 结果与约束：将 lease_until 置零，不删除消息或摘要。
-    def release(self, conversation_id, lease=None, *, owner=None):
-        with self.database.connect(write=True, account_scope=owner) as db:
+    def release(self, conversation_id, lease=None, *, owner):
+        with self.database.write(AccountScope(owner)) as db:
             if lease is None:
-                db.execute('UPDATE chat_conversations SET lease_until=0 WHERE id=?', (conversation_id,))
+                repo.forget_lease(db, owner, conversation_id)
             else:
                 # A final commit may already release this lease while its SSE source is closing.
-                db.execute('UPDATE chat_conversations SET lease_until=0 WHERE id=? AND lease_until=?', (conversation_id,lease))
+                ConversationRepository.release_lease(db, owner, conversation_id, lease)
+
+    def expired_guest_conversations(self, cutoff, epoch_now, batch_size):
+        with self.database.read(ServiceScope('Find expired guest conversations')) as session:
+            return ConversationRepository.expired_guests(session, cutoff, epoch_now, batch_size)
 
     # 职责：清空记忆或删除会话及其内部子会话。
     # 输入：conversation_id 必须先由调用方验证归属；clear=True 保留父会话，否则删除。
     # 结果与约束：处理中租约拒绝操作；删除关联消息和子会话，清空时重置摘要、压缩次数及选中目标，保留计费记录。
-    def remove(self, conversation_id, clear=False, *, guest_expired_before=None, owner=None):
-        with ExitStack() as files:
-            with self.database.connect(write=True, account_scope=owner) as db:
-                row=db.execute('SELECT lease_until,user_id,platform,updated_at FROM chat_conversations WHERE id=?',(conversation_id,)).fetchone()
-                if guest_expired_before is not None and (
-                        not row or row['platform'] != 'town-guest' or row['updated_at'] >= guest_expired_before
-                        or owner is not None and row['user_id'] != owner):
+    def remove(self, conversation_id, clear=False, *, owner, guest_expired_before=None):
+        transaction = (self.database.write(AccountScope(owner)) if guest_expired_before is None else
+                       self.database.write(ServiceScope('Expire verified guest conversation'), advisory_lock_key=owner))
+        with ExitStack() as files, transaction as db:
+            row = repo.lock_thread(db, owner, conversation_id)
+            if guest_expired_before is not None:
+                if not row or row['platform'] != 'town-guest' or iso_time(row['updated_at']) >= iso_time(guest_expired_before):
                     return
-                if db.execute("SELECT 1 FROM chat_generation_jobs WHERE conversation_id=? AND state IN ('queued','running')",(conversation_id,)).fetchone():
-                    raise HTTPException(409,'会话正在处理，请等待完成后操作')
-                if row and row[0]>time.time():raise HTTPException(409,'会话正在处理，请等待完成后操作')
-                if db.execute('SELECT 1 FROM chat_conversations WHERE parent_id=? AND lease_until>?',(conversation_id,time.time())).fetchone():
-                    raise HTTPException(409,'分身正在回答，请等待完成后操作')
-                attachments=ChatFiles(self.database)
-                rows=db.execute('SELECT * FROM chat_files WHERE conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=?)',(conversation_id,conversation_id)).fetchall()
-                files.enter_context(attachments.deleting(db,rows,workspaces=[(row['user_id'],conversation_id)] if row and not clear else ()))
-                db.execute('DELETE FROM agent_intents WHERE conversation_id=? OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=?)',(conversation_id,conversation_id))
-                table = existing_user_table(db, row['user_id']) if row else None
-                if table is not None:
-                    message_query(db, table, """DELETE FROM {messages} WHERE conversation_id=?
-                        OR conversation_id IN (SELECT id FROM chat_conversations WHERE parent_id=?)""",
-                        (conversation_id,conversation_id))
-                db.execute('DELETE FROM chat_conversations WHERE parent_id=?',(conversation_id,))
-                db.execute('DELETE FROM conversation_diagrams WHERE conversation_id=?',(conversation_id,))
-                if clear:
-                    if row:RunStore.clear_scope_in(db,row['user_id'],'chat',conversation_id)
-                    db.execute("UPDATE chat_generation_jobs SET conversation_id=NULL,payload='{}',authorization='{}',state='cancelled',snapshot=? WHERE conversation_id=?",(dump({'done':False,'state':'cancelled','error':'会话记录已清空'}),conversation_id))
-                    db.execute('DELETE FROM chat_agent_pauses WHERE conversation_id=?',(conversation_id,))
-                    db.execute("UPDATE chat_conversations SET summary='',summary_through=0,summary_profile_modified_at='',compression_count=0,selected_aic=NULL,updated_at=? WHERE id=?",(now(),conversation_id))
-                else:db.execute('DELETE FROM chat_conversations WHERE id=?',(conversation_id,))
+            if not row:
+                raise HTTPException(404, '会话不存在')
+            if repo.active_generation(db, owner, conversation_id) or lease_time(row['lease_until']) > time.time():
+                raise HTTPException(409, '会话正在处理，请等待完成后操作')
+            if repo.child_lease(db, owner, conversation_id, time.time()):
+                raise HTTPException(409, '分身正在回答，请等待完成后操作')
+            thread = [conversation_id, *repo.children(db, owner, conversation_id)]
+            attachments = ChatFiles(self.database)
+            rows = FilesRepository.thread_files(db, owner, thread)
+            workspaces = [] if clear else [(owner, conversation_id)]
+            files.enter_context(attachments.deleting(db, rows, workspaces=workspaces))
+            repo.remove_intents(db, owner, thread)
+            message_repository.remove_thread_messages(db, owner, conversation_id)
+            repo.remove_children(db, owner, conversation_id)
+            FilesRepository.delete_thread_diagrams(db, owner, conversation_id)
+            if clear:
+                RunStore.clear_scope_in(db, owner, 'chat', conversation_id)
+                snapshot = dump({'done': False, 'state': 'cancelled', 'error': '会话记录已清空'})
+                repo.clear_thread(db, owner, conversation_id, snapshot, now())
+            else:
+                repo.remove_parent(db, owner, conversation_id)
 
     # 职责：加载当前分身资料日期可用的摘要和未压缩消息。
     # 输入：conversation_id 为会话，profile_modified_at 为本次模型使用的已审核分身修改日期。
     # 结果与约束：返回摘要及按 ID 排序的消息；旧资料日期的摘要和历史不用于新回答，但原始记录仍保留。
-    def load(self, conversation_id, profile_modified_at, context_revision=None):
-        with self.database.connect() as db:
-            session = dict(db.execute('SELECT * FROM chat_conversations WHERE id=?', (conversation_id,)).fetchone())
+    def load(self, conversation_id, profile_modified_at, context_revision=None, *, owner):
+        with self.database.read(AccountScope(owner), repeatable_read=True) as db:
+            session = repo.conversation(db, owner, conversation_id)
+            if not session:
+                raise HTTPException(404, '会话不存在')
             summary = session['summary'] if session['summary_profile_modified_at'] == (context_revision or profile_modified_at) else ''
             through = session['summary_through'] if summary else 0
-            table = existing_user_table(db, session['user_id'])
-            if table is None:
-                return summary, []
-            rows = message_query(db, table, """SELECT id,role,content,tool_events FROM {messages}
-                WHERE conversation_id=? AND profile_modified_at=? AND id>? ORDER BY id""",
-                (conversation_id,profile_modified_at,through)).fetchall()
+            rows = message_repository.memory_messages(
+                db, owner, conversation_id, profile_modified_at, through)
         history = []
         for row in rows:
             item = dict(row)
@@ -318,7 +300,8 @@ class ConversationMemory:
                 check_context(config,system,history,message)
             return history
 
-        summary, rows = await asyncio.to_thread(self.load,session['id'], profile_modified_at,context_revision)
+        summary, rows = await asyncio.to_thread(self.load, session['id'], profile_modified_at, context_revision,
+                                                 owner=session['user_id'])
         if force or self.needs_compression(summary,rows,message,config,system):
             split = self.compaction_split(config, system, summary, rows, message, force=force)
             # 保持问答对；恢复后的最终回答可能独立成行。
@@ -335,9 +318,12 @@ class ConversationMemory:
                 full=working_history(summary,rows)
                 notice='记忆摘要未返回正文，本轮沿用已有历史并继续处理。'
                 def record_usage(usage):
-                    with self.database.connect(write=True, account_scope=billing_user_id or session['user_id']) as db:
+                    owner = session['user_id']
+                    scope = AccountScope(owner) if billing_user_id in (None, owner) else PairAccountScope(owner, billing_user_id)
+                    with self.database.write(scope) as db:
                         insert_usage(db, billing_user_id or session['user_id'], config['provider'], config['model'], dump(usage), now(),
-                                     purpose='memory', caller_id=session['caller_id'], conversation_id=session['id'])
+                                     purpose='memory', caller_id=session['caller_id'],
+                                     caller_user_id=session.get('caller_user_id'), conversation_id=session['id'])
                 await run_blocking(record_usage, getattr(exc, 'model_usage', None))
                 logging.getLogger(__name__).warning('%s',notice)
                 if progress:progress({'type':'status','stage':'compression_skipped','message':'压缩未得到正文，原历史仍可放入窗口，本轮继续回答'})
@@ -346,10 +332,14 @@ class ConversationMemory:
             def persist():
                 check_execution()
                 # 仅在摘要通过有效性及预算检查后提交；原始消息保留供历史查看或导出。
-                with self.database.connect(write=True, account_scope=session['user_id'] if billing_user_id in (None,session['user_id']) else None) as db:
-                    db.execute('UPDATE chat_conversations SET summary=?,summary_profile_modified_at=?,summary_through=?,compression_count=compression_count+1,updated_at=? WHERE id=?', (result.text,context_revision or profile_modified_at,older[-1]['id'],now(),session['id']))
+                owner = session['user_id']
+                scope = AccountScope(owner) if billing_user_id in (None, owner) else PairAccountScope(owner, billing_user_id)
+                with self.database.write(scope) as db:
+                    repo.save_compaction(db, result.text, context_revision or profile_modified_at,
+                                         older[-1]['id'], owner, session['id'])
                     insert_usage(db, billing_user_id or session['user_id'], config['provider'], config['model'], dump(result.usage), now(),
-                                 purpose='memory', caller_id=session['caller_id'], conversation_id=session['id'])
+                                 purpose='memory', caller_id=session['caller_id'],
+                                     caller_user_id=session.get('caller_user_id'), conversation_id=session['id'])
             await run_blocking(persist)
             notice='会话记忆已压缩，正在继续处理当前问题；原始聊天记录已保留。'
             config={**config,'_workflow_notices':config.get('_workflow_notices',[])+[notice]}

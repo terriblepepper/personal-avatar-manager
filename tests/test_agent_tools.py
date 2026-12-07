@@ -946,17 +946,20 @@ def test_disclosure_rechecks_state_on_resume_guesses_and_truncation():
 def test_session_pdf_images_follow_requested_page_and_resume(context):
     import io
     from PIL import Image
+    from avatar.core.database_access import account_database_access
     from avatar.conversation.loop.entry_tools import bind_entry_tools, EntryToolContext, SessionFileAccess
     from avatar.conversation.loop.store import MemoryRunStore
 
     app, client, _ = context
     chat = app.state.chat
     actor = client.get('/api/auth/me').json()['user']
-    session = chat.session(actor['id'], 'assistant')
+    with account_database_access(actor['id']):
+        session = chat.session(actor['id'], 'assistant')
     data = io.BytesIO()
     pages = [Image.new('RGB', (40, 40), color) for color in ('red','blue','green','yellow','purple','gray')]
     pages[0].save(data, format='PDF', save_all=True, append_images=pages[1:])
-    file = asyncio.run(chat.chat_files.upload(actor, session['id'], 'scan.pdf', data.getvalue()))['items'][0]
+    with account_database_access(actor['id']):
+        file = asyncio.run(chat.chat_files.upload(actor, session['id'], 'scan.pdf', data.getvalue()))['items'][0]
     entry = EntryToolContext(actor['id'], 'test', session, [file])
     store = MemoryRunStore()
     store.merge({'schema_version': 2})
@@ -1003,7 +1006,8 @@ def test_session_pdf_images_follow_requested_page_and_resume(context):
             await bind()
         assert revoked.value.status_code == 409
 
-    asyncio.run(read())
+    with account_database_access(actor['id']):
+        asyncio.run(read())
 
 
 def test_town_scan_reads_first_page_without_a_sandbox(tmp_path):

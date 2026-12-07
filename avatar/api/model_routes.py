@@ -11,7 +11,7 @@ from avatar.models.capabilities import detect, remember
 from avatar.models.discovery import discover
 from avatar.rag.invalidation import index_status
 import avatar.accounts.auth as auth
-from avatar.models.model_config import catalog
+from avatar.models.model_config import catalog, model_key
 from avatar.models.schemas import ModelConfigInput
 from avatar.core.revisions import ModifiedAt
 
@@ -48,13 +48,7 @@ def own_model_settings(request: Request, user=Depends(auth.current_user)):
 @router.put('/me/model-settings')
 async def save_model_settings(body: ModelSettingsRequest, request: Request, user=Depends(auth.current_user)):
     service=request.app.state.service
-    def prepare():
-        with service.database.connect() as db:
-            previous, baseline = service.models.explicit(db, user['id'])
-            if body.updated_at is not None and body.updated_at!=baseline:raise HTTPException(409,'模型配置已变化，请刷新后重新保存')
-            config=service.vault.resolve(body.model_config_input,previous)
-        return baseline,config
-    baseline,config=await asyncio.to_thread(prepare)
+    baseline, config = await asyncio.to_thread(service.models.prepare_save, user['id'], body)
     await verify_api(request.app.state.chat.model_client,config,service.vault)
     saved=await asyncio.to_thread(service.models.save,user,body,validated=config,baseline=baseline)
     request.app.state.capability_probes.start(
@@ -75,11 +69,8 @@ def use_default(request: Request, updated_at: ModifiedAt | None = None, user=Dep
 @router.post('/me/model-options')
 async def own_model_options(body: ModelConfigInput, request: Request, user=Depends(auth.current_user)):
     service=request.app.state.service
-    def prepare():
-        with service.database.connect() as db:previous,_=service.models.explicit(db,user['id'])
-        return service.vault.resolve(body,previous)
-    config=await asyncio.to_thread(prepare)
+    config = await asyncio.to_thread(service.models.resolve_options, user['id'], body)
     if not config.get('encrypted_key'):raise HTTPException(422,'请填写此 Base URL 对应的 API Key 后获取模型')
-    result=await discover(request.app.state.chat.model_client,config,service.vault.decrypt(config['encrypted_key']))
+    result=await discover(request.app.state.chat.model_client,config,model_key(service.vault, config))
     await asyncio.to_thread(remember,service.database,user['id'],config,result['models'],on_change=service.models.on_change)
     return result

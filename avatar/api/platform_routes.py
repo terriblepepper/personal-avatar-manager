@@ -19,8 +19,7 @@ router = APIRouter()
 # 结果与约束：执行 SELECT 1 后返回 ok、实际运行模式和 wit 版本，不检查外部模型或正式平台状态。
 @router.get("/health")
 def health(request: Request):
-    with request.app.state.database.connect() as db:
-        db.execute("SELECT 1")
+    request.app.state.database.check_available()
     return {"status": "ok", "mode": request.app.state.settings.provider, "framework": "wit", "framework_version": wit_version}
 
 

@@ -8,8 +8,12 @@ import shutil
 from fastapi import HTTPException
 from psycopg import Error as DatabaseError
 
-from avatar.knowledge.everos_storage import project_for_build
-from avatar.knowledge.memory_files import PROJECT, project_directory
+from avatar.accounts.everos_owner_repository import owner_page
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.core.database_access import account_database_access
+from avatar.knowledge.everos_repository import delete_project, project_keys
+from avatar.knowledge.memory_files import PROJECT, project_directory, project_for_build
+from avatar.knowledge.repository import project_references
 
 
 def projects(row):
@@ -38,12 +42,10 @@ def reclaim(memory, user_id, candidates):
                     fcntl.flock(descriptor,fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-            with memory.knowledge.database.connect(write=True,account_scope=user_id) as db:
-                rows = db.execute('SELECT b.id,b.origin,b.memory_tree FROM soul_builds b WHERE b.user_id=?', (user_id,))
-                if any(project in projects(row) for row in rows):
+            with account_database_access(user_id), memory.knowledge.database.write(AccountScope(user_id)) as db:
+                if any(project in projects(row) for row in project_references(db,user_id)):
                     continue
-                for table in ('everos_vectors','everos_vector_stage','everos_queue'):
-                    db.execute(f'DELETE FROM {table} WHERE owner_hash=? AND project_id=?',(owner,project))
+                delete_project(db,user_id,owner,project)
             for directory in (target,state):
                 if directory.is_dir():
                     shutil.rmtree(directory)
@@ -61,29 +63,22 @@ def after_delete(memory, user_id, rows):
 
 def collect(memory):
     database = memory.knowledge.database
-    with database.connect() as db:
-        owners = {row[0]: row[1] for row in db.execute("""
-            SELECT id,encode(sha256(convert_to(id,'UTF8')),'hex') FROM users
-        """)}
-        referenced = {}
-        for row in db.execute('SELECT user_id,id,origin,memory_tree FROM soul_builds'):
-            referenced.setdefault(row['user_id'],set()).update(projects(row))
-        storage = db.execute("""SELECT owner_hash,project_id FROM everos_queue
-                 UNION SELECT owner_hash,project_id FROM everos_vectors
-                 UNION SELECT owner_hash,project_id FROM everos_vector_stage""").fetchall()
-    by_hash = {}
-    for owner,project in storage:
-        if PROJECT.fullmatch(project):
-            by_hash.setdefault(owner,set()).add(project)
-    for user_id,owner in owners.items():
+    with database.read(ServiceScope('Select accounts for incremental Soul cleanup')) as db:
+        owners = owner_page(db, memory.gc_after_owner, 16)
+    if not owners:
+        memory.gc_after_owner = ''
+        return
+    for row in owners:
+        user_id, owner = row['id'], row['owner_hash']
         try:
             _,root = memory.scope(user_id)
-            if not root.is_dir() and owner not in by_hash:
-                continue
-            candidates = by_hash.get(owner,set())
+            with account_database_access(user_id), database.read(AccountScope(user_id)) as db:
+                candidates = {project for project in project_keys(db,user_id,owner) if PROJECT.fullmatch(project)}
+                retained = set().union(*(projects(build) for build in project_references(db,user_id)))
             for folder in (root/'avatar-soul',root/'.avatar-worker'/owner):
                 if folder.is_dir() and folder.resolve()==folder.absolute():
                     candidates.update(path.name for path in folder.iterdir() if PROJECT.fullmatch(path.name))
-            reclaim(memory,user_id,candidates-referenced.get(user_id,set()))
+            reclaim(memory,user_id,candidates-retained)
         except (OSError,ValueError,HTTPException,DatabaseError):
             logging.getLogger(__name__).warning('Soul project cleanup deferred')
+        memory.gc_after_owner = user_id

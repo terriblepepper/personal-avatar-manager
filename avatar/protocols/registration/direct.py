@@ -1,5 +1,6 @@
 """个人 ACS 独立注册：本平台批准后提交 Registry，审核通过再签证上线。"""
 import asyncio
+from avatar.contracts.db import ServiceScope
 from avatar.core.execution import blocking_context, run_blocking
 import json
 import re
@@ -104,7 +105,8 @@ def direct_candidate(settings,user_id,profile,stored,*,database,web_app_url=''):
     require_profile(profile)
     content=personal_input(stored,profile)
     if content.errors():raise RegistrationFailure('ACS 技能配置不完整：'+'；'.join(content.errors()))
-    with database.connect(write=True) as db:
+    with database.write(ServiceScope('Reserve personal registration endpoint'),
+                                advisory_lock_key='personal-entity-port-allocation') as db:
         base = public_base_url(db)
         endpoint = entity_endpoint(settings, user_id, db=db)
         identity = entity_oidc_identity(settings, user_id, db=db) if endpoint else None

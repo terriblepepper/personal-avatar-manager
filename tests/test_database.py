@@ -2,13 +2,12 @@
 import json
 from contextlib import closing
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import psycopg
 import pytest
 from psycopg import sql
 
-from avatar.core.chat_messages import all_user_tables, ensure_user_table, table_identifier
+from avatar.runtime.ops_repository import SystemManagementRepository
 from avatar.core.db import Database
 from avatar.runtime.schema import install_schema
 from avatar.protocols.tasks.management import SystemManagementService
@@ -74,142 +73,190 @@ with isolated_schema() as url:
 
 # PostgreSQL schema must preserve cross-account owner checks
 
+def test_domain_storage_has_fixed_hash_partitions_and_native_cascades(postgres_url):
+    from avatar.runtime.domain_schema import install_domain_schema
+
+    with psycopg.connect(postgres_url) as db:
+        install_domain_schema(db)
+        partitions = dict(db.execute("""SELECT parent.relname, count(*)
+            FROM pg_partitioned_table partition
+            JOIN pg_class parent ON parent.oid=partition.partrelid
+            JOIN pg_inherits child ON child.inhparent=parent.oid
+            WHERE parent.relnamespace=current_schema()::regnamespace AND partition.partstrat='h'
+            GROUP BY parent.relname""").fetchall())
+        assert partitions == {
+            'chat_messages': 32, 'audit_events': 16, 'agent_loop_chunks': 16,
+            'file_rag_vectors': 16, 'everos_vectors': 16, 'model_calls': 16,
+        }
+        assert not db.execute("""SELECT relname FROM pg_class
+            WHERE relnamespace=current_schema()::regnamespace
+              AND (relname LIKE 'chat_messages_u_%'
+                   OR relname LIKE 'account_record_%' OR relname LIKE 'avatar_system_write_%'
+                   OR relname IN ('avatar_user_data', 'avatar_system_records', 'avatar_user_record_keys',
+                                  'avatar_aip_task_keys', 'avatar_directory', 'chat_message_tables'))""").fetchall()
+        cascade = db.execute("""SELECT fk.conrelid::regclass::text, fk.confrelid::regclass::text
+            FROM pg_constraint fk WHERE fk.contype='f' AND fk.conparentid=0 AND fk.confdeltype='c'
+              AND fk.connamespace=current_schema()::regnamespace""").fetchall()
+        assert set(cascade) >= {
+            ('chat_messages', 'chat_conversations'), ('agent_loop_chunks', 'agent_loop_runs'),
+            ('system_management_continuations', 'system_management_tasks'),
+            ('system_management_receipts', 'system_management_tasks'),
+        }
+
+
 def test_schema_initializes_and_rejects_cross_account_owner(postgres_url):
     with psycopg.connect(postgres_url) as conn:
-        with conn.transaction():
-            install_schema(conn)
-            indexes = {row[0] for row in conn.execute("""SELECT indexname FROM pg_indexes
-                WHERE schemaname=current_schema() AND tablename='avatar_user_data'""")}
-            assert {'aip_active_deadline', 'aip_guest_sent'} <= indexes
-            assert indexes.isdisjoint({'avatar_aip_working_deadline', 'avatar_aip_guest_sent_at'})
-            conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('schema-u','schema-u','x','user','x')")
-            conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('schema-v','schema-v','x','user','x')")
-            ensure_user_table(conn,'schema-u')
-            ensure_user_table(conn,'schema-v')
-            conn.execute("INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at,relative_path) VALUES ('schema-a','schema-u','x','x',1,'x','x','x','x','x')")
-            with pytest.raises(psycopg.IntegrityError):
-                with conn.transaction():
-                    conn.execute("UPDATE knowledge_assets SET user_id='schema-v' WHERE id='schema-a'")
+        install_schema(conn)
+        indexes = {row[0] for row in conn.execute("""SELECT indexname FROM pg_indexes
+            WHERE schemaname=current_schema() AND tablename='avatar_aip_tasks'""")}
+        assert {'avatar_aip_tasks_guest_state', 'avatar_aip_tasks_finished'} <= indexes
+        assert indexes.isdisjoint({'avatar_aip_working_deadline', 'avatar_aip_guest_sent_at'})
+        conn.execute("""INSERT INTO users(id,username,password,role,created_at)
+            VALUES ('schema-u','schema-u','x','user',now()), ('schema-v','schema-v','x','user',now())""")
+        conn.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,caption,created_at,relative_path)
+            VALUES ('schema-a','schema-u','x','x',1,'x','x','x',now(),'x')""")
+        with pytest.raises(psycopg.IntegrityError), conn.transaction():
+            conn.execute("UPDATE knowledge_assets SET user_id='schema-v' WHERE id='schema-a'")
+
+
+def upgrade_legacy_fixture(conn):
+    from avatar.runtime.domain_schema import domain_schema_registry
+    from avatar.runtime.schema_access import install_target_security, verify_target_security
+    from scripts.migrate_domain_storage import migrate
+
+    schema, = conn.execute('SELECT current_schema()').fetchone()
+    suffix = schema.removeprefix('avatar_test_')
+    roles = ('native_runtime_' + suffix, 'native_service_' + suffix)
+    for role in roles:
+        if not conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone():
+            conn.execute(sql.SQL('CREATE ROLE {} LOGIN').format(sql.Identifier(role)))
+    return migrate(conn, schema, domain_schema_registry(), install_target_security, verify_target_security, *roles)
+
+
+def seed_flat_legacy_accounts(conn):
+    conn.execute("""
+        CREATE TABLE avatar_schema_version(version integer PRIMARY KEY);
+        INSERT INTO avatar_schema_version VALUES (1);
+        CREATE TABLE users(id text PRIMARY KEY, username text NOT NULL, password text NOT NULL,
+            role text NOT NULL, created_at text NOT NULL DEFAULT '2026-12-07Z',
+            account_status text NOT NULL DEFAULT 'active');
+        INSERT INTO users(id,username,password,role) VALUES
+            ('a','account-a','x','user'), ('b','account-b','x','user'), ('empty','empty','x','user')
+    """)
 
 
 def test_existing_account_stays_out_of_first_run_on_upgrade(postgres_url):
-    with psycopg.connect(postgres_url) as conn:
-        with patch('avatar.core.postgres_schema.migrate_auth_records'):
-            install_schema(conn)
-            conn.execute("ALTER TABLE users DROP COLUMN onboarding_stage")
-            conn.execute("INSERT INTO users(id,username,password,role,created_at) VALUES ('legacy','legacy','x','user','x')")
-            conn.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
-                VALUES ('legacy-review','legacy','x','{"kept":true}','approved','x'),
-                       ('system-review',NULL,'x','{}','pending','x')""")
-            conn.execute("""INSERT INTO provision_jobs(id,submission_id,status,updated_at)
-                VALUES ('legacy-job','legacy-review','queued','x')""")
-        install_schema(conn)
-        install_schema(conn)
-        assert conn.execute("SELECT onboarding_stage FROM users WHERE id='legacy'").fetchone() == ('done',)
-        assert conn.execute("SELECT relkind FROM pg_class WHERE oid='profile_submissions'::regclass").fetchone() == ('v',)
+    with psycopg.connect(postgres_url) as conn, conn.transaction(force_rollback=True):
+        seed_flat_legacy_accounts(conn)
+        conn.execute("""
+            CREATE TABLE profile_submissions(id text PRIMARY KEY, user_id text REFERENCES users(id),
+                last_modified_at text NOT NULL, snapshot text NOT NULL, status text NOT NULL, submitted_at text NOT NULL);
+            INSERT INTO profile_submissions VALUES
+                ('legacy-review','a','2026-12-07Z','{"kept":true}','approved','2026-12-07Z'),
+                ('system-review',NULL,'2026-12-07Z','{}','pending','2026-12-07Z');
+            CREATE TABLE provision_jobs(id text PRIMARY KEY, submission_id text NOT NULL REFERENCES profile_submissions(id),
+                status text NOT NULL, updated_at text NOT NULL);
+            INSERT INTO provision_jobs VALUES ('legacy-job','legacy-review','queued','2026-12-07Z')
+        """)
+        assert upgrade_legacy_fixture(conn)
+        assert upgrade_legacy_fixture(conn) == []
+        assert conn.execute("SELECT DISTINCT onboarding_stage FROM users").fetchall() == [('done',)]
+        assert conn.execute("SELECT relkind FROM pg_class WHERE oid='profile_submissions'::regclass").fetchone() == ('r',)
         assert conn.execute("""SELECT id,user_id,snapshot::jsonb FROM profile_submissions ORDER BY id""").fetchall() == [
-            ('legacy-review','legacy',{'kept': True}), ('system-review',None,{})]
-        with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
-            conn.execute("DELETE FROM profile_submissions WHERE id='legacy-review'")
+            ('legacy-review','a',{'kept': True}), ('system-review',None,{})]
+        assert conn.execute("SELECT id,user_id,submission_id FROM account_provision_jobs").fetchall() == [
+            ('legacy-job', 'a', 'legacy-review')]
+        conn.execute("DELETE FROM profile_submissions WHERE id='legacy-review'")
+        assert conn.execute("SELECT count(*) FROM account_provision_jobs").fetchone() == (0,)
 
 
 def seed_legacy_chat_messages(conn):
-    with (patch('avatar.core.postgres_schema.migrate_private_records'),
-          patch('avatar.core.postgres_schema.migrate_account_records'),
-          patch('avatar.core.postgres_schema.migrate_identity_records'),
-          patch('avatar.core.postgres_schema.migrate_wire_records'),
-          patch('avatar.core.postgres_schema.migrate_auth_records'),
-          patch('avatar.core.postgres_schema.install_shared_sources')):
-        install_schema(conn)
-    conn.execute("DELETE FROM data_migrations WHERE name='user-chat-message-tables-v1'")
-    conn.execute("""CREATE TABLE chat_messages (
-        id BIGINT PRIMARY KEY DEFAULT nextval('chat_messages_id_seq'), user_id TEXT REFERENCES users(id),
-        channel TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL,
-        profile_modified_at TEXT NOT NULL DEFAULT '', conversation_id TEXT REFERENCES chat_conversations(id),
-        responder_aic TEXT, responder_name TEXT, tool_events TEXT NOT NULL DEFAULT '[]',
-        used_skills TEXT NOT NULL DEFAULT '[]', task_event TEXT NOT NULL DEFAULT '{}')""")
-    conn.execute("ALTER SEQUENCE chat_messages_id_seq OWNED BY chat_messages.id")
-    conn.execute("DROP INDEX agent_intents_message, agent_task_memories_source_message")
-    for table, column, trigger, action in (
-        ('chat_file_usages', 'message_id', 'chat_file_usage_owner', 'CASCADE'),
-        ('chat_message_materials', 'message_id', 'chat_message_material_owner', 'CASCADE'),
-        ('chat_files', 'generated_message_id', 'chat_output_owner', 'SET NULL'),
-        ('agent_intents', 'message_id', 'agent_intent_message_owner', 'SET NULL'),
-        ('agent_task_memories', 'source_message_id', 'task_memory_message_owner', 'SET NULL'),
-    ):
-        conn.execute(f"ALTER TABLE {table} ADD CONSTRAINT legacy_ref FOREIGN KEY({column}) "
-                     f"REFERENCES chat_messages(id) ON DELETE {action}, DISABLE TRIGGER {trigger}")
+    seed_flat_legacy_accounts(conn)
+    conn.execute("""
+        CREATE TABLE chat_conversations(id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id), channel text NOT NULL,
+            target_aic text NOT NULL, caller_id text, platform text NOT NULL, title text NOT NULL, created_at text NOT NULL,
+            updated_at text NOT NULL, parent_id text REFERENCES chat_conversations(id));
+        INSERT INTO chat_conversations VALUES
+            ('a-root','a','assistant','','a','web','x','2026-12-07Z','2026-12-07Z',NULL),
+            ('a-child','a','assistant','','a','web','x','2026-12-07Z','2026-12-07Z','a-root'),
+            ('b-root','b','assistant','','b','web','x','2026-12-07Z','2026-12-07Z',NULL);
+        CREATE TABLE chat_messages(id bigserial PRIMARY KEY, user_id text REFERENCES users(id),
+            channel text NOT NULL, role text NOT NULL, content text NOT NULL, created_at text NOT NULL,
+            conversation_id text REFERENCES chat_conversations(id), tool_events text NOT NULL DEFAULT '[]');
+        INSERT INTO chat_messages(id,user_id,channel,role,content,created_at,conversation_id,tool_events) VALUES
+            (100,NULL,'assistant','user','question','2026-12-07Z','a-child','[]'),
+            (200,'a','assistant','assistant','answer','2026-12-07Z','a-child','[1]'),
+            (300,'b','assistant','assistant','other','2026-12-07Z','b-root','[]');
+        CREATE TABLE attachments(id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id), filename text NOT NULL,
+            content_type text NOT NULL, size bigint NOT NULL, sha256 text NOT NULL, extraction_status text NOT NULL, created_at text NOT NULL);
+        INSERT INTO attachments VALUES ('material','a','x','x',0,'x','x','2026-12-07Z');
+        CREATE TABLE chat_files(id text PRIMARY KEY, user_id text NOT NULL REFERENCES users(id), conversation_id text NOT NULL,
+            filename text NOT NULL, content_type text NOT NULL, size bigint NOT NULL, extraction_status text NOT NULL,
+            created_at text NOT NULL, generated_message_id bigint REFERENCES chat_messages(id) ON DELETE SET NULL);
+        INSERT INTO chat_files VALUES ('file','a','a-root','x','x',0,'x','2026-12-07Z',200);
+        CREATE TABLE chat_file_usages(message_id bigint REFERENCES chat_messages(id) ON DELETE CASCADE,
+            file_id text REFERENCES chat_files(id), PRIMARY KEY(message_id,file_id));
+        INSERT INTO chat_file_usages VALUES (100,'file');
+        CREATE TABLE chat_message_materials(message_id bigint REFERENCES chat_messages(id) ON DELETE CASCADE,
+            attachment_id text REFERENCES attachments(id), position integer NOT NULL, PRIMARY KEY(message_id,attachment_id));
+        INSERT INTO chat_message_materials VALUES (200,'material',2);
+        CREATE TABLE agent_intents(id text PRIMARY KEY,user_id text NOT NULL,conversation_id text NOT NULL,
+            document text NOT NULL, created_at text NOT NULL, message_id bigint REFERENCES chat_messages(id) ON DELETE SET NULL);
+        INSERT INTO agent_intents VALUES ('intent','a','a-child','{}','2026-12-07Z',200);
+        CREATE TABLE agent_peer_sessions(id text PRIMARY KEY,left_user_id text NOT NULL,right_user_id text NOT NULL,
+            creator_id text,created_at text NOT NULL,updated_at text NOT NULL);
+        INSERT INTO agent_peer_sessions VALUES ('session','a','b','a','2026-12-07Z','2026-12-07Z');
+        CREATE TABLE agent_task_memories(user_id text NOT NULL,session_id text NOT NULL,task_id text NOT NULL,content text NOT NULL,
+            created_at text NOT NULL,source_message_id bigint REFERENCES chat_messages(id) ON DELETE SET NULL,PRIMARY KEY(user_id,task_id));
+        INSERT INTO agent_task_memories VALUES ('a','session','task','memory','2026-12-07Z',200)
+    """)
 
-    conn.execute("""INSERT INTO users(id,username,password,role,created_at)
-        VALUES ('a','a','x','user','x'), ('b','b','x','user','x'), ('empty','empty','x','user','x')""")
-    conn.execute("""INSERT INTO chat_conversations(
-        id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at,parent_id)
-        VALUES ('a-root','a','assistant','','a','web','x','x','x',NULL),
-            ('a-child','a','assistant','','a','web','x','x','x','a-root'),
-            ('b-root','b','assistant','','b','web','x','x','x',NULL)""")
-    conn.execute("""INSERT INTO chat_messages(id,user_id,channel,role,content,created_at,conversation_id,tool_events)
-        VALUES (100,NULL,'assistant','user','question','x','a-child','[]'),
-            (200,'a','assistant','assistant','answer','x','a-child','[1]'),
-            (300,'b','assistant','assistant','other','x','b-root','[]')""")
-    conn.execute("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extraction_status,created_at)
-        VALUES ('material','a','x','x',0,'x','x','x')""")
-    conn.execute("""INSERT INTO chat_files(
-        id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at,generated_message_id)
-        VALUES ('file','a','a-root','x','x',0,'x','x',200)""")
-    conn.execute("INSERT INTO chat_file_usages VALUES (100,'file')")
-    conn.execute("INSERT INTO chat_message_materials(message_id,attachment_id,position) VALUES (200,'material',2)")
-    conn.execute("""INSERT INTO agent_intents(id,user_id,conversation_id,document,created_at,message_id)
-        VALUES ('intent','a','a-child','{}','x',200)""")
-    conn.execute("""INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,created_at,updated_at)
-        VALUES ('session','a','b','a','x','x')""")
-    conn.execute("""INSERT INTO agent_task_memories(user_id,session_id,task_id,content,created_at,source_message_id)
-        VALUES ('a','session','task','memory','x',200)""")
+
+def seed_legacy_avatar(conn):
+    conn.execute("""
+        CREATE TABLE avatar_records(user_id text PRIMARY KEY REFERENCES users(id),aic text NOT NULL,certificate text NOT NULL,
+            profile text NOT NULL,last_modified_at text NOT NULL,created_at text NOT NULL,updated_at text NOT NULL,
+            acs_document text NOT NULL DEFAULT '{}',identity_status text NOT NULL DEFAULT 'active');
+        INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            VALUES ('a','current-a','{}','{}','2026-12-07Z','2026-12-07Z','2026-12-07Z');
+        CREATE TABLE avatar_identity_changes(old_aic text PRIMARY KEY,new_aic text UNIQUE,user_id text NOT NULL,created_at text NOT NULL);
+        INSERT INTO avatar_identity_changes VALUES ('legacy-a','current-a','a','2026-12-07Z')
+    """)
 
 
 @pytest.mark.parametrize('legacy_sequence', [10, 1000])
 def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_sequence):
-    with psycopg.connect(postgres_url) as conn:
+    with psycopg.connect(postgres_url) as conn, conn.transaction(force_rollback=True):
         seed_legacy_chat_messages(conn)
-        conn.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-            VALUES ('a','current-a','{}','{}','x','x','x')""")
-        conn.execute("""INSERT INTO avatar_identity_changes(user_id,old_aic,new_aic,created_at)
-            VALUES ('a','legacy-a','current-a','x')""")
-        conn.execute("""INSERT INTO agent_wire_results VALUES
-            ('legacy-command','legacy-a','external-peer','session','task','completed','{}',42)""")
+        seed_legacy_avatar(conn)
+        conn.execute("""
+            CREATE TABLE agent_wire_results(command_id text NOT NULL,local_aic text NOT NULL,peer_aic text NOT NULL,
+                session_id text NOT NULL,task_id text NOT NULL,state text NOT NULL,document text NOT NULL,
+                result_number bigserial UNIQUE,PRIMARY KEY(local_aic,peer_aic,command_id));
+            INSERT INTO agent_wire_results VALUES
+                ('legacy-command','legacy-a','external-peer','session','task','completed','{}',42)
+        """)
         conn.execute("SELECT setval('chat_messages_id_seq',%s)", (legacy_sequence,))
-        install_schema(conn)
-        tables = dict(all_user_tables(conn))
-        assert tables.keys() == {'a', 'b', 'empty'}
-        a, b, empty = (table_identifier(tables[owner]) for owner in ('a', 'b', 'empty'))
-        expected = [(100, 'a', 'question', '[]'), (200, 'a', 'answer', '[1]')]
-        rows = sql.SQL('SELECT id,user_id,content,tool_events FROM {} WHERE id>0 ORDER BY id')
-        assert conn.execute(rows.format(a)).fetchall() == expected
-        assert conn.execute(rows.format(b)).fetchall() == [(300, 'b', 'other', '[]')]
-        assert conn.execute(rows.format(empty)).fetchall() == []
-        assert conn.execute("SELECT to_regclass('chat_messages')").fetchone() == (None,)
-        assert conn.execute("SELECT to_regclass('private_intent_owner_message'), "
-                            "to_regclass('private_memory_owner_message')").fetchone() == (
-                                'private_intent_owner_message', 'private_memory_owner_message')
-        assert conn.execute("SELECT count(*) FROM pg_constraint WHERE conname='legacy_ref' "
-                            "AND connamespace=current_schema()::regnamespace").fetchone() == (0,)
-
-        install_schema(conn)
-        assert conn.execute("SELECT result_number,document FROM agent_wire_results").fetchone() == (42, '{}')
-        assert conn.execute(sql.SQL("SELECT wire_local_aic FROM {} WHERE record_kind='agent_wire_results'")
-                            .format(a)).fetchone() == ('legacy-a',)
-        assert conn.execute("""INSERT INTO agent_wire_results VALUES
-            ('new-command','current-a','external-peer','session','task','working','{}')
+        assert upgrade_legacy_fixture(conn)
+        assert upgrade_legacy_fixture(conn) == []
+        rows = 'SELECT id,user_id,content,tool_events FROM chat_messages WHERE user_id=%s ORDER BY id'
+        assert conn.execute(rows, ('a',)).fetchall() == [(100, 'a', 'question', '[]'), (200, 'a', 'answer', '[1]')]
+        assert conn.execute(rows, ('b',)).fetchall() == [(300, 'b', 'other', '[]')]
+        assert conn.execute(rows, ('empty',)).fetchall() == []
+        assert conn.execute("""SELECT user_id,local_aic,result_number,document FROM agent_wire_results""").fetchone() == (
+            'a', 'legacy-a', 42, '{}')
+        assert conn.execute("""INSERT INTO agent_wire_results(
+            command_id,local_aic,peer_aic,session_id,task_id,state,document,user_id)
+            VALUES ('new-command','current-a','external-peer','session','task','working','{}','a')
             RETURNING result_number""").fetchone() == (43,)
-        assert conn.execute(rows.format(a)).fetchall() == expected
         for table in ('chat_file_usages', 'chat_message_materials'):
-            assert conn.execute("SELECT relkind FROM pg_class WHERE oid=%s::regclass", (table,)).fetchone() == ('v',)
-        assert conn.execute("SELECT message_id,position FROM chat_message_materials").fetchone() == (200, 2)
+            assert conn.execute("SELECT relkind FROM pg_class WHERE oid=%s::regclass", (table,)).fetchone() == ('r',)
+        assert conn.execute("SELECT user_id,message_id,position FROM chat_message_materials").fetchone() == ('a', 200, 2)
         assert conn.execute("""SELECT (SELECT message_id FROM chat_file_usages),
             (SELECT generated_message_id FROM chat_files),
             (SELECT message_id FROM agent_intents),
             (SELECT source_message_id FROM agent_task_memories)""").fetchone() == (100, 200, 200, 200)
         for invalid in (
-            "DELETE FROM chat_conversations WHERE id='a-child'",
             "UPDATE chat_conversations SET user_id='b' WHERE id='a-child'",
             "UPDATE chat_file_usages SET message_id=200",
             "UPDATE chat_file_usages SET message_id=300",
@@ -217,139 +264,159 @@ def test_legacy_chat_messages_migrate_with_references(postgres_url, legacy_seque
             "UPDATE chat_files SET generated_message_id=300",
             """INSERT INTO chat_files(
                 id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at,generated_message_id)
-                VALUES ('bad','a','a-root','x','x',0,'x','x',300)""",
+                VALUES ('bad','a','a-root','x','x',0,'x',now(),300)""",
             "UPDATE chat_message_materials SET message_id=300",
             "UPDATE agent_intents SET message_id=300",
             "UPDATE agent_task_memories SET source_message_id=300",
-            sql.SQL('UPDATE {} SET id=400 WHERE id=200').format(a),
+            "UPDATE chat_messages SET id=400 WHERE user_id='a' AND id=200",
         ):
             with pytest.raises(psycopg.IntegrityError), conn.transaction():
                 conn.execute(invalid)
-
-        new_id = conn.execute(sql.SQL("""INSERT INTO {}(user_id,channel,role,content,created_at,conversation_id)
-            VALUES ('b','assistant','user','new','x','b-root') RETURNING id""").format(b)).fetchone()[0]
+        new_id, = conn.execute("""INSERT INTO chat_messages(user_id,channel,role,content,created_at,conversation_id)
+            VALUES ('b','assistant','user','new',now(),'b-root') RETURNING id""").fetchone()
         assert new_id == max(300, legacy_sequence) + 1
-        conn.execute(sql.SQL('DELETE FROM {} WHERE id>0').format(a))
+        conn.execute("DELETE FROM chat_messages WHERE user_id='a'")
         assert not conn.execute("SELECT 1 FROM chat_file_usages").fetchone()
         assert not conn.execute("SELECT 1 FROM chat_message_materials").fetchone()
         assert conn.execute("""SELECT (SELECT generated_message_id FROM chat_files),
             (SELECT message_id FROM agent_intents),
             (SELECT source_message_id FROM agent_task_memories)""").fetchone() == (None, None, None)
-        conn.execute("DELETE FROM chat_conversations WHERE id='a-child'")
+        conn.execute("DELETE FROM chat_conversations WHERE user_id='a' AND id='a-child'")
 
 
 def test_legacy_chat_message_migration_rejects_inconsistent_data(postgres_url):
-    with psycopg.connect(postgres_url) as conn:
+    from scripts.migrate_domain_storage import CopyError
+
+    with psycopg.connect(postgres_url) as conn, conn.transaction(force_rollback=True):
         seed_legacy_chat_messages(conn)
         conn.execute("""INSERT INTO chat_messages(id,channel,role,content,created_at)
-            VALUES (400,'assistant','user','orphan','x')""")
-        with pytest.raises(RuntimeError, match='旧消息存在缺失或不匹配的归属'), conn.transaction():
-            install_schema(conn)
+            VALUES (400,'assistant','user','orphan','2026-12-07Z')""")
+        with pytest.raises((CopyError, psycopg.IntegrityError), match='chat_messages|message'), conn.transaction():
+            upgrade_legacy_fixture(conn)
         assert conn.execute("SELECT content FROM chat_messages WHERE id=400").fetchone() == ('orphan',)
         conn.execute("DELETE FROM chat_messages WHERE id=400")
         conn.execute("UPDATE agent_intents SET message_id=300")
-        with pytest.raises(RuntimeError, match='agent_intents'), conn.transaction():
-            install_schema(conn)
+        with pytest.raises((CopyError, psycopg.IntegrityError), match='agent_intents'), conn.transaction():
+            upgrade_legacy_fixture(conn)
         assert conn.execute("SELECT message_id FROM agent_intents").fetchone() == (300,)
         assert conn.execute("SELECT user_id FROM chat_messages WHERE id=100").fetchone() == (None,)
         assert conn.execute("SELECT last_value,is_called FROM chat_messages_id_seq").fetchone() == (1, False)
-        assert not conn.execute("SELECT * FROM chat_message_tables").fetchall()
-        assert not conn.execute("SELECT 1 FROM data_migrations WHERE name='user-chat-message-tables-v1'").fetchone()
+        assert conn.execute("SELECT version FROM avatar_schema_version").fetchone() == (1,)
 
 
-def test_personal_records_share_the_message_partition(postgres_url):
-    with psycopg.connect(postgres_url) as conn:
+def test_personal_records_have_independent_storage_after_migration(postgres_url):
+    from avatar.core.db_session import PostgresSession
+    from avatar.models.repository import save_account_configuration
+
+    with psycopg.connect(postgres_url) as conn, conn.transaction(force_rollback=True):
         seed_legacy_chat_messages(conn)
-        conn.execute('ALTER TABLE knowledge_assets DROP COLUMN source_attachment_id')
-        conn.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at)
-            VALUES ('legacy-material','a','x','text/plain',1,'hash','document','x')""")
-        conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('a',22100)")
-        conn.execute("INSERT INTO avatar_identity_changes VALUES ('old','new','a','x')")
-        conn.execute("INSERT INTO material_folders(user_id,path,visibility) VALUES ('a','docs','public')")
-        # Rebuild the legacy tables before extending the cursor view and consolidating account keys.
-        with (patch('avatar.core.postgres_schema.install_activity_locations'),
-              patch('avatar.runtime.schema.migrate_key_directory')):
-            install_schema(conn)
-        assert conn.execute("""SELECT record_kind FROM avatar_user_data WHERE user_id='a'
-            AND record_kind IN ('avatar_entity_ports','avatar_identity_changes','material_folders')
-            ORDER BY record_kind""").fetchall() == [
-                ('avatar_entity_ports',), ('avatar_identity_changes',), ('material_folders',)]
-        assert conn.execute("SELECT * FROM avatar_entity_ports WHERE user_id='a'").fetchone() == ('a', 22100)
-        conn.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(NULL,'system','test','','x')")
-        assert conn.execute("SELECT tableoid::regclass::text FROM avatar_user_data WHERE record_kind='audit_events'").fetchone() == ('avatar_system_records',)
-        assert conn.execute("SELECT user_id FROM audit_events WHERE action='test'").fetchone() == (None,)
-        assert conn.execute("SELECT * FROM avatar_identity_changes").fetchone() == ('old', 'new', 'a', 'x')
-        assert conn.execute("SELECT * FROM material_folders").fetchone() == ('a', 'docs', '', 'public')
+        seed_legacy_avatar(conn)
+        conn.execute("""
+            CREATE TABLE knowledge_assets(id text PRIMARY KEY,user_id text NOT NULL,filename text NOT NULL,mime text NOT NULL,
+                size bigint NOT NULL,sha256 text NOT NULL,kind text NOT NULL,created_at text NOT NULL);
+            INSERT INTO knowledge_assets VALUES ('legacy-material','a','x','text/plain',1,'hash','document','2026-12-07Z');
+            CREATE TABLE avatar_entity_ports(user_id text PRIMARY KEY,port bigint NOT NULL UNIQUE);
+            INSERT INTO avatar_entity_ports VALUES ('a',22100);
+            CREATE TABLE material_folders(user_id text NOT NULL,path text NOT NULL,visibility text NOT NULL,
+                PRIMARY KEY(user_id,path));
+            INSERT INTO material_folders VALUES ('a','docs','public');
+            CREATE TABLE audit_events(id bigserial PRIMARY KEY,user_id text,actor text NOT NULL,action text NOT NULL,
+                detail text NOT NULL,created_at text NOT NULL);
+            INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(NULL,'system','test','','2026-12-07Z');
+            CREATE TABLE model_settings(user_id text PRIMARY KEY,model_config text NOT NULL,updated_at text NOT NULL);
+            INSERT INTO model_settings VALUES ('a','{}','2026-12-07Z');
+            CREATE TABLE knowledge_asset_updates(user_id text PRIMARY KEY,revision text NOT NULL,updated_at text NOT NULL);
+            INSERT INTO knowledge_asset_updates VALUES ('a','r','2026-12-07Z');
+            CREATE TABLE attachment_collections(user_id text PRIMARY KEY,updated_at text NOT NULL);
+            INSERT INTO attachment_collections VALUES ('b','2026-12-07Z')
+        """)
+        assert upgrade_legacy_fixture(conn)
+        assert upgrade_legacy_fixture(conn) == []
+        assert conn.execute("SELECT user_id,port FROM avatar_entity_ports").fetchone() == ('a', 22100)
+        assert conn.execute("SELECT user_id,owner_user_id FROM audit_events WHERE action='test'").fetchone() == ('__system__', None)
+        assert conn.execute("SELECT old_aic,new_aic,user_id FROM avatar_identity_changes").fetchone() == ('legacy-a', 'current-a', 'a')
+        assert conn.execute("SELECT user_id,path,caption,visibility FROM material_folders").fetchone() == ('a', 'docs', '', 'public')
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
             conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('b',22100)")
         with pytest.raises(psycopg.errors.UniqueViolation), conn.transaction():
-            conn.execute("INSERT INTO avatar_identity_changes VALUES ('other','new','b','x')")
+            conn.execute("INSERT INTO avatar_identity_changes VALUES ('other','current-a','b',now())")
         conn.execute("INSERT INTO knowledge_folders(user_id,path) VALUES ('a','docs')")
         assert conn.execute("SELECT source_attachment_id FROM knowledge_assets WHERE id='legacy-material'").fetchone() == ('',)
-        conn.execute("DELETE FROM data_migrations WHERE name='user-data-partitions-v1'")
-        conn.execute("DROP VIEW model_settings, knowledge_asset_updates")
-        conn.execute("""CREATE TABLE model_settings(user_id text PRIMARY KEY REFERENCES avatar_account_ids(id),
-            model_config text NOT NULL, updated_at text NOT NULL)""")
-        conn.execute("""CREATE TABLE knowledge_asset_updates(user_id text PRIMARY KEY REFERENCES avatar_account_ids(id),
-            revision text NOT NULL, error text NOT NULL DEFAULT '', updated_at text NOT NULL)""")
-        old_version = conn.execute("INSERT INTO model_settings VALUES ('a','{}','model') RETURNING xmin::text").fetchone()[0]
-        conn.execute("INSERT INTO knowledge_asset_updates(user_id,revision,updated_at) VALUES ('a','r','update')")
-        conn.commit()
-        install_schema(conn)
-        conn.execute("INSERT INTO attachment_collections(user_id,updated_at) VALUES ('b','files')")
-        conn.execute("""INSERT INTO chat_agent_pauses(conversation_id,user_id,pause_id,document)
-            VALUES ('a-child','a','pause','{}')""")
-        assert conn.execute("""SELECT DISTINCT tableoid::regclass::text FROM avatar_user_data
-            WHERE user_id='a'""").fetchall() == [(dict(all_user_tables(conn))['a'],)]
-        assert conn.execute("SELECT id FROM avatar_user_data WHERE user_id='a' AND id>0 ORDER BY id").fetchall() == [(100,), (200,)]
-        assert conn.execute("SELECT attempts,error FROM knowledge_asset_updates WHERE user_id='a'").fetchone() == (0, '')
-        assert conn.execute("SELECT llm_revision,llm_row_version FROM avatar_model_sources WHERE user_id='a'").fetchone() == ('model', old_version)
-        assert conn.execute("""SELECT DISTINCT relkind FROM pg_class
-            WHERE relnamespace=current_schema()::regnamespace
-            AND relname IN ('model_settings','knowledge_asset_updates','attachment_collections')""").fetchall() == [('v',)]
-        install_schema(conn)
-        assert conn.execute("SELECT revision FROM knowledge_asset_updates WHERE user_id='a'").fetchone() == ('r',)
-        conn.execute("UPDATE model_settings SET updated_at='saved' WHERE user_id='a'")
-        revision, version = conn.execute("SELECT llm_revision,llm_row_version FROM avatar_model_sources WHERE user_id='a'").fetchone()
-        assert revision == 'saved' and version != old_version
+        assert conn.execute("SELECT id FROM chat_messages WHERE user_id='a' ORDER BY id").fetchall() == [(100,), (200,)]
+        assert conn.execute("SELECT revision,attempts,error FROM knowledge_asset_updates WHERE user_id='a'").fetchone() == ('r', 0, '')
+        assert conn.execute("SELECT DISTINCT relkind FROM pg_class WHERE relnamespace=current_schema()::regnamespace "
+                            "AND relname IN ('account_model_settings','knowledge_asset_updates','attachment_collections')").fetchall() == [('r',)]
+        old_version, = conn.execute("SELECT version FROM account_model_settings WHERE user_id='a'").fetchone()
+        save_account_configuration(PostgresSession(conn), 'llm', 'a', '{"model":"changed"}', '2026-12-08T00:00:00Z')
+        assert conn.execute("SELECT version,updated_at::date::text FROM account_model_settings WHERE user_id='a'").fetchone() == (
+            old_version + 1, '2026-12-08')
+        conn.execute("INSERT INTO chat_agent_pauses VALUES ('a-child','a','pause','{}')")
         with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
-            conn.execute("""INSERT INTO chat_agent_pauses(conversation_id,user_id,pause_id,document)
-                VALUES ('b-root','a','wrong','{}')""")
-        conn.execute(sql.SQL("DELETE FROM {} WHERE conversation_id='a-child'").format(table_identifier(dict(all_user_tables(conn))['a'])))
-        conn.execute("DELETE FROM chat_conversations WHERE id='a-child'")
+            conn.execute("INSERT INTO chat_agent_pauses VALUES ('b-root','a','wrong','{}')")
+        conn.execute("DELETE FROM chat_conversations WHERE user_id='a' AND id='a-child'")
         assert conn.execute("SELECT 1 FROM chat_agent_pauses").fetchone() is None
         assert conn.execute("SELECT 1 FROM agent_intents WHERE id='intent'").fetchone() is None
+
+
+def test_legacy_knowledge_source_preserves_same_owner_and_content(postgres_url):
+    with psycopg.connect(postgres_url) as conn, conn.transaction(force_rollback=True):
+        seed_legacy_chat_messages(conn)
+        seed_legacy_avatar(conn)
+        conn.execute("""
+            CREATE TABLE knowledge_assets(id text PRIMARY KEY,user_id text NOT NULL,filename text NOT NULL,mime text NOT NULL,
+                size bigint NOT NULL,sha256 text NOT NULL,kind text NOT NULL,created_at text NOT NULL,
+                source_attachment_id text NOT NULL DEFAULT '');
+            INSERT INTO knowledge_assets VALUES
+                ('valid','a','valid.txt','text/plain',1,'x','document','2026-12-07Z','material'),
+                ('missing','a','missing.txt','text/plain',2,'q','document','2026-12-07Z','absent'),
+                ('hash','a','hash.txt','text/plain',3,'r','document','2026-12-07Z','material'),
+                ('owner','b','owner.txt','text/plain',4,'x','document','2026-12-07Z','material')
+        """)
+        assert upgrade_legacy_fixture(conn)
+        assert conn.execute("""
+            SELECT id,user_id,size,sha256,source_attachment_id FROM knowledge_assets ORDER BY id
+        """).fetchall() == [
+            ('hash','a',3,'r',''), ('missing','a',2,'q',''), ('owner','b',4,'x',''), ('valid','a',1,'x','material'),
+        ]
 
 
 # postgres runtime
 
 @pytest.mark.quick
 def test_postgres_transactions_and_rows(pg_database):
-    with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('runtime_test', 'first'))
-        db.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", ('runtime_test', 'second'))
-        row = db.execute("SELECT key,value FROM settings WHERE key=?", ('runtime_test',)).fetchone()
-        assert row[0] == row['key'] == 'runtime_test'
-        assert dict(row)['value'] == 'second'
-    with pytest.raises(RuntimeError):
-        with pg_database.connect(write=True) as db:
-            db.execute("UPDATE settings SET value=? WHERE key=?", ('rolled back', 'runtime_test'))
-            raise RuntimeError()
-    with pg_database.connect(write=True) as db:
-        assert db.execute("SELECT value FROM settings WHERE key=?", ('runtime_test',)).fetchone()[0] == 'second'
-        db.execute("DELETE FROM settings WHERE key=?", ('runtime_test',))
+    from avatar.contracts.db import ServiceScope, StatementSpec
+
+    scope = ServiceScope('Verify persisted test settings')
+    upsert = StatementSpec('put_setting', """INSERT INTO system_settings(key,value) VALUES(%s,%s)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value""")
+    lookup = StatementSpec('read_setting', 'SELECT key,value FROM system_settings WHERE key=%s')
+    key = 'runtime_test'
+    with pg_database.write(scope) as db:
+        db.execute(upsert, (key, 'first'))
+        db.execute(upsert, (key, 'second'))
+        assert db.query_one(lookup, (key,)) == {'key': key, 'value': 'second'}
+    with pytest.raises(RuntimeError), pg_database.write(scope) as db:
+        db.execute(upsert, (key, 'rolled back'))
+        raise RuntimeError()
+    with pg_database.read(scope) as db:
+        assert db.query_one(lookup, (key,)) == {'key': key, 'value': 'second'}
 
 
 def test_literal_placeholders_and_json_projection(pg_database):
-    with pg_database.connect() as db:
-        row = db.execute("SELECT '?' AS literal, (?::jsonb->>'name') AS name, strpos(?, ?) AS pos", ('{\"name\":\"A\"}', 'abc', 'b')).fetchone()
-        assert tuple(row) == ('?', 'A', 2)
-        assert db.execute("SELECT value FROM json_each(?)", ('[\"a\",\"b\"]',)).fetchall()[0][0] == 'a'
+    from avatar.contracts.db import PublicReadScope, StatementSpec
 
+    projection = StatementSpec('literal_and_json_projection',
+        "SELECT '?' AS literal, (%s::jsonb->>'name') AS name, strpos(%s,%s) AS pos")
+    array = StatementSpec('json_array', 'SELECT value FROM jsonb_array_elements_text(%s::jsonb)')
+    with pg_database.read(PublicReadScope()) as db:
+        row = db.query_one(projection, ('{"name":"A"}', 'abc', 'b'))
+        assert row == {'literal': '?', 'name': 'A', 'pos': 2}
+        assert db.query_all(array, ('["a","b"]',)) == [{'value': 'a'}, {'value': 'b'}]
 
 
 def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
-    from avatar.core.chat_messages import ensure_user_table
+    from datetime import UTC, datetime
+    from avatar.core.database_access import account_database_access
     from avatar.models import artifact_cache
     db = pg_database
     db.initialize()
@@ -357,95 +424,110 @@ def test_postgres_business_keys_and_cache_lru(pg_database, monkeypatch):
         assert tx.execute("SELECT count(*) FROM avatar_schema_version").fetchone()[0] == 1
         assert tx.execute("""SELECT count(*) FROM information_schema.columns
             WHERE table_schema=current_schema() AND column_name='_rowid'""").fetchone()[0] == 0
-        tx.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('cache-user','cache-user','hash','user','2026')")
-        ensure_user_table(tx, 'cache-user')
-        cursor = tx.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES(NULL,'test','test','','2026')")
-        assert tx.execute('SELECT action FROM audit_events WHERE id=?', (cursor.lastrowid,)).fetchone()[0] == 'test'
-    cache = artifact_cache.ArtifactCache(db)
-    monkeypatch.setattr(artifact_cache, 'MAX_ITEMS', 2)
-    for key in ('a', 'b'):
-        cache.put('cache-user', 'test', 's', key, '你好')
-    with db.connect(write=True) as tx:
-        tx.execute("UPDATE model_artifact_cache SET updated_at='2020-01-01' WHERE digest=?",
-                   (artifact_cache.fingerprint('a'),))
-    assert cache.get('cache-user', 'test', 's', 'a') == '你好'
-    def last_touch():
+        tx.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('cache-user','cache-user','hash','user','2026-01-01T00:00:00+00:00')")
+        cursor = tx.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES('__system__','test','test','','2026-01-01T00:00:00+00:00') RETURNING id")
+        event_id = cursor.fetchone()[0]
+        assert tx.execute("SELECT action FROM audit_events WHERE user_id='__system__' AND id=?", (event_id,)).fetchone()[0] == 'test'
+    with account_database_access('cache-user'):
+        cache = artifact_cache.ArtifactCache(db)
+        monkeypatch.setattr(artifact_cache, 'MAX_ITEMS', 2)
+        for key in ('a', 'b'):
+            cache.put('cache-user', 'test', 's', key, '你好')
+        with db.connect(write=True) as tx:
+            tx.execute("UPDATE model_artifact_cache SET last_used_at='2020-01-01T00:00:00+00:00' WHERE user_id='cache-user' AND digest=?",
+                       (artifact_cache.fingerprint('a'),))
+        assert cache.get('cache-user', 'test', 's', 'a') == '你好'
+        def last_touch():
+            with db.connect() as tx:
+                return tx.execute("SELECT last_used_at FROM model_artifact_cache WHERE user_id='cache-user' AND digest=?",
+                                  (artifact_cache.fingerprint('a'),)).fetchone()[0]
+        refreshed = last_touch()
+        assert refreshed > datetime(2020, 1, 1, tzinfo=UTC)
+        assert cache.get('cache-user', 'test', 's', 'a') == '你好'
+        assert last_touch() == refreshed
+        cache.put('cache-user', 'test', 's', 'c', 3)
+        assert cache.get('cache-user', 'test', 's', 'b') is None
         with db.connect() as tx:
-            return tx.execute("SELECT updated_at FROM model_artifact_cache WHERE digest=?",
-                              (artifact_cache.fingerprint('a'),)).fetchone()[0]
-    refreshed = last_touch()
-    assert refreshed > '2020-01-01'
-    assert cache.get('cache-user', 'test', 's', 'a') == '你好'
-    assert last_touch() == refreshed
-    cache.put('cache-user', 'test', 's', 'c', 3)
-    assert cache.get('cache-user', 'test', 's', 'b') is None
-    with db.connect() as tx:
-        assert tx.execute("""SELECT bool_and(byte_size=octet_length(value)), count(*)
-            FROM model_artifact_cache WHERE user_id='cache-user'""").fetchone()[:] == (True, 2)
-    monkeypatch.setattr(artifact_cache, 'MAX_BYTES', 2)
-    cache.put('cache-user', 'test', 's', 'd', 42)
-    assert cache.get('cache-user', 'test', 's', 'a') is None
-    assert cache.get('cache-user', 'test', 's', 'd') == 42
+            assert tx.execute("""SELECT bool_and(byte_size=octet_length(value)), count(*)
+                FROM model_artifact_cache WHERE user_id='cache-user'""").fetchone()[:] == (True, 2)
+        monkeypatch.setattr(artifact_cache, 'MAX_BYTES', 2)
+        cache.put('cache-user', 'test', 's', 'd', 42)
+        assert cache.get('cache-user', 'test', 's', 'a') is None
+        assert cache.get('cache-user', 'test', 's', 'd') == 42
 
-    from unittest.mock import Mock
-    import asyncio
-    monkeypatch.setattr(artifact_cache, 'MAX_BYTES', 8192)
-    monkeypatch.setattr(artifact_cache, 'MAX_ITEMS', 64)
-    prune_batch = Mock(wraps=artifact_cache.prune)
-    monkeypatch.setattr(artifact_cache, 'prune', prune_batch)
-    async def embed(items):
-        return [[item] for item in items]
-    keys = [*range(9), 0]
-    for _ in range(2):
-        assert asyncio.run(cache.vectors('cache-user', {}, keys, embed)) == [[k] for k in keys]
-        assert prune_batch.call_count == 2
+        from unittest.mock import Mock
+        import asyncio
+        monkeypatch.setattr(artifact_cache, 'MAX_BYTES', 8192)
+        monkeypatch.setattr(artifact_cache, 'MAX_ITEMS', 64)
+        prune_batch = Mock(wraps=artifact_cache.prune)
+        monkeypatch.setattr(artifact_cache, 'prune', prune_batch)
+        async def embed(items):
+            return [[item] for item in items]
+        keys = [*range(9), 0]
+        for _ in range(2):
+            assert asyncio.run(cache.vectors('cache-user', {}, keys, embed)) == [[k] for k in keys]
+            assert prune_batch.call_count == 1
 
 
 def test_upgrade_preserves_protocol_file_and_checkpoint_keys(postgres_url):
-    with psycopg.connect(postgres_url) as raw:
-        with patch('avatar.core.postgres_schema.migrate_aip_records'):
-            install_schema(raw)
-        raw.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2025')")
-        raw.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-            VALUES ('owner','a','{}','{}','x','x','x')""")
-        key = raw.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
-            VALUES('a','b','g','s','t','cmd','{"id":"existing","file_token":"keep"}') RETURNING task_number""").fetchone()[0]
-        run_id, = raw.execute("""INSERT INTO agent_loop_runs(owner,scope,scope_id,run_id,writer)
-            VALUES('owner','protocol',%s,'run','writer') RETURNING id""",(str(key),)).fetchone()
-        raw.execute("INSERT INTO agent_loop_chunks VALUES(%s,'draft',0,true,%s)", (run_id, b'\x00fixture'))
-        raw.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
-            VALUES ('diagram-chat','owner','peer','','owner','web','x','x','x')""")
-        raw.execute("""INSERT INTO conversation_diagrams(id,user_id,conversation_id,cache_key,source,svg,png,height,created_at,updated_at)
-            VALUES('diagram','owner','diagram-chat','cache','source','svg',%s,20,'x','x')""", (b'\x00png',))
-        raw.execute("INSERT INTO avatar_aip_task_commands VALUES ('a','b','g','s','t','cmd')")
-        raw.execute("""INSERT INTO avatar_direct_receipts(task_number,local_aic,peer_aic,group_id,command_id,fingerprint,document,operation)
-            VALUES (%s,'a','b','g','cmd','hash','{}','start')""", (key,))
-        raw.execute("ALTER TABLE avatar_aip_tasks RENAME COLUMN task_number TO _rowid")
-        raw.execute("DELETE FROM data_migrations WHERE name='personal-task-message-ids-v1'")
-    with psycopg.connect(postgres_url) as raw:
-        install_schema(raw)
-        install_schema(raw)
-        migrated = ('agent_loop_runs', 'agent_loop_chunks', 'conversation_diagrams',
-                    'chat_conversations', 'chat_files', 'chat_generation_jobs', 'agent_peer_sessions',
-                    'agent_dialogues', 'agent_dialogue_messages', 'agent_session_members',
-                    'agent_task_members', 'agent_task_files', 'agent_shared_workspaces',
-                    'attachments', 'file_rag_documents', 'file_rag_nodes', 'rag_publications')
-        for name in migrated:
-            assert raw.execute('SELECT relkind FROM pg_class WHERE oid=%s::regclass', (name,)).fetchone() == ('v',)
-        assert raw.execute("""SELECT t.task_number, t.document::jsonb->>'id',t.document::jsonb->>'file_token',
-            t.document::jsonb->>'sentAt' IS NOT NULL FROM avatar_aip_tasks t
-            JOIN agent_loop_runs r ON r.protocol_id=t.task_number""").fetchone() == (key,'existing','keep',True)
-        next_key = raw.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
-            VALUES('a','b','g','s','next','other','{}') RETURNING task_number""").fetchone()[0]
+    with psycopg.connect(postgres_url) as raw, raw.transaction(force_rollback=True):
+        seed_legacy_chat_messages(raw)
+        seed_legacy_avatar(raw)
+        raw.execute("""
+            CREATE TABLE avatar_aip_tasks(_rowid bigserial PRIMARY KEY,local_aic text NOT NULL,peer_aic text NOT NULL,
+                group_id text NOT NULL,session_id text NOT NULL,task_id text NOT NULL,command_id text NOT NULL,
+                document text NOT NULL, direct_skill text);
+            INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
+                VALUES ('current-a','b','g','s','t','cmd',
+                        '{"id":"existing","file_token":"keep","sentAt":"2026-12-07T04:00:00Z"}');
+            CREATE TABLE agent_loop_runs(id uuid PRIMARY KEY,owner text NOT NULL,scope text NOT NULL,scope_id text NOT NULL,
+                run_id text NOT NULL,writer text NOT NULL);
+            INSERT INTO agent_loop_runs
+                SELECT '0d7280ef-2d2a-4f52-87a6-40afa2916ed8','a','protocol',_rowid::text,'run','writer'
+                FROM avatar_aip_tasks;
+            CREATE TABLE agent_loop_chunks(run uuid REFERENCES agent_loop_runs(id),draft text NOT NULL,start_byte bigint NOT NULL,
+                is_binary boolean NOT NULL, content bytea NOT NULL, PRIMARY KEY(run,draft,start_byte));
+            INSERT INTO agent_loop_chunks SELECT id,'draft',0,true,decode('0066697874757265','hex') FROM agent_loop_runs;
+            CREATE TABLE conversation_diagrams(id text PRIMARY KEY,user_id text NOT NULL,conversation_id text NOT NULL,cache_key text NOT NULL,
+                source text NOT NULL,svg text NOT NULL,png bytea NOT NULL,height bigint NOT NULL,
+                created_at text NOT NULL,updated_at text NOT NULL,expires_at text);
+            INSERT INTO conversation_diagrams VALUES
+                ('diagram','a','a-root','cache','source','svg',decode('00706e67','hex'),20,'2026-12-07Z','2026-12-07Z','2026-12-14Z');
+            CREATE TABLE avatar_aip_task_commands(local_aic text NOT NULL,peer_aic text NOT NULL,group_id text NOT NULL,
+                session_id text NOT NULL,task_id text NOT NULL,command_id text NOT NULL,PRIMARY KEY(local_aic,peer_aic,group_id,session_id,command_id));
+            INSERT INTO avatar_aip_task_commands VALUES ('current-a','b','g','s','t','cmd');
+            CREATE TABLE avatar_direct_receipts(task_number bigint REFERENCES avatar_aip_tasks(_rowid),local_aic text NOT NULL,
+                peer_aic text NOT NULL,group_id text NOT NULL,command_id text NOT NULL,fingerprint text NOT NULL,
+                document text NOT NULL,operation text NOT NULL,audit_until double precision NOT NULL DEFAULT 0,
+                PRIMARY KEY(local_aic,peer_aic,group_id,command_id));
+            INSERT INTO avatar_direct_receipts(task_number,local_aic,peer_aic,group_id,command_id,fingerprint,document,operation)
+                SELECT _rowid,local_aic,peer_aic,group_id,command_id,'hash','{}','start' FROM avatar_aip_tasks
+        """)
+        key, = raw.execute("SELECT _rowid FROM avatar_aip_tasks").fetchone()
+        run_id, = raw.execute("SELECT id FROM agent_loop_runs").fetchone()
+        assert upgrade_legacy_fixture(raw)
+        assert upgrade_legacy_fixture(raw) == []
+        physical = ('agent_loop_runs', 'agent_loop_chunks', 'conversation_diagrams', 'chat_conversations',
+                    'chat_files', 'chat_generation_jobs', 'agent_peer_sessions', 'agent_dialogues',
+                    'agent_dialogue_messages', 'agent_session_members', 'agent_task_members', 'agent_task_files',
+                    'agent_shared_workspaces', 'attachments', 'file_rag_documents', 'file_rag_nodes', 'file_rag_publications')
+        for name in physical:
+            relkind = 'p' if name == 'agent_loop_chunks' else 'r'
+            assert raw.execute('SELECT relkind FROM pg_class WHERE oid=%s::regclass', (name,)).fetchone() == (relkind,)
+        assert raw.execute("""SELECT t.task_number,t.document::jsonb->>'id',t.document::jsonb->>'file_token',t.sent_at IS NOT NULL
+            FROM avatar_aip_tasks t JOIN agent_loop_runs r ON (r.user_id,r.protocol_id)=(t.user_id,t.task_number)
+            WHERE t.user_id='a'""").fetchone() == (key, 'existing', 'keep', True)
+        next_key, = raw.execute("""INSERT INTO avatar_aip_tasks(
+            user_id,local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
+            VALUES ('a','current-a','b','g','s','next','other','{}') RETURNING task_number""").fetchone()
         assert next_key > key
-
-        assert raw.execute("SELECT task_id FROM avatar_aip_task_commands").fetchone() == ('t',)
-        assert raw.execute("SELECT task_number FROM avatar_direct_receipts").fetchone() == (key,)
-        assert raw.execute("SELECT run,content FROM agent_loop_chunks").fetchone() == (run_id, b'\x00fixture')
+        assert raw.execute("SELECT task_id,task_number,user_id FROM avatar_aip_task_commands").fetchone() == ('t', key, 'a')
+        assert raw.execute("SELECT task_number,user_id FROM avatar_direct_receipts").fetchone() == (key, 'a')
+        assert raw.execute("SELECT run,content,user_id FROM agent_loop_chunks").fetchone() == (run_id, b'\x00fixture', 'a')
         assert raw.execute("SELECT png,expires_at IS NOT NULL FROM conversation_diagrams").fetchone() == (b'\x00png', True)
-        raw.execute("DELETE FROM chat_conversations WHERE id='diagram-chat'")
+        raw.execute("DELETE FROM chat_conversations WHERE user_id='a' AND id='a-root'")
         assert raw.execute("SELECT count(*) FROM conversation_diagrams").fetchone() == (0,)
-        raw.execute("DELETE FROM avatar_aip_tasks WHERE task_number=%s", (key,))
+        raw.execute("DELETE FROM avatar_aip_tasks WHERE user_id='a' AND task_number=%s", (key,))
         for table in ('avatar_aip_task_commands','avatar_direct_receipts','agent_loop_runs','agent_loop_chunks'):
             assert raw.execute(sql.SQL('SELECT count(*) FROM {}').format(sql.Identifier(table))).fetchone() == (0,)
 
@@ -457,6 +539,8 @@ def test_scoped_writers_share_only_the_schema_barrier(postgres_url):
         assert owner.execute("SELECT current_setting('avatar.dispatch_enabled')").fetchone() == ('on',)
         lock_schema_transaction(other,WRITE_LOCK,account_scope='two')
         other.rollback()
+        lock_schema_transaction(other, WRITE_LOCK, shared=True)
+        other.rollback()
         for scope in ('one',None):
             with pytest.raises(psycopg.errors.LockNotAvailable), other.transaction():
                 other.execute("SET LOCAL lock_timeout='100ms'")
@@ -466,22 +550,38 @@ def test_scoped_writers_share_only_the_schema_barrier(postgres_url):
 
 
 def test_postgres_lexical_search_and_contains(pg_database):
+    from avatar.core.database_access import account_database_access
     from avatar.rag.stores.lexical import LexicalStore
     store = LexicalStore(pg_database)
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)", ('lex-user', 'lex-user', 'hash', 'user', '2026'))
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)", ('lex-user', 'lex-user', 'hash', 'user', '2026-12-07T00:00:00Z'))
         db.execute("INSERT INTO file_rag_documents(source,file_id,user_id) VALUES(?,?,?)", ('chat', 'lex-file', 'lex-user'))
-        db.execute("""INSERT INTO rag_publications(id,user_id,source,file_id,revision,signature,collection,coverage,record_ids,manifest,lexical_ready,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", ('lex-pub', 'lex-user', 'chat', 'lex-file', 'r1', 'sig', 'profile', 'full', '[]', '[]', 1, '2026'))
+        db.execute("""INSERT INTO file_rag_publications(id,user_id,source,file_id,revision,signature,collection,coverage,record_ids,manifest,lexical_ready,created_at)
+            VALUES(?,?,?,?,?,?,?,?,?,?,true,?)""", ('lex-pub', 'lex-user', 'chat', 'lex-file', 'r1', 'sig', 'profile', 'full', '[]', '[]', '2026-12-07T00:00:00Z'))
         db.execute("UPDATE file_rag_documents SET active_publication=? WHERE file_id=?", ('lex-pub', 'lex-file'))
         db.execute("INSERT INTO file_rag_nodes(source,file_id,user_id,ordinal,collection,record_id) VALUES(?,?,?,?,?,?)", ('chat', 'lex-file', 'lex-user', 0, 'profile', 'rec-1'))
-    store.stage('lex-user', 'profile', (['rec-1'], [{'file_id': 'lex-file', 'source': 'chat', 'filename': 'guide.md'}], ['PostgreSQL 迁移指南全文']))
-    assert store.contains('lex-user', 'profile', ['rec-1'])
-    results = store.search('lex-user', 'profile', ['rec-1'], ['迁移'])
-    assert [row['id'] for row in results] == ['rec-1']
-    assert results[0]['metadata']['source'] == 'chat'
-    assert store.search('lex-user', 'profile', ['rec-1'], ['absenttermxyz']) == []
-    assert store.search('lex-user', 'profile', [], ['迁移']) == []
+    with account_database_access('lex-user'):
+        store.stage('lex-user', 'profile', (['rec-1'], [{'file_id': 'lex-file', 'source': 'chat', 'filename': 'guide.md'}], ['PostgreSQL 迁移指南全文']))
+        assert store.contains('lex-user', 'profile', ['rec-1'])
+    with pg_database.connect(write=True) as db:
+        db.execute("""INSERT INTO file_rag_vectors(user_id,publication_id,node_id,source,file_id,
+            lexical_text,lexical_metadata,tokens) SELECT user_id,'lex-pub',record_id,source,file_id,
+            lexical_text,lexical_metadata,tokens FROM file_rag_vector_stage WHERE user_id='lex-user'""")
+    with account_database_access('lex-user'):
+        results = store.search('lex-user', 'profile', ['rec-1'], ['迁移'])
+        assert [row['id'] for row in results] == ['rec-1']
+        assert results[0]['metadata']['source'] == 'chat'
+        assert store.search('lex-user', 'profile', ['rec-1'], ['absenttermxyz']) == []
+        assert store.search('lex-user', 'profile', [], ['迁移']) == []
+    with pg_database.connect(write=True) as db:
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('other-lex','other-lex','hash','user','2026-12-07T00:00:00Z')")
+        db.execute("INSERT INTO file_rag_documents(source,file_id,user_id) VALUES('chat','other-file','other-lex')")
+        db.execute("""INSERT INTO file_rag_publications(id,user_id,source,file_id,revision,signature,collection,
+            coverage,record_ids,manifest,lexical_ready,created_at)
+            VALUES ('other-pub','other-lex','chat','other-file','r1','sig','profile','full','[]','[]',true,'2026-12-07T00:00:00Z')""")
+        db.execute("UPDATE file_rag_documents SET active_publication='other-pub' WHERE file_id='lex-file'")
+    with account_database_access('lex-user'):
+        assert store.search('lex-user', 'profile', ['rec-1'], ['迁移']) == []
 
 
 def test_postgres_http_registration_and_login(tmp_path, postgres_url):
@@ -531,7 +631,8 @@ def test_postgres_http_registration_and_login(tmp_path, postgres_url):
         store = GenerationStore(app.state.database)
         job = store.claim()[0]
         body = ChatRequest(conversation_id=cid, channel='assistant', personal=True, message='hello', request_id='pg-request')
-        with generation_scope(job):
+        from avatar.core.database_access import account_database_access
+        with account_database_access(user['id']), generation_scope(job):
             app.state.chat.save(user, body, {'agent': None}, 'saved response')
         response = client.get('/api/chat', params={'channel': 'assistant', 'personal': True, 'conversation_id': cid})
         assert response.status_code == 200, response.text
@@ -560,11 +661,11 @@ def test_entity_admin_reads_use_configured_store(tmp_path, postgres_url):
         login(client, 'admin', password)
         uid = current_user_id(client)
         with app.state.database.connect(write=True) as db:
-            db.execute("INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            db.execute("INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                        (uid, 'fixture-aic', '{}', '{}', now(), now(), now()))
             db.execute('INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)', (uid, settings.entity_aip_port))
         overview = client.get('/api/admin/agents/operations')
-        agents = client.get('/api/records/agents', params={'scope': 'admin'})
+        agents = client.get('/api/admin/records/agents')
         assert overview.status_code == agents.status_code == 200
         assert overview.json()['entity_port_pool']['allocated'] == 1
         assert agents.json()['items'][0]['protocol']['endpoint'].endswith(f':{settings.entity_aip_port}/aip/rpc')
@@ -577,13 +678,16 @@ def test_postgres_soul_progress_is_monotonic_and_preserves_cancellation(pg_datab
     from avatar.knowledge.build_worker import SoulBuildWorker
 
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user','2026')")
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','hash','user',now()),('other','other','hash','user',now())")
         db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at)
-                      VALUES('job','owner','','[]','{}','','running','','2026','2026')""")
-        assert db.execute("SELECT relkind FROM pg_class WHERE oid='soul_builds'::regclass").fetchone()[0] == 'v'
+                      VALUES('job','owner','','[]','{}','','running','',now(),now())""")
+        assert db.execute("SELECT relkind FROM pg_class WHERE oid='soul_builds'::regclass").fetchone()[0] == 'r'
         db.execute("INSERT INTO active_souls(user_id,build_id) VALUES ('owner','job')")
         with pytest.raises(psycopg.errors.ForeignKeyViolation), db.raw.transaction():
-            db.execute("DELETE FROM soul_builds WHERE id='job'")
+            db.execute("INSERT INTO active_souls(user_id,build_id) VALUES ('other','job')")
+        with db.raw.transaction(force_rollback=True):
+            db.execute("DELETE FROM soul_builds WHERE user_id='owner' AND id='job'")
+            assert not db.execute("SELECT 1 FROM active_souls WHERE user_id='owner'").fetchone()
     service = SimpleNamespace(database=pg_database)
     for percent in (75, 10):
         SoulBuildWorker.progress(service, 'job', percent, 'work')
@@ -596,43 +700,42 @@ def test_postgres_soul_progress_is_monotonic_and_preserves_cancellation(pg_datab
 
 def test_rag_catalog_reads_are_bounded_and_recheck_permissions(pg_database, monkeypatch):
     import asyncio
-    from contextlib import contextmanager
+    from avatar.core.db_session import PostgresSession
     from types import SimpleNamespace
     from fastapi import HTTPException
     from avatar.rag.service import MaterialRag
     from avatar.rag.indexing.service import revision
 
     with pg_database.connect(write=True) as db:
-        db.executemany("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'hash','user','2026')",
+        db.executemany("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'hash','user',now())",
                        [('owner','owner'), ('peer','peer')])
-        ensure_user_table(db, 'owner')
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-                      VALUES('owner','aic','','{}','','','')""")
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,is_published)
+                      VALUES('owner','aic','','{}',now(),now(),now(),true)""")
         db.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,platform,title,created_at,updated_at)
-                      VALUES('parent','peer','avatar','aic','peer','web','','','')""")
+                      VALUES('parent','peer','avatar','aic','peer','web','',now(),now())""")
         db.execute("INSERT INTO material_folders(user_id,path,caption) VALUES('owner','folder','context')")
 
     queries = []
-    @contextmanager
-    def counted_connection():
-        with pg_database.connect() as db:
-            def execute(query, params=()):
-                queries.append(query)
-                return db.execute(query, params)
-            yield SimpleNamespace(execute=execute)
+    def counted(method):
+        def query(session, spec, params=()):
+            queries.append(spec.name)
+            return method(session, spec, params)
+        return query
 
+    monkeypatch.setattr(PostgresSession, 'query_one', counted(PostgresSession.query_one))
+    monkeypatch.setattr(PostgresSession, 'query_all', counted(PostgresSession.query_all))
     rag = object.__new__(MaterialRag)
-    rag.database = SimpleNamespace(connect=counted_connection)
+    rag.database = pg_database
     selected = []
     scope = ('owner','aic',{'id':'child','parent_id':'parent'},selected,False)
     count = 0
     for size in (1, 100, 500):
         with pg_database.connect(write=True) as db:
             db.executemany("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,extraction_status,created_at,visibility,saved_at,relative_path)
-                              VALUES(?,'owner','note.txt','text/plain',1,'hash','ready','','public','2026-01-01','folder/note.txt')""",
+                              VALUES(?,'owner','note.txt','text/plain',1,'hash','ready',now(),'public','2026-01-01','folder/note.txt')""",
                            [(f'profile-{i}',) for i in range(count, size)])
             db.executemany("""INSERT INTO chat_files(id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at)
-                              VALUES(?,'peer','parent','chat.txt','text/plain',1,'ready','')""",
+                              VALUES(?,'peer','parent','chat.txt','text/plain',1,'ready',now())""",
                            [(f'chat-{i}',) for i in range(count, size)])
         selected.extend({'id':f'chat-{i}', 'user_id':'peer'} for i in range(count, size))
         count = size
@@ -665,7 +768,7 @@ def test_rag_catalog_reads_are_bounded_and_recheck_permissions(pg_database, monk
         db.execute("UPDATE chat_files SET expires_at='2000-01-01' WHERE id='chat-0'")
     check_invalid()
     with pg_database.connect(write=True) as db:
-        db.execute("UPDATE chat_files SET expires_at=NULL,referenced=0 WHERE id='chat-0'")
+        db.execute("UPDATE chat_files SET expires_at=NULL,referenced=false WHERE id='chat-0'")
     check_invalid()
     selected[1]['user_id'] = 'owner'
     monkeypatch.setattr('avatar.core.execution.authorization', lambda: {'materials':['profile-0'], 'files':['chat-0','chat-1','chat-2']})
@@ -688,14 +791,14 @@ def test_rag_catalog_reads_are_bounded_and_recheck_permissions(pg_database, monk
             async for event in rag.stream((config, '', '', []), 'question'):
                 texts.append(event['text'])
                 with pg_database.connect(write=True) as db:
-                    db.execute("UPDATE chat_files SET referenced=0 WHERE id='chat-2'")
+                    db.execute("UPDATE chat_files SET referenced=false WHERE id='chat-2'")
                 delivered.set()
         assert error.value.status_code == 409
         assert texts == ['first']
 
     asyncio.run(stream_with_revocation(final_event=False))
     with pg_database.connect(write=True) as db:
-        db.execute("UPDATE chat_files SET referenced=1 WHERE id='chat-2'")
+        db.execute("UPDATE chat_files SET referenced=true WHERE id='chat-2'")
     asyncio.run(stream_with_revocation(final_event=True))
 
 
@@ -721,7 +824,7 @@ def test_system_runtime_rules_receipts_and_scope(pg_database):
 
     async def check():
         audit = AsyncMock()
-        runtime = SystemTaskStore(service, 'system', audit, AipAuthorization(directory=directory))
+        runtime = SystemTaskStore(service, 'system', audit, AipAuthorization(directory=directory), repository=SystemManagementRepository(service.database, 'system'))
         await runtime.open()
         try:
             replies = await asyncio.gather(*(runtime.execute(command, context) for _ in range(8)))
@@ -801,12 +904,13 @@ def test_system_recovers_legacy_pg_tasks_and_session_alias(pg_database):
                         'status': {'state': state, 'stateChangedAt': now()},
                         '_history': [{'role': 'user', 'content': '旧问题'}, {'role': 'assistant', 'content': '旧答复'}]}
             db.execute("""INSERT INTO system_management_tasks(local_aic,peer_aic,group_id,session_key,session_id,
-                task_id,command_id,document,deadline) VALUES('system','peer','','','assigned',?,?,?,4102444800)""",
-                       (task, 'old' if task == 'old-task' else 'interrupted', json.dumps(document)))
+                task_id,command_id,document,deadline,state)
+                VALUES('system','peer','','','assigned',?,?,?,to_timestamp(4102444800),?)""",
+                       (task, 'old' if task == 'old-task' else 'interrupted', json.dumps(document), state))
 
     async def check():
         audit = AsyncMock()
-        runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+        runtime = SystemTaskStore(service, 'system', audit, AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
         await runtime.open()
         try:
             with pytest.raises(DirectRpcError) as conflict:
@@ -850,6 +954,7 @@ def test_system_task_runtime_recovers_interrupted_process(pg_database, tmp_path)
         from avatar.core.db import Database
         from avatar.protocols.tasks.management import SystemManagementService
         from avatar.protocols.tasks.store import SystemTaskStore
+        from avatar.runtime.ops_repository import SystemManagementRepository
         from pathlib import Path
 
         async def main():
@@ -859,7 +964,8 @@ def test_system_task_runtime_recovers_interrupted_process(pg_database, tmp_path)
             async def abort(*_):
                 os._exit(17)
             service.answer = abort
-            runtime = SystemTaskStore(service, 'system', AsyncMock(), AsyncMock())
+            runtime = SystemTaskStore(service, 'system', AsyncMock(), AsyncMock(),
+                                      repository=SystemManagementRepository(service.database, 'system'))
             await runtime.open()
             await runtime.execute(command, AipContext('system', 'peer'))
             await asyncio.gather(*runtime.workers.values())
@@ -874,20 +980,20 @@ def test_system_task_runtime_recovers_interrupted_process(pg_database, tmp_path)
 
     async def check():
         service = SystemManagementService(pg_database, 'https://example.invalid')
-        retry = SystemTaskStore(service, 'system', AsyncMock(side_effect=OSError('audit unavailable')), AsyncMock())
+        retry = SystemTaskStore(service, 'system', AsyncMock(side_effect=OSError('audit unavailable')), AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
         with pytest.raises(OSError):
             await retry.open()
         with pg_database.connect() as db:
             assert db.execute('SELECT pending_outcome FROM system_management_receipts').fetchone()[0] == 'interrupted'
         audit = AsyncMock()
-        runtime = SystemTaskStore(service, 'system', audit, AsyncMock())
+        runtime = SystemTaskStore(service, 'system', audit, AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
         await runtime.open()
         try:
             query = {**command, 'id': 'after-restart', 'command': 'get'}
             recovered = await runtime.execute(query, AipContext('system', 'peer'))
             assert recovered['status']['state'] == 'failed' and not recovered['products']
             audit.assert_awaited_once_with(command, AipContext('system', 'peer'), 'outcome', 'interrupted')
-            blocked = SystemTaskStore(service, 'system', AsyncMock(), AsyncMock())
+            blocked = SystemTaskStore(service, 'system', AsyncMock(), AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
             with pytest.raises(RuntimeError, match='已运行'):
                 await blocked.open()
         finally:
@@ -921,7 +1027,7 @@ def test_postgres_upgrade_preserves_original_skill(pg_database):
     from wit.acps.aip.direct import DirectRpcError
 
     from avatar.protocols.tasks.management import SystemManagementService
-    from avatar.protocols.tasks.store import SystemTaskStore, initialize_system_tasks
+    from avatar.protocols.tasks.store import SystemTaskStore
     from avatar.core.db import now
     from wit.acps.aip import AipContext
 
@@ -933,15 +1039,13 @@ def test_postgres_upgrade_preserves_original_skill(pg_database):
                     status={'state':'awaiting-completion'}, commandHistory=[start], products=[])
     with pg_database.connect(write=True) as db:
         db.execute("""INSERT INTO system_management_tasks(local_aic,peer_aic,group_id,session_key,
-            session_id,task_id,command_id,document) VALUES('system','peer','','s','s','skills','first',?)""",
+            session_id,task_id,command_id,document,state,kind,updated_at)
+            VALUES('system','peer','','s','s','skills','first',?,'awaiting-completion','avatar.manager.settings',CURRENT_TIMESTAMP)""",
                    (json.dumps(document),))
-    with pg_database.pool.connection() as raw:
-        initialize_system_tasks(raw)
-
     async def check():
         audit, authorization = AsyncMock(), AsyncMock()
         runtime = SystemTaskStore(SystemManagementService(pg_database, 'https://example.invalid'),
-                                  'system', audit, authorization)
+                                  'system', audit, authorization, repository=SystemManagementRepository(pg_database, 'system'))
         await runtime.open()
         try:
             continuation = {**start, 'id':'next', 'command':'continue',
@@ -959,146 +1063,190 @@ def test_postgres_upgrade_preserves_original_skill(pg_database):
     asyncio.run(check())
 
 
-def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url, monkeypatch, tmp_path):
+def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from hashlib import sha256
+    from time import time
     from uuid import uuid4
 
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    import jwt
 
-    from avatar.core.chat_messages import ensure_user_table
-    from avatar.core.database_access import account_database_access, service_database_access
+    from avatar.accounts.repository import AccountRepository
+    from avatar.api.admin_routes import router as records_router
+    from avatar.api.town_routes import router as town_router
+    from avatar.protocols.tasks.town_public import TownPublicAuthorization
+    from avatar.contracts.db import AccountScope, PublicReadScope, ServiceScope, StatementSpec
+    from avatar.conversation.message_repository import insert_message
+    from avatar.core.config import Settings
+    from avatar.core.database_access import account_database_access
     from avatar.core.postgres import PostgresDatabase
-    from avatar.core.row_security import install_row_security, remove_row_security
+    from avatar.knowledge.everos_repository import EverOSScope, archive_blob, load_blob, queue_upsert
+    from avatar.runtime.domain_schema import install_domain_schema
+    from avatar.runtime.schema import verify_schema
+    from avatar.runtime.schema_access import install_target_security
 
     suffix = uuid4().hex
-    runtime, worker = 'runtime_' + suffix, 'service_' + suffix
-    roles = sql.SQL(',').join(map(sql.Identifier, (runtime, worker)))
+    runtime, service = 'runtime_' + suffix, 'service_' + suffix
     options = conninfo_to_dict(postgres_url)
-    password = suffix
+    stamp = datetime.now(timezone.utc)
+    marker = 'native-role-fixture'
+
+    def query(statement, *, prepare=False):
+        return StatementSpec('native_role_check', statement, prepare=prepare)
+
     with psycopg.connect(postgres_url, autocommit=True) as admin:
         if not admin.execute('SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname=current_user').fetchone()[0]:
             pytest.skip('requires an isolated PostgreSQL test administrator')
         try:
             with admin.transaction():
-                for role in (runtime, worker):
+                for role in (runtime, service):
                     admin.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}')
-                                  .format(sql.Identifier(role), sql.Literal(password)))
-                install_schema(admin)
-                admin.execute("""INSERT INTO users(id,username,password,role,created_at)
-                                  VALUES ('rls-a','a','fixture','user','x'),('rls-b','b','fixture','user','x'),('rls-c','c','fixture','user','x')""")
-                a = ensure_user_table(admin, 'rls-a')
-                admin.execute("""INSERT INTO oidc_identities(issuer,subject,user_id)
+                                  .format(sql.Identifier(role), sql.Literal(suffix)))
+                install_domain_schema(admin)
+                admin.execute("""INSERT INTO users(id,username,password,role,created_at,person_type,teacher_id)
+                    VALUES ('rls-a','a','fixture','user',%s,'student',NULL),
+                           ('rls-b','b','fixture','user',%s,'student',NULL),
+                           ('rls-c','c','fixture','admin',%s,'teacher','RECORD-TEACHER')""", (stamp, stamp, stamp))
+                admin.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,
+                    created_at,updated_at,identity_status,public_summary_json,is_published,avatar_name)
+                    VALUES ('rls-a','public-identity','private certificate','{"email":"private@example.test"}',
+                            %s,%s,%s,'active','{"name":"Public Name"}',true,'Public Name')""", (stamp, stamp, stamp))
+                admin.execute("""INSERT INTO chat_conversations(id,user_id,channel,target_aic,caller_id,
+                    platform,title,created_at,updated_at) VALUES
+                    ('a-thread','rls-a','assistant','','rls-a','web','fixture',%s,%s),
+                    ('b-thread','rls-b','assistant','','rls-b','web','fixture',%s,%s)""",
+                              (stamp, stamp, stamp, stamp))
+                admin.execute("""INSERT INTO chat_messages(user_id,conversation_id,channel,role,content,created_at)
+                    VALUES ('rls-a','a-thread','assistant','user','private-a',%s),
+                           ('rls-b','b-thread','assistant','user','private-b',%s)""", (stamp, stamp))
+                admin.execute("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,
+                    extraction_status,created_at,visibility,saved_at)
+                    VALUES ('public-file','rls-a','public.txt','text/plain',15,'fixture','ready',%s,'public',%s),
+                           ('private-file','rls-a','private.txt','text/plain',15,'fixture','ready',%s,'private',NULL)""",
+                              (stamp, stamp, stamp))
+                admin.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
+                    VALUES ('review-a','rls-a',%s,'{}','approved',%s),
+                           ('review-b','rls-b',%s,'{}','approved',%s)""", (stamp, stamp, stamp, stamp))
+                admin.execute("""INSERT INTO avatar_identity_jobs(id,user_id,actor,action,expected_aic,
+                    status,created_at,updated_at) VALUES ('record-job','rls-a','c','renew','public-identity',
+                    'failed',%s,%s)""", (stamp, stamp))
+                admin.execute("""INSERT INTO account_oidc_identities(issuer,subject,user_id)
                     VALUES ('https://town-oidc.example.test','fixture-primary','rls-a'),
                            ('https://town-oidc.example.test','fixture-no-avatar','rls-c')""")
-                admin.execute("""INSERT INTO oidc_identity_links(issuer,subject,user_id,evidence)
+                admin.execute("""INSERT INTO account_oidc_links(issuer,subject,user_id,evidence)
                     VALUES ('https://town-oidc.example.test','fixture-linked','rls-a','{}')""")
-                admin.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status)
-                    VALUES ('rls-a','formal-fixture','private certificate',
-                    '{"name":"Public Name","email":"private email","bio":"unset bio","visibility":{"name":"private","email":"private","bio":null}}','x','x','x','retired')""")
-                admin.execute("INSERT INTO account_reviews(user_id,approved,reason,created_at) VALUES ('rls-a',1,'private review','x')")
-                admin.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES (NULL,'system','private system event','','x')")
-                ensure_user_table(admin, 'rls-b')
-                admin.execute("""INSERT INTO avatar_identity_changes(user_id,old_aic,new_aic,created_at)
-                    VALUES ('rls-a','historic-fixture','formal-fixture','x'),
-                           ('rls-b','other-fixture','next-fixture','x')""")
-                admin.execute("""INSERT INTO agent_wire_receipts VALUES
-                    ('historic-fixture','other-fixture','reverse','private-a','private document'),
-                    ('other-fixture','historic-fixture','command','legacy fingerprint','other document')""")
-                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='users'::regclass").fetchone() == ('v',)
-                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='chat_message_tables'::regclass").fetchone() == ('v',)
-                assert admin.execute("SELECT count(*) FROM chat_message_tables").fetchone() == (3,)
-                for name in ('login_limits','recovery_limits','oidc_login_states','avatar_account_ids',
-                             'avatar_aip_task_keys','avatar_dispatch_events','system_management_tasks',
-                             'system_management_receipts','system_management_continuations','ops_metric_minutes',
-                             'protocol_message_versions','settings','platform_model_defaults','soul_question_categories',
-                             'soul_questions','avatar_schema_version','data_migrations','avatar_account_key_seed'):
-                    assert admin.execute("SELECT relkind FROM pg_class WHERE oid=%s::regclass", (name,)).fetchone() == ('v',)
-                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='model_calls'::regclass").fetchone() == ('v',)
-                assert admin.execute("SELECT relkind FROM pg_class WHERE oid='chat_session_skills'::regclass").fetchone() == ('v',)
-                assert admin.execute("""SELECT array_agg(attname::text ORDER BY attnum) FROM pg_attribute
-                    WHERE attrelid='avatar_account_ids'::regclass AND attnum>0 AND NOT attisdropped""").fetchone() == (['id','chat_table_name','chat_table_created_at'],)
-                admin.execute("""INSERT INTO sessions(token,user_id,csrf,expires)
-                    VALUES ('a-session','rls-a','a-csrf',99999999),('b-session','rls-b','b-csrf',99999999)""")
-                admin.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
-                    VALUES ('historic-fixture','peer','','s','a-task','a-start','{}'),
-                           ('other-fixture','peer','','s','b-task','b-start','{}')""")
-                admin.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
-                    VALUES ('review-a','rls-a','x','{}','pending','x'),
-                           ('review-b','rls-b','x','{}','pending','x'),
-                           ('review-system',NULL,'x','{}','pending','x')""")
                 call_id, = admin.execute("""INSERT INTO model_calls(user_id,provider,model,usage,created_at)
-                    VALUES(NULL,'system','fixture','{}','x') RETURNING id""").fetchone()
-                install_row_security(admin, runtime, worker)
-                for table in ('settings','platform_model_defaults','soul_question_categories','soul_questions',
-                              'avatar_dispatch_events',
-                              'system_management_tasks','system_management_receipts','system_management_continuations',
-                              'ops_metric_minutes','protocol_message_versions'):
-                    assert admin.execute("SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
-                                         (runtime, table)).fetchone() == (False,)
-                    assert admin.execute("SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
-                                         (worker, table)).fetchone() == (True,)
-                assert admin.execute("SELECT has_function_privilege(%s,'avatar_emit(text[])','EXECUTE')",
-                                     (runtime,)).fetchone() == (False,)
-                for role, allowed in ((runtime, False), (worker, True)):
-                    assert admin.execute(
-                        "SELECT has_function_privilege(%s,'avatar_read_session(text,double precision,text,integer)','EXECUTE')",
-                        (role,),
-                    ).fetchone() == (allowed,)
-                assert admin.execute("SELECT id FROM avatar_read_session('a-session',0,'',0)").fetchone()[0] == 'rls-a'
-                assert admin.execute("SELECT id FROM avatar_read_session('missing-token',0,'',0)").fetchone() is None
+                    VALUES ('__system__','system','fixture','{}',%s) RETURNING id""", (stamp,)).fetchone()
+                admin.execute("""INSERT INTO audit_events(user_id,actor,action,detail,created_at)
+                    VALUES ('__system__','system','system audit','private',%s),
+                           ('rls-a','a','personal audit','private',%s)""", (stamp, stamp))
+                sessions = (
+                    (sha256('record-admin-fixture'.encode()).hexdigest(), 'rls-c'),
+                    (sha256('record-user-fixture'.encode()).hexdigest(), 'rls-a'),
+                )
+                for token, owner in sessions:
+                    admin.execute("""INSERT INTO account_sessions(token,user_id,csrf,expires_at)
+                        VALUES (%s,%s,'csrf',%s)""", (token, owner, stamp + timedelta(minutes=20)))
+                install_target_security(admin, runtime, service)
+
+            for table in ('system_settings','platform_model_defaults','soul_question_categories','soul_questions',
+                          'avatar_dispatch_events','system_management_tasks','system_management_receipts',
+                          'system_management_continuations','ops_metric_minutes','protocol_message_versions'):
+                assert admin.execute("SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
+                                     (runtime, table)).fetchone() == (False,)
+                assert admin.execute("SELECT has_table_privilege(%s,%s,'INSERT,UPDATE,DELETE')",
+                                     (service, table)).fetchone() == (True,)
 
             monkeypatch.setenv('AVATAR_PG_POOL_MIN', '1')
             monkeypatch.setenv('AVATAR_PG_POOL_MAX', '1')
-            with closing(PostgresDatabase(make_conninfo(**{**options, 'user': runtime, 'password': password}),
-                         service_url=make_conninfo(**{**options, 'user': worker, 'password': password}))) as database:
+            runtime_dsn = make_conninfo(**{**options, 'user': runtime, 'password': suffix})
+            service_dsn = make_conninfo(**{**options, 'user': service, 'password': suffix})
+            with closing(PostgresDatabase(runtime_dsn, service_url=service_dsn, verify_schema=verify_schema)) as database:
                 database.initialize()
-                from time import time
-                import jwt
-                from cryptography.hazmat.primitives.asymmetric import rsa
-                from fastapi import FastAPI
-                from fastapi.testclient import TestClient
-                from avatar.api.town_routes import router as town_router
-                from avatar.core.config import Settings
-                from avatar.protocols.tasks.town_public import TownPublicAuthorization
+                owner_a, owner_b = EverOSScope('rls-a','e' * 24), EverOSScope('rls-b','e' * 24)
+                with account_database_access('rls-a'), database.write(AccountScope('rls-a')) as db:
+                    pid = db.query_one(query('SELECT pg_backend_pid() AS pid'))['pid']
+                    assert db.query_one(query('SHOW constraint_exclusion')) == {'constraint_exclusion': 'partition'}
+                    assert db.query_one(query('SHOW enable_partition_pruning')) == {'enable_partition_pruning': 'on'}
+                    actor = AccountRepository.actor(db, 'rls-a')
+                    assert actor['id'] == 'rls-a' and actor['account_status'] == 'active'
+                    assert 'email' not in actor and 'phone' not in actor
+                    assert AccountRepository.actor(db, 'rls-b') is None
+                    assert db.query_all(query('SELECT id FROM profile_submissions')) == [{'id': 'review-a'}]
+                    assert db.execute(query("UPDATE profile_submissions SET snapshot='{}' WHERE id='review-b'")) == 0
+                    assert db.query_all(query('SELECT content FROM chat_messages')) == [{'content': 'private-a'}]
+                    assert db.query_one(query('SELECT certificate FROM avatars')) == {'certificate': 'private certificate'}
+                    assert db.query_all(query('SELECT action FROM audit_events')) == [{'action': 'personal audit'}]
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                        insert_message(db, 'rls-b', conversation_id='b-thread', channel='assistant', role='user',
+                                       content='forged', created_at=stamp)
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                        db.execute(query("""INSERT INTO account_sessions(token,user_id,csrf,expires_at)
+                            VALUES ('forged','rls-a','csrf',NOW())"""))
+                    assert db.query_all(query('SELECT subject FROM account_oidc_identities')) == [{'subject': 'fixture-primary'}]
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                        db.query_one(query("SELECT password FROM users WHERE id='rls-a'"))
+                    with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                        db.execute(query("UPDATE users SET role='admin' WHERE id='rls-a'"))
+                    entries = [{'md_path': 'learning/fixture.md', 'kind': 'episode', 'mtime': 1}]
+                    assert queue_upsert(db, owner_a, 'learning', entries) == 1
+                    assert queue_upsert(db, owner_a, 'learning', entries) == 0
+                    archive_blob(db, owner_a, 'synthetic', marker, b'fixture', 'application/octet-stream')
+                    assert load_blob(db, owner_a, 'synthetic', marker)['payload'] == b'fixture'
 
-                from hashlib import sha256
-                from avatar.api.admin_routes import router as records_router
+                with pytest.raises(RuntimeError, match='rollback role state'):
+                    with account_database_access('rls-b'), database.write(AccountScope('rls-b')) as db:
+                        assert db.query_one(query('SELECT pg_backend_pid() AS pid'))['pid'] == pid
+                        assert db.query_all(query('SELECT certificate FROM avatars')) == []
+                        assert db.query_all(query('SELECT content FROM chat_messages')) == [{'content': 'private-b'}]
+                        assert db.query_all(query('SELECT id FROM attachments')) == [{'id': 'public-file'}]
+                        assert db.execute(query("DELETE FROM attachments WHERE user_id='rls-a'")) == 0
+                        assert db.query_all(query('SELECT subject FROM account_oidc_identities')) == []
+                        assert load_blob(db, owner_b, 'synthetic', marker) is None
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                            archive_blob(db, owner_a, 'synthetic', 'forged', b'forged', 'application/octet-stream')
+                        insert_message(db, 'rls-b', conversation_id='b-thread', channel='assistant', role='user',
+                                       content='rolled back', created_at=stamp)
+                        raise RuntimeError('rollback role state')
+
+                with database.read(PublicReadScope()) as db:
+                    assert db.query_one(query('SELECT pg_backend_pid() AS pid'))['pid'] == pid
+                    assert db.query_all(query('SELECT content FROM chat_messages')) == []
+                    assert db.query_all(query('SELECT action FROM audit_events')) == []
+                    assert db.query_all(query('SELECT id FROM attachments')) == [{'id': 'public-file'}]
+                    identity = db.query_one(query("SELECT profile FROM avatar_public_identity('rls-a',true)"))
+                    assert json.loads(identity['profile']) == {'name': 'Public Name'}
+                with database.read(ServiceScope('Verify service-role scope')) as db:
+                    assert db.query_one(query('SELECT session_user AS role')) == {'role': service}
+                    assert db.query_all(query('SELECT content FROM chat_messages ORDER BY content')) == [
+                        {'content': 'private-a'}, {'content': 'private-b'},
+                    ]
+                    assert db.query_one(query('SELECT owner_user_id AS user_id FROM model_calls WHERE id=%s'),
+                                        (call_id,)) == {'user_id': None}
 
                 records_app = FastAPI()
                 records_app.include_router(records_router, prefix='/api')
                 records_app.state.database = database
                 records_app.state.settings = Settings()
                 records_app.state.service = SimpleNamespace(database=database)
-                admin_token, user_token = 'record-admin-fixture', 'record-user-fixture'
-                tokens = [(sha256(token.encode()).hexdigest(), account, 'csrf', time()+300)
-                          for token, account in ((admin_token, 'rls-c'), (user_token, 'rls-a'))]
-                with admin.transaction():
-                    stored = admin.execute("""SELECT role,person_type,teacher_id,account_reason
-                                              FROM users WHERE id='rls-c'""").fetchone()
-                    admin.execute("""UPDATE users SET role='admin',person_type='teacher',
-                                     teacher_id='RECORD-TEACHER',account_reason='record-reason' WHERE id='rls-c'""")
-                    with admin.cursor() as cursor:
-                        cursor.executemany('INSERT INTO sessions(token,user_id,csrf,expires) VALUES (%s,%s,%s,%s)',
-                                           tokens)
-                try:
-                    with closing(TestClient(records_app)) as records_client:
-                        path = '/api/records/registrations'
-                        args = {'scope': 'admin', 'search': 'RECORD-TEACHER'}
-                        result = records_client.get(path, params=args, headers={'Cookie': f'avatar_session={admin_token}'})
-                        assert result.status_code == 200
-                        registrations = result.json()['items']
-                        assert [row['teacher_id'] for row in registrations] == ['RECORD-TEACHER']
-                        assert registrations[0]['account_reason'] == 'record-reason'
-                        denied = records_client.get(path, params=args, headers={'Cookie': f'avatar_session={user_token}'})
-                        assert denied.status_code == 403
-                    with account_database_access('rls-c'), database.connect() as conn:
-                        assert conn.execute('SELECT session_user').fetchone()[0] == runtime
-                        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                            conn.execute("SELECT teacher_id FROM users WHERE id='rls-c'")
-                finally:
-                    with admin.transaction():
-                        admin.execute("""UPDATE users SET role=%s,person_type=%s,teacher_id=%s,account_reason=%s
-                                         WHERE id='rls-c'""", stored)
-                        admin.execute('DELETE FROM sessions WHERE token=ANY(%s)', ([row[0] for row in tokens],))
+                admin_headers = {'Cookie': 'avatar_session=record-admin-fixture', 'X-CSRF-Token': 'csrf'}
+                user_headers = {'Cookie': 'avatar_session=record-user-fixture', 'X-CSRF-Token': 'csrf'}
+                with TestClient(records_app) as client:
+                    path = '/api/admin/records/registrations'
+                    result = client.get(path, params={'search':'RECORD-TEACHER'}, headers=admin_headers)
+                    assert result.status_code == 200, result.text
+                    assert [row['teacher_id'] for row in result.json()['items']] == ['RECORD-TEACHER']
+                    assert client.get(path, headers=user_headers).status_code == 403
+                    path = '/api/admin/records/identity_jobs/delete'
+                    selection = {'ids': ['record-job']}
+                    assert client.post(path, json=selection, headers=user_headers).status_code == 403
+                    result = client.post(path, json=selection, headers=admin_headers)
+                    assert result.status_code == 200, result.text
+                    assert result.json() == {'deleted': 1}
 
                 issuer = 'https://town-oidc.example.test'
                 town = TownPublicAuthorization(database, Settings(
@@ -1131,343 +1279,128 @@ def test_rls_restricts_runtime_transactions_and_new_message_tables(postgres_url,
                 app.include_router(town_router)
                 app.state.database = database
                 app.state.personal_aip = SimpleNamespace(tasks=SimpleNamespace(public_authorization=town))
-                with database.connect() as conn:
-                    assert conn.execute("SELECT session_user").fetchone()[0] == runtime
-                    assert conn.execute("SELECT count(*) FROM oidc_identities").fetchone()[0] == 0
-                    assert conn.execute("SELECT count(*) FROM oidc_identity_links").fetchone()[0] == 0
+                with database.read(PublicReadScope()) as db:
+                    assert db.query_one(query('SELECT session_user AS role')) == {'role': runtime}
+                    assert db.query_all(query('SELECT subject FROM account_oidc_identities')) == []
+                    assert db.query_all(query('SELECT subject FROM account_oidc_links')) == []
                 with closing(TestClient(app)) as client:
                     endpoint = '/api/town/me/avatar'
                     with monkeypatch.context() as reject:
                         def forbid_database(*args, **kwargs):
                             pytest.fail('未验签请求不能进入绑定查询')
-                        reject.setattr(database, 'connect', forbid_database)
+                        reject.setattr(database, 'read', forbid_database)
                         assert client.get(endpoint).status_code == 401
                         assert client.get(endpoint, headers={'Authorization': 'Bearer malformed-fixture'}).status_code == 401
                     for subject in ('fixture-primary', 'fixture-linked'):
                         response = client.get(endpoint, headers=headers(subject))
                         assert response.status_code == 200
-                        assert response.json() == {'avatar_user_id':'rls-a', 'avatar_aic':'formal-fixture',
-                                                   'identity_status':'retired'}
+                        assert response.json() == {'avatar_user_id':'rls-a', 'avatar_aic':'public-identity',
+                                                   'identity_status':'active'}
                     for subject in ('fixture-no-avatar', 'fixture-unbound'):
                         response = client.get(endpoint, headers=headers(subject))
                         assert response.status_code == 404
-                        assert 'formal-fixture' not in response.text
+                        assert 'public-identity' not in response.text
 
-                def paths(table):
-                    return sql.SQL('SELECT content FROM {} WHERE id>0').format(table_identifier(table))
-                def insert(conn, table, uid):
-                    conn.raw.execute(sql.SQL("""INSERT INTO {} (user_id,channel,role,content,created_at)
-                        VALUES (%s,'web','user',%s,'x')""").format(table_identifier(table)), (uid, uid))
-                with account_database_access('rls-a'), database.connect(write=True, account_scope='rls-b') as conn:
-                    pid = conn.raw.info.backend_pid
-                    assert conn.execute("SHOW constraint_exclusion").fetchone()[0] == 'off'
-                    assert conn.execute("SHOW enable_partition_pruning").fetchone()[0] == 'on'
-                    assert [row[0] for row in conn.execute("SELECT id FROM profile_submissions")] == ['review-a']
-                    assert conn.execute("UPDATE profile_submissions SET snapshot='{}' WHERE id='review-b'").rowcount == 0
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
-                            VALUES ('review-forged','rls-b','x','{}','pending','x')""")
-                    assert [row[0] for row in conn.execute("SELECT task_id FROM avatar_aip_tasks")] == ['a-task']
-                    assert conn.execute("DELETE FROM avatar_aip_tasks WHERE task_id='b-task'").rowcount == 0
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("""INSERT INTO avatar_aip_tasks(local_aic,peer_aic,group_id,session_id,task_id,command_id,document)
-                            VALUES ('other-fixture','peer','','s','forged','forged','{}')""")
-
-                    from hashlib import sha256
-                    from avatar.knowledge.everos_storage import archive_blob, load_blob, queue_upsert
-
-                    owner_a = (sha256(b'rls-a').hexdigest(), 'e' * 24)
-                    owner_b = (sha256(b'rls-b').hexdigest(), 'e' * 24)
-                    entries = [{'md_path': 'notes.md', 'kind': 'episode', 'mtime': 1}]
-                    assert queue_upsert(conn, owner_a, 'learning', entries) == 1
-                    assert queue_upsert(conn, owner_a, 'learning', entries) == 0
-                    archive_blob(conn, owner_a, 'synthetic', 'archive', b'fixture')
-                    assert load_blob(conn, owner_a, 'synthetic', 'archive')['payload'] == b'fixture'
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        archive_blob(conn, owner_b, 'synthetic', 'archive', b'forged')
-                    with pytest.raises(psycopg.errors.CheckViolation), conn.raw.transaction():
-                        conn.execute("""UPDATE account_record_everos_queue SET owner_hash=?
-                            WHERE project_id='learning'""", (owner_b[0],))
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("""INSERT INTO account_record_everos_queue(user_id,owner_hash,index_signature,
-                            project_id,md_path,kind,mtime) VALUES('rls-b',?,?,'learning','x','episode',1)""", owner_b)
-
-                    assert [row[0] for row in conn.execute("SELECT token FROM sessions")] == ['a-session']
-                    assert conn.execute("DELETE FROM sessions WHERE token='b-session'").rowcount == 0
-                    assert conn.execute("DELETE FROM sessions WHERE token='a-session'").rowcount == 1
-                    assert conn.execute("SELECT count(*) FROM avatar_user_data WHERE record_kind='users'").fetchone()[0] == 0
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("INSERT INTO sessions(token,user_id,csrf,expires) VALUES ('forged','rls-a','x',99)")
-                    assert conn.execute("SELECT certificate FROM avatar_records").fetchone()[0]=='private certificate'
-                    assert conn.execute("SELECT agent->>'certificate' FROM avatar_own_profile_overview('rls-a')").fetchone()[0] == 'private certificate'
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("SELECT * FROM avatar_own_profile_overview('rls-b')")
-                    assert tuple(conn.execute("SELECT * FROM avatar_activity_cursor('rls-a')").fetchone()) == (False, None, None)
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("SELECT * FROM avatar_activity_cursor('rls-b')")
-                    conn.execute("INSERT INTO audit_events(user_id,actor,action,detail,created_at) VALUES ('rls-a','a','private owned event','','x')")
-                    assert conn.execute("SELECT action FROM audit_events").fetchone()[0]=='private owned event'
-                    for visibility in ('private', 'public'):
-                        conn.execute("""INSERT INTO attachments(id,user_id,filename,content_type,size,sha256,
-                            extraction_status,created_at,saved_at,visibility) VALUES(?,'rls-a',?,
-                            'text/plain',1,?,'ready','x','x',?)""",
-                                     (visibility, visibility+'.txt', visibility, visibility))
-                        conn.execute("""INSERT INTO account_record_rag_lexical_records
-                            (user_id,collection,record_id,file_id,source,text,metadata,tokens)
-                            VALUES('rls-a','test',?,?,'profile','content','{}','content')""", (visibility, visibility))
-                        conn.execute("""INSERT INTO account_record_rag_vector_records
-                            (user_id,collection,record_id,document,metadata,embedding)
-                            VALUES('rls-a','test',?,'content','{}',ARRAY[1]::real[])""", (visibility,))
-                        conn.execute("""INSERT INTO file_rag_nodes(source,file_id,user_id,ordinal,collection,record_id)
-                            VALUES('profile',?,'rls-a',1,'test',?)""", (visibility, visibility))
-                        conn.execute("UPDATE file_rag_documents SET active_publication=? WHERE file_id=?",
-                                     (visibility, visibility))
-                    for table in ('rag_lexical_records', 'rag_vector_records'):
-                        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 2
-                        conn.execute("SELECT set_config('avatar.user_id','',true)")
-                        assert [row[0] for row in conn.execute(f"SELECT record_id FROM {table}")] == ['public']
-                        conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
-                    assert conn.execute("SELECT reason FROM account_reviews").fetchone()[0]=='private review'
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("INSERT INTO audit_events(actor,action,detail,created_at) VALUES ('system','forged','','x')")
-                    conn.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES ('rls-a',22100)")
-                    conn.execute("INSERT INTO material_folders(user_id,path,visibility) VALUES ('rls-a','public','public'),('rls-a','private',NULL)")
-                    for _ in range(2):
-                        conn.execute("INSERT INTO agent_peer_auto_accept(user_id,peer_user_id) VALUES ('rls-a','rls-b') ON CONFLICT DO NOTHING")
-                    assert conn.execute('SELECT count(*) FROM agent_peer_auto_accept').fetchone()[0] == 1
-                    conn.execute("""INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at)
-                        VALUES ('historic-fixture','other-fixture','command','x')""")
-                    assert conn.execute("SELECT fingerprint FROM agent_wire_receipts").fetchone()[0] == 'private-a'
-                    assert conn.execute("SELECT avatar_wire_reverse_fingerprint('historic-fixture','other-fixture','command')").fetchone()[0] == 'legacy fingerprint'
-                    assert conn.execute("SELECT avatar_wire_reverse_fingerprint('other-fixture','historic-fixture','reverse')").fetchone()[0] is None
-                    for statement in (
-                        "INSERT INTO agent_wire_receipts VALUES ('other-fixture','historic-fixture','forged','x',NULL)",
-                        """INSERT INTO avatar_user_data(id,user_id,record_kind,wire_local_aic,wire_peer_aic,wire_command_id,wire_fingerprint)
-                           VALUES(-12000,'rls-a','agent_wire_receipts','other-fixture','historic-fixture','spoof','x')""",
-                    ):
-                        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                            conn.execute(statement)
-                    insert(conn, a, 'rls-a')
-                    assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
-                    conn.execute("INSERT INTO model_settings(user_id,model_config,updated_at) VALUES ('rls-a','{}','x')")
-                    conn.execute("INSERT INTO attachment_collections(user_id,updated_at) VALUES ('rls-a','visible date')")
-                    conn.execute("INSERT INTO profile_records(user_id,updated_at) VALUES ('rls-a','private profile')")
-                    conn.execute("INSERT INTO style_learning_settings VALUES ('private-conversation','rls-a',0,0,'x')")
-                    conn.execute("INSERT INTO agent_notifications(user_id,kind,title,content,created_at,dedupe_key) VALUES ('rls-a','activity','private','private','x','private')")
-                    conn.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,
-                        profile_revision,status,stage,created_at,updated_at,document)
-                        VALUES('private-build','rls-a','private prompt','[]','{}','x','approved','','x','x',
-                        '{"voice":"public style","uncertainties":"private notes"}')""")
-                    conn.execute("INSERT INTO active_souls(user_id,build_id) VALUES ('rls-a','private-build')")
-                    for statement in (sql.SQL('TRUNCATE {}').format(table_identifier(a)),
-                                      sql.SQL('SET ROLE {}').format(sql.Identifier(worker)),
-                                      'SELECT password FROM users',
-                                      'SELECT id FROM avatar_account_ids',
-                                      'SELECT secret FROM avatar_account_key_seed',
-                                      "SELECT avatar_find_login_account('a','a')",
-                                      'SELECT state_hash FROM oidc_login_states',
-                                      "UPDATE users SET role='admin' WHERE id='rls-a'",
-                                      'SELECT business_key FROM avatar_user_record_keys'):
-                        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                            conn.raw.execute(statement)
-                with pytest.raises(RuntimeError), account_database_access('rls-b'), database.connect(write=True) as conn:
-                    assert conn.raw.info.backend_pid == pid
-                    assert conn.raw.execute(paths(a)).fetchall() == []
-                    assert conn.execute("SELECT port FROM avatar_entity_ports WHERE user_id='rls-a'").fetchone() is None
-                    assert conn.execute("SELECT document FROM agent_wire_receipts").fetchone()[0] == 'other document'
-                    assert conn.execute("DELETE FROM agent_wire_receipts WHERE local_aic='historic-fixture'").rowcount == 0
-                    assert conn.execute("SELECT count(*) FROM avatar_records").fetchone()[0]==0
-                    assert conn.execute("SELECT count(*) FROM account_reviews").fetchone()[0]==0
-                    assert conn.execute("SELECT count(*) FROM audit_events").fetchone()[0]==0
-                    assert conn.execute("SELECT profile::jsonb->>'name',profile::jsonb->>'email',profile::jsonb->>'bio' FROM avatar_directory").fetchone()[:]==('Public Name',None,None)
-                    with pytest.raises(psycopg.errors.UndefinedColumn), conn.raw.transaction():
-                        conn.execute("SELECT certificate FROM avatar_directory")
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("SELECT acs_document FROM avatar_published_acs")
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("SELECT count(*) FROM avatar_system_records")
-                    assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] == 22101
-                    assert conn.execute("SELECT path FROM material_folders WHERE user_id='rls-a'").fetchone()[0] == 'public'
-                    assert conn.execute("UPDATE material_folders SET caption='forbidden' WHERE user_id='rls-a'").rowcount == 0
-                    assert conn.execute("SELECT 1 FROM agent_peer_auto_accept WHERE user_id='rls-a'").fetchone()
-                    assert conn.execute("DELETE FROM agent_peer_auto_accept WHERE user_id='rls-a'").rowcount == 0
-                    assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone() is None
-                    assert conn.execute("SELECT updated_at FROM attachment_collections WHERE user_id='rls-a'").fetchone() is None
-                    for relation in ('profile_records','style_learning_settings','agent_notifications'):
-                        assert conn.execute(f"SELECT count(*) FROM {relation} WHERE user_id='rls-a'").fetchone()[0] == 0
-                    assert conn.execute("SELECT content FROM avatar_user_data WHERE user_id='rls-a' AND id>0").fetchone() is None
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("UPDATE model_settings SET user_id='rls-a' WHERE user_id='rls-b'")
-                        conn.execute("INSERT INTO model_settings(user_id,updated_at) VALUES ('rls-a','other')")
-                    conn.execute("SELECT set_config('avatar.model_user_id','rls-a',true)")
-                    assert conn.execute("SELECT model_config FROM model_settings WHERE user_id='rls-a'").fetchone() is None
-                    conn.execute("INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,accepted,created_at,updated_at) VALUES ('rls-pair','rls-a','rls-b','rls-b',1,'x','x')")
-                    conn.execute("INSERT INTO agent_session_members(session_id,user_id) VALUES ('rls-pair','rls-b')")
-                    assert conn.execute("SELECT updated_at FROM attachment_collections WHERE user_id='rls-a'").fetchone()[0] == 'visible date'
-                    assert conn.execute("SELECT 1 FROM soul_builds WHERE user_id='rls-a'").fetchone() is None
-                    assert conn.execute("SELECT style::jsonb->>'voice', style::jsonb->>'uncertainties' FROM avatar_approved_soul_styles WHERE user_id='rls-a'").fetchone()[:] == ('public style', None)
-                    conn.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
-                        objective,request_id,created_at,updated_at,session_id)
-                        VALUES('rls-task','rls-b','b','rls-a','a','x','x','x','x','rls-pair')""")
-                    conn.execute("""INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
-                        VALUES('rls-task',1,'a','fixture','protected text','{}','x')""")
-                    assert conn.execute("UPDATE agent_dialogue_messages SET state='sent' WHERE dialogue_id='rls-task'").rowcount == 1
-                    with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.raw.transaction():
-                        conn.execute("""INSERT INTO account_record_agent_dialogue_messages
-                            (user_id,dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
-                            VALUES('rls-a','rls-task',2,'a','fixture','wrong owner','{}','x')""")
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("UPDATE avatar_user_data SET pmsg_content='forged' WHERE pmsg_dialogue_id='rls-task'")
-                    b = ensure_user_table(conn, 'rls-b')
-                    conn.execute("UPDATE agent_dialogues SET status='ended' WHERE id='rls-task'")
-                    conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
-                    conn.execute("INSERT INTO agent_protocol_controls(task_id,action) VALUES ('rls-task','complete')")
-                    assert conn.execute("SELECT action FROM agent_protocol_controls WHERE task_id='rls-task'").fetchone()[0]=='complete'
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("UPDATE agent_protocol_controls SET status='running' WHERE task_id='rls-task'")
-                    conn.execute("SELECT set_config('avatar.user_id','rls-b',true)")
-                    conn.execute("INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES ('rls-task','rls-b','input','text')")
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES ('rls-task','rls-a','forged','text')")
-                    conn.execute("SELECT set_config('avatar.user_id','rls-c',true)")
-                    assert conn.execute("SELECT count(*) FROM agent_pending_inputs").fetchone()[0] == 0
-                    assert conn.execute('SELECT count(*) FROM agent_protocol_controls').fetchone()[0]==0
-                    assert conn.execute("SELECT count(*) FROM agent_peer_auto_accept").fetchone()[0] == 0
-                    conn.execute("SELECT set_config('avatar.user_id','rls-a',true)")
-                    assert conn.execute("SELECT message FROM agent_pending_inputs WHERE task_id='rls-task'").fetchone()[0] == 'text'
-                    assert conn.execute("UPDATE agent_pending_inputs SET applied=1 WHERE task_id='rls-task'").rowcount == 1
-                    with pytest.raises(psycopg.errors.CheckViolation), conn.raw.transaction():
-                        conn.execute("UPDATE agent_pending_inputs SET message='rewrite' WHERE task_id='rls-task'")
-                    conn.execute("SELECT set_config('avatar.user_id','rls-b',true)")
-                    conn.execute("""INSERT INTO agent_notifications(user_id,kind,session_id,task_id,title,
-                        content,created_at,dedupe_key) VALUES ('rls-a','request','rls-pair','rls-task','x','x','x','sent')""")
-                    assert conn.execute("SELECT 1 FROM agent_notifications WHERE dedupe_key='sent'").fetchone() is None
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        conn.execute("""INSERT INTO agent_notifications(user_id,kind,task_id,title,content,created_at,dedupe_key)
-                            VALUES('rls-a','request','rls-task','x','x','x','wrong-session')""")
-                    assert conn.execute("SELECT count(*) FROM model_calls WHERE user_id IS NULL").fetchone()[0] == 0
-                    with pytest.raises(psycopg.errors.UniqueViolation), conn.raw.transaction():
-                        conn.execute("""INSERT INTO model_calls(id,user_id,provider,model,usage,created_at)
-                            VALUES(?,'rls-b','duplicate','fixture','{}','x')""", (call_id,))
-                    from avatar.models.usage import insert_usage
-                    insert_usage(conn, 'rls-a', 'fixture', 'model', '{}', 'x', caller_id='rls-b')
-                    assert conn.execute("SELECT 1 FROM model_calls WHERE user_id='rls-a'").fetchone() is None
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        insert_usage(conn, 'rls-a', 'fixture', 'model', '{}', 'x', caller_id='rls-a')
-                    assert conn.execute("UPDATE model_settings SET updated_at='denied' WHERE user_id='rls-a'").rowcount == 0
-                    conn.raw.execute(sql.SQL('DELETE FROM {}').format(table_identifier(a)))
-                    insert(conn, b, 'rls-b')
-                    raise RuntimeError('rollback the new table and user identity')
-                with database.connect() as conn:
-                    assert conn.raw.info.backend_pid == pid
-                    assert conn.raw.execute(paths(a)).fetchall() == []
-                    assert conn.execute('SELECT count(*) FROM chat_message_tables').fetchone()[0] == 0
-                    visible = conn.execute("SELECT record_kind,record_id FROM avatar_user_data ORDER BY record_kind").fetchall()
-                    assert [tuple(row) for row in visible] == [
-                        ('attachments',None), ('file_rag_documents',None), ('file_rag_nodes',None),
-                        ('rag_lexical_records','public'), ('rag_vector_records','public')]
-                    assert conn.execute('SELECT avatar_available_entity_port(22100,22102)').fetchone()[0] is None
-                    with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.raw.transaction():
-                        insert(conn, a, 'rls-a')
-                with account_database_access('rls-b'), database.connect(write=True) as conn:
-                    for table in ('rag_lexical_records', 'rag_vector_records'):
-                        assert [row[0] for row in conn.execute(f"SELECT record_id FROM {table}")] == ['public']
-                        assert conn.execute(f"DELETE FROM {table}").rowcount == 0
-                    assert load_blob(conn, owner_a, 'synthetic', 'archive') is None
-                    assert conn.execute("SELECT count(*) FROM everos_queue").fetchone()[0] == 0
-                    assert conn.raw.execute(sql.SQL("SELECT count(*) FROM {} WHERE record_kind='everos_queue'")
-                                            .format(table_identifier(a))).fetchone() == (0,)
-                    b = ensure_user_table(conn, 'rls-b')
-                    insert(conn, b, 'rls-b')
-                    assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
-                    assert conn.raw.execute(paths(a)).fetchall() == []
-                with account_database_access('rls-a'), database.connect() as conn:
-                    assert conn.raw.execute(paths(b)).fetchall() == []
-                    assert conn.raw.execute(paths(a)).fetchall() == [('rls-a',)]
-                with service_database_access(), database.connect() as conn:
-                    assert conn.raw.execute(paths(b)).fetchall() == [('rls-b',)]
-                    assert conn.execute("SELECT user_id FROM model_calls WHERE id=?", (call_id,)).fetchone()[0] is None
-                    assert conn.execute("SELECT user_id FROM audit_events WHERE action='private system event'").fetchone()[0] is None
-
-
-                from avatar.conversation.collaboration.dialogues import AgentDialogues
-                from avatar.files.conversation.attachments import ChatFiles
-
-                database.data_dir = tmp_path
-                files = ChatFiles(database)
-                dialogues = AgentDialogues(database, SimpleNamespace(chat_files=files))
-                for bulk in (False, True):
-                    session_id = f'files-{int(bulk)}'
-                    counterpart = 'rls-c' if bulk else 'rls-b'
-                    with service_database_access(), database.connect(write=True) as conn:
-                        conn.execute("""INSERT INTO agent_peer_sessions
-                            (id,left_user_id,right_user_id,creator_id,accepted,created_at,updated_at)
-                            VALUES (?,'rls-a',?,'rls-a',1,'x','x')""", (session_id, counterpart))
-                        conn.execute("""INSERT INTO agent_session_members(session_id,user_id)
-                            VALUES (?,'rls-a'),(?,?)""", (session_id, session_id, counterpart))
-                        workspace = dialogues.resources.workspace(conn, 'rls-a', session_id)
-                        conn.execute("""INSERT INTO chat_files(id,user_id,conversation_id,filename,
-                            content_type,size,extraction_status,created_at)
-                            VALUES (?,'rls-a',?,'shared.txt','text/plain',1,'ready','x')""", (session_id, workspace))
-                    original = files.directory.path('rls-a', workspace, session_id + '.blob')
-                    original.write_bytes(b'x')
-                    for owner, retained in (('rls-a', True), (counterpart, False)):
-                        with account_database_access(owner):
-                            if bulk:
-                                assert dialogues.dismiss_all_history({'id': owner})['sessions'] == 1
-                            else:
-                                assert dialogues.clear_session({'id': owner}, session_id, hide=True)['cleared']
-                        assert original.exists() is retained
-                    with service_database_access(), database.connect() as conn:
-                        assert conn.execute("SELECT 1 FROM agent_shared_workspaces WHERE scope_id=?", (session_id,)).fetchone() is None
-
-                from avatar.conversation.collaboration.inbox import AgentInbox
-                from avatar.core.migrations.activity_records import install_activity_access
-
-                with admin.transaction():
-                    admin.execute("UPDATE users SET role='admin' WHERE id='rls-c'")
-                    admin.execute("""
-                        INSERT INTO audit_events(user_id,actor,action,detail,created_at,actor_id)
-                        VALUES ('rls-a','a','提交创建审核','资料修改于 x','2026-01-01','rls-a'),
-                               ('rls-a','a','private applicant event','private applicant event','2026-01-01','rls-a')
-                    """)
-                with admin.transaction():
-                    admin.execute("""
-                        INSERT INTO agent_activity_cursors(user_id,admin,activity_snapshot)
-                        VALUES ('rls-c',1,pg_current_snapshot())
-                    """)
-                    admin.execute("DELETE FROM data_migrations WHERE name='audit-pending-review-visibility-v1'")
-                    install_activity_access(admin)
-                inbox = AgentInbox(database)
-                with account_database_access('rls-c'):
-                    pending = inbox.list('rls-c', category='request')['items']
-                    assert [item['title'] for item in pending] == ['提交创建审核']
-                    assert inbox.list('rls-c', search='private applicant event')['total'] == 0
-                with account_database_access('rls-b'):
-                    assert inbox.list('rls-b', category='request')['total'] == 0
-                    with database.connect() as conn:
-                        assert conn.execute("SELECT avatar_review_request_visible('rls-a','提交创建审核','资料修改于 x')").fetchone()[0] is False
-                admin.execute("UPDATE profile_submissions SET status='approved' WHERE id='review-a'")
-                with account_database_access('rls-c'):
-                    assert inbox.list('rls-c', category='request')['total'] == 0
-
-            with admin.transaction():
-                remove_row_security(admin, runtime, worker)
-                assert admin.execute("SELECT to_regprocedure('avatar_visible_rag_records()') IS NULL").fetchone() == (True,)
-                assert admin.execute('''SELECT COUNT(*) FROM pg_proc p CROSS JOIN unnest(%s::name[]) AS app_role
-                    WHERE p.pronamespace=current_schema()::regnamespace AND p.prosecdef
-                      AND has_function_privilege(app_role,p.oid,'EXECUTE')''', ([runtime, worker],)).fetchone() == (0,)
-                admin.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,
-                    objective,request_id,created_at,updated_at)
-                    VALUES('rollback-task','rls-a','a','rls-b','b','x','x','x','x')""")
-                admin.execute("""INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
-                    VALUES('rollback-task',1,'x','x','text','{}','x')""")
-                assert admin.execute("UPDATE agent_dialogue_messages SET state='sent' WHERE dialogue_id='rollback-task'").rowcount == 1
-                assert (admin.execute(paths(a)).fetchall(), admin.execute(paths(b)).fetchall()) == (
-                    [('rls-a',)], [('rls-b',)])
         finally:
-            for role in (worker, runtime):
-                exists = admin.execute('SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=%s)', (role,)).fetchone()[0]
-                if exists:
-                    admin.execute(sql.SQL('DROP OWNED BY {}').format(sql.Identifier(role)))
-            admin.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(roles))
+            for role in (runtime, service):
+                if admin.execute('SELECT 1 FROM pg_roles WHERE rolname=%s', (role,)).fetchone():
+                    identifier = sql.Identifier(role)
+                    admin.execute(sql.SQL('DROP OWNED BY {}').format(identifier))
+                    admin.execute(sql.SQL('DROP ROLE {}').format(identifier))
+
+
+def test_native_domain_migration_verifies_and_rolls_back(postgres_url):
+    from hashlib import sha256
+    from uuid import uuid4
+
+    from avatar.runtime.domain_schema import domain_schema_registry
+    from avatar.runtime.schema_access import install_target_security, verify_target_security
+    from scripts.migrate_domain_storage import migrate
+
+    with psycopg.connect(postgres_url, autocommit=True) as connection:
+        schema, = connection.execute('SELECT current_schema()').fetchone()
+        runtime, service = ('avatar_migrate_' + uuid4().hex for _ in range(2))
+        with connection.transaction(force_rollback=True):
+            for role in (runtime, service):
+                connection.execute(sql.SQL('CREATE ROLE {} LOGIN').format(sql.Identifier(role)))
+            connection.execute('CREATE TABLE avatar_schema_version (version bigint PRIMARY KEY)')
+            connection.execute('INSERT INTO avatar_schema_version VALUES (1)')
+            connection.execute("""CREATE TABLE users (
+                id text PRIMARY KEY,username text NOT NULL,password text NOT NULL,role text NOT NULL,
+                created_at text NOT NULL
+            )""")
+            user_id = 'fixture\\\\数据库'
+            connection.execute("""INSERT INTO users(id,username,password,role,created_at)
+                VALUES(%s,'fixture','private fixture','user','2026-01-01T00:00:00+00:00')""", (user_id,))
+            connection.execute("""CREATE TABLE chat_conversations (
+                id text PRIMARY KEY,user_id text NOT NULL,channel text NOT NULL,target_aic text NOT NULL,
+                caller_id text,platform text NOT NULL,title text NOT NULL,created_at text NOT NULL,updated_at text NOT NULL
+            )""")
+            connection.execute("""CREATE TABLE model_calls (
+                id bigint PRIMARY KEY,user_id text,provider text NOT NULL,model text NOT NULL,usage text NOT NULL,
+                created_at text NOT NULL,caller_id text
+            )""")
+            for index, caller in enumerate((user_id, 'visitor:first'), 1):
+                stamp = '2026-01-01T00:00:00+00:00'
+                connection.execute("""INSERT INTO chat_conversations VALUES(
+                    %s,%s,'assistant','',%s,'web','fixture',%s,%s
+                )""", (str(index), user_id, caller, stamp, stamp))
+                connection.execute("""INSERT INTO model_calls VALUES(%s,%s,'fixture','fixture','{}',%s,%s)""",
+                                   (index, user_id, stamp, caller))
+            connection.execute("""CREATE TABLE chat_pending (
+                user_id text NOT NULL,conversation_id text NOT NULL,snapshot text NOT NULL,
+                updated_at double precision NOT NULL,PRIMARY KEY(user_id,conversation_id)
+            )""")
+            connection.execute("""INSERT INTO chat_pending VALUES(%s,'1','{"legacy":true}',1.25)""", (user_id,))
+            connection.execute("""CREATE TABLE style_learning_settings (
+                conversation_id text NOT NULL,user_id text NOT NULL,enabled bigint NOT NULL,
+                last_message_id bigint NOT NULL,updated_at text NOT NULL,PRIMARY KEY(user_id,conversation_id)
+            )""")
+            for conversation_id in ('1', 'missing-conversation'):
+                connection.execute("""INSERT INTO style_learning_settings
+                    VALUES(%s,%s,1,2,'2026-01-01T00:00:00+00:00')""", (conversation_id, user_id))
+            connection.execute("""CREATE TABLE style_learning_runs (
+                build_id text PRIMARY KEY,user_id text NOT NULL,mode text NOT NULL,day text NOT NULL,
+                sources text NOT NULL,samples text NOT NULL,created_at text NOT NULL
+            )""")
+            connection.execute("""INSERT INTO style_learning_runs
+                VALUES('missing-build',%s,'auto','2026-01-01','[]','[]','2026-01-01T00:00:00+00:00')""", (user_id,))
+            registry = domain_schema_registry()
+            with connection.transaction(force_rollback=True):
+                receipts = migrate(connection, schema, registry, install_target_security,
+                                   verify_target_security, runtime, service)
+                assert len(receipts) == len(registry.table_names) + 1
+                users = next(receipt for receipt in receipts if receipt.relation == 'users')
+                assert users.count == 1 and len(users.sha256) == len(users.keys_sha256) == 64
+                expected_callers = [(user_id, user_id), ('visitor:first', None)]
+                assert connection.execute("""SELECT caller_id,caller_user_id FROM chat_conversations
+                    ORDER BY id""").fetchall() == expected_callers
+                assert connection.execute("""SELECT caller_id,caller_user_id FROM model_calls
+                    ORDER BY id""").fetchall() == expected_callers
+                assert connection.execute('SELECT owner_hash FROM users').fetchone() == (
+                    sha256(user_id.encode('utf-8')).hexdigest(),
+                )
+                assert connection.execute("""SELECT conversation_id,snapshot,extract(epoch FROM updated_at)
+                    FROM conversation_pending_archive""").fetchone() == ('1', '{"legacy":true}', 1.25)
+                assert connection.execute("""SELECT conversation_id,conversation_ref_id,enabled,last_message_id
+                    FROM style_learning_settings ORDER BY conversation_id""").fetchall() == [
+                        ('1', '1', True, 2), ('missing-conversation', None, True, 2),
+                    ]
+                assert connection.execute("""SELECT build_id,build_ref_id,mode,day
+                    FROM style_learning_runs""").fetchone() == ('missing-build', None, 'auto', '2026-01-01')
+                assert not connection.execute("SELECT to_regclass('chat_pending') IS NOT NULL").fetchone()[0]
+                assert connection.execute("""SELECT
+                    has_table_privilege(%s,'conversation_pending_archive','SELECT'),
+                    has_table_privilege(%s,'conversation_pending_archive','SELECT')
+                """, (runtime, service)).fetchone() == (False, True)
+                assert not connection.execute("""SELECT has_column_privilege(%s,'users','password','SELECT')""",
+                                              (runtime,)).fetchone()[0]
+                assert not connection.execute("SELECT has_table_privilege(%s,'avatar_account_key_seed','SELECT')",
+                                              (service,)).fetchone()[0]
+                assert connection.execute("SELECT proconfig FROM pg_proc WHERE oid='enforce_file_message_scope()'::regprocedure").fetchone() == (
+                    ['search_path=' + schema + ', pg_temp'],
+                )
+                assert not migrate(connection, schema, registry, install_target_security,
+                                   verify_target_security, runtime, service)
+            assert connection.execute('SELECT version FROM avatar_schema_version').fetchall() == [(1,)]
+            assert connection.execute('SELECT id FROM users').fetchall() == [(user_id,)]

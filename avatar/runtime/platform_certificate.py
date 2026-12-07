@@ -1,26 +1,27 @@
 """Renew the existing platform identity. Persist the attempt before contacting the CA."""
 import asyncio
-import json
 import logging
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
-from avatar.core.database_access import service_database_access
 from avatar.core.execution import run_blocking
-from avatar.core.db import dump, event, now
+from avatar.core.db import now
+from avatar.profiles.provision_repository import audit_profile_event
 from avatar.protocols.identity.atr_config import read_atr_config
 from avatar.protocols.identity.document import LocalEntityDirectory, identity_json
 from avatar.protocols.identity.system import SYSTEM_ENTITY_ID, system_identity_paths
 from avatar.protocols.registration.entity import certificate_projection
 from avatar.protocols.registration.maintenance import RENEWAL_SCAN_SECONDS, maintain_registered
 
+from avatar.runtime.ops_repository import PlatformCertificateRepository
+
 log = logging.getLogger(__name__)
 
 
 class PlatformCertificate:
     def __init__(self, database, settings):
-        self.database = database
+        self.repository = PlatformCertificateRepository(database)
         self.settings = settings
         self.wake = asyncio.Event()
 
@@ -40,32 +41,20 @@ class PlatformCertificate:
         projection = certificate_projection(identity.material, identity.generation, '')
         return config, {'aic': aic, **{k: projection[k] for k in ('id','issuer','expires_at','generation')}}
 
-    @staticmethod
-    def job(db):
-        row = db.execute("SELECT value FROM settings WHERE key='platform_certificate_renewal'").fetchone()
-        return json.loads(row['value']) if row else {}
-
-    @staticmethod
-    def save(db, job):
-        db.execute("""INSERT INTO settings(key,value) VALUES('platform_certificate_renewal',?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (dump(job),))
-
     def status(self):
         try:
             _, certificate = self.snapshot()
         except (ValueError, OSError, KeyError):
             certificate = None
-        with self.database.connect() as db:
-            return {'certificate': certificate, 'renewal': self.job(db)}
+        return {'certificate': certificate, 'renewal': self.repository.read()}
 
-    @service_database_access()
     def queue(self, current, actor, *, automatic=False):
-        with self.database.connect(write=True) as db:
-            last = self.job(db)
+        with self.repository.transaction('Queue platform certificate renewal') as db:
+            last = self.repository.job(db)
             if last.get('state') in ('queued','running') or automatic and last.get('id') == current['id']:
                 return
-            self.save(db, {'id':current['id'], 'state':'queued', 'updated_at':now(), 'actor':actor})
-            event(db, None, actor, '平台证书续签已排队')
+            self.repository.save(db, {'id':current['id'], 'state':'queued', 'updated_at':now(), 'actor':actor})
+            audit_profile_event(db, None, actor, '平台证书续签已排队')
 
     async def request(self, fingerprint, actor):
         status = await run_blocking(self.status)
@@ -77,21 +66,22 @@ class PlatformCertificate:
         finally:
             self.wake.set()
 
-    @service_database_access()
     def claim(self):
-        with self.database.connect(write=True) as db:
-            job = self.job(db)
+        with self.repository.transaction('Claim platform certificate renewal') as db:
+            job = self.repository.job(db)
             if job.get('state') != 'queued':
                 return None
             job.update(state='running', updated_at=now())
-            self.save(db, job)
+            self.repository.save(db, job)
             return job
 
-    @service_database_access()
     def finish(self, job, state):
-        with self.database.connect(write=True) as db:
-            self.save(db, {**job, 'state':state, 'updated_at':now()})
-            event(db, None, job['actor'], '平台证书续签结果', state)
+        with self.repository.transaction('Record platform certificate renewal result') as db:
+            current = self.repository.job(db)
+            if current.get('id') != job['id'] or current.get('state') != 'running':
+                return
+            self.repository.save(db, {**job, 'state':state, 'updated_at':now()})
+            audit_profile_event(db, None, job['actor'], '平台证书续签结果', state)
 
     async def check(self):
         config, current = await run_blocking(self.snapshot)
@@ -115,12 +105,11 @@ class PlatformCertificate:
             raise
         await run_blocking(self.finish, job, 'done')
 
-    @service_database_access()
     def recover(self):
-        with self.database.connect(write=True) as db:
-            job = self.job(db)
+        with self.repository.transaction('Recover incomplete platform certificate renewal') as db:
+            job = self.repository.job(db)
             if job.get('state') == 'running':
-                self.save(db, {**job, 'state':'unconfirmed', 'updated_at':now()})
+                self.repository.save(db, {**job, 'state':'unconfirmed', 'updated_at':now()})
 
     async def run(self):
         recovered = False

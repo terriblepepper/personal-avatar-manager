@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import HTTPException
 from avatar.core.db import dump, now
+from avatar.core.database_access import account_database_access
 from avatar.conversation.schemas import ChatRequest
+from avatar.conversation.collaboration.results import confirmed_message
 from avatar.protocols.tasks.dialogues import PeerDialogueTasks
 from avatar.protocols.tasks.store import ManagementTaskError
 from avatar.protocols.transport.peer import PeerAcpsTransport
@@ -23,16 +25,14 @@ from tests.support import (
 
 
 def seed_wire_identities(database, *aics):
-    from avatar.core.chat_messages import ensure_user_table
 
     with database.connect(write=True) as db:
         for aic in aics:
             owner = 'wire-fixture-' + aic
-            db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','x')",
+            db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','2026-12-07T00:00:00+00:00')",
                        (owner, owner))
-            ensure_user_table(db, owner)
-            db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-                          VALUES(?,?,'{}','{}','x','x','x')""", (owner, aic))
+            db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                          VALUES(?,?,'{}','{}','2026-12-07T00:00:00+00:00','2026-12-07T00:00:00+00:00','2026-12-07T00:00:00+00:00')""", (owner, aic))
 
 
 def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkeypatch):
@@ -41,6 +41,7 @@ def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkey
     from avatar.protocols.tasks.dialogues import PeerDialogueTasks
     app,_,_=context;calls=[]
     seed_wire_identities(app.state.database, 'right-aic')
+    owner = 'wire-fixture-right-aic'
     async def check():
         gate=asyncio.Event()
         async def answer(*args):
@@ -48,25 +49,28 @@ def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkey
             return SimpleNamespace(text='peer answer',usage=None,task_action=None)
         import threading
         event_thread = threading.get_ident()
-        connect = app.state.database.connect
-        def threaded_connect(*args, **kwargs):
-            assert threading.get_ident() != event_thread
-            return connect(*args, **kwargs)
-        monkeypatch.setattr(app.state.database, 'connect', threaded_connect)
+        def threaded(method):
+            def call(*args, **kwargs):
+                assert threading.get_ident() != event_thread
+                return method(*args, **kwargs)
+            return call
+        for operation in ('read','write'):
+            monkeypatch.setattr(app.state.database, operation, threaded(getattr(app.state.database, operation)))
         handler=PeerDialogueTasks(SimpleNamespace(database=app.state.database, executor=SimpleNamespace(answer_peer=answer)),app.state.settings)
-        handler.scope=lambda *args:dict(user_id='left',target_user_id='right',next_speaker=1,status='running')
+        handler.dialogues.confirmed_message = lambda *_: None
+        handler.scope=lambda *args:dict(user_id='left',target_user_id=owner,next_speaker=1,status='running')
         wire=SimpleNamespace(local_aic='right-aic',peer_aic='left-aic')
         command=dict(id='peer-command',taskId='peer-task',sessionId='peer-session',command='start')
         try:
-            initial=await asyncio.wait_for(handler.handle(command,wire,'right'),5)
+            initial=await asyncio.wait_for(handler.handle(command,wire,owner),5)
             assert initial['status']['state']=='working'
-            assert (await handler.handle(command,wire,'right'))['status']['state']=='working'
+            assert (await handler.handle(command,wire,owner))['status']['state']=='working'
             from avatar.protocols.tasks.store import ManagementTaskError
             with pytest.raises(ManagementTaskError):
-                await handler.handle({**command,'id':'parallel-command'},wire,'right')
+                await handler.handle({**command,'id':'parallel-command'},wire,owner)
             gate.set()
             for _ in range(100):
-                result=await handler.handle({**command,'id':'query','command':'get'},wire,'right')
+                result=await handler.handle({**command,'id':'query','command':'get'},wire,owner)
                 if result['status']['state']!='working':break
                 await asyncio.sleep(.01)
             assert result['status']['state']=='awaiting-completion'
@@ -81,6 +85,7 @@ def test_peer_protocol_accepts_before_generation_and_deduplicates(context,monkey
 
 def test_peer_sender_replays_postgres_command_and_tracks_changed_results(pg_database, monkeypatch):
     from contextlib import nullcontext
+    from datetime import timezone
     from threading import get_ident
     from psycopg_pool import PoolClosed
     from wit.acps.aip.base import AipContext
@@ -100,51 +105,57 @@ def test_peer_sender_replays_postgres_command_and_tracks_changed_results(pg_data
     polls = AsyncMock(side_effect=[dict(result,id='poll-a'),dict(result,id='poll-b'),final,dict(final,id='same-state')])
     writes = []
     closed = False
-    def connect(*args, **kwargs):
-        assert get_ident() != event_thread
-        if closed:
-            raise PoolClosed('shutting down')
-        writes.append(kwargs.get('write', False))
-        return pg_database.connect(*args, **kwargs)
+    owner_id = 'wire-fixture-L'
+
+    def scoped(method, write):
+        def invoke(*args, **kwargs):
+            assert get_ident() != event_thread
+            if closed:
+                raise PoolClosed('shutting down')
+            writes.append(write)
+            return method(*args, **kwargs)
+        return invoke
+
     services = {peer.DIRECT_LEADER:SimpleNamespace(start_task=rpc,get_task=polls)}
     runtime = SimpleNamespace(
-        settings=SimpleNamespace(), database=SimpleNamespace(connect=connect),
-        instances={'leader':('L', SimpleNamespace(context=services), SimpleNamespace(serving=True), 'local'),
+        settings=SimpleNamespace(),database=SimpleNamespace(read=scoped(pg_database.read,False),
+                                                           write=scoped(pg_database.write,True)),
+        instances={owner_id:('L', SimpleNamespace(context=services), SimpleNamespace(serving=True), 'local'),
                    'peer':('P',None,SimpleNamespace(serving=True),'remote')},
-        directories={'leader':SimpleNamespace(select=AsyncMock(return_value=object()))})
+        directories={owner_id:SimpleNamespace(select=AsyncMock(return_value=object()))})
     job = {'id':'task','session_id':'session'}
     seed_wire_identities(pg_database, 'L')
     ctx = AipContext(local_aic='L',peer_aic='P')
     with pytest.raises(ConnectionError):
-        asyncio.run(PeerAcpsTransport(runtime).send(job,'leader','peer','start','request'))
+        asyncio.run(PeerAcpsTransport(runtime).send(job,owner_id,'peer','start','request'))
     transport = PeerAcpsTransport(runtime)
-    assert asyncio.run(transport.send(job,'leader','peer','start','request')) == result
+    assert asyncio.run(transport.send(job,owner_id,'peer','start','request')) == result
     with pytest.raises(ValueError, match='ID reused'):
-        asyncio.run(transport.send(dict(job,id='different'),'leader','peer','start','request'))
+        asyncio.run(transport.send(dict(job,id='different'),owner_id,'peer','start','request'))
     writes.clear()
     for index in range(4):
-        asyncio.run(transport.send(job,'leader','peer','get',f'poll-{index}'))
+        asyncio.run(transport.send(job,owner_id,'peer','get',f'poll-{index}'))
     assert writes.count(True) == 1
     with pg_database.connect() as db:
-        assert delegated(db, ctx, 'task', session_id='session') == final
+        assert delegated(db, owner_id, ctx, 'task', session_id='session') == final
         times = db.execute('SELECT command_id,sent_at FROM agent_wire_command_times').fetchall()
-        assert [tuple(row) for row in times] == [('request', rpc.await_args.args[0]['sentAt'])]
+        assert [(row[0],row[1].astimezone(timezone.utc).isoformat()) for row in times] == [('request', rpc.await_args.args[0]['sentAt'])]
         assert db.execute('SELECT COUNT(*) FROM agent_wire_delegated_results').fetchone()[0] == 2
     async def stop_during_rpc(*args, **kwargs):
         runtime.instances.clear()
         return ended
     polls.side_effect = stop_during_rpc
     instances = runtime.instances.copy()
-    assert asyncio.run(transport.send(job,'leader','peer','get','last-poll')) == ended
+    assert asyncio.run(transport.send(job,owner_id,'peer','get','last-poll')) == ended
     with pg_database.connect() as db:
-        assert delegated(db, ctx, 'task', session_id='session') == ended
+        assert delegated(db, owner_id, ctx, 'task', session_id='session') == ended
     runtime.instances.update(instances)
     async def db_shutdown(*args, **kwargs):
         nonlocal closed
         closed = True
         return ended
     polls.side_effect = db_shutdown
-    assert asyncio.run(transport.send(job,'leader','peer','get','shutdown-poll')) == ended
+    assert asyncio.run(transport.send(job,owner_id,'peer','get','shutdown-poll')) == ended
     first, repeated = [call.args[0] for call in rpc.await_args_list]
     assert first == repeated
     assert first['commandParams']['requester'] == {'id':'subject','issuer':'issuer'}
@@ -154,23 +165,28 @@ def test_peer_postgres_migrates_receipts_and_keeps_terminal_scope(pg_database):
     import hashlib
     import json
     from wit.acps.aip.base import AipContext
+    from avatar.protocols.repository import WireRepository
     from avatar.protocols.transport.delegated import delegated, record_command, record_result
 
     seed_wire_identities(pg_database, 'local', 'peer')
     ctx = AipContext('local','peer')
+    owner = 'wire-fixture-local'
     old_stamp = '2024-01-01T00:00:00+00:00'
     command = dict(command='start',taskId='T',sessionId='S',id='first',dataItems=['原文'])
     fields = ('command','taskId','sessionId','groupId','commandParams','dataItems','mentions')
     semantic = {k:command.get(k) for k in fields}
     digest = hashlib.sha256(json.dumps(semantic,sort_keys=True,separators=(',',':')).encode()).hexdigest()
     with pg_database.connect(write=True) as db:
-        db.execute('INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at) VALUES(?,?,?,?)',
-                   ('local','peer','first',old_stamp))
-        db.execute('INSERT INTO agent_wire_receipts(local_aic,peer_aic,command_id,fingerprint) VALUES(?,?,?,?)',
-                   ('peer','local','first',digest))
+        db.execute('INSERT INTO agent_wire_command_times(user_id,local_aic,peer_aic,command_id,sent_at) VALUES(?,?,?,?,?)',
+                   (owner,'local','peer','first',old_stamp))
+        db.execute('INSERT INTO agent_wire_receipts(user_id,local_aic,peer_aic,command_id,fingerprint) VALUES(?,?,?,?,?)',
+                   ('wire-fixture-peer','peer','local','first',digest))
+        def reverse(key):
+            return WireRepository.reverse_fingerprint(db, key)
+
         with pytest.raises(ValueError, match='ID reused'):
-            record_command(db, dict(command, dataItems=['changed']), ctx)
-        assert record_command(db, command, ctx)['sentAt'] == old_stamp
+            record_command(db, owner, dict(command, dataItems=['changed']), ctx, reverse_fingerprint=reverse)
+        assert record_command(db, owner, command, ctx, reverse_fingerprint=reverse)['sentAt'] == old_stamp
     def response(key,state,stamp):
         return dict(id=key,taskId='T',sessionId='S',status=dict(state=state,stateChangedAt=stamp))
     latest = response('new','awaiting-completion','2026-01-02T00:00:00Z')
@@ -178,14 +194,14 @@ def test_peer_postgres_migrates_receipts_and_keeps_terminal_scope(pg_database):
     terminal = response('end','completed','2026-01-03T00:00:00Z')
     group = AipContext('local','peer','another-group')
     for message in (latest,stale,terminal,dict(latest,id='too-late')):
-        record_result(pg_database,'owner',ctx,message)
-    record_result(pg_database,'owner',group,stale)
+        record_result(pg_database,owner,ctx,message)
+    record_result(pg_database,owner,group,stale)
     with pytest.raises(ValueError, match='Result ID reused'):
-        record_result(pg_database,'owner',ctx,dict(terminal,sessionId='other'))
+        record_result(pg_database,owner,ctx,dict(terminal,sessionId='other'))
     with pg_database.connect() as db:
-        assert delegated(db, ctx,'T',session_id='S') == terminal
-        assert delegated(db, group,'T',session_id='S') == stale
-        assert delegated(db, ctx,'T',session_id='other') is None
+        assert delegated(db, owner, ctx,'T',session_id='S') == terminal
+        assert delegated(db, owner, group,'T',session_id='S') == stale
+        assert delegated(db, owner, ctx,'T',session_id='other') is None
         assert db.execute('SELECT COUNT(*) FROM agent_wire_delegated_results').fetchone()[0] == 3
 
 
@@ -194,7 +210,8 @@ def test_peer_transport_polls_accepted_task_without_resending(context):
     from types import SimpleNamespace
     from avatar.protocols.transport.peer import PeerAcpsTransport
     app,_,_=context
-    transport=PeerAcpsTransport(SimpleNamespace(database=app.state.database));operations=[]
+    transport=PeerAcpsTransport(SimpleNamespace(database=app.state.database),
+                                wire_id=app.state.dialogues.wire_id);operations=[]
     async def send(job,left,right,operation,command_id):
         operations.append(operation)
         return {'status':{'state':'accepted' if len(operations)==1 else 'awaiting-completion'},'products':[{'dataItems':[{'type':'text','text':'done'}]}]}
@@ -211,9 +228,12 @@ def supplemented_task(context,monkeypatch):
     users=[client.get('/api/auth/me').json()['user'] for client in (left,right)]
     with service.database.connect(write=True) as db:
         for index,user in enumerate(users):
-            db.execute("INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at,identity_status) VALUES(?,?,?,?,?,?,?,'active')",(user['id'],'peer-'+str(index),'{}',dump({'name':['测试甲','测试乙'][index],'avatar_name':['测试甲的分身','测试乙的分身'][index]}),now(),now(),now()))
+            profile = dump({'name':['测试甲','测试乙'][index],'avatar_name':['测试甲的分身','测试乙的分身'][index]})
+            db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,public_summary_json,
+                last_modified_at,created_at,updated_at,identity_status) VALUES(?,?,?,?,?::jsonb,?,?,?,'active')""",
+                (user['id'],'peer-'+str(index),'{}',profile,profile,now(),now(),now()))
     identifier=service.create(users[0],SimpleNamespace(target_aic='peer-1',objective='商定会议时间',request_id='task-test'))
-    with service.database.connect(write=True) as db:db.execute("UPDATE agent_dialogues SET accepted=1,status='paused',round_limit=1 WHERE id=?",(identifier,))
+    with service.database.connect(write=True) as db:db.execute("UPDATE agent_dialogues SET accepted=TRUE,status='paused',round_limit=1 WHERE id=?",(identifier,))
     async def no_controls(*args):pass
     monkeypatch.setattr(service.recovery,'flush_controls',no_controls)
     return service,users,identifier
@@ -229,10 +249,11 @@ def test_peer_time_retention_preserves_referenced_commands(supplemented_task):
                 ('L','P','orphan',old,None), ('L','P','recent',now(),None),
                 ('L','P','history',old,task_id), ('peer-0','peer-1','active-legacy',old,None),
                 ('L','P','old-control',old,None), ('L','P','old-generation',old,None)]:
-            db.execute('INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at,task_id) VALUES(?,?,?,?,?)',
-                       (local,remote,key,stamp,task))
-        db.execute("INSERT INTO agent_wire_receipts VALUES('P','L','old-control','hash','{}')")
-        db.execute("INSERT INTO agent_wire_results VALUES('old-generation','P','L','session','other','completed','{}')")
+            owner = db.execute('SELECT user_id FROM avatars WHERE aic=?',(local,)).fetchone()[0]
+            db.execute('INSERT INTO agent_wire_command_times(user_id,local_aic,peer_aic,command_id,sent_at,task_id) VALUES(?,?,?,?,?,?)',
+                       (owner,local,remote,key,stamp,task))
+        db.execute("INSERT INTO agent_wire_receipts(user_id,local_aic,peer_aic,command_id,fingerprint,document) VALUES('wire-fixture-P','P','L','old-control','hash','{}')")
+        db.execute("INSERT INTO agent_wire_results(user_id,command_id,local_aic,peer_aic,session_id,task_id,state,document) VALUES('wire-fixture-P','old-generation','P','L','session','other','completed','{}')")
     prune_peer_command_times(service.database)
     with service.database.connect() as db:
         keys = {row[0] for row in db.execute('SELECT command_id FROM agent_wire_command_times')}
@@ -253,14 +274,14 @@ def test_prune_old_delegated_snapshots_and_unreferenced_timestamps(supplemented_
             (linked, '', 'a', 'linked-old', 'working', old, False),
             (linked, '', 'a', 'linked-last', 'completed', old, True),
         ):
-            db.execute('''INSERT INTO agent_wire_delegated_results(local_aic,peer_aic,group_id,
-                session_id,task_id,result_id,document,is_latest) VALUES('L','P',?,?,?,?,?,?<>0)''',
-                (group,session,task,result,dump({'sentAt':timestamp,'status':{'state':state}}),int(latest)))
+            db.execute('''INSERT INTO agent_wire_delegated_results(user_id,local_aic,peer_aic,group_id,
+                session_id,task_id,result_id,document,is_latest,sent_at,state) VALUES('wire-fixture-L','L','P',?,?,?,?,?,?<>0,?,?)''',
+                (group,session,task,result,dump({'sentAt':timestamp,'status':{'state':state}}),int(latest),timestamp,state))
         for task in ('ended','recent',linked):
-            db.execute('''INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at,task_id)
-                VALUES('L','P',?,?,?)''', (task,old,task))
-        db.execute('''INSERT INTO agent_wire_command_times(local_aic,peer_aic,command_id,sent_at,task_id)
-            VALUES('other','P','other-owner',?,'ended')''', (old,))
+            db.execute('''INSERT INTO agent_wire_command_times(user_id,local_aic,peer_aic,command_id,sent_at,task_id)
+                VALUES('wire-fixture-L','L','P',?,?,?)''', (task,old,task))
+        db.execute('''INSERT INTO agent_wire_command_times(user_id,local_aic,peer_aic,command_id,sent_at,task_id)
+            VALUES('wire-fixture-other','other','P','other-owner',?,'ended')''', (old,))
     prune_peer_command_times(service.database)
     with service.database.connect(write=True) as db:
         assert {row[0] for row in db.execute('SELECT result_id FROM agent_wire_delegated_results')} == {
@@ -294,7 +315,7 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
     library = SavedMaterials(app.state.chat.service.attachments, owner)
 
     def bind():
-        run = PeerTurn(service.executor, task, owner)
+        run = PeerTurn.prepare(service.executor, task, owner)
         store, state = run.open()
         assert state['schema_version'] == 3
         config = {}
@@ -322,12 +343,14 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
     assert [row['file_id'] for row in found['items']] == [public]
     with pytest.raises(ValueError, match='可见'):
         asyncio.run(send({'file_ids':[private]}))
-    receipt = asyncio.run(send({'file_ids':[public,public]}))
+    with account_database_access(owner):
+        receipt = asyncio.run(send({'file_ids':[public,public]}))
     assert 'public_files' not in store.load()
     store.merge(turn.checkpoint_patch())
 
     store, config = bind()
-    repeated = asyncio.run(config['_tool_turn'].tools['deliver_materials'].execute({'file_ids':[public]}))
+    with account_database_access(owner):
+        repeated = asyncio.run(config['_tool_turn'].tools['deliver_materials'].execute({'file_ids':[public]}))
     assert receipt == repeated
     output, = store.load()['public_files']
     assert output['id'] == receipt['files'][0]['id']
@@ -341,7 +364,8 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
     from uuid import uuid4
     from avatar.conversation.loop.store import RunStore
     from avatar.conversation.loop.town import bind_town_tools
-    from avatar.core.db import dump
+    from avatar.core.db import now
+    from avatar.protocols.repository import PersonalTaskRepository
     from avatar.protocols.tasks.personal import PersonalTaskService
 
     app, _, receiver = context
@@ -351,9 +375,11 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
     scope = ('peer-1','town#public:visitor','','town-session','town-task')
     with service.database.connect(write=True) as db:
         db.execute("UPDATE attachments SET visibility='public' WHERE id=?", (public,))
-        db.execute('INSERT INTO avatar_aip_tasks VALUES(?,?,?,?,?,?,?,?)',
-                   (*scope,'start',dump({'status':{'state':'working'}}),time.time()+60))
-        rowid = PersonalTaskService.task_row(db, scope)['task_number']
+        rowid = PersonalTaskRepository.start(
+            db, owner, scope, 'start',
+            {'id': 'working', 'sessionId': scope[3], 'sentAt': now(), 'status': {'state':'working'}},
+            time.time() + 60,
+        )
 
     chat = app.state.chat
     task_service = PersonalTaskService(chat, app.state.settings)
@@ -385,9 +411,9 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
             async with files.prepare(rowid, [html], [original]) as staging:
                 with service.database.connect(write=True) as db:
                     delivery, products = files.publish(db, rowid, owner, staging)
-                    document = {**command,'status':{'state':'awaiting-completion'},'_file_deliveries':[delivery],
+                    document = {**command,'id':'reply','sentAt':now(),'status':{'state':'awaiting-completion'},'_file_deliveries':[delivery],
                                 'products':[{'dataItems':[{'type':'text','text':'town'},*products]}]}
-                    db.execute('UPDATE avatar_aip_tasks SET document=? WHERE task_number=?', (dump(document), rowid))
+                    PersonalTaskRepository.save(db, owner, rowid, document, time.time()+60)
                 result = await task_service.handle({**command,'id':'get','command':'get'}, wire, owner, 'peer-1')
                 text = result['products'][0]['dataItems'][0]['text']
                 assert html['data'].decode() in text
@@ -417,7 +443,7 @@ def test_acps_get_revalidates_saved_peer_reply(supplemented_task):
     with service.database.connect(write=True) as db:
         db.execute("UPDATE agent_dialogues SET status='running',next_speaker=1 WHERE id=?", (task_id,))
         task = dict(service.session_store.owned(db, users[1], task_id))
-    turn = PeerTurn(service.executor, task, owner)
+    turn = PeerTurn.prepare(service.executor, task, owner)
     handler = PeerDialogueTasks(service, SimpleNamespace())
     handler.scope = lambda command, context, user_id, db: dict(service.session_store.owned(db, users[1], task_id))
     wire = SimpleNamespace(local_aic=task['target_aic'],peer_aic=task['own_aic'])
@@ -428,12 +454,13 @@ def test_acps_get_revalidates_saved_peer_reply(supplemented_task):
                     reply_sha=sha256('已保存答复'.encode()).hexdigest())
     with service.database.connect(write=True) as db:
         db.execute('UPDATE agent_dialogues SET pending_file_delivery=? WHERE id=?', (dump(delivery),task_id))
-        db.execute('INSERT INTO agent_wire_results VALUES(?,?,?,?,?,?,?)',
-                   ('reply',wire.local_aic,wire.peer_aic,task['session_id'],task_id,'awaiting-completion',dump(receipt)))
+        db.execute('''INSERT INTO agent_wire_results(command_id,local_aic,peer_aic,session_id,task_id,state,document,user_id)
+                      VALUES(?,?,?,?,?,?,?,?)''',
+                   ('reply',wire.local_aic,wire.peer_aic,task['session_id'],task_id,'awaiting-completion',dump(receipt),owner))
 
     assert asyncio.run(handler.handle(command, wire, owner)) == receipt
     with service.database.connect(write=True) as db:
-        db.execute("UPDATE avatar_records SET last_modified_at='changed' WHERE user_id=?", (owner,))
+        db.execute("UPDATE avatars SET last_modified_at='2099-01-01' WHERE user_id=?", (owner,))
     with pytest.raises(ManagementTaskError) as revoked:
         asyncio.run(handler.handle(command, wire, owner))
     assert revoked.value.code == -32009
@@ -443,7 +470,9 @@ def test_peer_polling_snapshot_tracks_viewer_history(supplemented_task,context,m
     from avatar.core.db import now
     service, users, identifier = supplemented_task
     app, user, other = context
-    sid = service.session_store.get(users[0], identifier)['session_id']
+    response = user.get('/api/agent-dialogues/'+identifier)
+    assert response.is_success, response.text
+    sid = response.json()['session_id']
     path = '/api/agent-sessions/' + sid
     response = user.get(path)
     assert response.is_success, response.text
@@ -473,14 +502,14 @@ def test_peer_polling_snapshot_tracks_viewer_history(supplemented_task,context,m
     previous_peer = other.get(path).json()['history_revision']
     with app.state.database.connect(write=True) as db:
         db.execute("UPDATE agent_dialogues SET delivery_mode='message' WHERE id=?", (identifier,))
-        db.execute('''INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,speaker_role,content,usage,created_at)
-                      VALUES(?,1,'peer-1','Peer','agent','summary text','null',?)''',(identifier,now()))
+        db.execute('''INSERT INTO agent_dialogue_messages(user_id,dialogue_id,turn,speaker_aic,speaker_name,speaker_role,content,usage,created_at)
+                      VALUES(?,?,1,'peer-1','Peer','agent','summary text','null',?)''',(users[0]['id'],identifier,now()))
     previous = service.create(users[0], SimpleNamespace(
         target_aic='peer-1', objective='previous message', request_id='window-previous',
         delivery_mode='message'))
     with app.state.database.connect(write=True) as db:
-        db.execute('''INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,speaker_role,content,usage,created_at)
-                      VALUES(?,1,'peer-1','Peer','agent','earlier message','null',?)''',(previous,now()))
+        db.execute('''INSERT INTO agent_dialogue_messages(user_id,dialogue_id,turn,speaker_aic,speaker_name,speaker_role,content,usage,created_at)
+                      VALUES(?,?,1,'peer-1','Peer','agent','earlier message','null',?)''',(users[0]['id'],previous,now()))
     compact = user.get(task_path, params={'window':'true'}).json()
     assert compact['id'] == sid and 'task' not in compact
     assert {row['dialogue_id'] for row in compact['messages']} == {identifier, previous}
@@ -490,7 +519,7 @@ def test_peer_polling_snapshot_tracks_viewer_history(supplemented_task,context,m
         summary = user.get('/api/agent-sessions?summary=true').json()['items'][0]
         assert summary['messages'] == [{'speaker_role':'agent','content':'earlier message'}]
     with app.state.database.connect(write=True) as db:
-        db.execute('UPDATE agent_task_members SET hidden=1 WHERE user_id=? AND task_id=?',(users[0]['id'],identifier))
+        db.execute('UPDATE agent_task_members SET hidden=TRUE WHERE user_id=? AND task_id=?',(users[0]['id'],identifier))
     hidden = user.get(path).json()
     assert user.get('/api/agent-sessions?summary=true').json()['items'][0]['messages'] == [
         {'speaker_role':'agent','content':'earlier message'}]
@@ -513,13 +542,15 @@ def test_task_supplement_is_attributed_and_peer_replies_before_end(supplemented_
         service.apply_inputs(db,identifier)
     # Both viewers must see the same author, with opposite ownership.
     for index,user in enumerate(users):
-        message=service.session_store.get(user,identifier)['messages'][-1]
+        with account_database_access(user['id']):
+            message=service.session_store.get(user,identifier)['messages'][-1]
         assert message['is_own']==(index==side)
         assert message['speaker_name']==['测试甲','测试乙'][side]
     # Legacy rows without speaker_user_id still resolve by the task's original AIC.
     with service.database.connect(write=True) as db:
         db.execute('UPDATE agent_dialogue_messages SET speaker_user_id=NULL WHERE dialogue_id=?',(identifier,))
-    legacy=service.session_store.get(users[1-side],identifier)['messages'][-1]
+    with account_database_access(users[1-side]['id']):
+        legacy=service.session_store.get(users[1-side],identifier)['messages'][-1]
     assert not legacy['is_own'] and legacy['speaker_name']==['测试甲','测试乙'][side]
     speakers=[]
     async def exchange(job,peer_id,speaker_id):
@@ -571,7 +602,7 @@ def test_task_supplement_requires_actual_peer_reply_not_empty_end(supplemented_t
     with service.database.connect(write=True) as db:
         db.execute("INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES(?,?,?,?)",(identifier,users[0]['id'],'confirm','有空'))
         service.apply_inputs(db,identifier)
-        db.execute("INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at) VALUES(?,2,'peer-0','测试甲的分身','本人已确认有空','null',?)",(identifier,now()))
+        db.execute("INSERT INTO agent_dialogue_messages(user_id,dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at) VALUES(?,?,2,'peer-0','测试甲的分身','本人已确认有空','null',?)",(users[0]['id'],identifier,now()))
         db.execute("UPDATE agent_dialogues SET status='running',next_speaker=1 WHERE id=?",(identifier,))
         job=dict(db.execute('SELECT * FROM agent_dialogues WHERE id=?',(identifier,)).fetchone())
     async def exchange(*args):return {'text':'','task_action':{'name':'end_task','arguments':{'reason':'结束'}}}
@@ -589,7 +620,7 @@ def peers(context, monkeypatch):
     app, actor, peer = context
     with app.state.database.connect(write=True) as db:
         for row in db.execute('SELECT id,username FROM users').fetchall():
-            db.execute('INSERT INTO avatar_records(user_id,aic,profile,certificate,last_modified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO avatars(user_id,aic,profile,certificate,last_modified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                        (row['id'], row['username'], '{}', '{}', now(), now(), now()))
     monkeypatch.setattr(app.state.dialogues.intent, 'requires_confirmation', AsyncMock(return_value=False))
     return app, actor, peer
@@ -616,7 +647,8 @@ def public_peers(peers):
     app, _, _ = peers
     with app.state.database.connect(write=True) as db:
         profile = {'avatar_name': 'Public admin', 'visibility': {'avatar_name': 'public'}}
-        db.execute("UPDATE avatar_records SET profile=? WHERE aic='admin'", (dump(profile),))
+        db.execute("UPDATE avatars SET profile=?,public_summary_json=?::jsonb,is_published=TRUE,avatar_name=? WHERE aic='admin'",
+                   (dump(profile),dump({'avatar_name':'Public admin'}),'Public admin'))
     return peers
 
 
@@ -713,7 +745,7 @@ def test_peer_draft_and_intent_http(public_peers, unrelated_peer):
 
     owner = current_user_id(actor)
     with app.state.database.connect(write=True) as db:
-        db.execute("UPDATE agent_dialogues SET status='failed',retry_until=1 WHERE id=?", (task_id,))
+        db.execute("UPDATE agent_dialogues SET status='failed',retry_until='1970-01-01T00:00:01Z' WHERE id=?", (task_id,))
         pending = app.state.dialogues.intent.save_draft(
             db, owner, editable.json()['conversation_id'], {'objective': 'choose and submit'},
         )
@@ -759,10 +791,11 @@ def test_peer_session_history_http(peers, unrelated_peer):
     task_id = created.json()['id']
     detail = actor.get(f'/api/agent-dialogues/{task_id}').json()
     path = '/api/agent-sessions/' + detail['session_id']
-    with app.state.database.connect(write=True) as db:
+    owner = current_user_id(actor)
+    with app.state.database.connect(write=True, account_scope=owner) as db:
         db.execute("""INSERT INTO agent_dialogue_messages
-            (dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
-            VALUES(?,1,'tester','tester','preserve original','null',?)""", (task_id, now()))
+            (user_id,dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
+            VALUES (?,?,1,'tester','tester','preserve original','null',?)""", (owner, task_id, now()))
 
     records = '/api/records/dialogues'
     for member in (actor, peer):
@@ -809,6 +842,7 @@ def test_peer_session_history_http(peers, unrelated_peer):
 def test_member_settings_and_shared_file_lock_their_respective_owners(peers, monkeypatch):
     from avatar.api.chat_file_routes import remove
     from avatar.core import postgres
+    from avatar.core.database_access import account_database_access
 
     app, actor, peer = peers
     db = app.state.database
@@ -829,22 +863,24 @@ def test_member_settings_and_shared_file_lock_their_respective_owners(peers, mon
         raw.execute("SET LOCAL lock_timeout='500ms'")
         original(raw,*args,**kwargs)
     monkeypatch.setattr(postgres,'lock_schema_transaction',bounded)
-    with db.connect(write=True, account_scope=first['id']):
+    with db.connect(write=True, account_scope=first['id']), account_database_access(second['id']):
         assert sessions.auto_accept(second,sid,True)['auto_accept']
         sessions.session(second,sid)
     with db.connect() as tx:
         private = tx.execute("""SELECT c.user_id FROM agent_session_members m JOIN chat_conversations c
             ON c.id=m.resource_conversation_id WHERE m.session_id=? AND m.user_id=?""",(sid,second['id'])).fetchone()
         assert private[0] == second['id']
-    with pytest.raises(HTTPException) as denied:
+    with account_database_access('not-a-member'), pytest.raises(HTTPException) as denied:
         remove(shared,'scoped-file',SimpleNamespace(app=app),{'id':'not-a-member'})
     assert denied.value.status_code == 404 and path.exists()
-    with db.connect(write=True, account_scope=second['id']):
+    with db.connect(write=True, account_scope=second['id']), account_database_access(second['id']):
         remove(shared,'scoped-file',SimpleNamespace(app=app),second)
     assert not path.exists()
 
 
 def test_shared_file_promotions_are_owned_by_each_viewer(peers):
+    from avatar.core.database_access import account_database_access
+
     app, actor, peer = peers
     users = [client.get('/api/auth/me').json()['user'] for client in (actor, peer)]
     resources = app.state.dialogues.resources
@@ -853,13 +889,14 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
     with app.state.database.connect(write=True) as tx:
         task = dict(tx.execute('SELECT * FROM agent_dialogues WHERE id=?',(task_id,)).fetchone())
         workspace = resources.workspace(tx,users[0]['id'],task['session_id'],task_id)
-    item, = asyncio.run(files.upload(users[0],workspace,'shared.txt',b'one original'))['items']
+    with account_database_access(users[0]['id']):
+        item, = asyncio.run(files.upload(users[0],workspace,'shared.txt',b'one original'))['items']
     with app.state.database.connect(write=True) as tx:
-        tx.execute('INSERT INTO agent_task_files(task_id,file_id,source_user_id) VALUES(?,?,?)',
-                   (task_id,item['id'],users[0]['id']))
+        resources.share(tx, users[0], task_id, [item['id']])
     promoted = []
     for user in users:
-        result = asyncio.run(files.promote(user,workspace,item['id'],'','private'))
+        with account_database_access(user['id']):
+            result = asyncio.run(files.promote(user,workspace,item['id'],'','private'))
         promoted.append(result['attachment_id'])
     assert len(set(promoted)) == 2
     with app.state.database.connect() as tx:
@@ -867,7 +904,8 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
             cards = resources.metadata_many(tx,[task],user['id'])
             assert cards[task_id][0]['promoted_id'] == identifier
             assert resources.metadata_many(tx,[task],user['id'],workspace=workspace) == cards
-            assert files.list(user['id'],workspace)[0]['promoted_id'] == identifier
+            with account_database_access(user['id']):
+                assert files.list(user['id'],workspace)[0]['promoted_id'] == identifier
         assert tx.execute('SELECT promoted_id FROM chat_files WHERE id=?',(item['id'],)).fetchone()[0] == promoted[0]
 
     dialogue_service = app.state.dialogues
@@ -875,7 +913,7 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
     def deliver(identifier, file_id, *, ordinary=False):
         with app.state.database.connect(write=True) as tx:
             tx.execute("UPDATE chat_files SET origin='generated' WHERE id=?", (file_id,))
-            tx.execute("UPDATE agent_dialogues SET status='running',accepted=1 WHERE id=?", (identifier,))
+            tx.execute("UPDATE agent_dialogues SET status='running',accepted=TRUE WHERE id=?", (identifier,))
             job = dict(tx.execute('SELECT * FROM agent_dialogues WHERE id=?', (identifier,)).fetchone())
         speaker = {'user_id': users[0]['id'], 'aic': job['own_aic'], 'profile': '{}'}
         receiver = {'user_id': users[1]['id'], 'aic': job['target_aic']}
@@ -905,7 +943,7 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
     with app.state.database.connect(write=True) as tx:
         tx.execute("UPDATE agent_dialogues SET status='ended',expires_at='2000-01-01' WHERE id=?", (task_id,))
         resources.sync_task_expiry(tx, task_id)
-        assert tx.execute("SELECT expires_at FROM chat_files WHERE id=?", (item['id'],)).fetchone()[0] == '2000-01-01'
+        assert tx.execute("SELECT expires_at='2000-01-01' FROM chat_files WHERE id=?", (item['id'],)).fetchone()[0]
         with pytest.raises(HTTPException) as expired:
             files.owned(tx, users[1]['id'], workspace, item['id'])
         assert expired.value.status_code == 410
@@ -922,11 +960,13 @@ def test_shared_file_promotions_are_owned_by_each_viewer(peers):
     for viewer in (actor,peer):
         assert viewer.get(task_url,params={'window':'true'}).json()['task']['files'][0]['expired'] is True
 
-    ordinary = dialogue_service.create(users[0], SimpleNamespace(
-        target_aic='admin', objective='message', request_id='share-message', delivery_mode='message'))
+    with account_database_access(users[0]['id']):
+        ordinary = dialogue_service.create(users[0], SimpleNamespace(
+            target_aic='admin', objective='message', request_id='share-message', delivery_mode='message'))
     with app.state.database.connect(write=True) as tx:
         shared_session = resources.workspace(tx, users[0]['id'], task['session_id'], ordinary)
-    item, = asyncio.run(files.upload(users[0], shared_session, 'ordinary.txt', b'ordinary'))['items']
+    with account_database_access(users[0]['id']):
+        item, = asyncio.run(files.upload(users[0], shared_session, 'ordinary.txt', b'ordinary'))['items']
     with app.state.database.connect(write=True) as tx:
         resources.share(tx, users[0], ordinary, [item['id']])
     assert deliver(ordinary, item['id'], ordinary=True) != message_id
@@ -968,7 +1008,8 @@ def test_contact_tool_requires_confirmation_and_rejects_foreign_files(peers, mon
 
     async def run(message):
         body = ChatRequest(conversation_id=parent['id'], message=message, personal=True)
-        events = [event async for event in app.state.chat.stream(user, body)]
+        with account_database_access(user['id']):
+            events = [event async for event in app.state.chat.stream(user, body)]
         assert events[-1]['type'] == 'done', events[-1]
         return events[-1]
 
@@ -1015,9 +1056,12 @@ def test_peer_creation_limits_include_pending_and_allow_replay(peers):
     with service.database.connect() as db:
         assert db.execute("SELECT count(*) FROM agent_dialogues WHERE status='awaiting_acceptance'").fetchone()[0] == 8
 
-    session = service.session_store.get(owner,first)['session_id']
-    expected = service.session_store.session(owner,session)
-    assert service.session_store.sessions(owner)['items'] == [expected]
+    from avatar.core.database_access import account_database_access
+
+    with account_database_access(owner['id']):
+        session = service.session_store.get(owner,first)['session_id']
+        expected = service.session_store.session(owner,session)
+        assert service.session_store.sessions(owner)['items'] == [expected]
     with service.database.connect(write=True) as db:
         db.execute("UPDATE agent_dialogues SET status='ended' WHERE id=?", (first,))
         db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,objective,request_id,created_at,updated_at)
@@ -1028,25 +1072,44 @@ def test_peer_creation_limits_include_pending_and_allow_replay(peers):
     assert full.value.status_code == 429
 
 
-def test_legacy_peer_states_migrate_once_without_changing_originals(peers):
-    from avatar.core.migrations.peer_states import migrate_peer_states
+def test_legacy_peer_states_migrate_once_without_changing_originals(peers, postgres_schema):
+    import psycopg
+    from tests.test_database import seed_flat_legacy_accounts, upgrade_legacy_fixture
+
+    fenced = '示例：\n~~~\n[任务结束] 不是状态\n~~~'
+    original = '已经完成。\n[任务结束] 原因：已交付'
+    with postgres_schema() as dsn, psycopg.connect(dsn) as raw, raw.transaction(force_rollback=True):
+        seed_flat_legacy_accounts(raw)
+        raw.execute("""
+            CREATE TABLE agent_dialogues(id TEXT PRIMARY KEY,user_id TEXT NOT NULL,own_aic TEXT NOT NULL,
+                target_user_id TEXT NOT NULL,target_aic TEXT NOT NULL,objective TEXT NOT NULL,status TEXT NOT NULL,
+                request_id TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,delivery_mode TEXT NOT NULL,
+                agent_checkpoint TEXT);
+            INSERT INTO agent_dialogues VALUES
+                ('legacy','a','sender','b','admin','legacy','queued','request','2026-12-07Z','2026-12-07Z','negotiation',NULL);
+            CREATE TABLE agent_dialogue_messages(id BIGSERIAL PRIMARY KEY,dialogue_id TEXT NOT NULL,turn BIGINT NOT NULL,
+                speaker_aic TEXT NOT NULL,speaker_name TEXT NOT NULL,content TEXT NOT NULL,usage TEXT NOT NULL,
+                created_at TEXT NOT NULL,speaker_role TEXT NOT NULL DEFAULT 'agent')
+        """)
+        for turn, body in enumerate((fenced, original), 1):
+            raw.execute("""INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
+                VALUES('legacy',%s,'admin','peer',%s,'null','2026-12-07Z')""", (turn, body))
+        assert upgrade_legacy_fixture(raw)
+        assert upgrade_legacy_fixture(raw) == []
+        rows = raw.execute("""SELECT content,legacy_display_content,state,task_action,state_detail
+            FROM agent_dialogue_messages WHERE user_id='a' AND dialogue_id='legacy' ORDER BY id""").fetchall()
+        assert rows == [(fenced,None,'','',''), (original,'已经完成。','ended','end_task','已交付')]
+
     app, actor, _ = peers
     service = app.state.dialogues
     task = actor.post('/api/agent-dialogues',json={'request_id':'legacy','target_aic':'admin','objective':'legacy'}).json()['id']
-    fenced = '示例：\n~~~\n[任务结束] 不是状态\n~~~'
-    original = '已经完成。\n[任务结束] 原因：已交付'
     with service.database.connect(write=True) as db:
-        db.execute("UPDATE agent_dialogues SET status='queued' WHERE id=?", (task,))
-        for turn,body in enumerate([fenced,original],1):
-            db.execute("""INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,content,usage,created_at)
-                VALUES(?,?,'admin','peer',?,'null',?)""",(task,turn,body,now()))
-        db.execute("DELETE FROM data_migrations WHERE name='peer-structured-states-v1'")
-        migrate_peer_states(db.raw)
-        migrate_peer_states(db.raw)
-        rows = db.execute("""SELECT content,legacy_display_content,state,task_action,state_detail FROM agent_dialogue_messages
-            WHERE dialogue_id=? ORDER BY id""",(task,)).fetchall()
-        assert tuple(rows[0]) == (fenced,None,'','','')
-        assert tuple(rows[1]) == (original,'已经完成。','ended','end_task','已交付')
+        owner = db.execute("UPDATE agent_dialogues SET status='queued' WHERE id=? RETURNING user_id", (task,)).fetchone()[0]
+        for turn, projected in enumerate(rows, 1):
+            db.execute("""INSERT INTO agent_dialogue_messages(
+                user_id,dialogue_id,turn,speaker_aic,speaker_name,usage,created_at,
+                content,legacy_display_content,state,task_action,state_detail)
+                VALUES(?,?,?,'admin','peer','null',now(),?,?,?,?,?)""", (owner,task,turn,*projected))
     service.recovery.recover()
     service.recovery.recover()
     with service.database.connect() as db:
@@ -1121,10 +1184,11 @@ def test_concurrent_supplements_classify_once_and_hidden_task_stays_hidden(peers
     request = DialogueResume(request_id='same', message='extra')
     async def concurrent():
         return await asyncio.gather(dialogues.resume(user, task, request), dialogues.resume(user, task, request))
-    assert all(row['id'] == task for row in asyncio.run(concurrent()))
+    with account_database_access(user['id']):
+        assert all(row['id'] == task for row in asyncio.run(concurrent()))
     assert len(calls) == 1
     with app.state.database.connect(write=True) as db:
-        db.execute('UPDATE agent_task_members SET hidden=1 WHERE task_id=? AND user_id=?', (task, user['id']))
+        db.execute('UPDATE agent_task_members SET hidden=TRUE WHERE task_id=? AND user_id=?', (task, user['id']))
     assert actor.post('/api/agent-dialogues', json=body).status_code == 404
 
 
@@ -1133,6 +1197,7 @@ def test_concurrent_supplements_classify_once_and_hidden_task_stays_hidden(peers
 @pytest.mark.parametrize('action', ['complete', 'cancel'])
 def test_control_receipt_survives_lost_response_and_late_generation(pg_database, action):
     seed_wire_identities(pg_database, 'receiver')
+    owner = 'wire-fixture-receiver'
     wire = SimpleNamespace(local_aic='receiver', peer_aic='sender')
     async def check():
         gate = asyncio.Event()
@@ -1146,8 +1211,8 @@ def test_control_receipt_survives_lost_response_and_late_generation(pg_database,
             return SimpleNamespace(text='model output', usage=None, task_action=None)
 
         def handler():
-            h = PeerDialogueTasks(SimpleNamespace(database=pg_database, executor=SimpleNamespace(answer_peer=answer)), SimpleNamespace())
-            h.scope = lambda *args: dict(user_id='left', target_user_id='right', next_speaker=1, status='running')
+            h = PeerDialogueTasks(SimpleNamespace(database=pg_database, confirmed_message=confirmed_message, executor=SimpleNamespace(answer_peer=answer)), SimpleNamespace())
+            h.scope = lambda *args: dict(user_id='left', target_user_id=owner, next_speaker=1, status='running')
             return h
 
         h = handler()
@@ -1155,7 +1220,7 @@ def test_control_receipt_survives_lost_response_and_late_generation(pg_database,
         def cmd(operation, identifier):
             return dict(id=identifier, taskId='T', sessionId='S', command=operation)
         async def send(operation, identifier):
-            return await h.handle(cmd(operation, identifier), wire, 'right', audit=audit)
+            return await h.handle(cmd(operation, identifier), wire, owner, audit=audit)
 
         with pytest.raises(ManagementTaskError) as missing:
             await send(action, 'missing')
@@ -1167,7 +1232,7 @@ def test_control_receipt_survives_lost_response_and_late_generation(pg_database,
         pending = list(h.running.values())[0]
         await asyncio.sleep(0)
         with pytest.raises(ManagementTaskError) as changed:
-            await h.handle({**cmd('start','generation'),'dataItems':[{'type':'text','text':'changed'}]},wire,'right')
+            await h.handle({**cmd('start','generation'),'dataItems':[{'type':'text','text':'changed'}]},wire,owner)
         assert changed.value.code == -32602
         with pytest.raises(ManagementTaskError) as premature:
             await send('complete', 'premature')
@@ -1201,6 +1266,7 @@ def test_control_receipt_survives_lost_response_and_late_generation(pg_database,
 
 def test_peer_signed_outcomes_recover_without_repeating_business(pg_database):
     seed_wire_identities(pg_database, 'receiver')
+    owner = 'wire-fixture-receiver'
     from wit.acps.aip.base import AipContext
     wire = AipContext(local_aic='receiver', peer_aic='sender')
     command = dict(id='first', taskId='T', sessionId='S', command='start')
@@ -1214,24 +1280,24 @@ def test_peer_signed_outcomes_recover_without_repeating_business(pg_database):
             raise OSError('unavailable')
         events.append((cmd['id'], cmd['command'], phase, state))
     def handler():
-        h = PeerDialogueTasks(SimpleNamespace(database=pg_database), SimpleNamespace())
-        h.scope = lambda *args: dict(user_id='right', next_speaker=0, status='running', message_prepared=True,
+        h = PeerDialogueTasks(SimpleNamespace(database=pg_database, confirmed_message=confirmed_message), SimpleNamespace())
+        h.scope = lambda *args: dict(user_id=owner, next_speaker=0, status='running', message_prepared=True,
                                      objective='private content', shared_content='')
         return h
     async def check():
         h = handler()
         with pytest.raises(OSError):
-            await h.handle(command, wire, 'right', audit=audit)
+            await h.handle(command, wire, owner, audit=audit)
         h = handler()
         from wit_acps_task_runtime import TASK_AUDIT
         agent = SimpleNamespace(context={TASK_AUDIT:audit})
-        await h.retry_audits({'right':('receiver',agent,None,None)})
-        assert (await h.handle(command, wire, 'right', audit=audit))['status']['state'] == 'awaiting-completion'
+        await h.retry_audits({owner:('receiver',agent,None,None)})
+        assert (await h.handle(command, wire, owner, audit=audit))['status']['state'] == 'awaiting-completion'
         end = dict(command, id='end', command='complete')
-        assert (await h.handle(end, wire, 'right', audit=audit))['status']['state'] == 'completed'
-        assert (await h.handle(end, wire, 'right', audit=audit))['status']['state'] == 'completed'
+        assert (await h.handle(end, wire, owner, audit=audit))['status']['state'] == 'completed'
+        assert (await h.handle(end, wire, owner, audit=audit))['status']['state'] == 'completed'
         with pytest.raises(ManagementTaskError):
-            await h.handle(dict(command, dataItems=[{}]), wire, 'right', audit=audit)
+            await h.handle(dict(command, dataItems=[{}]), wire, owner, audit=audit)
     asyncio.run(check())
     assert events == [('first','start','intent',None), ('first','start','outcome','awaiting-completion'),
                       ('end','complete','intent',None), ('end','complete','outcome','completed'),
@@ -1239,7 +1305,10 @@ def test_peer_signed_outcomes_recover_without_repeating_business(pg_database):
 
 
 def test_peer_recovers_signed_intent_without_replaying_an_interrupted_model(pg_database):
+    from avatar.conversation.collaboration.dialogues import AgentDialogues
+
     seed_wire_identities(pg_database, 'receiver')
+    owner = 'wire-fixture-receiver'
     wire = SimpleNamespace(local_aic='receiver', peer_aic='sender')
     command = dict(id='first', taskId='T', sessionId='S', command='start')
     async def check():
@@ -1247,17 +1316,18 @@ def test_peer_recovers_signed_intent_without_replaying_an_interrupted_model(pg_d
         async def answer(*args):
             started.set()
             await asyncio.Future()
-        h = PeerDialogueTasks(SimpleNamespace(database=pg_database, executor=SimpleNamespace(answer_peer=answer)), SimpleNamespace())
-        h.scope = lambda *args: dict(user_id='left', target_user_id='right', next_speaker=1, status='running')
+        h = PeerDialogueTasks(SimpleNamespace(database=pg_database, confirmed_message=confirmed_message,
+                            protocol_task=AgentDialogues.protocol_task, executor=SimpleNamespace(answer_peer=answer)), SimpleNamespace())
+        h.scope = lambda *args: dict(user_id='left', target_user_id=owner, next_speaker=1, status='running')
         with pytest.raises(OSError):
-            await h.handle(command, wire, 'right', audit=AsyncMock(side_effect=OSError('unavailable')))
+            await h.handle(command, wire, owner, audit=AsyncMock(side_effect=OSError('unavailable')))
         assert not started.is_set()
         audit = AsyncMock()
         await h.flush_audits('receiver', audit)
-        await h.handle(command, wire, 'right', audit=audit)
+        await h.handle(command, wire, owner, audit=audit)
         await asyncio.wait_for(started.wait(), 1)
         await h.stop('receiver', audit=audit)
-        assert (await h.handle(command, wire, 'right', audit=audit))['status']['state'] == 'failed'
+        assert (await h.handle(command, wire, owner, audit=audit))['status']['state'] == 'failed'
         assert [(call.args[0]['id'], *call.args[2:]) for call in audit.await_args_list] == [
             ('first','intent'), ('first','outcome','interrupted')]
     asyncio.run(check())
@@ -1266,11 +1336,11 @@ def test_peer_recovers_signed_intent_without_replaying_an_interrupted_model(pg_d
 def test_control_delivery_only_visits_participating_direction(context):
     app, _, _ = context
     # Seed only the inbound leg, as happens when a task ends after its first speaker.
-    uid, aic = 'receiver', 'receiver-aic'
+    uid, aic = 'wire-fixture-receiver-aic', 'receiver-aic'
     seed_wire_identities(app.state.database, aic)
     with app.state.database.connect(write=True) as db:
-        db.execute('INSERT INTO agent_wire_results VALUES(?,?,?,?,?,?,?)',
-                   ('turn', aic, 'other-aic', 'S', 'T', 'awaiting-completion', '{}'))
+        db.execute('INSERT INTO agent_wire_results(user_id,command_id,local_aic,peer_aic,session_id,task_id,state,document) VALUES(?,?,?,?,?,?,?,?)',
+                   (uid, 'turn', aic, 'other-aic', 'S', 'T', 'awaiting-completion', '{}'))
     transport = PeerAcpsTransport(SimpleNamespace(database=app.state.database))
     sent = []
     async def record(job, leader, partner, operation, command_id):
@@ -1288,8 +1358,8 @@ def test_competing_terminal_commands_across_workers(pg_database):
     wire = SimpleNamespace(local_aic='receiver', peer_aic='sender')
     barrier = Barrier(2)
     with pg_database.connect(write=True) as db:
-        db.execute('INSERT INTO agent_wire_results VALUES(?,?,?,?,?,?,?)',
-                   ('generation','receiver','sender','S','T','awaiting-completion','{}'))
+        db.execute('INSERT INTO agent_wire_results(user_id,command_id,local_aic,peer_aic,session_id,task_id,state,document) VALUES(?,?,?,?,?,?,?,?)',
+                   ('wire-fixture-receiver','generation','receiver','sender','S','T','awaiting-completion','{}'))
 
     def deliver(action):
         handler = PeerDialogueTasks(SimpleNamespace(database=pg_database), SimpleNamespace())
@@ -1297,7 +1367,7 @@ def test_competing_terminal_commands_across_workers(pg_database):
         command = dict(id=action, taskId='T', sessionId='S', command=action)
         barrier.wait(timeout=10)
         try:
-            return asyncio.run(handler.handle(command,wire,'right'))['status']['state']
+            return asyncio.run(handler.handle(command,wire,'wire-fixture-receiver'))['status']['state']
         except ManagementTaskError as error:
             return error.code
 
@@ -1317,8 +1387,8 @@ def test_control_requires_matching_ack_for_each_direction(context):
     seed_wire_identities(database, 'A', 'B')
     with database.connect(write=True) as db:
         for local, peer in [('A','B'),('B','A')]:
-            db.execute('INSERT INTO agent_wire_results VALUES(?,?,?,?,?,?,?)',
-                       ('turn',local,peer,'S','T','awaiting-completion','{}'))
+            db.execute('INSERT INTO agent_wire_results(user_id,command_id,local_aic,peer_aic,session_id,task_id,state,document) VALUES(?,?,?,?,?,?,?,?)',
+                       ('wire-fixture-'+local,'turn',local,peer,'S','T','awaiting-completion','{}'))
     sent = []
     async def send(job, leader, partner, operation, command_id):
         sent.append((leader,command_id))
@@ -1326,12 +1396,12 @@ def test_control_requires_matching_ack_for_each_direction(context):
         return {'status':{'state':'completed'}, 'sessionId':session,'taskId':'T'}
     transport.send = send
     with pytest.raises(HTTPException) as stale:
-        asyncio.run(transport.complete(job,'left','right'))
+        asyncio.run(transport.complete(job,'wire-fixture-A','wire-fixture-B'))
     assert stale.value.status_code == 502
-    asyncio.run(transport.complete(job,'left','right'))
+    asyncio.run(transport.complete(job,'wire-fixture-A','wire-fixture-B'))
     assert len(sent) == 4 and sent[:2] == sent[2:] and sent[0] != sent[1]
     with pytest.raises(HTTPException):
-        asyncio.run(transport.complete({**job,'target_aic':'changed'},'left','right'))
+        asyncio.run(transport.complete({**job,'target_aic':'changed'},'wire-fixture-A','wire-fixture-B'))
 
 
 @pytest.mark.parametrize('operation',['cleanup','authority'])
@@ -1421,10 +1491,18 @@ def test_peer_scheduler_recovers_database_without_replaying_sends(monkeypatch):
 def test_peer_claim_confirms_lost_commit_without_claiming_another_job(pg_database,monkeypatch):
     from contextlib import contextmanager
     from psycopg import OperationalError
+    from avatar.contracts.db import StatementSpec
     from avatar.conversation.collaboration import recovery as module
 
     store = module.PeerRecovery(SimpleNamespace(database=pg_database,resources=None,transport=None,close_record=None),{})
-    original = pg_database.connect
+    original = pg_database.write
+    with monkeypatch.context() as patch:
+        def assert_no_write(*args, **kwargs):
+            pytest.fail('Idle peer queues must not open write transactions')
+
+        patch.setattr(pg_database, 'write', assert_no_write)
+        assert store.claim() is None
+        assert store.claim_control(None) is None
     monkeypatch.setattr(module,'DB_RETRY_DELAY',.001)
     for committed in (True,False):
         key = 'lost-claim-' + str(committed)
@@ -1442,9 +1520,10 @@ def test_peer_claim_confirms_lost_commit_without_claiming_another_job(pg_databas
                 raise OperationalError('commit reply lost')
         def select(db):
             attempts.append(key)
-            db.execute('INSERT INTO settings(key,value) VALUES(?,?)',(key,'claimed'))
+            db.execute(StatementSpec('insert_test_claim', 'INSERT INTO system_settings(key,value) VALUES(%s,%s)'),
+                       (key, 'claimed'))
             return {'id':key}
-        monkeypatch.setattr(pg_database,'connect',lose_connection)
+        monkeypatch.setattr(pg_database,'write',lose_connection)
         assert asyncio.run(module.retry_database(store.claim_record, [], select)) == {'id':key}
         assert attempts == [key] * (1 if committed else 2)
 
@@ -1507,10 +1586,12 @@ def test_cancelled_peer_claim_releases_the_persisted_work():
 def test_control_queue_recovers_running_delivery_after_restart(peers, monkeypatch):
     app, actor, _ = peers
     service = app.state.dialogues
+    owner = current_user_id(actor)
     task = actor.post('/api/agent-dialogues',json={'request_id':'queue','target_aic':'admin','objective':'delivery'}).json()['id']
     with service.database.connect(write=True) as db:
         db.execute("UPDATE agent_dialogues SET status='ended' WHERE id=?", (task,))
-        db.execute("INSERT INTO agent_protocol_controls(task_id,action,status) VALUES(?,'cancel','running')", (task,))
+        db.execute("INSERT INTO agent_protocol_controls(task_id,user_id,action,status) VALUES(?,?,'cancel','running')",
+                   (task,owner))
 
     calls = []
     async def deliver(job, left, right):
@@ -1527,7 +1608,7 @@ def test_control_queue_recovers_running_delivery_after_restart(peers, monkeypatc
     with service.database.connect(write=True) as db:
         row = db.execute('SELECT status,error FROM agent_protocol_controls WHERE task_id=?',(task,)).fetchone()
         assert tuple(row) == ('queued','TimeoutError')
-        db.execute('UPDATE agent_protocol_controls SET next_attempt=0 WHERE task_id=?',(task,))
+        db.execute("UPDATE agent_protocol_controls SET next_attempt='1970-01-01' WHERE task_id=?",(task,))
     assert asyncio.run(service.recovery.flush_controls(task))
     with service.database.connect() as db:
         row = db.execute('SELECT status,error FROM agent_protocol_controls WHERE task_id=?',(task,)).fetchone()
@@ -1536,27 +1617,28 @@ def test_control_queue_recovers_running_delivery_after_restart(peers, monkeypatc
 
 
 def test_exchange_replays_first_command_without_changing_operation(context):
-    from avatar.core.db import now
+    from avatar.conversation.loop.peer import wire_id
     app, actor, peer = context
     leader = current_user_id(actor)
     partner = current_user_id(peer)
     database = app.state.database
     with database.connect(write=True) as db:
         for uid, aic in ((leader,'sender'), (partner,'receiver')):
-            db.execute('INSERT INTO avatar_records(user_id,aic,profile,certificate,last_modified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO avatars(user_id,aic,profile,certificate,last_modified_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                        (uid, aic, '{}', '{}', now(), now(), now()))
-    transport = PeerAcpsTransport(SimpleNamespace(database=database))
+    transport = PeerAcpsTransport(SimpleNamespace(database=database), wire_id=wire_id)
     sent = []
     async def send(job, leader, partner, operation, key):
         sent.append((operation,key))
         with database.connect(write=True) as db:
-            db.execute("""INSERT INTO agent_wire_results(command_id,local_aic,peer_aic,session_id,task_id,state,document)
-                SELECT ?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT FROM agent_wire_results
+            db.execute("""INSERT INTO agent_wire_results(command_id,local_aic,peer_aic,session_id,task_id,state,document,user_id)
+                SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS (SELECT FROM agent_wire_results
                     WHERE local_aic='receiver' AND peer_aic='sender' AND command_id=?)""",
-                       (key, 'receiver', 'sender', 'S', 'T', 'awaiting-completion', '{}', key))
+                       (key, 'receiver', 'sender', 'S', 'T', 'awaiting-completion', '{}', partner, key))
         return {'status': {'state': 'awaiting-completion'}, 'products': []}
     transport.send = send
-    job = {'id':'T', 'session_id':'S', 'revision':1}
+    job = {'id':'T', 'session_id':'S', 'revision':1, 'user_id':leader, 'target_user_id':partner,
+           'own_aic':'sender', 'target_aic':'receiver'}
     for revision in (1,1,2,1):
         asyncio.run(transport.exchange({**job,'revision':revision}, leader, partner))
     assert sent[0] == sent[1] == sent[3]
@@ -1564,6 +1646,8 @@ def test_exchange_replays_first_command_without_changing_operation(context):
 
 
 def test_peer_message_files_persist_within_session_but_not_tasks(pg_database):
+    from avatar.contracts.db import StatementSpec
+    from avatar.conversation.file_workspace_repository import WorkspaceRepository
     from avatar.files.conversation.peer import PeerResources
 
     with pg_database.connect(write=True) as db:
@@ -1599,17 +1683,19 @@ def test_peer_message_files_persist_within_session_but_not_tasks(pg_database):
             [('old', None), ('new', None), ('task', 'task-workspace'), ('other', None)],
         )
         db.executemany(
-            "INSERT INTO chat_files(id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at,referenced) "
-            "VALUES(?,'recipient',?,'note.txt','text/plain',1,'ready','2026-01-01',?)",
-            [('shared', 'pair-workspace', 1), ('disabled', 'pair-workspace', 0),
-             ('task-only', 'task-workspace', 1), ('other-pair', 'elsewhere-workspace', 1)],
+            StatementSpec('seed_peer_fixture_files', """INSERT INTO chat_files
+                (id,user_id,conversation_id,filename,content_type,size,extraction_status,created_at,referenced)
+                VALUES(%s,'recipient',%s,'note.txt','text/plain',1,'ready','2026-01-01',%s)"""),
+            [('shared', 'pair-workspace', True), ('disabled', 'pair-workspace', False),
+             ('task-only', 'task-workspace', True), ('other-pair', 'elsewhere-workspace', True)],
         )
         db.executemany(
-            "INSERT INTO agent_task_files(task_id,file_id,source_user_id) VALUES(?,?,?)",
+            "INSERT INTO agent_task_files(task_id,file_id,source_user_id,user_id,file_owner_id) VALUES(?,?,?,'recipient','recipient')",
             [('old', 'shared', 'sender'), ('old', 'disabled', 'sender'),
              ('task', 'task-only', 'sender'), ('other', 'other-pair', 'someone-else')],
         )
         service=object.__new__(PeerResources)
+        service.workspace_access=WorkspaceRepository
         assert [row['id'] for row in service.selected(db,'new','recipient')]==['shared']
         assert [row['id'] for row in service.selected(db,'task','recipient')]==['task-only']
         assert service.selected(db,'new','someone-else')==[]
@@ -1617,12 +1703,38 @@ def test_peer_message_files_persist_within_session_but_not_tasks(pg_database):
         assert service.selected(db,'new','recipient')==[]
 
 
+def test_peer_turn_inspects_prepared_workspaces_in_read_only_transaction(supplemented_task, monkeypatch):
+    from avatar.contracts.db import StatementSpec
+    from avatar.conversation.loop.peer import PeerTurn
+
+    service, users, task_id = supplemented_task
+    owner = users[1]
+    with service.database.connect(write=True) as db:
+        db.execute("UPDATE agent_dialogues SET status='running',next_speaker=1 WHERE id=?", (task_id,))
+        task = dict(service.session_store.owned(db, owner, task_id))
+        workspace = service.resources.workspace(db, owner['id'], task['session_id'], task_id)
+        settings = service.resources.settings_workspace(db, owner['id'], task['session_id'], task_id)
+    output_revision = service.executor.output_revision
+    transactions = []
+
+    def checked(db, *args, **kwargs):
+        transactions.append(db.query_one(StatementSpec('fixture_transaction_read_only', 'SHOW transaction_read_only', prepare=False))['transaction_read_only'])
+        return output_revision(db, *args, **kwargs)
+
+    monkeypatch.setattr(service.executor, 'output_revision', checked)
+    turn = PeerTurn(service.executor, task, owner['id'])
+    assert (turn.workspace, turn.settings_workspace) == (workspace, settings)
+    assert transactions == ['on']
+
+
 def test_react_entry_checkpoints_keep_proofs_written_before_model(context, supplemented_task, monkeypatch):
     import time
     from avatar.conversation.loop import personal
     from avatar.conversation.loop.peer import PeerTurn
     from avatar.conversation.loop.runtime import load_checkpoint
-    from avatar.core.db import dump
+    from avatar.core.database_access import account_database_access
+    from avatar.core.db import now
+    from avatar.protocols.repository import PersonalTaskRepository
     from avatar.protocols.tasks import personal_turns
     from avatar.protocols.tasks.personal import PersonalTaskService
 
@@ -1630,44 +1742,44 @@ def test_react_entry_checkpoints_keep_proofs_written_before_model(context, suppl
     service, users, task_id = supplemented_task
     owner = users[1]
     chat = app.state.chat
-    session = chat.session(owner['id'], 'avatar')
-    lease = chat.memory.acquire(session['id'])
-    proof = {'session_file_reads':{'image':{'sha256':'kept'}}, 'session_image_ids':['image'],
-             'entry_material':{'sources':[{'file_id':'source'}],'revisions':[[['profile','source'],'version']]}}
+    with account_database_access(owner['id']):
+        session = chat.session(owner['id'], 'avatar')
+        lease = chat.memory.acquire(session['id'], owner=owner['id'])
+        proof = {'session_file_reads':{'image':{'sha256':'kept'}}, 'session_image_ids':['image'],
+                 'entry_material':{'sources':[{'file_id':'source'}],'revisions':[[['profile','source'],'version']]}}
 
-    async def assert_new(store):
-        assert store.load()['schema_version'] == 3
-        store.merge(proof)
-        state = await load_checkpoint(store)
-        assert {key:state[key] for key in proof} == proof
+        async def assert_new(store):
+            assert store.load()['schema_version'] == 3
+            store.merge(proof)
+            state = await load_checkpoint(store)
+            assert {key:state[key] for key in proof} == proof
 
-    try:
-        with service.database.connect() as db:
-            sources = personal.source_snapshot(db, owner['id'], session['id'], owner['id'], 'peer-1')
-        overview = {'agent':{'user_id':owner['id'],'aic':'peer-1'}, '_run_sources':sources}
-        request = ChatRequest(channel='avatar', message='读取附件')
-        model = ({'provider':'custom','model':'test'},'key','system',[])
-        config,*_ = personal.attach(chat, owner, request, session, session, overview, model, None, None,
-                                    'entry-proof-test', lease, None)
-        asyncio.run(assert_new(config['_run_store']))
-    finally:
-        chat.memory.release(session['id'], lease)
+        try:
+            with service.database.connect() as db:
+                sources = personal.source_snapshot(db, owner['id'], session['id'], owner['id'], 'peer-1')
+            overview = {'agent':{'user_id':owner['id'],'aic':'peer-1'}, '_run_sources':sources}
+            request = ChatRequest(channel='avatar', message='读取附件')
+            model = ({'provider':'custom','model':'test'},'key','system',[])
+            config,*_ = personal.attach(chat, owner, request, session, session, overview, model, None, None,
+                                        'entry-proof-test', lease, None)
+            asyncio.run(assert_new(config['_run_store']))
+        finally:
+            chat.memory.release(session['id'], lease, owner=owner['id'])
 
     with service.database.connect(write=True) as db:
         db.execute("UPDATE agent_dialogues SET status='running',next_speaker=1 WHERE id=?", (task_id,))
         task = dict(service.session_store.owned(db, owner, task_id))
-    store, _ = PeerTurn(service.executor, task, owner['id']).open()
+    store, _ = PeerTurn.prepare(service.executor, task, owner['id']).open()
     asyncio.run(assert_new(store))
 
     task_service = PersonalTaskService(chat, app.state.settings)
     scope = ('peer-1','town#public:visitor','','entry-town-session','entry-town-task')
-    result = {'id':'entry-writer','taskId':scope[4],'sessionId':scope[3]}
+    result = {'id':'entry-writer','taskId':scope[4],'sessionId':scope[3],'sentAt':now()}
     with service.database.connect(write=True) as db:
         run = {'owner':owner['id'],'run_id':'entry-town-run','automatic':False,'skills':{},
                'sources':personal_turns.source_revision(db, owner['id'], 'peer-1')}
         document = {**result,'status':{'state':'working'},'_agent_resume':run}
-        db.execute('INSERT INTO avatar_aip_tasks VALUES(?,?,?,?,?,?,?,?)',(*scope,'start',dump(document),time.time()+60))
-        rowid = task_service.task_row(db, scope)['task_number']
+        rowid = PersonalTaskRepository.start(db, owner['id'], scope, 'start', document, time.time()+60)
 
     async def bind(*args, store, **kwargs):
         await assert_new(store)
@@ -1677,27 +1789,29 @@ def test_react_entry_checkpoints_keep_proofs_written_before_model(context, suppl
     monkeypatch.setattr(task_service,'approved_skills',lambda *_:[])
     monkeypatch.setattr(task_service,'answer',bind)
     progress = SimpleNamespace(deadline=lambda:time.time()+60, update=None, stream_state=None)
-    outcome = asyncio.run(task_service.generate(scope,rowid,result,None,None,run,progress))
+    with account_database_access(owner['id']):
+        outcome = asyncio.run(task_service.generate(scope,rowid,result,None,None,run,progress))
     assert outcome['status']['state'] == 'awaiting-input'
 
 
 def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postgres_url, tmp_path):
     from contextlib import closing
+    from dataclasses import replace
     from uuid import uuid4
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
     from avatar.core.database_access import account_database_access, service_database_access
-    from avatar.core.postgres import PostgresDatabase
-    from avatar.core.row_security import install_row_security, remove_row_security
+    from avatar.accounts.auth import bootstrap
+    from avatar.api.app import create_app
+    from avatar.profiles.repository import ProfileRepository
+    from avatar.runtime.schema_access import install_target_security
     from wit.acps.aip.base import AipContext
     from avatar.protocols.transport.delegated import delegated
     from avatar.core.config import Settings
-    from avatar.conversation.collaboration.sessions import PeerSessions
     from avatar.protocols.registration.entity import entity_identity_paths
-    from avatar.runtime.personal_aip import PersonalAipRuntime
-    from avatar.core.chat_messages import ensure_user_table
     from tests.test_wit_transport import Identity, issue, new_aic, records, signing_leaves
+    from tests.support import OWNED
 
     ca = issue('Ephemeral peer CA')
     alice = Identity(entity_identity_paths(tmp_path,'alice'), new_aic(5), ca, 'alice')
@@ -1714,24 +1828,23 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postg
         assert task['id'] == negotiation['id'] and owner == 'alice'
         await reply_ready.wait()
         return SimpleNamespace(text='verified model fixture', usage=None, task_action=None)
+    bootstrap(pg_database, tmp_path, initialize_profile=ProfileRepository.initial_draft)
     with pg_database.connect(write=True) as db:
         for user, identity in [('alice',alice), ('bob',bob)]:
             db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user','now')", (user,user))
-            ensure_user_table(db, user)
-            db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+            db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                           VALUES(?,?,'{}','{}','now','now','now')""", (user,identity.aic))
-            db.execute('INSERT INTO oidc_identities(issuer,subject,user_id,username) VALUES(?,?,?,?)', (issuer,user,user,user))
-            ensure_user_table(db,user)
+            db.execute('INSERT INTO account_oidc_identities(issuer,subject,user_id,username,verified_at) VALUES(?,?,?,?,now())', (issuer,user,user,user))
             db.execute('INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)', (user,identity.port))
         db.execute("""INSERT INTO agent_peer_sessions(id,left_user_id,right_user_id,creator_id,created_at,updated_at)
                       VALUES('session','alice','bob','alice','now','now')""")
         db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,objective,status,
             request_id,created_at,updated_at,session_id,message_prepared,delivery_mode)
-            VALUES('peer-task','alice',?,'bob',?,?,'running','request','now','now','session',1,'message')""",
+            VALUES('peer-task','alice',?,'bob',?,?,'running','request','now','now','session',TRUE,'message')""",
             (alice.aic,bob.aic,payload))
         db.execute("""INSERT INTO agent_dialogues(id,user_id,own_aic,target_user_id,target_aic,objective,status,
             request_id,created_at,updated_at,session_id,accepted,delivery_mode)
-            VALUES('peer-negotiation','alice',?,'bob',?,'fixture task','running','negotiation','now','now','session',1,'negotiation')""",
+            VALUES('peer-negotiation','alice',?,'bob',?,'fixture task','running','negotiation','now','now','session',TRUE,'negotiation')""",
             (alice.aic,bob.aic))
         for user in ('alice','bob'):
             db.execute("INSERT INTO agent_session_members(session_id,user_id) VALUES('session',?)", (user,))
@@ -1741,30 +1854,30 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postg
     roles = ('runtime_' + suffix, 'service_' + suffix)
     options = conninfo_to_dict(postgres_url)
     with closing(psycopg.connect(postgres_url, autocommit=True)) as admin:
+        derived_urls = ()
         try:
             with admin.transaction():
                 for role in roles:
                     admin.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}').format(
                         sql.Identifier(role), sql.Literal(suffix)))
-                install_row_security(admin, *roles)
-            runtime_url, service_url = [make_conninfo(**{**options, 'user': role, 'password': suffix}) for role in roles]
-            with closing(PostgresDatabase(runtime_url, service_url=service_url)) as database:
-                database.initialize()
-                chat = SimpleNamespace(service=SimpleNamespace(database=database,
-                                       attachments=SimpleNamespace(directory=tmp_path)))
-                runtime = PersonalAipRuntime(settings, chat)
-                sessions = PeerSessions(database, None, lambda: None)
-                executor = SimpleNamespace(answer_peer=answer_peer)
-                runtime.tasks.peer_dialogues = PeerDialogueTasks(
-                    SimpleNamespace(database=database, executor=executor, session_store=sessions), settings)
+                install_target_security(admin, *roles)
+            assert postgres_url in OWNED
+            derived_urls = tuple(make_conninfo(**{**options, 'user': role, 'password': suffix}) for role in roles)
+            OWNED.update(derived_urls)
+            runtime_url, service_url = derived_urls
+            app = create_app(replace(settings, database_url=runtime_url, database_service_url=service_url), run_worker=False)
+            with closing(app.state.database) as database:
+                runtime = app.state.personal_aip
+                dialogues = app.state.dialogues
+                dialogues.executor.answer_peer = answer_peer
 
                 async def check():
                     try:
                         with account_database_access('alice'), database.connect() as db:
-                            assert db.execute("SELECT subject FROM oidc_identities WHERE user_id='bob'").fetchone() is None
+                            assert db.execute("SELECT subject FROM account_oidc_identities WHERE user_id='bob'").fetchone() is None
                         with service_database_access():
                             await runtime.sync()
-                            transport = PeerAcpsTransport(runtime)
+                            transport = PeerAcpsTransport(runtime, wire_id=dialogues.wire_id)
                             initial = await transport.send(job,'bob','alice','start','start-id')
                             assert initial['products'][0]['dataItems'][0]['text'] == payload
                             assert await transport.send(job,'bob','alice','start','start-id') == initial
@@ -1787,7 +1900,7 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postg
                             canceled = await transport.send(negotiation,'bob','alice','cancel','task-cancel')
                             assert canceled['status']['state'] == 'canceled'
                         with account_database_access('bob'), database.connect() as db:
-                            assert delegated(db, AipContext(bob.aic,alice.aic), job['id'], session_id=job['session_id']) == final
+                            assert delegated(db, 'bob', AipContext(bob.aic,alice.aic), job['id'], session_id=job['session_id']) == final
                         assert final['status']['state'] == 'completed'
                     finally:
                         with service_database_access():
@@ -1795,8 +1908,9 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postg
 
                 asyncio.run(check())
         finally:
+            OWNED.difference_update(derived_urls)
             with admin.transaction():
-                remove_row_security(admin, *roles)
+                admin.execute(sql.SQL('DROP OWNED BY {}').format(sql.SQL(',').join(map(sql.Identifier, roles))))
                 admin.execute(sql.SQL('DROP ROLE {}').format(sql.SQL(',').join(map(sql.Identifier, roles))))
     audits = records(alice, 'audit', payload)
     assert set(signing_leaves(alice, audits)) == {alice.leaf}
@@ -1807,3 +1921,67 @@ def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postg
     for identity, direction in [(bob,'outbound'), (alice,'inbound')]:
         access = records(identity, 'access', payload)
         assert [r['body']['direction'] for r in access if r['correlationId']==job['id']] == [direction] * 3
+
+
+def test_native_inbox_preserves_pending_review_visibility_with_runtime_role(postgres_url):
+    from contextlib import closing
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+    from avatar.conversation.collaboration.inbox import AgentInbox
+    from avatar.core.database_access import account_database_access
+    from avatar.core.postgres import PostgresDatabase
+    from avatar.runtime.domain_schema import install_domain_schema
+    from avatar.runtime.schema import verify_schema
+    from avatar.runtime.schema_access import install_target_security
+
+    suffix = uuid4().hex
+    runtime, worker = 'runtime_' + suffix, 'service_' + suffix
+    stamp = datetime.now(timezone.utc)
+    options = conninfo_to_dict(postgres_url)
+    with psycopg.connect(postgres_url, autocommit=True) as admin:
+        if not admin.execute(
+            'SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname=current_user'
+        ).fetchone()[0]:
+            pytest.skip('requires a dedicated PostgreSQL test administrator')
+        try:
+            with admin.transaction():
+                for role in (runtime, worker):
+                    admin.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}')
+                                  .format(sql.Identifier(role), sql.Literal(suffix)))
+                install_domain_schema(admin)
+                users = [('applicant', 'user'), ('reviewer', 'admin'), ('unrelated', 'user')]
+                for user, role in users:
+                    admin.execute("""INSERT INTO users(id,username,password,role,created_at)
+                        VALUES (%s,%s,'fixture',%s,%s)""", (user, user, role, stamp))
+                admin.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
+                    VALUES ('submission','applicant',%s,'{}','pending',%s)""", (stamp, stamp))
+                admin.execute("""INSERT INTO audit_events(user_id,actor,action,detail,created_at,actor_id)
+                    VALUES ('applicant','applicant','提交创建审核', %s,%s,'applicant'),
+                           ('applicant','applicant','private event','private detail',%s,'applicant')""",
+                    ('资料修改于 ' + stamp.isoformat(),stamp,stamp))
+                install_target_security(admin, runtime, worker)
+            runtime_url = make_conninfo(**{**options, 'user': runtime, 'password': suffix})
+            worker_url = make_conninfo(**{**options, 'user': worker, 'password': suffix})
+            with closing(PostgresDatabase(runtime_url, service_url=worker_url, verify_schema=verify_schema)) as db:
+                db.initialize()
+                inbox = AgentInbox(db)
+                with account_database_access('reviewer'):
+                    pending = inbox.list('reviewer', category='request')['items']
+                    assert [item['title'] for item in pending] == ['提交创建审核']
+                    assert inbox.list('reviewer', search='private detail')['items'] == []
+                with account_database_access('unrelated'):
+                    assert inbox.list('unrelated', category='request')['items'] == []
+                admin.execute("UPDATE profile_submissions SET status='approved' WHERE id='submission'")
+                with account_database_access('reviewer'):
+                    assert inbox.list('reviewer', category='request')['items'] == []
+        finally:
+            for role in (runtime, worker):
+                if admin.execute('SELECT 1 FROM pg_roles WHERE rolname=%s', (role,)).fetchone():
+                    identifier = sql.Identifier(role)
+                    admin.execute(sql.SQL('DROP OWNED BY {}').format(identifier))
+                    admin.execute(sql.SQL('DROP ROLE {}').format(identifier))

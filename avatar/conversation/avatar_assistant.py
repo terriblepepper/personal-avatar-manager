@@ -1,15 +1,15 @@
 # 模块说明：公开目录与旧助手子会话存储；内部旧名称用于兼容历史子会话，与真实叮当平台通信分离。
 """Public directory search and legacy child-session storage; model tools choose intent."""
-from contextlib import nullcontext
-import json
 import re
 import unicodedata
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field
 from avatar.contracts.tool_arguments import ToolArguments
-from avatar.contracts.profile_fields import public_profile
-from avatar.core.db import now, dump
+from avatar.contracts.db import AccountScope
+from avatar.conversation import assistant_repository
+from avatar.core.db import dump
+from avatar.profiles.repository import ProfileRepository
 
 
 class QueryArguments(ToolArguments):
@@ -50,15 +50,10 @@ class AvatarAssistantRouter:
     # 输入：从 agents 与已激活 users 查询，使用 public_profile 过滤身份资料。
     # 结果与约束：返回含 AIC、显示名、规范化别名及内部行的目标列表；无公开名称的目标不参与名称调度。
     def catalog(self, db=None, *, target_aic=None):
-        with (nullcontext(db) if db is not None else self.database.connect()) as db:
-            if target_aic is None:
-                rows = db.execute("SELECT * FROM avatar_directory WHERE account_status='active' ORDER BY aic").fetchall()
-            else:
-                rows = db.execute("SELECT * FROM avatar_directory WHERE account_status='active' AND aic=?",
-                                  (target_aic,)).fetchall()
+        rows = ProfileRepository(self.database).assistant_catalog(target_aic)
         result=[]
         for row in rows:
-            public=public_profile(json.loads(row['profile']))
+            public = row['profile']
             aliases={normalized(public[k]) for k in ('name','avatar_name','preferred_name') if public.get(k)}
             if not aliases:continue
             result.append({'row':row,'aliases':aliases,'aic':row['aic'],'name':public.get('avatar_name') or public.get('name') or public.get('preferred_name')})
@@ -83,9 +78,8 @@ class AvatarAssistantRouter:
                     if alias.isascii() else alias in text for alias in target['aliases'])]
 
     def clear_target(self, caller_id, parent_id):
-        with self.database.connect(write=True, account_scope=caller_id) as db:
-            db.execute('UPDATE chat_conversations SET selected_aic=NULL WHERE id=? AND user_id=? AND caller_id=?',
-                       (parent_id,caller_id,caller_id))
+        with self.database.write(AccountScope(caller_id)) as session:
+            assistant_repository.clear_target(session, caller_id, parent_id)
 
     # 职责：取得父会话中对应调用者和目标的内部子会话。
     # 输入：memory 为记忆服务，caller_id 为已认证调用者，parent 为父会话，target 为已选分身。
@@ -93,17 +87,12 @@ class AvatarAssistantRouter:
     def child(self, memory, caller_id, parent, target):
         cid=str(uuid.uuid5(uuid.NAMESPACE_URL,dump(['dingdang',parent['id'],caller_id,target['aic']])))
         # 内部目标子会话使用不同平台作用域，不能通过公开 Web 会话 API 直接访问。
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(caller_id)) as db:
             # Demo 迁移后目标 AIC 改变但原子会话 ID 保留，按完整归属复用旧会话及其记忆。
-            existing = db.execute("SELECT id FROM chat_conversations WHERE parent_id=? AND user_id=? AND caller_id=? AND channel='assistant' AND platform='dingdang' AND target_aic=? ORDER BY created_at LIMIT 1",
-                                  (parent['id'], caller_id, caller_id, target['aic'])).fetchone()
-            if existing:
-                cid = existing['id']
-            exists=db.execute('SELECT 1 FROM chat_conversations WHERE id=?',(cid,)).fetchone()
+            cid, exists = assistant_repository.find_child(db, caller_id, parent['id'], target['aic'], cid)
         child=memory.scope(caller_id,'assistant',target['aic'],cid,caller_id=caller_id,
-                           platform='dingdang',create=not bool(exists),title=target['name'])
-        with self.database.connect(write=True, account_scope=caller_id) as db:
-            db.execute('UPDATE chat_conversations SET parent_id=? WHERE id=? AND user_id=? AND caller_id=?',(parent['id'],cid,caller_id,caller_id))
-            db.execute('UPDATE chat_conversations SET selected_aic=?,updated_at=? WHERE id=? AND user_id=? AND caller_id=?',(target['aic'],now(),parent['id'],caller_id,caller_id))
+                           platform='dingdang',create=not exists,title=target['name'])
+        with self.database.write(AccountScope(caller_id)) as db:
+            assistant_repository.bind_target(db, caller_id, parent['id'], cid, target['aic'])
         child['parent_id']=parent['id']
         return child

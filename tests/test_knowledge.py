@@ -1,5 +1,6 @@
 """Soul 学习、EverOS 队列与快照恢复。"""
 import asyncio
+from datetime import UTC
 import base64
 import hashlib
 import json
@@ -8,7 +9,8 @@ from pathlib import Path
 import pytest
 from everos.core.persistence import MemoryRoot
 
-from avatar.core.chat_messages import insert_message
+from avatar.conversation.message_repository import insert_message
+from avatar.core.database_access import account_database_access
 from tools.everos import worker
 from tests.support import MODEL, current_user_id, login, word_document
 
@@ -229,7 +231,6 @@ def test_cross_project_tree_reads_while_model_is_pending(tmp_path, monkeypatch):
 
 def test_compile_verifies_effective_seed_and_model_for_both_caches(tmp_path, monkeypatch, pg_database):
     from fastapi import HTTPException
-    from avatar.core.chat_messages import ensure_user_table
     from avatar.core.db import now
     from avatar.knowledge.build_worker import SoulBuildWorker
     from avatar.knowledge.service import KnowledgeService
@@ -237,7 +238,6 @@ def test_compile_verifies_effective_seed_and_model_for_both_caches(tmp_path, mon
     database=pg_database
     with database.connect(write=True) as db:
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','unused','user',?)", (now(),))
-        ensure_user_table(db, 'owner')
         for build,status in [('legacy','approved'),('target','running')]:
             db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at)
                           VALUES(?,'owner','','[]','{}','1',?,'',?,?)""", (build,status,now(),now()))
@@ -276,18 +276,27 @@ def test_compile_verifies_effective_seed_and_model_for_both_caches(tmp_path, mon
 
 def test_postgres_bridge_scope_and_vector_round_trip(pg_database,monkeypatch):
     from types import SimpleNamespace
+    from avatar.contracts.db import AccountScope
     from avatar.knowledge.everos_memory import EverOSMemory
     bridge=EverOSMemory(SimpleNamespace(database=pg_database))
     transactions=[]
     connect=pg_database.connect
     owner='owner'
     with connect(write=True) as db:
-        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','x')",
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','2026-12-07T00:00:00Z')",
                    (owner, owner))
-    def tracked(write=False, *, account_scope=None):
-        transactions.append((write,account_scope))
-        return connect(write=write,account_scope=account_scope)
-    monkeypatch.setattr(pg_database,'connect',tracked)
+    read, write = pg_database.read, pg_database.write
+
+    def tracked_read(scope, **kwargs):
+        transactions.append(('read', scope))
+        return read(scope, **kwargs)
+
+    def tracked_write(scope, **kwargs):
+        transactions.append(('write', scope))
+        return write(scope, **kwargs)
+
+    monkeypatch.setattr(pg_database,'read',tracked_read)
+    monkeypatch.setattr(pg_database,'write',tracked_write)
     index='3'*24
     project='build-'+'4'*32
     assert bridge.postgres(owner,{'operation':'ensure','project':project,'index_signature':index})=={'ready':True}
@@ -298,7 +307,7 @@ def test_postgres_bridge_scope_and_vector_round_trip(pg_database,monkeypatch):
     assert bridge.postgres(owner,{'operation':'vector_commit','project':project,'index_signature':index,'generation':'5'*32})=={'committed':1}
     found=bridge.postgres(owner,{'operation':'search','project':project,'index_signature':index,'query':'C','method':'hybrid','embedding':[1.0,0.0]})
     assert found['rows'][0]['record_id']=='one'
-    assert transactions==[(True,owner)]*3+[(False,None)]
+    assert transactions==[('write',AccountScope(owner))]*3+[('read',AccountScope(owner))]
 
 
 # PostgreSQL-only EverOS queue, real[] vectors, and scope isolation
@@ -306,11 +315,12 @@ def test_postgres_bridge_scope_and_vector_round_trip(pg_database,monkeypatch):
 @pytest.fixture
 def pg_connection(postgres_url):
     from avatar.core.postgres import PostgresDatabase
-    database=PostgresDatabase(postgres_url)
+    from avatar.runtime.schema import install_schema
+    database=PostgresDatabase(postgres_url,schema=install_schema)
     try:
         database.initialize()
         with database.connect(write=True) as connection:
-            connection.executemany("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','x')",
+            connection.executemany("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user','2026-12-07T00:00:00Z')",
                                    [('everos-a','everos-a'),('everos-b','everos-b')])
             yield connection
     finally:
@@ -318,44 +328,45 @@ def pg_connection(postgres_url):
 
 
 def test_scoped_queue_claim_and_real_array_vectors(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
 
     owner_a, owner_b = hashlib.sha256(b'everos-a').hexdigest(), hashlib.sha256(b'everos-b').hexdigest()
     index = 'c' * 24
     project = 'build-' + 'd' * 32
     other_project = 'build-' + 'e' * 32
-    everos_storage.queue_upsert(pg_connection, (owner_a, index), project, [{'md_path':'episodes/a.md','kind':'episode','mtime':1}])
-    everos_storage.queue_upsert(pg_connection, (owner_a, index), other_project, [{'md_path':'episodes/a.md','kind':'episode','mtime':2}])
-    everos_storage.queue_upsert(pg_connection, (owner_b, index), project, [{'md_path':'episodes/a.md','kind':'episode','mtime':3}])
+    everos_repository.queue_upsert(pg_connection, everos_repository.EverOSScope('everos-a', index), project, [{'md_path':'episodes/a.md','kind':'episode','mtime':1}])
+    everos_repository.queue_upsert(pg_connection, everos_repository.EverOSScope('everos-a', index), other_project, [{'md_path':'episodes/a.md','kind':'episode','mtime':2}])
+    everos_repository.queue_upsert(pg_connection, everos_repository.EverOSScope('everos-b', index), project, [{'md_path':'episodes/a.md','kind':'episode','mtime':3}])
     pg_connection.raw.commit()
-    claimed = everos_storage.queue_claim(pg_connection, (owner_a, index), project, limit=10)
+    claimed = everos_repository.queue_claim(pg_connection, everos_repository.EverOSScope('everos-a', index), project, limit=10)
     assert [(row['md_path'], row['kind']) for row in claimed] == [('episodes/a.md', 'episode')]
-    everos_storage.replace_vectors(pg_connection, (owner_a, index), project, [{
+    everos_repository.replace_vectors(pg_connection, everos_repository.EverOSScope('everos-a', index), project, [{
         'kind':'episode','record_id':'record-a','group':'daily','title':'A','summary':'S','content':'A style',
         'metadata':{'synthetic':True},'embedding':[1.0,0.0,0.0],
     }])
-    found = everos_storage.search_vectors(pg_connection, (owner_a, index), project, 'A style', method='hybrid', embedding=[1.0,0.0,0.0])
+    found = everos_repository.search_vectors(pg_connection, everos_repository.EverOSScope('everos-a', index), project, 'A style', method='hybrid', embedding=[1.0,0.0,0.0])
     assert found[0]['record_id'] == 'record-a' and found[0]['score'] > 0
-    assert everos_storage.search_vectors(pg_connection, (owner_b, index), project, 'A style', method='hybrid', embedding=[1.0,0.0,0.0]) == []
+    assert everos_repository.search_vectors(pg_connection, everos_repository.EverOSScope('everos-b', index), project, 'A style', method='hybrid', embedding=[1.0,0.0,0.0]) == []
     assert 'embedding' not in found[0] and 'subject_embedding' not in found[0]
-    kinds = ('everos_queue', 'everos_vectors', 'everos_archive_rows', 'everos_archive_blobs', 'everos_vector_stage')
-    assert all(pg_connection.execute("SELECT relkind FROM pg_class WHERE oid=CAST(? AS regclass)", (kind,))
-               .fetchone()[0] == 'v' for kind in kinds)
+    kinds = {'everos_vectors': 'p', **{table: 'r' for table in
+             ('everos_queue', 'everos_archive_rows', 'everos_archive_blobs', 'everos_vector_stage')}}
+    assert all(pg_connection.execute("SELECT relkind FROM pg_class WHERE oid=CAST(? AS regclass)", (table,))
+               .fetchone()[0] == kind for table, kind in kinds.items())
     declared = pg_connection.execute("SELECT pg_typeof(embedding) AS kind FROM everos_vectors LIMIT 1").fetchone()['kind']
     assert str(declared) == 'real[]'
 
 
 def test_vector_replacement_removes_only_current_project(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
 
     owner, index = hashlib.sha256(b'everos-a').hexdigest(), '1' * 24
     project_a, project_b = 'build-' + '2' * 32, 'build-' + '3' * 32
     base = {'kind':'episode','group':'daily','title':'T','summary':'S','content':'C','metadata':{},'embedding':[1.0,0.0]}
-    everos_storage.replace_vectors(pg_connection, (owner, index), project_a, [{**base,'record_id':'a'}])
-    everos_storage.replace_vectors(pg_connection, (owner, index), project_b, [{**base,'record_id':'b'}])
-    everos_storage.replace_vectors(pg_connection, (owner, index), project_a, [{**base,'record_id':'new'}])
-    assert [row['record_id'] for row in everos_storage.search_vectors(pg_connection, (owner, index), project_a, 'C', method='hybrid', embedding=[1.0,0.0])] == ['new']
-    assert [row['record_id'] for row in everos_storage.search_vectors(pg_connection, (owner, index), project_b, 'C', method='hybrid', embedding=[1.0,0.0])] == ['b']
+    everos_repository.replace_vectors(pg_connection, everos_repository.EverOSScope('everos-a', index), project_a, [{**base,'record_id':'a'}])
+    everos_repository.replace_vectors(pg_connection, everos_repository.EverOSScope('everos-a', index), project_b, [{**base,'record_id':'b'}])
+    everos_repository.replace_vectors(pg_connection, everos_repository.EverOSScope('everos-a', index), project_a, [{**base,'record_id':'new'}])
+    assert [row['record_id'] for row in everos_repository.search_vectors(pg_connection, everos_repository.EverOSScope('everos-a', index), project_a, 'C', method='hybrid', embedding=[1.0,0.0])] == ['new']
+    assert [row['record_id'] for row in everos_repository.search_vectors(pg_connection, everos_repository.EverOSScope('everos-a', index), project_b, 'C', method='hybrid', embedding=[1.0,0.0])] == ['b']
 
 
 def test_worker_entry_has_no_sqlite_or_lancedb_startup():
@@ -366,100 +377,100 @@ def test_worker_entry_has_no_sqlite_or_lancedb_startup():
 
 
 def test_staged_vector_generation_leaves_live_index_unchanged_on_abort(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner, index = hashlib.sha256(b'everos-a').hexdigest(), '5' * 24
     project = 'build-' + '6' * 32
     base = {'kind':'episode','group':'daily','title':'old','summary':'old','content':'old','metadata':{},'embedding':[1.0,0.0]}
-    everos_storage.replace_vectors(pg_connection,(owner,index),project,[{**base,'record_id':'old'}])
-    everos_storage.vector_begin(pg_connection,(owner,index),project,'7'*32)
-    everos_storage.vector_chunk(pg_connection,(owner,index),project,'7'*32,[{**base,'record_id':'staged','content':'staged'}])
-    assert [row['record_id'] for row in everos_storage.search_vectors(pg_connection,(owner,index),project,'old',method='keyword')] == ['old']
+    everos_repository.replace_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,[{**base,'record_id':'old'}])
+    everos_repository.vector_begin(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'7'*32)
+    everos_repository.vector_chunk(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'7'*32,[{**base,'record_id':'staged','content':'staged'}])
+    assert [row['record_id'] for row in everos_repository.search_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'old',method='keyword')] == ['old']
 
 
 def test_import_queue_preserves_retry_and_resets_processing(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner, index = hashlib.sha256(b'everos-a').hexdigest(), '9' * 24
     project = 'build-' + 'a' * 32
-    everos_storage.import_queue_rows(pg_connection,(owner,index),project,[
+    everos_repository.import_queue_rows(pg_connection,everos_repository.EverOSScope('everos-a', index),project,[
         {'md_path':'episodes/failed.md','kind':'episode','change_type':'modified','lsn':9,'mtime':1,'status':'failed','retryable':True,'retry_count':2,'error':'synthetic'},
         {'md_path':'episodes/processing.md','kind':'episode','mtime':2,'status':'processing','retry_count':1,'error':''},
     ])
     rows=pg_connection.execute('SELECT md_path,status,retryable,retry_count,error,lease_until,lsn FROM everos_queue ORDER BY md_path').fetchall()
-    assert [(row['md_path'],row['status'],row['retryable'],row['retry_count'],row['error'],row['lease_until'],row['lsn']) for row in rows] == [
+    assert [(row['md_path'],row['status'],row['retryable'],row['retry_count'],row['error'],row['lease_until'].timestamp(),row['lsn']) for row in rows] == [
         ('episodes/failed.md','failed',True,2,'synthetic',0.0,9),
         ('episodes/processing.md','pending',None,1,'',0.0,0),
     ]
 
 
 def test_queue_keeps_done_until_file_changes_and_preserves_failed(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner,index=hashlib.sha256(b'everos-a').hexdigest(),'b'*24
     project='build-'+'c'*32
     row={'md_path':'episodes/a.md','kind':'episode','mtime':1,'change_type':'modified'}
-    everos_storage.queue_upsert(pg_connection,(owner,index),project,[row]);pg_connection.raw.commit()
-    claimed=everos_storage.queue_claim(pg_connection,(owner,index),project);pg_connection.raw.commit()
-    everos_storage.queue_complete(pg_connection,(owner,index),project,[{'md_path':row['md_path'],'status':'done'}]);pg_connection.raw.commit()
-    assert everos_storage.queue_upsert(pg_connection,(owner,index),project,[row])==0
-    assert everos_storage.queue_claim(pg_connection,(owner,index),project)==[]
-    everos_storage.import_queue_rows(pg_connection,(owner,index),project,[
+    everos_repository.queue_upsert(pg_connection,everos_repository.EverOSScope('everos-a', index),project,[row]);pg_connection.raw.commit()
+    claimed=everos_repository.queue_claim(pg_connection,everos_repository.EverOSScope('everos-a', index),project);pg_connection.raw.commit()
+    everos_repository.queue_complete(pg_connection,everos_repository.EverOSScope('everos-a', index),project,[{'md_path':row['md_path'],'status':'done'}]);pg_connection.raw.commit()
+    assert everos_repository.queue_upsert(pg_connection,everos_repository.EverOSScope('everos-a', index),project,[row])==0
+    assert everos_repository.queue_claim(pg_connection,everos_repository.EverOSScope('everos-a', index),project)==[]
+    everos_repository.import_queue_rows(pg_connection,everos_repository.EverOSScope('everos-a', index),project,[
         {'md_path':'episodes/f.md','kind':'episode','mtime':2,'status':'failed','retryable':True,'retry_count':3,'error':'network'},
         {'md_path':'episodes/p.md','kind':'episode','mtime':3,'status':'pending'},
     ])
-    pg_connection.raw.commit();rows=everos_storage.queue_claim(pg_connection,(owner,index),project,limit=10);pg_connection.raw.commit()
+    pg_connection.raw.commit();rows=everos_repository.queue_claim(pg_connection,everos_repository.EverOSScope('everos-a', index),project,limit=10);pg_connection.raw.commit()
     assert [row['md_path'] for row in rows]==['episodes/p.md']
     failed=pg_connection.execute("SELECT status,retryable,retry_count,error FROM everos_queue WHERE md_path='episodes/f.md'").fetchone()
     assert tuple(failed)==('failed',True,3,'network')
 
 
 def test_keyword_hybrid_profiles_and_no_embedding_leak(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner,index=hashlib.sha256(b'everos-a').hexdigest(),'b'*24
     project='build-'+'c'*32
     base={'kind':'episode','group':'daily','title':'风格','summary':'说话简洁','content':'表达喜欢直接和简短',
           'metadata':{'owner_id':owner},'content_sha256':'x','md_path':'episodes/1.md'}
-    everos_storage.upsert_file_vectors(pg_connection,(owner,index),project,'episodes/1.md',[
+    everos_repository.upsert_file_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'episodes/1.md',[
         {**base,'record_id':owner+'_ep_1','embedding':[1.0,0.0],'subject_embedding':[1.0,0.0]},
         {**base,'record_id':owner+'_ep_2','content_sha256':'y','content':'另一种叙述','embedding':[0.0,1.0],'subject_embedding':None},
     ])
-    everos_storage.upsert_file_vectors(pg_connection,(owner,index),project,'user.md',[
+    everos_repository.upsert_file_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'user.md',[
         {'kind':'user_profile','record_id':owner,'entry_id':'','md_path':'user.md','content_sha256':'p','group':'profile','title':'画像','summary':'简洁','content':'简洁','metadata':{'owner_id':owner,'profile_data':{'summary':'简洁'}},'embedding':None,'subject_embedding':None}
     ])
-    keyword=everos_storage.search_vectors(pg_connection,(owner,index),project,'表达风格',method='keyword')
-    hybrid=everos_storage.search_vectors(pg_connection,(owner,index),project,'表达风格',method='hybrid',embedding=[1.0,0.0])
+    keyword=everos_repository.search_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'表达风格',method='keyword')
+    hybrid=everos_repository.search_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'表达风格',method='hybrid',embedding=[1.0,0.0])
     assert keyword and hybrid
     assert keyword[0]['record_id']==owner+'_ep_1'
     assert all('embedding' not in row and 'subject_embedding' not in row for row in hybrid)
-    profile=everos_storage.get_profile(pg_connection,(owner,index),project)
+    profile=everos_repository.get_profile(pg_connection,everos_repository.EverOSScope('everos-a', index),project)
     assert profile['record_id']==owner and profile['metadata']['profile_data']['summary']=='简洁'
 
 
 def test_copy_vectors_preserves_history_for_new_project(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner,index=hashlib.sha256(b'everos-a').hexdigest(),'e'*24;source='build-'+'1'*32;target='build-'+'2'*32
     record={'kind':'episode','record_id':owner+'_ep_1','entry_id':'ep_1','md_path':'episodes/a.md','content_sha256':'same','group':'daily','title':'T','summary':'S','content':'C','metadata':{},'embedding':[1.0,2.0],'subject_embedding':[2.0,1.0]}
-    everos_storage.upsert_file_vectors(pg_connection,(owner,index),source,'episodes/a.md',[record])
-    assert everos_storage.copy_vectors(pg_connection,(owner,index),source,target)==1
-    copied=everos_storage.existing_vectors(pg_connection,(owner,index),target)[0]
+    everos_repository.upsert_file_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),source,'episodes/a.md',[record])
+    assert everos_repository.copy_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),source,target)==1
+    copied=everos_repository.existing_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),target)[0]
     assert copied['embedding']==[1.0,2.0] and copied['subject_embedding']==[2.0,1.0] and copied['record_id']==owner+'_ep_1'
     assert copied['group_name']=='daily'
-    assert everos_storage.copy_vectors(pg_connection,(owner,index),source,target)==1
+    assert everos_repository.copy_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),source,target)==1
     rows=[{**record,'record_id':f'v-{n:03}','embedding':[1.0,0.0],'subject_embedding':None} for n in range(65)]
     rows.extend([{**record,'record_id':'z-best','embedding':[0.0,1.0],'subject_embedding':None},
                  {**record,'record_id':'wrong-dim','embedding':[1.0],'subject_embedding':None}])
-    everos_storage.upsert_file_vectors(pg_connection,(owner,index),target,'episodes/a.md',rows)
-    results=everos_storage.search_vectors(pg_connection,(owner,index),target,'',method='vector',embedding=[0,1],limit=3)
+    everos_repository.upsert_file_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),target,'episodes/a.md',rows)
+    results=everos_repository.search_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),target,'',method='vector',embedding=[0,1],limit=3)
     assert [row['record_id'] for row in results]==['z-best','v-000','v-001']
 
 
 def test_keyword_works_without_embeddings_and_hybrid_uses_dense_history(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner,index=hashlib.sha256(b'everos-a').hexdigest(),'2'*24;project='build-'+'3'*32
-    everos_storage.upsert_file_vectors(pg_connection,(owner,index),project,'episodes/a.md',[
+    everos_repository.upsert_file_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'episodes/a.md',[
         {'kind':'episode','record_id':owner+'_a','entry_id':'a','md_path':'episodes/a.md','content_sha256':'a','group':'daily','title':'口语','summary':'简短','content':'吃饭了吗？','metadata':{},'embedding':None,'subject_embedding':None},
         {'kind':'episode','record_id':owner+'_b','entry_id':'b','md_path':'episodes/a.md','content_sha256':'b','group':'daily','title':'正式','summary':'long','content':'Please provide a formal answer.','metadata':{},'embedding':[0.0,1.0],'subject_embedding':[0.0,1.0]},
     ])
-    keyword=everos_storage.search_vectors(pg_connection,(owner,index),project,'口语',method='keyword')
-    hybrid=everos_storage.search_vectors(pg_connection,(owner,index),project,'formal answer',method='hybrid',embedding=[0.0,1.0])
+    keyword=everos_repository.search_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'口语',method='keyword')
+    hybrid=everos_repository.search_vectors(pg_connection,everos_repository.EverOSScope('everos-a', index),project,'formal answer',method='hybrid',embedding=[0.0,1.0])
     assert keyword[0]['record_id']==owner+'_a'
     assert hybrid[0]['record_id']==owner+'_b'
 
@@ -473,22 +484,25 @@ def _worker_vector(text):
 
 
 def _storage_reply(conn,message):
-    from avatar.knowledge import everos_storage
-    operation=message['operation'];scope=(message['owner'],message['index_signature']);project=message['project']
+    from avatar.knowledge import everos_repository
+    operation=message['operation']
+    scope=everos_repository.EverOSScope('everos-a',message['index_signature'])
+    assert scope.owner_hash == message['owner']
+    project=message['project']
     if operation=='ensure':return {'ready':True}
-    elif operation=='queue_sync':everos_storage.queue_sync(conn,scope,project,message['rows'])
-    elif operation=='queue_claim':return {'rows':everos_storage.queue_claim(conn,scope,project,message.get('limit',50))}
-    elif operation=='queue_complete':everos_storage.queue_complete(conn,scope,project,message['rows'])
-    elif operation=='existing_vectors':return {'rows':everos_storage.existing_vectors(conn,scope,project,message.get('md_path'))}
-    elif operation=='has_episode_vectors':return {'ready':everos_storage.has_episode_vectors(conn,scope,project)}
-    elif operation=='vector_begin':everos_storage.vector_begin(conn,scope,project,message['generation'])
-    elif operation=='vector_chunk':everos_storage.vector_chunk(conn,scope,project,message['generation'],message['records'])
-    elif operation=='vector_commit_file':everos_storage.vector_commit_file(conn,scope,project,message['generation'],message['md_path'])
-    elif operation=='upsert_file':everos_storage.upsert_file_vectors(conn,scope,project,message['md_path'],message['records'])
-    elif operation=='delete_file':everos_storage.delete_file_vectors(conn,scope,project,message['md_path'])
-    elif operation=='copy_vectors':everos_storage.copy_vectors(conn,scope,message['source'],project)
-    elif operation=='search':return {'rows':everos_storage.search_vectors(conn,scope,project,message['query'],message.get('method','keyword'),message.get('embedding'),message.get('limit',6),message.get('include_profile',False),message.get('query_tokens'))}
-    elif operation=='profile':return {'row':everos_storage.get_profile(conn,scope,project)}
+    elif operation=='queue_sync':everos_repository.queue_sync(conn,scope,project,message['rows'])
+    elif operation=='queue_claim':return {'rows':everos_repository.queue_claim(conn,scope,project,message.get('limit',50))}
+    elif operation=='queue_complete':everos_repository.queue_complete(conn,scope,project,message['rows'])
+    elif operation=='existing_vectors':return {'rows':everos_repository.existing_vectors(conn,scope,project,message.get('md_path'))}
+    elif operation=='has_episode_vectors':return {'ready':everos_repository.has_episode_vectors(conn,scope,project)}
+    elif operation=='vector_begin':everos_repository.vector_begin(conn,scope,project,message['generation'])
+    elif operation=='vector_chunk':everos_repository.vector_chunk(conn,scope,project,message['generation'],message['records'])
+    elif operation=='vector_commit_file':everos_repository.vector_commit_file(conn,scope,project,message['generation'],message['md_path'])
+    elif operation=='upsert_file':everos_repository.upsert_file_vectors(conn,scope,project,message['md_path'],message['records'])
+    elif operation=='delete_file':everos_repository.delete_file_vectors(conn,scope,project,message['md_path'])
+    elif operation=='copy_vectors':everos_repository.copy_vectors(conn,scope,message['source'],project)
+    elif operation=='search':return {'rows':everos_repository.search_vectors(conn,scope,project,message['query'],message.get('method','keyword'),message.get('embedding'),message.get('limit',6),message.get('include_profile',False),message.get('query_tokens'))}
+    elif operation=='profile':return {'row':everos_repository.get_profile(conn,scope,project)}
     else:raise AssertionError('unexpected storage operation '+operation)
     conn.raw.commit();return {}
 
@@ -562,29 +576,30 @@ def test_incremental_embedding_reuse_and_missing_history_repair():
 
 
 def test_import_preserves_all_queue_timestamps(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner,index=hashlib.sha256(b'everos-a').hexdigest(),'e'*24;project='build-'+'f'*32
-    everos_storage.import_queue_rows(pg_connection,(owner,index),project,[{
+    everos_repository.import_queue_rows(pg_connection,everos_repository.EverOSScope('everos-a', index),project,[{
         'md_path':'episodes/a.md','kind':'episode','change_type':'modified','lsn':7,'mtime':1.5,
         'status':'failed','retryable':True,'retry_count':2,'error':'synthetic',
         'first_seen_at':'2026-01-01T00:00:00+00:00','last_changed_at':'2026-01-02T00:00:00+00:00',
         'last_attempt_at':'2026-01-03T00:00:00+00:00',
     }]);pg_connection.raw.commit()
     row=pg_connection.execute('SELECT first_seen_at,last_changed_at,last_attempt_at,change_type,lsn,status,retryable,retry_count FROM everos_queue').fetchone()
-    assert tuple(row)==('2026-01-01T00:00:00+00:00','2026-01-02T00:00:00+00:00',
-                        '2026-01-03T00:00:00+00:00','modified',7,'failed',True,2)
+    assert tuple(value.astimezone(UTC).isoformat() for value in tuple(row)[:3])==(
+        '2026-01-01T00:00:00+00:00','2026-01-02T00:00:00+00:00','2026-01-03T00:00:00+00:00')
+    assert tuple(row)[3:]==('modified',7,'failed',True,2)
 
 
 def test_archive_rows_blobs_and_source_summary_round_trip(pg_connection):
-    from avatar.knowledge import everos_storage
+    from avatar.knowledge import everos_repository
     owner,index=hashlib.sha256(b'everos-a').hexdigest(),'b'*24
-    everos_storage.archive_rows(pg_connection,(owner,index),'memorize_inbox',[{
+    everos_repository.archive_rows(pg_connection,everos_repository.EverOSScope('everos-a', index),'memorize_inbox',[{
         'source_row_id':'1','row_data':{'status':'success','attempt':1},'digest':'r1'}],'schema-v1')
     payload=b'opaque-lance-index-bytes'
-    everos_storage.archive_blob(pg_connection,(owner,index),'lance-index','idx',payload,'application/octet-stream')
-    everos_storage.archive_source(pg_connection,(owner,index),'memorize_inbox','schema-v1',1,'source-digest')
+    everos_repository.archive_blob(pg_connection,everos_repository.EverOSScope('everos-a', index),'lance-index','idx',payload,'application/octet-stream')
+    everos_repository.archive_source(pg_connection,everos_repository.EverOSScope('everos-a', index),'memorize_inbox','schema-v1',1,'source-digest')
     pg_connection.raw.commit()
-    assert everos_storage.load_blob(pg_connection,(owner,index),'lance-index','idx')['payload']==payload
+    assert everos_repository.load_blob(pg_connection,everos_repository.EverOSScope('everos-a', index),'lance-index','idx')['payload']==payload
     rows=pg_connection.execute("SELECT source_row_id,row_data,digest FROM everos_archive_rows WHERE source_table='memorize_inbox' ORDER BY source_row_id").fetchall()
     assert rows[0]['row_data']=={'attempt':1,'status':'success'} and rows[0]['digest']=='r1'
     assert rows[1]['source_row_id']=='__source__' and rows[1]['row_data']['source_count']==1
@@ -622,9 +637,9 @@ def test_parent_request_hashes_raw_user_id_before_pg_scope(pg_database,tmp_path)
     owner=hashlib.sha256(raw_uid.encode()).hexdigest()
     project='build-'+'b'*32
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,'synthetic','unused','user','2026')",(raw_uid,))
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,'synthetic','unused','user',CURRENT_TIMESTAMP)",(raw_uid,))
         db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at)
-          VALUES('parent-request',?,'','[]','{}','','running','','2026','2026')""",(raw_uid,))
+          VALUES('parent-request',?,'','[]','{}','','running','',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)""",(raw_uid,))
     (tmp_path/'users'/raw_uid/'everos').mkdir(parents=True)
     payload={'root':str((tmp_path/'users'/raw_uid/'everos').resolve()),'owner':owner,'project':project,'source_id':'c'*64,
              'dimensions':8,'embedding_model':'keyword-only','index_signature':'d'*24,
@@ -692,7 +707,7 @@ def test_legacy_soul_visual_refresh_reads_owned_word_derivative(tmp_path):
         assert (user,identifier)==('owner','original')
         return path,asset
     service=SimpleNamespace(asset=lambda *args:asset,file=owned_file,
-                            chat=SimpleNamespace(rag=SimpleNamespace(work=SimpleNamespace(execute=execute),
+                            chat=SimpleNamespace(rag=SimpleNamespace(work=SimpleNamespace(perform=execute),
                                 cache=SimpleNamespace(get=lambda *args:None,put=lambda *args:None))))
     async def check():
         return [item async for item in visual_assets(service,{'user_id':'owner','asset_ids':['original'],'notes':[]},{})]
@@ -755,7 +770,7 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
 
     stamp = now()
     with database.connect(write=True) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                    VALUES(?,'soul-test-aic','{}','{}',?,?,?)""", (uid, stamp, stamp, stamp))
         if operation in ('sync', 'visual_refresh'):
             db.execute("""INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at,relative_path)
@@ -764,7 +779,7 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
             db.execute('''INSERT INTO knowledge_assets(id,user_id,filename,mime,size,sha256,kind,created_at,relative_path) VALUES('old',?,'old.zip','application/zip',1,'old','document',?,'old.zip')''',(uid,stamp))
         if operation=='visual_refresh':
             from PIL import Image
-            Image.new('RGB',(20,20),'blue').save(knowledge.directory.new(uid,'image.blob'),format='PNG')
+            Image.new('RGB',(20,20),'blue').save(knowledge.directory.path(uid,'image.blob',create=True),format='PNG')
         identifier = 'initial'
         queued = operation in ('build', 'unexpected_error')
         db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,created_at,updated_at,document)
@@ -788,17 +803,19 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
     # Only the loop running the worker is checked; TestClient owns a separate thread.
     import threading
     worker_thread=threading.get_ident()
-    connect=database.connect
-    def off_loop(*args,**kwargs):
-        if threading.get_ident()==worker_thread:
-            try:asyncio.get_running_loop()
-            except RuntimeError:pass
-            else:raise AssertionError('Soul worker opened a DB connection on its event loop')
-        return connect(*args,**kwargs)
-    monkeypatch.setattr(database,'connect',off_loop)
+    def off_loop(transaction):
+        def checked(*args,**kwargs):
+            if threading.get_ident()==worker_thread:
+                try:asyncio.get_running_loop()
+                except RuntimeError:pass
+                else:raise AssertionError('Soul worker opened a DB connection on its event loop')
+            return transaction(*args,**kwargs)
+        return checked
+    for method in ('read','write'):
+        monkeypatch.setattr(database,method,off_loop(getattr(database,method)))
 
     if operation == 'sync':
-        assert [r['user_id'] for r in runner._pending('[]',10)]==[uid]
+        assert [r['user_id'] for r in runner._pending([],10)]==[uid]
         assert not asyncio.run(runner.once('unrelated'))
         with database.connect() as db:
             assert db.execute('SELECT count(*) FROM knowledge_asset_updates WHERE user_id=?', (uid,)).fetchone()[0] == 0
@@ -808,14 +825,16 @@ def test_soul_worker_uses_real_workspace_and_everos(context, monkeypatch, caplog
         return
 
     if operation == 'learn':
-        failed = knowledge.learning.queue(actor, 'owned')['id']
+        with account_database_access(uid):
+            failed = knowledge.learning.queue(actor, 'owned')['id']
         assert asyncio.run(runner.once(failed))
         with database.connect() as db:
             assert tuple(db.execute('SELECT status,error FROM soul_builds WHERE id=?', (failed,)).fetchone()) == (
                 'failed', 'fixture episode failure')
             assert db.execute("SELECT last_message_id FROM style_learning_settings WHERE conversation_id='owned'").fetchone()[0] == 0
             assert db.execute('SELECT build_id FROM active_souls WHERE user_id=?', (uid,)).fetchone()[0] == 'initial'
-        identifier = knowledge.learning.retry(actor)['id']
+        with account_database_access(uid):
+            identifier = knowledge.learning.retry(actor)['id']
 
     assert asyncio.run(runner.once(identifier))
     with database.connect() as db:
@@ -865,7 +884,7 @@ def test_soul_pdf_summary_is_bounded_and_cached(tmp_path, monkeypatch):
         return action(*args)
     values={}
     cache=SimpleNamespace(get=lambda *keys:values.get(keys),put=lambda *args:values.update({args[:-1]:args[-1]}))
-    chat=SimpleNamespace(rag=SimpleNamespace(work=SimpleNamespace(slot=slot,execute=execute),cache=cache))
+    chat=SimpleNamespace(rag=SimpleNamespace(work=SimpleNamespace(slot=slot,perform=execute),cache=cache))
     asset={'filename':'source.pdf','kind':'document','mime':'application/pdf','caption':'','sha256':'pdf-sha'}
     worker=SoulBuildWorker.__new__(SoulBuildWorker)
     worker.chat=chat;worker.file=lambda *args:(path,asset);worker.progress=lambda *args,**kwargs:None
@@ -910,16 +929,17 @@ def test_soul_asset_sync_backs_off_and_clears_on_disable(context, monkeypatch):
         calls.append(1)
         raise HTTPException(503,'临时不可用')
     monkeypatch.setattr(service,'refine',unavailable)
-    due();sync_assets(service);sync_assets(service)
-    assert len(calls)==1 and not folders(service,uid)['pending']
-    for _ in range(3):
-        due();sync_assets(service)
-    assert len(calls)==3 and folders(service,uid)['error']=='临时不可用'
-    with service.database.connect(write=True) as db:
-        changed(db,uid)
-    assert folders(service,uid)['pending']
-    service.disable(actor)
-    assert not folders(service,uid)['pending'] and not folders(service,uid)['error']
+    with account_database_access(uid):
+        due();sync_assets(service);sync_assets(service)
+        assert len(calls)==1 and not folders(service,uid)['pending']
+        for _ in range(3):
+            due();sync_assets(service)
+        assert len(calls)==3 and folders(service,uid)['error']=='临时不可用'
+        with service.database.connect(write=True) as db:
+            changed(db,uid)
+        assert folders(service,uid)['pending']
+        service.disable(actor)
+        assert not folders(service,uid)['pending'] and not folders(service,uid)['error']
 
 
 def test_soul_pdf_scan_fallback_and_images_require_vision(tmp_path, monkeypatch):
@@ -1084,7 +1104,7 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
             db.execute("UPDATE knowledge_folders SET caption='目标目录说明' WHERE user_id=? AND path='资料'",(target_id,))
             db.execute("UPDATE knowledge_folders SET caption='源目录说明' WHERE user_id=? AND path='源目录'",(source_id,))
             for owner in (source_id,target_id):
-                db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                     VALUES(?,?,'{}',?,?,?,?)""",(owner,owner,dump({'avatar_name':'目标分身' if owner==target_id else '源分身'}),stamp,stamp,stamp))
             db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,
                 status,stage,created_at,updated_at,document,notes)
@@ -1172,6 +1192,8 @@ def test_soul_cross_account_import_rebuilds_then_requires_review(context, monkey
         review_asset = f'/api/admin/review-queue/soul/{build_id}/assets/{word_id}'
         assert admin.get(review_asset).raise_for_status().content == word
         assert target.get(review_asset).status_code == 403
+        missing_asset = f'/api/admin/review-queue/soul/{build_id}/assets/{source_asset["id"]}'
+        assert admin.get(missing_asset).status_code == 404
         target_owner,_ = state.knowledge.memory.scope(target_id)
         with state.database.connect() as db:
             assert not db.execute('SELECT 1 FROM active_souls WHERE user_id=?',(target_id,)).fetchone()
@@ -1232,7 +1254,7 @@ def test_explicit_asset_selection_and_long_owned_style_samples(context):
     asset = user.post('/api/me/knowledge/assets',files={'file':('chosen.txt',b'example','text/plain')}).raise_for_status().json()
     doc = dict.fromkeys(FIELDS,'') | {'voice':'简短'}
     with app.state.database.connect(write=True,account_scope=uid) as db:
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
             VALUES(?,'test-avatar','{}','{}',?,?,?)""",(uid,stamp,stamp,stamp))
         db.execute("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,stage,
             created_at,updated_at,document,notes,observations,chat_samples)
@@ -1262,7 +1284,8 @@ def test_explicit_asset_selection_and_long_owned_style_samples(context):
     with app.state.database.connect() as db:
         assert tuple(db.execute('SELECT asset_ids,notes,observations FROM soul_builds WHERE id=?',(refined['id'],)).fetchone())==('[]','[]','[]')
     user.post('/api/me/knowledge/builds/'+refined['id']+'/cancel').raise_for_status()
-    queued = app.state.knowledge.learning.queue(actor,conversation_ids=['root','root2'])
+    with account_database_access(uid):
+        queued = app.state.knowledge.learning.queue(actor,conversation_ids=['root','root2'])
     with app.state.database.connect() as db:
         samples = json.loads(db.execute('SELECT samples FROM style_learning_runs WHERE build_id=?',(queued['id'],)).fetchone()[0])
         assert len(samples)==1 and samples[0]['conversation_id']=='root' and len(samples[0]['text'])==40000
@@ -1292,8 +1315,36 @@ def test_explicit_asset_selection_and_long_owned_style_samples(context):
 
 
 
+def test_soul_learning_history_preserves_daily_count_after_bulk_delete(pg_database):
+    from avatar.contracts.db import AccountScope, StatementSpec
+    from avatar.knowledge import repository
+
+    owner = 'learning-owner'
+    with pg_database.connect(write=True) as db:
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'fixture','user',now())", (owner,owner))
+        db.executemany("""INSERT INTO soul_builds(id,user_id,prompt,asset_ids,profile_snapshot,profile_revision,status,
+            stage,created_at,updated_at) VALUES(?,?,'','[]','{}','','canceled','',now(),now())""",
+            [('single',owner),('bulk',owner)])
+    with account_database_access(owner), pg_database.write(AccountScope(owner)) as db:
+        repository.new_learning_run(db,'single',owner,True,'2026-12-06','[]','[]')
+        repository.new_learning_run(db,'bulk',owner,True,'2026-12-07','[]','[]')
+        repository.delete_build(db,owner,'single')
+        assert not repository.learned_today(db,owner,'2026-12-06')
+        assert [row['id'] for row in repository.delete_historical_builds(db,owner)] == ['bulk']
+        assert repository.learned_today(db,owner,'2026-12-07')
+        assert repository.learning_run(db,owner,'bulk') is None
+        row = db.query_one(StatementSpec('retained_learning_history',
+            'SELECT build_id,build_ref_id FROM style_learning_runs WHERE user_id=%s'), (owner,))
+        assert row == {'build_id':'bulk','build_ref_id':None}
+
+
 def test_knowledge_asset_and_folder_http_ownership(context):
-    _, user, other = context
+    from fastapi import HTTPException
+
+    app, user, other = context
+    with pytest.raises(HTTPException) as unauthorized:
+        app.state.knowledge.review_source({'id': current_user_id(user), 'role': 'user'}, 'build', 'asset')
+    assert unauthorized.value.status_code == 403
     folders = '/api/me/knowledge/folders'
     assets = '/api/me/knowledge/assets'
     assert user.post(folders, json={'path': 'notes', 'caption': '项目记录'}).status_code == 201
@@ -1430,6 +1481,7 @@ def test_soul_project_gc_keeps_disk_on_failed_commit(tmp_path):
     from contextlib import contextmanager
     from types import SimpleNamespace
 
+    from avatar.contracts.db import AccountScope
     from avatar.knowledge.everos_gc import reclaim
 
     owner='a'*64
@@ -1442,15 +1494,15 @@ def test_soul_project_gc_keeps_disk_on_failed_commit(tmp_path):
     committed=False
 
     @contextmanager
-    def connect(*,write,account_scope):
-        assert write and account_scope=='account'
-        yield SimpleNamespace(execute=lambda *_:[])
+    def write(scope):
+        assert scope == AccountScope('account')
+        yield SimpleNamespace(query_all=lambda *_:[],execute=lambda *_:0)
         assert target.is_dir() and state.is_dir()
         if not committed:
             raise OSError('simulated commit failure')
 
     memory=SimpleNamespace(scope=lambda _: (owner,tmp_path),
-        knowledge=SimpleNamespace(database=SimpleNamespace(connect=connect)))
+        knowledge=SimpleNamespace(database=SimpleNamespace(write=write)))
     with pytest.raises(OSError,match='simulated commit failure'):
         reclaim(memory,'account',{project})
     assert target.is_dir() and state.is_dir()

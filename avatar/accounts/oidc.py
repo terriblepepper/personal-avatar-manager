@@ -13,11 +13,11 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 import jwt
 from fastapi import HTTPException
-from avatar.core.database_access import service_database_access
+from avatar.accounts.repository import AccountRepository
+from avatar.contracts.db import ServiceScope
 from avatar.core.http_pool import HttpTransportPool
 from avatar.accounts.sessions import issue_session
-from avatar.core.chat_messages import ensure_user_table
-from avatar.core.db import dump, event, now
+from avatar.core.db import dump, event
 from avatar.accounts.login_devices import record_device
 from avatar.accounts.platform_binding import PlatformBindingService
 
@@ -36,8 +36,9 @@ class OidcService:
     # 职责：保存依赖并验证启用时的固定外部地址。
     # 输入：settings 包含 issuer、client_id、可选后端 secret 及固定回调域名。
     # 结果与约束：不在初始化时联网；issuer 必须 HTTPS，配置中拒绝凭据、查询及片段。
-    def __init__(self, database, settings):
+    def __init__(self, database, settings, *, initialize_profile=None):
         self.database, self.settings, self.transport = database, settings, None
+        self.initialize_profile = initialize_profile
         self.http_pool = HttpTransportPool()
         self.issuer = settings.oidc_issuer.rstrip('/')
         self.public_url = settings.oidc_public_url.rstrip('/')
@@ -109,24 +110,22 @@ class OidcService:
         current = time.time()
         def admit():
             key = 'oidc:' + digest(ip)
-            with service_database_access(), self.database.connect(write=True, account_scope=key) as db:
-                limit = db.execute('SELECT * FROM login_limits WHERE key=?', (key,)).fetchone()
-                if limit and limit['reset_at'] > current and limit['attempts'] >= 20:
+            with self.database.write(ServiceScope('Enforce OIDC attempt rate'), advisory_lock_key=key) as db:
+                limit = AccountRepository.rate_limit(db, 'login_limits', key, current)
+                if limit and limit['attempts'] >= 20:
                     raise HTTPException(429, '统一认证请求过多，请稍后重试')
-                attempts = limit['attempts'] + 1 if limit and limit['reset_at'] > current else 1
-                reset = limit['reset_at'] if limit and limit['reset_at'] > current else current + 300
-                db.execute('''INSERT INTO login_limits(key,attempts,reset_at) VALUES(?,?,?)
-                    ON CONFLICT(key) DO UPDATE SET attempts=excluded.attempts,reset_at=excluded.reset_at''',
-                           (key, attempts, reset))
+                attempts = limit['attempts'] + 1 if limit else 1
+                reset = limit['reset_at'] if limit else current + 300
+                AccountRepository.save_rate_limit(db, 'login_limits', key, attempts, reset)
         await asyncio.to_thread(admit)
         configuration = await self.discovery()
         if platform_token:
             return_to = '/profile'
             await asyncio.to_thread(PlatformBindingService(self.database).preview,platform_token)
         def save_state():
-            with service_database_access(), self.database.connect(write=True, account_scope='oidc-state:' + digest(state)) as db:
-                db.execute('INSERT INTO oidc_login_states VALUES(?,?,?,?,?,?,?,?)',
-                           (digest(state), digest(browser), verifier, nonce, 'student', return_to, platform_token, current + 300))
+            with self.database.write(ServiceScope('Store OIDC authorization state')) as db:
+                AccountRepository.issue_oidc_state(db, digest(state), digest(browser), verifier, nonce,
+                                                   return_to, platform_token, current + 300)
         await asyncio.to_thread(save_state)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b'=').decode()
         params = {'client_id': self.settings.oidc_client_id, 'redirect_uri': self.public_config()['callback_url'],
@@ -137,14 +136,14 @@ class OidcService:
     # 职责：校验并一次性取出当前浏览器的授权事务。
     # 输入：state 来自 OIDC 回调，browser 来自 HttpOnly 短期 Cookie。
     # 结果与约束：过期、缺失、错误浏览器和重放均拒绝；正确状态先消费再进行远程请求，失败须重新发起登录。
-    @service_database_access()
     def consume(self, state, browser):
-        with self.database.connect(write=True, account_scope='oidc-state:' + digest(state)) as db:
-            row = db.execute('SELECT * FROM oidc_login_states WHERE state_hash=?', (digest(state),)).fetchone()
+        state_hash = digest(state)
+        with self.database.write(ServiceScope('Consume OIDC authorization state')) as db:
+            row = AccountRepository.lock_oidc_state(db, state_hash)
             if not row or row['expires'] <= time.time() or not browser or not hmac.compare_digest(row['browser_hash'], digest(browser)):
                 raise HTTPException(400, '登录状态失效或浏览器不匹配，请重新发起登录')
-            db.execute('DELETE FROM oidc_login_states WHERE state_hash=?', (digest(state),))
-            return dict(row)
+            AccountRepository.consume_oidc_state(db, state_hash)
+            return row
 
     # 职责：验证 Keycloak 签发的 ID Token，并要求精确 nonce 和客户端受众。
     # 输入：encoded 是授权码换回的 ID Token，keys 为固定 JWKS 端点返回的公钥集。
@@ -177,31 +176,16 @@ class OidcService:
     # 职责：以经签名验证的 Keycloak 账号主体关联本地业务身份。
     # 输入：claims 含可信 issuer/sub 及可选 preferred_username/name，transaction 含平台绑定令牌及返回入口。
     # 结果与约束：身份只由固定 issuer/sub 决定；用户名仅用于展示，手机号不参与登录、同步或合并；根账号禁止外部绑定。
-    @service_database_access()
     def identify(self, claims, transaction, device=None):
         identity_username = claims.get('preferred_username', '')
         identity_username = identity_username[:160] if isinstance(identity_username, str) else ''
-        def lookup(db):
-            params = (self.issuer, claims['sub'])
-            primary = db.execute('SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?', params).fetchone()
-            if primary:
-                return primary, 'oidc_identities'
-            linked = db.execute('SELECT user_id FROM oidc_identity_links WHERE issuer=? AND subject=?', params).fetchone()
-            return linked, 'oidc_identity_links' if linked else 'oidc_identities'
-
-        scope = None
-        if not transaction.get('platform_token'):
-            with self.database.connect() as reader:
-                previous, _ = lookup(reader)
-                scope = previous['user_id'] if previous else None
         try:
-            with self.database.connect(write=True, account_scope=scope) as db:
-                identity, table = lookup(db)
-                if scope is not None and (not identity or scope != identity['user_id']):
-                    raise HTTPException(409, '统一身份关联已变化，请重新登录')
+            lock_key = 'oidc:' + digest(self.issuer + '\n' + claims['sub'])
+            with self.database.write(ServiceScope('Resolve verified OIDC login'), advisory_lock_key=lock_key) as db:
+                identity = AccountRepository.oidc_subject(db, self.issuer, claims['sub'])
                 if identity:
                     user_id = identity['user_id']
-                    user = db.execute('SELECT * FROM users WHERE id=? FOR UPDATE', (user_id,)).fetchone()
+                    user = AccountRepository.lock_oidc_account(db, user_id)
                     if not user or user['is_root']:
                         raise HTTPException(403, '根管理员仅允许本地登录')
                     if user['account_status'] != 'active':
@@ -212,20 +196,20 @@ class OidcService:
                     person_type = 'student'
                     username = 'kc_' + uuid.uuid4().hex
                     # 随机盐和随机摘要只占用不可用的本地凭据字段，不生成可用密码。
-                    db.execute("INSERT INTO users(id,username,password,role,created_at,person_type,onboarding_stage) VALUES(?,?,?,?,?,?,'welcome')",
-                               (user_id, username, secrets.token_hex(16) + '$' + secrets.token_hex(32), 'user', now(), person_type))
-                    db.bind_new_account(user_id)
-                    ensure_user_table(db, user_id)
-                    modified = now()
+                    if self.initialize_profile is None:
+                        raise RuntimeError('OIDC account enrollment requires profile initialization')
+                    AccountRepository.create_local_account(
+                        db, user_id, username, secrets.token_hex(16) + '$' + secrets.token_hex(32),
+                        person_type, None, None, None,
+                    )
                     name = claims.get('name', '')
                     name = name[:80] if isinstance(name, str) else ''
-                    db.execute('INSERT INTO profile_records(user_id,draft,last_modified_at,updated_at) VALUES(?,?,?,?)',
-                               (user_id, dump({'person_type': person_type, 'name': name, 'student_id': ''}), modified, modified))
-                    db.execute('INSERT INTO oidc_identities(issuer,subject,user_id) VALUES(?,?,?)', (self.issuer, claims['sub'], user_id))
+                    self.initialize_profile(db, user_id, dump({'person_type': person_type, 'name': name, 'student_id': ''}))
+                    AccountRepository.associate_oidc(db, self.issuer, claims['sub'], user_id)
                     event(db, user_id, username, '统一认证首次建立业务账户', actor_id=user_id)
                 # verified_at 兼容历史字段名，现在记录统一账号验签登录时间；不表示手机号已验证。
-                db.execute('UPDATE '+table+' SET username=?,verified_at=? WHERE issuer=? AND subject=?',
-                           (identity_username, now(), self.issuer, claims['sub']))
+                AccountRepository.mark_oidc_verified(db, self.issuer, claims['sub'], user_id, identity_username,
+                                                     linked=bool(identity and identity['linked']))
                 if transaction.get('platform_token'):
                     PlatformBindingService(self.database).bind_in_transaction(db, user_id, transaction['platform_token'])
                 record_device(db,user_id,device)

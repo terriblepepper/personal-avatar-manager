@@ -10,19 +10,26 @@ from fastapi import HTTPException
 from wit.acps.aip.base import AipContext
 from wit.acps.aip.direct import DIRECT_LEADER
 from wit.acps.identity import use_local_entity
+from avatar.contracts.db import AccountScope, ServiceScope
+from avatar.core.database_access import account_database_access
 from avatar.core.db import now
 from avatar.core.execution import AgentNeedsInput, run_blocking
 from avatar.protocols.transport.endpoints import entity_oidc_identity
+from avatar.protocols.repository import WireRepository
 from avatar.protocols.transport.delegated import record_command, record_result
 
 
-from avatar.conversation.collaboration.transport import PeerEndpointUnavailable, current_protocol
-from avatar.conversation.loop.peer import wire_id
+from avatar.contracts.ports import PeerEndpointUnavailable
 
 
 # endpoint 只来自已启动、核验 ACS 的运行时，不接受模型或用户指定地址。
 class PeerAcpsTransport:
-    def __init__(self,runtime):self.runtime=runtime
+    def __init__(self, runtime, *, wire_id=None):
+        self._runtime, self.wire_id = runtime, wire_id
+
+    @property
+    def runtime(self):
+        return self._runtime() if callable(self._runtime) else self._runtime
 
     def ready(self,left,right):
         """只检查真实共享入口是否已装载双方身份；不以 Demo AIC 或磁盘文件冒充上线。"""
@@ -46,12 +53,17 @@ class PeerAcpsTransport:
                  'dataItems':[{'type':'data','data':{'peerDialogueTask':job['id']}}] if operation in ('start','continue') else []}
         context=AipContext(local_aic=local[0],peer_aic=remote[0])
         def prepare():
-            with self.runtime.database.connect(write=operation!='get', account_scope=leader_id) as db:
+            database = self.runtime.database
+            use = database.read if operation == 'get' else database.write
+            def reverse_fingerprint(key):
+                with database.read(ServiceScope('Match a legacy sender timestamp to the reverse receipt')) as receipt_db:
+                    return WireRepository.reverse_fingerprint(receipt_db, key)
+            with account_database_access(leader_id), use(AccountScope(leader_id)) as db:
                 owner = entity_oidc_identity(self.runtime.settings, leader_id, db=db)
                 command['commandParams']={'requester':{'id':owner['keycloakSubject'],'issuer':owner['keycloakIssuer']}}
                 if operation == 'get':
                     return dict(command, sentAt=now())
-                return record_command(db, command, context)
+                return record_command(db, leader_id, command, context, reverse_fingerprint=reverse_fingerprint)
         command = await run_blocking(prepare)
         with use_local_entity(entity):
             method=getattr(local[1].context.get(DIRECT_LEADER),{'start':'start_task','continue':'continue_task','complete':'complete_task','cancel':'cancel_task','get':'get_task'}[operation])
@@ -67,13 +79,13 @@ class PeerAcpsTransport:
 
     async def exchange(self,job,leader_id,partner_id):
         def command_scope():
-            with self.runtime.database.connect() as db:
-                command_id=wire_id(db,job,partner_id)
-                first = db.execute('SELECT command_id FROM agent_wire_results WHERE task_id=? AND session_id=? '
-                                   'AND local_aic=(SELECT aic FROM avatar_directory WHERE user_id=?) '
-                                   'AND peer_aic=(SELECT aic FROM avatar_directory WHERE user_id=?) ORDER BY result_number LIMIT 1',
-                                   (job['id'], job['session_id'], partner_id, leader_id)).fetchone()
-            operation = 'start' if not first or first[0] == command_id else 'continue'
+            aics = {job.get('user_id'): job.get('own_aic'), job.get('target_user_id'): job.get('target_aic')}
+            with account_database_access(partner_id), self.runtime.database.read(AccountScope(partner_id)) as db:
+                command_id = self.wire_id(db, job, partner_id)
+                first = WireRepository.first_command(
+                    db, partner_id, (aics.get(partner_id), aics.get(leader_id), job['id'], job['session_id']),
+                )
+            operation = 'start' if not first or first['command_id'] == command_id else 'continue'
             return command_id, operation
         command_id, operation = await run_blocking(command_scope)
         checkpoint=json.loads(job.get('agent_checkpoint') or '{}')
@@ -105,10 +117,8 @@ class PeerAcpsTransport:
 
     async def _control(self,job,left,right,operation):
         def started_directions():
-            with self.runtime.database.connect() as db:
-                rows = db.execute('SELECT DISTINCT ON (local_aic,peer_aic) local_aic,peer_aic,state FROM agent_wire_results '
-                                  'WHERE task_id=? AND session_id=? ORDER BY local_aic,peer_aic,result_number DESC',
-                                  (job['id'],job['session_id'])).fetchall()
+            with self.runtime.database.read(ServiceScope('Read both verified directions of peer control')) as db:
+                rows = WireRepository.control_directions(db, (left, right), job['id'], job['session_id'])
             return {(r['local_aic'], r['peer_aic']):r['state'] for r in rows}
         started = await run_blocking(started_directions)
         directions = {
@@ -136,9 +146,22 @@ class PeerAcpsTransport:
 
 class PeerTransport:
     """同平台通信：发送前选择 ACPS 或已授权的内部通道，发送失败后绝不自动换通道重发。"""
-    def __init__(self,runtime,dialogues):
-        self.acps=PeerAcpsTransport(runtime)
-        self.dialogues,self.database=dialogues,dialogues.database
+    def __init__(self, runtime_provider, dialogue_provider):
+        self._dialogues = dialogue_provider
+        self.acps = PeerAcpsTransport(runtime_provider, wire_id=self.wire_id)
+
+    @property
+    def dialogues(self):
+        return self._dialogues() if callable(self._dialogues) else self._dialogues
+
+    def wire_id(self, db, task, owner):
+        return self.dialogues.wire_id(db, task, owner)
+
+    def check_peer_endpoint(self, left, right):
+        return self.acps.ready(left, right)
+
+    async def send_dialogue_turn(self, job, leader_id, partner_id):
+        return await self.exchange(job, leader_id, partner_id)
 
     async def exchange(self,job,leader_id,partner_id):
         """内部调用仅接受库中已授权任务、固定双方及当前发言方，继续复用各方资料和额度隔离。"""
@@ -150,23 +173,8 @@ class PeerTransport:
             raise PeerEndpointUnavailable('正在等待原 ACPS 入口确认已接收命令')
         if mode=='internal' and job.get('transport_mode')=='acps' and job.get('status')=='awaiting_identity':
             raise PeerEndpointUnavailable('ACPS 入口尚未恢复，继续等待原通道，不改走内部传输')
-        def prepare(mode):
-            with self.database.connect(write=True) as db:
-                row=db.execute('SELECT * FROM agent_dialogues WHERE id=? AND session_id=?',(job['id'],job['session_id'])).fetchone()
-                pair=db.execute('SELECT * FROM agent_peer_sessions WHERE id=?',(job['session_id'],)).fetchone()
-                if not row or not pair or row['status']!='running' or row['revision']!=job['revision']:
-                    raise HTTPException(409,'分身任务状态已变化，本次未发送')
-                own,target=self.dialogues.session_store.participants(db,row['user_id'],row['target_aic'])
-                mode='internal' if checkpoint.get('resume_internal') else current_protocol(own['aic'],target['aic'],ready=mode=='acps')
-                speaker=row['user_id'] if row['next_speaker']==0 else row['target_user_id']
-                if {leader_id,partner_id}!={own['user_id'],target['user_id']} or partner_id!=speaker or {pair['left_user_id'],pair['right_user_id']}!={leader_id,partner_id}:
-                    raise HTTPException(403,'分身通信参与者不匹配')
-                if row['delivery_mode']!='message' and not row['accepted']:
-                    raise HTTPException(409,'协商需等待目标本人同意')
-                db.execute("UPDATE agent_dialogues SET transport_mode=?,error='' WHERE id=?",(mode,job['id']))
-                current=dict(row)
-            return mode, current
-        mode, current = await run_blocking(prepare, mode)
+        mode, current = await run_blocking(self.dialogues.prepare_peer_transport,
+                                           job, leader_id, partner_id, mode, checkpoint)
         if mode=='acps':
             result=await self.acps.exchange(job,leader_id,partner_id)
         else:

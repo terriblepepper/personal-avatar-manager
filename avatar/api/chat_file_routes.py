@@ -110,11 +110,7 @@ def files(conversation_id: str, request: Request, user=Depends(current_user)):
         'temporary':{'type':'boolean','default':False}}}}}}})
 async def upload(conversation_id: str, request: Request, user=Depends(current_user)):
     files = request.app.state.chat.chat_files
-    def require_editable():
-        with files.database.connect() as db:
-            files.session(db,user['id'],conversation_id,editable=True)
-
-    await asyncio.to_thread(require_editable)
+    await asyncio.to_thread(files.require_editable, user['id'], conversation_id)
     try:
         form = await UploadParser(request.headers, request.stream(), max_fields=1,
                                   file_limit=lambda _: validation.MAX_CHAT_UPLOAD).parse()
@@ -144,8 +140,7 @@ def download(conversation_id: str, file_id: str, request: Request, user=Depends(
     service=request.app.state.chat.chat_files
 
     def resolve():
-        with service.database.connect() as db:
-            row=service.owned(db,user['id'],conversation_id,file_id)
+        row = service.require_owned(user['id'], conversation_id, file_id)
         path=service.directory.path(row['user_id'],row['conversation_id'],file_id+'.blob')
         if not path.is_file():
             raise HTTPException(404,'会话原件不存在')
@@ -183,16 +178,19 @@ def remove(conversation_id: str, file_id: str, request: Request, user=Depends(cu
 async def promote(conversation_id: str, file_id: str, body: PromoteFile, request: Request, user=Depends(current_user)):
     chat=request.app.state.chat
     lease = None
+    owner = None
     def acquire():
-        nonlocal lease
-        with chat.service.database.connect() as db:chat.chat_files.owned(db,user['id'],conversation_id,file_id)
-        lease = chat.memory.acquire(conversation_id)
+        nonlocal lease, owner
+        row = chat.chat_files.require_owned(user['id'], conversation_id, file_id)
+        owner = row['user_id']
+        lease = chat.memory.acquire(conversation_id, owner=owner)
     try:
         await upload_work(acquire)
         result=await chat.chat_files.promote(user,conversation_id,file_id,body.caption,body.visibility,body.folder,body.new_name)
         return {**result,'items':await asyncio.to_thread(chat.chat_files.list,user['id'],conversation_id)}
     finally:
-        if lease is not None:await upload_work(chat.memory.release,conversation_id,lease)
+        if lease is not None:
+            await upload_work(chat.memory.release, conversation_id, lease, owner=owner)
 
 
 # 职责：约束纯文本模型兜底使用的用户文件说明，不能伪造解析结果。

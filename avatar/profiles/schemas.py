@@ -9,7 +9,7 @@ from avatar.accounts.schemas import normalize_student_id
 from avatar.contracts.profile_fields import FIELD_NAMES, FIXED_PUBLIC_FIELDS
 from avatar.core.revisions import ModifiedAt
 from avatar.files.library.attachments import AttachmentRef
-from avatar.protocols.identity.acs import AcsInput
+from avatar.contracts.acs import AcsInput
 
 
 # 普通文本与既有结构化数组兼容；编辑器不要求用户输入 JSON，旧调用者仍可保留原数组。

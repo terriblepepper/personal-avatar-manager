@@ -1,23 +1,18 @@
 """PostgreSQL task state, exact command receipts and AMP outcomes for the system AIP."""
 import asyncio
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 import json
 import logging
 import time
 from uuid import uuid4
 
-import psycopg
 from wit.acps.aip import AipContext
 from wit.acps.aip.direct import DirectRpcError
 
 from avatar.core.db import dump, now
 from avatar.core.execution import finish_on_cancel, run_blocking
-from avatar.core.postgres import Connection, WRITE_LOCK, lock_schema_transaction
 
 log = logging.getLogger(__name__)
-KEY = 'local_aic=? AND peer_aic=? AND group_id=? AND session_key=? AND task_id=?'
-COMMAND_KEY = 'local_aic=? AND peer_aic=? AND group_id=? AND command_id=?'
 TERMINAL = {'failed', 'rejected', 'completed', 'canceled'}
 
 
@@ -27,44 +22,6 @@ class ManagementTaskError(ValueError):
     def __init__(self, code, message):
         self.code, self.message = code, message
         super().__init__(message)
-
-
-def initialize_system_tasks(db):
-    migrated = db.execute("SELECT to_regclass('avatar_system_write_system_management_tasks') IS NOT NULL").fetchone()[0]
-    if not migrated:
-        db.execute("""CREATE TABLE IF NOT EXISTS system_management_tasks(
-            local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
-            session_key TEXT NOT NULL, session_id TEXT NOT NULL, task_id TEXT NOT NULL,
-            command_id TEXT NOT NULL, document TEXT NOT NULL, deadline DOUBLE PRECISION,
-            PRIMARY KEY(local_aic,peer_aic,group_id,session_key,task_id),
-            UNIQUE(local_aic,peer_aic,group_id,session_key,command_id))""")
-        db.execute("""CREATE TABLE IF NOT EXISTS system_management_continuations(
-            local_aic TEXT NOT NULL, peer_aic TEXT NOT NULL, group_id TEXT NOT NULL,
-            session_key TEXT NOT NULL, task_id TEXT NOT NULL, command_id TEXT NOT NULL,
-            PRIMARY KEY(local_aic,peer_aic,group_id,session_key,command_id),
-            FOREIGN KEY(local_aic,peer_aic,group_id,session_key,task_id)
-                REFERENCES system_management_tasks ON DELETE CASCADE)""")
-        db.execute("ALTER TABLE system_management_tasks ADD COLUMN IF NOT EXISTS finished_at TIMESTAMPTZ")
-    # Older WIT imports kept the original command history but omitted its skill lock.
-    db.execute("""UPDATE system_management_tasks SET document=jsonb_set(document::jsonb, '{_skill}',
-        document::jsonb#>'{commandHistory,0,commandParams,skillId}')::text
-        WHERE document::jsonb->'_skill' IS NULL AND document::jsonb#>>'{commandHistory,0,command}'='start'
-        AND jsonb_typeof(document::jsonb#>'{commandHistory,0,commandParams,skillId}')='string'""")
-    db.execute("""UPDATE system_management_tasks
-        SET finished_at=COALESCE((document::jsonb->'status'->>'stateChangedAt')::timestamptz,CURRENT_TIMESTAMP)
-        WHERE finished_at IS NULL AND document::jsonb->'status'->>'state' IN ('completed','canceled','failed','rejected')""")
-    if migrated:
-        return
-    db.execute("""CREATE INDEX IF NOT EXISTS system_management_expiry ON system_management_tasks(local_aic,finished_at)
-        WHERE finished_at IS NOT NULL""")
-    db.execute("""CREATE TABLE IF NOT EXISTS system_management_receipts(
-        local_aic TEXT NOT NULL,peer_aic TEXT NOT NULL,group_id TEXT NOT NULL,command_id TEXT NOT NULL,
-        session_key TEXT NOT NULL,task_id TEXT NOT NULL,operation TEXT NOT NULL,wire TEXT,response TEXT,
-        pending_outcome TEXT,PRIMARY KEY(local_aic,peer_aic,group_id,command_id),
-        FOREIGN KEY(local_aic,peer_aic,group_id,session_key,task_id)
-        REFERENCES system_management_tasks ON DELETE CASCADE)""")
-    db.execute("""CREATE INDEX IF NOT EXISTS system_management_receipt_task
-        ON system_management_receipts(local_aic,peer_aic,group_id,session_key,task_id)""")
 
 
 def fault(code, message):
@@ -107,20 +64,9 @@ def set_answer(document, prompt, data):
     set_status(document, 'awaiting-completion')
 
 
-def save(db, key, document, deadline=None, *, active=None):
-    finished = document['sentAt'] if document['status']['state'] in TERMINAL else None
-    condition = KEY
-    values = (dump(document), deadline, finished, *key)
-    if active is not None:
-        condition += " AND document::jsonb->>'_active'=? AND document::jsonb#>>'{status,state}' IN ('accepted','working')"
-        values += (active,)
-    return db.execute(f'UPDATE system_management_tasks SET document=?,deadline=?,finished_at=? WHERE {condition}',
-                      values).rowcount == 1
-
-
 class SystemTaskStore:
-    def __init__(self, management, aic, audit, authorization):
-        self.service, self.database = management, management.database
+    def __init__(self, management, aic, audit, authorization, *, repository):
+        self.service, self.repository = management, repository
         self.aic, self.audit, self.authorization = aic, audit, authorization
         self.lock = asyncio.Lock()
         self.workers = {}
@@ -128,18 +74,7 @@ class SystemTaskStore:
         self.closed = False
 
     def _acquire(self):
-        # A second listener must not recover the first listener's live workers.
-        pool = getattr(self.database, 'service_pool', None) or self.database.pool
-        owner = psycopg.connect(pool.conninfo, autocommit=True)
-        try:
-            locked = owner.execute("SELECT pg_try_advisory_lock(hashtextextended(current_schema() || %s,0))",
-                                   ('/system-management/' + self.aic,)).fetchone()[0]
-            if not locked:
-                raise RuntimeError('该系统身份的任务管理器已运行')
-        except BaseException:
-            owner.close()
-            raise
-        self.owner = owner
+        self.owner = self.repository.acquire()
 
     async def open(self):
         try:
@@ -160,28 +95,15 @@ class SystemTaskStore:
             except Exception as error:
                 log.warning('系统任务维护待重试（%s）', type(error).__name__)
 
-    @contextmanager
     def _transaction(self, *, write=False):
-        # Loss of the session lock must also fence every write by this owner.
-        with self.owner.transaction():
-            if write:
-                lock_schema_transaction(self.owner, WRITE_LOCK)
-            yield Connection(self.owner, self.database.metadata, self.database.compile_static)
+        return self.repository.transaction(self.owner, write=write)
 
     def _lookup(self, scope, session, task_id, command_id):
         with self._transaction() as db:
-            receipt = db.execute(f'SELECT wire,response FROM system_management_receipts WHERE {COMMAND_KEY}',
-                                 (*scope, command_id)).fetchone()
-            rows = db.execute("""SELECT session_key, document, deadline FROM system_management_tasks
-                WHERE local_aic=? AND peer_aic=? AND group_id=? AND task_id=? AND (session_key=? OR session_id=?)""",
-                (*scope, task_id, session, session)).fetchall()
-            if len(rows) > 1:
-                raise fault(-32602, '请明确指定原任务会话')
-            row = rows[0] if rows else None
-            legacy = not receipt and db.execute(f"""SELECT 1 FROM system_management_tasks WHERE {COMMAND_KEY}
-                UNION ALL SELECT 1 FROM system_management_continuations WHERE {COMMAND_KEY} LIMIT 1""",
-                (*scope, command_id, *scope, command_id)).fetchone()
-            return receipt, row, legacy
+            receipt, rows, legacy = self.repository.lookup(db, scope, session, task_id, command_id)
+        if len(rows) > 1:
+            raise fault(-32602, '请明确指定原任务会话')
+        return receipt, rows[0] if rows else None, legacy
 
     def _admit(self, key, document, command, previous_active):
         action = command['command']
@@ -190,43 +112,34 @@ class SystemTaskStore:
         deadline = time.time() + 120 if state in ('accepted', 'working') else None
         with self._transaction(write=True) as db:
             if action == 'start':
-                db.execute("""INSERT INTO system_management_tasks(local_aic,peer_aic,group_id,session_key,task_id,
-                    session_id,command_id,document,deadline) VALUES(?,?,?,?,?,?,?,?,?)""",
-                    (*key, document['sessionId'], command['id'], dump(document), deadline))
+                self.repository.insert_task(db, key, document, command['id'], deadline)
             else:
-                save(db, key, document, deadline)
+                self.repository.save_task(db, key, document, deadline)
                 if action == 'continue':
-                    db.execute("""INSERT INTO system_management_continuations(local_aic,peer_aic,group_id,
-                        session_key,task_id,command_id) VALUES(?,?,?,?,?,?)""", (*key, command['id']))
-            db.execute("""INSERT INTO system_management_receipts(local_aic,peer_aic,group_id,session_key,
-                task_id,command_id,operation,wire,response,pending_outcome) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (*key, command['id'], action, command_wire(command), dump(result), state if state in TERMINAL else None))
+                    self.repository.add_continuation(db, key, command['id'])
+            self.repository.add_receipt(db, key, command['id'], action, command_wire(command), dump(result),
+                                        state if state in TERMINAL else None)
             if previous_active:
-                db.execute(f"UPDATE system_management_receipts SET pending_outcome='canceled' WHERE {COMMAND_KEY}",
-                           (*key[:3], previous_active))
+                self.repository.set_outcome(db, 'canceled', key[:3], previous_active)
         return result
 
     def _write_turn(self, key, document, outcome=None):
         state = document['status']['state']
         deadline = time.time() + 300 if state == 'awaiting-completion' else time.time() + 120 if state == 'working' else None
         with self._transaction(write=True) as db:
-            if not save(db, key, document, deadline, active=document['_active']):
+            if not self.repository.save_task(db, key, document, deadline, active=document['_active']):
                 return False
             if outcome:
-                db.execute(f'UPDATE system_management_receipts SET pending_outcome=? WHERE {COMMAND_KEY}',
-                           (outcome, *key[:3], document['_active']))
+                self.repository.set_outcome(db, outcome, key[:3], document['_active'])
         return True
 
     def _pending(self, key=None):
         with self._transaction() as db:
-            condition = KEY if key else 'local_aic=?'
-            return [dict(row) for row in db.execute(f"""SELECT * FROM system_management_receipts
-                WHERE {condition} AND pending_outcome IS NOT NULL ORDER BY command_id""", key or (self.aic,))]
+            return self.repository.pending(db, key)
 
     def _acknowledge(self, row):
         with self._transaction(write=True) as db:
-            db.execute(f'UPDATE system_management_receipts SET pending_outcome=NULL WHERE {COMMAND_KEY} AND pending_outcome=?',
-                       (row['local_aic'], row['peer_aic'], row['group_id'], row['command_id'], row['pending_outcome']))
+            self.repository.acknowledge(db, row)
 
     async def _flush(self, key=None):
         for row in await run_blocking(self._pending, key):
@@ -262,6 +175,10 @@ class SystemTaskStore:
         effective = command
         if document and action != 'start':
             original = document.get('_skill')
+            if '_skill' not in document:
+                first = next(iter(document.get('commandHistory', ())), {})
+                if first.get('command') == 'start':
+                    original = (first.get('commandParams') or {}).get('skillId')
             supplied = (command.get('commandParams') or {}).get('skillId')
             if supplied is not None and supplied != original:
                 raise fault(-32009, '不可修改原任务技能')
@@ -365,9 +282,7 @@ class SystemTaskStore:
 
     def _recover(self, restart):
         with self._transaction(write=True) as db:
-            rows = db.execute("""SELECT * FROM system_management_tasks WHERE local_aic=? AND finished_at IS NULL
-                AND (deadline<=? OR (?=1 AND document::jsonb->'status'->>'state' IN ('accepted','working')))""",
-                (self.aic, time.time(), restart)).fetchall()
+            rows = self.repository.recoverable(db, time.time(), restart)
             for row in rows:
                 document = json.loads(row['document'])
                 key = tuple(row[col] for col in ('local_aic', 'peer_aic', 'group_id', 'session_key', 'task_id'))
@@ -376,28 +291,20 @@ class SystemTaskStore:
                 state = document['status']['state']
                 if state in TERMINAL:
                     continue
-                if db.execute(f'SELECT 1 FROM system_management_receipts WHERE {KEY} AND pending_outcome IS NOT NULL',
-                              key).fetchone():
+                if self.repository.has_unacknowledged(db, key):
                     continue
                 reason = '平台服务已中断，请重新发起任务' if state in ('accepted', 'working') else '等待 Leader 确认超时'
                 set_status(document, 'failed', reason)
-                save(db, key, document)
+                self.repository.save_task(db, key, document)
                 outcome = 'interrupted' if state in ('accepted', 'working') else 'failed'
                 if active := document.get('_active'):
-                    db.execute(f'UPDATE system_management_receipts SET pending_outcome=? WHERE {COMMAND_KEY}',
-                               (outcome, *key[:3], active))
+                    self.repository.set_outcome(db, outcome, key[:3], active)
                 else:
                     # Legacy rows retain the start ID only, which could recur in another session.
                     original = {'id': row['command_id'], 'command': 'start', 'taskId': row['task_id'],
                                 'sessionId': row['session_id']}
-                    db.execute("""INSERT INTO system_management_receipts(local_aic,peer_aic,group_id,session_key,
-                        task_id,command_id,operation,wire,pending_outcome) VALUES(?,?,?,?,?,?,'start',?,?)""",
-                        (*key, uuid4().hex, command_wire(original), outcome))
-            db.execute("""DELETE FROM system_management_tasks t WHERE local_aic=?
-                AND finished_at < CURRENT_TIMESTAMP-INTERVAL '30 days'
-                AND NOT EXISTS(SELECT 1 FROM system_management_receipts r WHERE r.local_aic=t.local_aic
-                    AND r.peer_aic=t.peer_aic AND r.group_id=t.group_id AND r.session_key=t.session_key
-                    AND r.task_id=t.task_id AND r.pending_outcome IS NOT NULL)""", (self.aic,))
+                    self.repository.add_receipt(db, key, uuid4().hex, 'start', command_wire(original), None, outcome)
+            self.repository.prune(db)
 
     async def maintain(self, *, restart=False):
         async with self.lock:

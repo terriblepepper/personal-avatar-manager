@@ -11,12 +11,14 @@ from tests.support import current_user_id, fake_dns
 def test_platform_default_needs_original_vault_key(pg_database):
     from avatar.core.db import dump, now
     from avatar.models.model_config import SecretVault
+    from avatar.models.repository import save_default_configuration
 
     vault = SecretVault(pg_database.data_dir, pg_database)
     with pg_database.connect(write=True) as db:
-        db.execute("INSERT INTO platform_model_defaults VALUES('llm',?,?)",
-                   (dump({'model': 'test', 'base_url': 'https://example.test/v1',
-                          'encrypted_key': vault.encrypt('fixture-secret')}), now()))
+        save_default_configuration(db, 'llm', dump({
+            'model': 'test', 'base_url': 'https://example.test/v1',
+            'encrypted_key': vault.encrypt('fixture-secret'),
+        }), now())
     key_file = pg_database.data_dir / 'model-secrets.key'
     key_file.unlink()
     with pytest.raises(RuntimeError, match='主密钥缺失'):
@@ -337,6 +339,7 @@ def test_model_direct_first_fallback_never_replays_submitted_requests():
 
 
 def test_unknown_capabilities_allow_correction_but_metadata_locks(context):
+    from avatar.core.database_access import account_database_access
     from avatar.models.capabilities import automatic,remember
     app,user,_=context
     uid=current_user_id(user)
@@ -346,11 +349,13 @@ def test_unknown_capabilities_allow_correction_but_metadata_locks(context):
         assert corrected['vision_enabled'] and corrected['capability_status']=='unknown'
         assert automatic(db,uid,corrected)['vision_enabled']
         assert automatic(db,uid,{**config,'multimodal_enabled':True},embedding=True)['multimodal_enabled']
-    remember(app.state.database,uid,config,[{'id':'custom-vision','vision':False,'audio':False,'input_modalities':['text'],'source':'api','category':'text','chat_compatible':True}],on_change=app.state.service.models.on_change)
+    with account_database_access(uid):
+        remember(app.state.database,uid,config,[{'id':'custom-vision','vision':False,'audio':False,'input_modalities':['text'],'source':'api','category':'text','chat_compatible':True}],on_change=app.state.service.models.on_change)
     with app.state.database.connect() as db:
         locked=automatic(db,uid,config)
         assert not locked['vision_enabled'] and locked['capability_status']=='confirmed'
-    remember(app.state.database,uid,config,[{'id':'custom-vision','vision':True,'audio':False,'input_modalities':['text','image'],'source':'api','category':'multimodal','chat_compatible':True}],on_change=app.state.service.models.on_change)
+    with account_database_access(uid):
+        remember(app.state.database,uid,config,[{'id':'custom-vision','vision':True,'audio':False,'input_modalities':['text','image'],'source':'api','category':'multimodal','chat_compatible':True}],on_change=app.state.service.models.on_change)
     with app.state.database.connect() as db:assert automatic(db,uid,{**config,'vision_enabled':False})['vision_enabled']
     response=user.put('/api/me/model-settings',json={'model_config_input':{'provider':'custom','base_url':'https://gateway.example/v1','model':'manual-only','api_key':'local','vision_enabled':True}})
     assert response.status_code==200,response.text

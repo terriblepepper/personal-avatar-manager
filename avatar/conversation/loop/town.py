@@ -8,10 +8,12 @@ from fastapi import HTTPException
 from avatar.conversation.loop.entry_tools import bind_entry_tools, EntryToolContext
 from avatar.conversation.loop.runtime import restore_files
 from avatar.conversation.loop.public_materials import bind_public_material_tools
+from avatar.contracts.db import AccountScope
 from avatar.core.execution import run_blocking
 from avatar.files.conversation.resources import scan_input, validate_output
 from avatar.files.conversation.session_files import DOCUMENT_SUFFIXES, SessionFiles
 from avatar.files.library.delivery import SavedMaterials
+from avatar.files.repository import FilesRepository
 from avatar.sandbox.tool import AtomicSandbox
 
 
@@ -103,12 +105,11 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
     materials = SavedMaterials(chat.service.attachments,owner)
 
     def public_input(identifier,maximum,keep):
-        with materials.database.connect() as db:
-            row = db.execute("""SELECT filename,size,sha256 FROM attachments WHERE id=? AND user_id=?
-                AND visibility='public' AND saved_at IS NOT NULL FOR SHARE""",(identifier,owner)).fetchone()
+        with materials.database.write(AccountScope(owner)) as db:
+            row = FilesRepository.published_attachment(db, owner, identifier, lock=True)
             if not row:
                 raise HTTPException(409,'沙箱公开原件的授权已变化')
-            source = materials.attachments.directory.new(owner,identifier+'.blob')
+            source = materials.attachments.directory.path(owner,identifier+'.blob')
             with source.open('rb') as stream:
                 result = scan_input(stream,maximum,keep=keep,expected=row['sha256'],cache=workspace.digests)
             if result[1]!=row['size']:
@@ -119,10 +120,8 @@ async def bind_town_tools(chat, model, actor, caller, conversation, path, store,
         wanted = allowed().intersection(identifiers)
         inputs = workspace.sandbox_inputs()
         if wanted:
-            with materials.database.connect() as db:
-                for row in db.execute("""SELECT id,filename FROM attachments WHERE id=ANY(?::text[]) AND user_id=?
-                    AND visibility='public' AND saved_at IS NOT NULL""",
-                    (list(wanted),owner)):
+            with materials.database.read(AccountScope(owner)) as db:
+                for row in FilesRepository.published_attachment_catalog(db, owner, sorted(wanted)):
                     fid = row['id']
                     inputs[fid] = {'path':f"inputs/{fid}/{row['filename']}",'scan':lambda maximum,keep,fid=fid:public_input(fid,maximum,keep)}
         return inputs

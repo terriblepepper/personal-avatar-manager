@@ -6,6 +6,7 @@ import json
 from pathlib import Path, PurePosixPath
 import uuid
 from fastapi import HTTPException
+from avatar.contracts.db import AccountScope
 from avatar.core.db import now
 from avatar.files.uploads.validation import TYPES, is_zip_archive
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
@@ -13,6 +14,8 @@ from avatar.files.uploads.buffer import store_word_pdf, upload_buffer, upload_wo
 from avatar.files.word_pdfs import WORD_SUFFIXES
 from avatar.files.library.folders import validate_path, with_folder_caption
 from avatar.files.library.public import PublicMaterials
+from avatar.files.repository import FilesRepository
+from avatar.files.library_repository import attachment_page, folder_page
 from avatar.files.parsing.images import jpeg_bytes
 
 OUTPUT_TYPES = {**TYPES, '.zip': 'application/zip'}
@@ -84,10 +87,8 @@ def scan_input(stream, maximum, *, keep=False, expected=None, cache=None):
     return digest, size, data
 
 
-def reference_count(db, conversation_id):
-    return db.execute("""SELECT count(*) FROM chat_files
-        WHERE conversation_id=? AND referenced=1 AND origin!='attachment'
-        AND (expires_at IS NULL OR avatar_utc_time(expires_at)>CURRENT_TIMESTAMP)""",(conversation_id,)).fetchone()[0]
+def reference_count(db, user_id, conversation_id):
+    return FilesRepository.chat_reference_count(db, user_id, conversation_id)
 
 
 # 职责：校验沙箱回传的新文件，路径只用于命名，宿主保存路径始终由服务端 UUID 决定。
@@ -111,63 +112,30 @@ class ConversationResources:
         validate_path(folder,root=True)
         prefix=folder+'/' if folder else ''
         limit=100 if recursive else 10
-        file_path="coalesce(nullif(a.relative_path,''),a.filename)"
-        with self.database.connect() as db:
-            self.session(db,user_id,conversation_id)
-            items=[]
-            folder_count=0
-            if not search and not recursive:
-                children="""FROM material_folders WHERE user_id=? AND starts_with(path,?) AND path<>?
-                    AND strpos(substr(path,?),'/')=0"""
-                args=(user_id,prefix,folder,len(prefix)+1)
-                folder_count=db.execute("SELECT count(*) "+children,args).fetchone()[0]
-                if offset<folder_count:
-                    directories=db.execute(f"""SELECT d.path,d.caption,count(a.id) AS count,coalesce(sum(a.size),0) AS size
-                        FROM (SELECT path,caption {children} ORDER BY path LIMIT ? OFFSET ?) d
-                        LEFT JOIN attachments a ON a.user_id=? AND starts_with({file_path},d.path||'/')
-                        GROUP BY d.path,d.caption ORDER BY d.path""",(*args,limit,offset,user_id))
-                    items=[{'id':'folder:'+row['path'],'filename':row['path'][len(prefix):],
-                        'path':row['path'],'source':'folder','description':row['caption'],
-                        'count':row['count'],'size':row['size']} for row in directories]
-            args=[user_id]
-            predicate='FROM attachments a WHERE a.user_id=?'
-            if search:
-                predicate+=f""" AND strpos(avatar_file_search_key(concat_ws(' ',{file_path},a.caption,
-                    coalesce(a.animation_metadata::jsonb->>'title',''),(
-                        SELECT string_agg(tag,' ' ORDER BY ord) FROM jsonb_array_elements_text(
-                            CASE WHEN jsonb_typeof(a.animation_metadata::jsonb->'tags')='array'
-                                 THEN a.animation_metadata::jsonb->'tags' ELSE '[]'::jsonb END
-                        ) WITH ORDINALITY tags(tag,ord)
-                    ))),avatar_file_search_key(?))>0"""
-                args.append(search)
-            else:
-                predicate+=f' AND starts_with({file_path},?)'
-                args.append(prefix)
-                if not recursive:
-                    predicate+=f" AND strpos(substr({file_path},?),'/')=0"
-                    args.append(len(prefix)+1)
-            file_count=db.execute('SELECT count(*) '+predicate,args).fetchone()[0]
-            if len(items)<limit and max(0,offset-folder_count)<file_count:
-                rows=db.execute(f"""SELECT a.id,a.filename,a.relative_path,a.sha256,a.content_type,a.animation_metadata,
-                    a.size,a.caption AS description,a.created_at,'profile' AS source,EXISTS(
-                        SELECT 1 FROM chat_files f WHERE f.conversation_id=? AND f.sha256=a.sha256
-                            AND (f.expires_at IS NULL OR avatar_utc_time(f.expires_at)>CURRENT_TIMESTAMP)
-                    ) AS already_referenced {predicate}
-                    ORDER BY a.created_at DESC,a.id LIMIT ? OFFSET ?""",
-                    (conversation_id,*args,limit-len(items),max(0,offset-folder_count)))
-                for row in rows:
-                    item=dict(row)
-                    item.update(json.loads(item.pop('animation_metadata')))
-                    items.append(item)
+        with self.database.read(AccountScope(user_id)) as db:
+            scope = self.session(db, user_id, conversation_id)
+            folder_count, directories = (0, []) if search or recursive else folder_page(
+                db, user_id, folder, prefix, offset, limit,
+            )
+            items = [{'id': 'folder:' + row['path'], 'filename': row['path'][len(prefix):],
+                      'path': row['path'], 'source': 'folder', 'description': row['caption'],
+                      'count': row['count'], 'size': row['size']} for row in directories]
+            file_count, rows = attachment_page(
+                db, user_id, scope['user_id'], conversation_id, search, recursive, prefix,
+                max(0, offset - folder_count), limit - len(items),
+            )
+            for item in rows:
+                item.update(json.loads(item.pop('animation_metadata')))
+                items.append(item)
         return {'items':items,'total':folder_count+file_count,'offset':offset,'limit':limit,'folder':folder}
 
     # 将已保存资料复制为当前会话的独立附件，源资料与会话副本各自管理。
     async def reference(self,user,conversation_id,source,identifier,*,temporary=False):
         def source_row():
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(user['id'])) as db:
                 self.session(db,user['id'],conversation_id,editable=True)
                 if source=='profile':
-                    row=db.execute("SELECT * FROM attachments WHERE id=? AND user_id=?",(identifier,user['id'])).fetchone()
+                    row=FilesRepository.attachment(db, user['id'], identifier)
                     directory=self.attachments.directory
                 elif source=='chat':raise HTTPException(422,'会话临时文件不属于资料库，请先转存为独立资料文件')
                 else:raise HTTPException(422,'文件来源无效')
@@ -178,7 +146,7 @@ class ConversationResources:
         row,directory=await upload_work(source_row)
         # 原件只按数据库 ID 定位；复制前验证大小及 SHA-256。
         try:
-            path = directory.new(user['id'],row['id']+'.blob')
+            path = directory.path(user['id'], row['id'] + '.blob')
             original = path.open('rb')
         except FileNotFoundError:
             raise HTTPException(404,'源文件已删除') from None
@@ -206,7 +174,7 @@ class ConversationResources:
                     existing=self.owned(db,user_id,conversation_id,item['id'])
                     if existing['sha256']!=source['sha256'] or existing['filename']!=source['filename']:
                         raise HTTPException(409,'已有会话副本已改变，请重试')
-                    try:actual,_=original_hashes(self.attachments.directory.new(user_id,source['id']+'.blob'),source['size'])
+                    try:actual,_=original_hashes(self.attachments.directory.path(user_id, source['id'] + '.blob'),source['size'])
                     except FileNotFoundError:raise HTTPException(410,'公开资料原件已删除') from None
                     if actual!=source['sha256']:raise HTTPException(409,'公开资料原件校验失败，文件未发送')
                     continue
@@ -224,7 +192,7 @@ class ConversationResources:
                 with os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as stream:
                     paths.append(path)
                     if source:
-                        original=self.attachments.directory.new(user_id,source['id']+'.blob')
+                        original=self.attachments.directory.path(user_id, source['id'] + '.blob')
                         try:sha,md5=original_hashes(original,size,stream)
                         except FileNotFoundError:raise HTTPException(410,'公开资料原件已删除') from None
                         if sha!=source['sha256']:raise HTTPException(409,'公开资料原件校验失败，文件未发送')
@@ -238,13 +206,16 @@ class ConversationResources:
                     encoded=jpeg_bytes(path);preview=path.with_suffix('.jpg')
                     with os.fdopen(os.open(preview,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'wb') as stream:
                         paths.append(preview);stream.write(encoded)
-                db.execute('''INSERT INTO chat_files(id,user_id,conversation_id,filename,content_type,size,extracted_text,
-                    extraction_status,created_at,origin,expires_at,animation_metadata,animation_digest,generated_message_id,
-                    referenced,source_label,sha256,md5,description)
-                    VALUES(?,?,?,?,?,?,'','rag_pending',?,?,datetime('now','+7 days'),?,?,?,0,?,?,?,?)''',
-                    (identifier,storage_owner,conversation_id,item['filename'],mime,size,now(),'reference' if source else 'generated',
-                     metadata,digest,message_id,'公开资料原件' if source else '分身生成',sha,md5 if source else '',
-                     source['caption'] if source else ''))
+                FilesRepository.store_chat_file(
+                    db, identifier=identifier, owner=storage_owner, conversation=conversation_id,
+                    filename=item['filename'], mime=mime, size=size, status='rag_pending', created=now(),
+                    origin='reference' if source else 'generated', description=source['caption'] if source else '',
+                    source_label='公开资料原件' if source else '分身生成', sha=sha, md5=md5 if source else '',
+                    referenced=False, metadata=metadata, animation_digest=digest, message_id=message_id,
+                    expiring=True,
+                )
+                if self.attachments.register_file:
+                    self.attachments.register_file(db, storage_owner, 'chat', identifier)
             yield paths
         except BaseException:
             for path in paths:path.unlink(missing_ok=True)

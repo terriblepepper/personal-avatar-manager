@@ -21,7 +21,7 @@ let sequence=0
 async function load() {
   const ticket=++sequence
   try {
-    const result=await request<{items:Job[];total:number;offset:number}>(`/records/${props.collection}?`+new URLSearchParams({scope:'admin',offset:String(offset.value),search:search.value}))
+    const result=await request<{items:Job[];total:number;offset:number}>(`/admin/records/${props.collection}?`+new URLSearchParams({offset:String(offset.value),search:search.value}))
     if(ticket!==sequence)return
     rows.value=result.items;offset.value=result.offset;total.value=result.total
     const ineligible=new Set(result.items.filter(job=>!deletable(job)).map(job=>job.id))
@@ -49,7 +49,7 @@ async function remove(ids:string[]|'all') {
   ], async () => {
   busy.value=true
   try {
-    await request(`/records/${props.collection}/delete`,'POST',ids==='all'?{all:true}:{ids})
+    await request(`/admin/records/${props.collection}/delete`,'POST',ids==='all'?{all:true}:{ids})
     selected.value=ids==='all'?[]:selected.value.filter(id=>!ids.includes(id))
     await load()
     ElMessage.success('记录已删除')

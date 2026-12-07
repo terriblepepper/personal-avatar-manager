@@ -15,10 +15,15 @@ from fastapi.testclient import TestClient
 from avatar.runtime.schema import install_schema
 from avatar.accounts.auth import issue_session
 from avatar.accounts.management import AccountManagement
-from avatar.core.chat_messages import ensure_user_table, message_query
+from avatar.core.database_access import account_database_access
+from avatar.core.db_session import PostgresSession
+from avatar.conversation.message_repository import insert_message
 from avatar.core.db import now
 from avatar.accounts.schemas import Credentials
-from avatar.profiles.entity_lifecycle import EntityLifecycleService, remap_identity
+from avatar.conversation.identity_repository import ConversationIdentityRepository
+from avatar.profiles.entity_lifecycle import EntityLifecycleService
+from avatar.profiles.repository import ProfileRepository
+from avatar.protocols.registration.lifecycle import RegistrationLifecycle
 from avatar.protocols.registration.base import RegistrationPending
 from avatar.protocols.registration.entity import entity_identity_paths
 from avatar.runtime.worker import ProvisionWorker
@@ -32,12 +37,13 @@ def register_auth_user(client, **values):
     return client.post('/api/auth/register', json={'username': 'newstudent', 'password': 'password123', 'student_id': '20269999', 'email': 'new@example.com', **values})
 
 
-def assert_user_message_table(db, user_id):
-    table = 'chat_messages_u_' + hashlib.sha256(user_id.encode()).hexdigest()[:24]
-    mapping = db.execute('SELECT table_name, to_regclass(table_name) FROM chat_message_tables WHERE user_id=?',
-                         (user_id,)).fetchone()
-    assert mapping is not None and mapping[0] == mapping[1] == table
-    return table
+def assert_user_message_partition(db, user_id):
+    rows = db.raw.execute("EXPLAIN (FORMAT JSON) SELECT id FROM chat_messages WHERE user_id=%s", (user_id,))
+    plan = rows.fetchone()[0][0]['Plan']
+    relation = plan['Relation Name']
+    assert db.execute("""SELECT 1 FROM pg_inherits
+        WHERE inhparent='chat_messages'::regclass AND inhrelid=to_regclass(?)""", (relation,)).fetchone()
+    return relation
 
 
 def test_registration_contacts_normalize_unique_and_optional_phone(context):
@@ -53,7 +59,10 @@ def test_registration_contacts_normalize_unique_and_optional_phone(context):
     me = new.get('/api/auth/me').json()['user']
     assert me['email'] == 'new@example.com' and me['phone'] is None
     with app.state.database.connect() as db:
-        assert_user_message_table(db, me['id'])
+        assert db.execute(
+            "SELECT count(*) FROM pg_inherits WHERE inhparent='chat_messages'::regclass"
+        ).fetchone()[0] == 32
+        assert not db.execute('SELECT 1 FROM chat_messages WHERE user_id=?', (me['id'],)).fetchone()
 
 @pytest.mark.parametrize('identifier', ['tester', ' TESTER@EXAMPLE.COM ', '13800000001', '+86 138-0000-0001'])
 def test_login_aliases_and_shared_throttle(context, identifier):
@@ -67,8 +76,8 @@ def test_login_aliases_and_shared_throttle(context, identifier):
     assert client.post('/api/auth/login', json={'username': '13800000001', 'password': 'testpassword123'}).status_code == 429
     user_id = identity(user)['id']
     with app.state.database.connect() as db:
-        assert [row[0] for row in db.execute("""SELECT auth_attempts FROM avatar_user_data
-            WHERE user_id=? AND record_kind='account_auth_limits' AND auth_limit_kind='login_limits'""", (user_id,))] == [10]
+        assert [row[0] for row in db.execute("""SELECT attempts FROM account_auth_rate_limits
+            WHERE user_id=? AND limit_kind='login_limits'""", (user_id,))] == [10]
 
 
 def test_password_change_checks_current_csrf_invalidates_all_sessions(context):
@@ -181,14 +190,14 @@ def test_demotion_immediate_for_all_sessions_preserves_avatar(context):
     body = {'channel': 'avatar', 'conversation_id': session['id'], 'request_id': 'before-demotion', 'message': '你好'}
     uid = identity(user)['id']
     with app.state.database.connect(write=True) as db:
-        db.execute('DELETE FROM embedding_settings WHERE user_id=?', (uid,))
+        db.execute("DELETE FROM account_model_settings WHERE user_id=? AND kind='embedding'", (uid,))
     assert user.post('/api/chat/generations', json=body).status_code == 202
 
     async def answer():
         runner = app.state.generations
         jobs = await runner.claim(1)
         assert len(jobs) == 1
-        await runner.execute(jobs[0])
+        await runner.run_claim(jobs[0])
 
     asyncio.run(answer())
     assert user.get('/api/chat/generations/before-demotion').json()['state'] == 'succeeded'
@@ -240,11 +249,11 @@ def test_root_and_cli_admin_can_manage_personal_profiles(context):
     body = {'profile': {**PROFILE, 'student_id': 'ROOT-PERSONAL'}, 'last_modified_at': modified_at(root)}
     assert root.put('/api/me/profile', json=body).status_code == 200
     with app.state.database.connect() as db:
-        original_root = db.execute('SELECT id FROM users WHERE is_root=1').fetchone()[0]
-        assert_user_message_table(db, original_root)
+        original_root = db.execute('SELECT id FROM users WHERE is_root').fetchone()[0]
+        assert_user_message_partition(db, original_root)
     uid = create_admin(app.state.database, Credentials(username='local_admin', password='testpassword123'))
     with app.state.database.connect() as db:
-        assert_user_message_table(db, uid)
+        assert_user_message_partition(db, uid)
     local = TestClient(app)
     login(local, 'local_admin', 'testpassword123')
     body['profile']['student_id'] = 'CLI-PERSONAL'
@@ -254,7 +263,7 @@ def test_root_and_cli_admin_can_manage_personal_profiles(context):
     assert role(local, uid, 'user').status_code == 200
     app.state.database.initialize()
     with app.state.database.connect() as db:
-        assert db.execute('SELECT id FROM users WHERE is_root=1').fetchone()[0] == original_root
+        assert db.execute('SELECT id FROM users WHERE is_root').fetchone()[0] == original_root
 
 def test_public_registration_cannot_set_admin_or_root(context):
     app, _, root = context
@@ -303,7 +312,7 @@ def test_previously_installed_skills_are_read_only_and_hidden_from_chat(context,
     skill = previously_installed_skill
     cid = user.post('/api/conversations', json={'channel': 'assistant'}).json()['id']
     with app.state.database.connect(write=True) as db:
-        db.execute('INSERT INTO chat_session_skills(conversation_id,skill_id,authorized) VALUES(?,?,1)', (cid, skill))
+        db.execute('INSERT INTO chat_session_skills(user_id,conversation_id,skill_id,authorized) VALUES(?,?,?,TRUE)', (uid, cid, skill))
 
     assert [row['id'] for row in user.get('/api/me/skills').json()] == [skill]
     import importlib.util
@@ -352,10 +361,10 @@ def test_identity_record_batch_refuses_active_jobs_atomically(context):
     uid = identity(user)['id']
     with app.state.database.connect(write=True) as db:
         db.executemany(
-            "INSERT INTO avatar_identity_jobs(id,user_id,actor,action,expected_aic,status,created_at,updated_at) VALUES(?,?,'admin','renew','aic',?,'now','now')",
+            "INSERT INTO avatar_identity_jobs(id,user_id,actor,action,expected_aic,status,created_at,updated_at) VALUES(?,?,'admin','renew','aic',?,now(),now())",
             [(status, uid, status) for status in ('failed', 'waiting')],
         )
-    endpoint = '/api/records/identity_jobs/delete'
+    endpoint = '/api/admin/records/identity_jobs/delete'
     assert admin.post(endpoint, json={'ids': ['failed', 'waiting']}).status_code == 404
     with app.state.database.connect() as db:
         assert not db.execute("SELECT 1 FROM record_dismissals WHERE collection='identity_jobs'").fetchone()
@@ -370,7 +379,11 @@ def test_profile_scope_applies_to_every_overview_response(context):
     actor = identity(admin)
     assert any(e['user_id'] == applicant_id for e in admin.get('/api/me').json()['events'])
 
-    app.dependency_overrides[current_user] = lambda: {**actor, 'role': 'user', 'access_scope': 'profile'}
+    async def scoped_profile_session():
+        with account_database_access(actor['id']):
+            yield {**actor, 'role': 'user', 'access_scope': 'profile'}
+
+    app.dependency_overrides[current_user] = scoped_profile_session
     try:
         initial = admin.get('/api/me')
         saved = admin.put('/api/me/profile', json={
@@ -392,17 +405,21 @@ def test_demo_overview_reuses_files_and_reads_without_write_lock(context, monkey
     uid = identity(user)['id']
     service = app.state.service
     inventory = Mock(wraps=service.attachments.inventory)
-    connect = Mock(wraps=service.database.connect)
+    read = Mock(wraps=service.database.read)
+    write = Mock(wraps=service.database.write)
     monkeypatch.setattr(service.attachments, 'inventory', inventory)
-    monkeypatch.setattr(service.database, 'connect', connect)
+    monkeypatch.setattr(service.database, 'read', read)
+    monkeypatch.setattr(service.database, 'write', write)
     response = user.get('/api/me')
     assert response.status_code == 200
     assert response.json()['files'] == response.json()['profile']['files']
     assert inventory.call_count == 1
-    assert all(not call.kwargs.get('write') for call in connect.call_args_list)
-    connect.reset_mock()
-    service.overview(uid)
-    assert connect.call_count == 1
+    write.assert_not_called()
+    read.reset_mock()
+    with account_database_access(uid):
+        service.overview(uid)
+    assert read.call_count == 1
+    write.assert_not_called()
 
 
 def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch):
@@ -417,9 +434,9 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     settings = replace(app.state.settings, entity_aip_enabled=True)
     monkeypatch.setattr(service, 'provider', SimpleNamespace(mode='acps-direct', runner=SimpleNamespace(settings=settings)))
     with service.database.connect(write=True) as db:
-        db.execute('INSERT INTO oidc_identities(issuer,subject,username,user_id) VALUES(?,?,?,?)',
+        db.execute('INSERT INTO account_oidc_identities(issuer,subject,username,user_id) VALUES(?,?,?,?)',
                    (settings.oidc_issuer, 'overview-test', 'tester', uid))
-        db.execute("INSERT INTO settings(key,value) VALUES('web_app_url_template',?)",
+        db.execute("INSERT INTO system_settings(key,value) VALUES('web_app_url_template',?)",
                    ('"avatars.example.test"',))
     connect = Mock(wraps=service.database.connect)
     monkeypatch.setattr(service.database, 'connect', connect)
@@ -439,7 +456,7 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     assert register_auth_user(other).status_code == 201
     login(other, 'newstudent', 'password123')
     with service.database.connect(write=True) as db:
-        db.execute('UPDATE profile_records SET acs_document=? WHERE user_id=?',
+        db.execute('UPDATE profiles SET acs_document=? WHERE user_id=?',
                    ('{"webAppUrl":"https://lc.avatars.example.test"}', identity(other)['id']))
     replacement = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
     assert replacement.json()['document']['webAppUrl'] == 'lc-2.avatars.example.test'
@@ -473,9 +490,14 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
                               draft['acs_input'], database=service.database, web_app_url=domain)
     assert formal['webAppUrl'] == 'https://' + domain
     assert formal['endPoints'] == first
-    connect.reset_mock()
-    assert service.saved_acs({'id':uid},'draft')['document']['endPoints']==first
-    assert connect.call_count==1 and not connect.call_args.kwargs.get('write')
+    read = Mock(wraps=service.database.read)
+    write = Mock(wraps=service.database.write)
+    monkeypatch.setattr(service.database, 'read', read)
+    monkeypatch.setattr(service.database, 'write', write)
+    with account_database_access(uid):
+        assert service.saved_acs({'id':uid},'draft')['document']['endPoints']==first
+    assert read.call_count == 1
+    write.assert_not_called()
 
 
 
@@ -514,7 +536,7 @@ def test_oidc_new_account_keeps_its_own_onboarding_progress(context, monkeypatch
     settings = replace(app.state.settings, oidc_enabled=True, secure_cookie=True,
                        oidc_issuer=issuer, oidc_public_url=public_url,
                        oidc_client_id='avatar-fixture', oidc_client_secret='test-only-client-credential')
-    service = OidcService(app.state.database, settings)
+    service = OidcService(app.state.database, settings, initialize_profile=ProfileRepository.initial_draft)
     callback_url = public_url + '/api/auth/oidc/callback'
     discovery_url = issuer + '/.well-known/openid-configuration'
     endpoints = {key: issuer + '/' + name for key, name in (
@@ -610,7 +632,7 @@ def test_oidc_new_account_keeps_its_own_onboarding_progress(context, monkeypatch
         assert browser.get('/api/admin/overview').status_code == 403
         assert account['onboarding_stage'] == 'welcome'
         with app.state.database.connect() as db:
-            assert_user_message_table(db, account['id'])
+            assert_user_message_partition(db, account['id'])
         assert browser.post('/api/me/onboarding/done').status_code == 403
         assert browser.post('/api/me/onboarding/done', headers={'X-CSRF-Token': me.json()['csrf']}).status_code == 200
 
@@ -699,7 +721,7 @@ def test_profile_entry_can_finish_guide_and_open_only_the_user_manual(context):
     app, user, _ = context
     user_id = current_user_id(user)
     with app.state.database.connect(write=True) as db:
-        token, csrf, _ = issue_session(db, user_id, access_scope='profile')
+        token, csrf, _ = issue_session(PostgresSession(db.raw), user_id, access_scope='profile')
     entry = TestClient(app)
     try:
         entry.cookies.set('avatar_session', token)
@@ -716,18 +738,17 @@ def test_profile_entry_can_finish_guide_and_open_only_the_user_manual(context):
 def seed_agents(db):
     for i in range(12):
         owner = f'owner-{i:02}'
-        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,'user','1')",
+        db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,'user',now())",
                    (owner, owner, 'unused'))
-        ensure_user_table(db, owner)
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
-                      VALUES(?,?,'{}',?,'1','1','1')""",
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+                      VALUES(?,?,'{}',?,now(),now(),now())""",
                    (owner, 'DEMO-'+owner, json.dumps({'avatar_name': owner, 'bio': 'fixture-only-'+'x'*4096})))
     db.executemany("""INSERT INTO avatar_identity_jobs(id,user_id,actor,action,expected_aic,status,created_at,updated_at)
-                      VALUES(?,?,'admin',?,?,'done',?,'1')""",
-                   [('relevant','owner-11','renew','DEMO-owner-11','1'),
-                    ('retired','owner-11','unregister','DEMO-owner-11','3'),
-                    ('replaced','owner-11','register','other-aic','4'),
-                    *[(f'noise-{i}','owner-00','register','','2') for i in range(210)]])
+                      VALUES(?,?,'admin',?,?,'done',?,now())""",
+                   [('relevant','owner-11','renew','DEMO-owner-11','2026-12-01Z'),
+                    ('retired','owner-11','unregister','DEMO-owner-11','2026-12-03Z'),
+                    ('replaced','owner-11','register','other-aic','2026-12-04Z'),
+                    *[(f'noise-{i}','owner-00','register','','2026-12-02Z') for i in range(210)]])
 
 
 def test_admin_reads_require_a_full_admin_session(context):
@@ -742,7 +763,7 @@ def test_admin_reads_require_a_full_admin_session(context):
     assert [user.get(path).status_code for path in paths] == [200, 200, 200, 404]
     token = hashlib.sha256(admin.cookies['avatar_session'].encode()).hexdigest()
     with app.state.database.connect(write=True) as db:
-        db.execute("UPDATE sessions SET access_scope='profile' WHERE token=?", (token,))
+        db.execute("UPDATE account_sessions SET access_scope='profile' WHERE token=?", (token,))
     assert all(admin.get(path).status_code == 403 for path in paths)
 
 
@@ -751,7 +772,7 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     database = app.state.database
     with database.connect(write=True) as db:
         seed_agents(db)
-        db.execute("INSERT INTO settings(key,value) VALUES('unrelated','123') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+        db.execute("INSERT INTO system_settings(key,value) VALUES('unrelated','123') ON CONFLICT(key) DO UPDATE SET value=excluded.value")
     sql = []
     connect = database.connect
 
@@ -766,6 +787,15 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
             yield db
 
     monkeypatch.setattr(database, 'connect', trace)
+
+    def trace_native(query):
+        def counted(session, spec, params=()):
+            sql.append(spec.sql)
+            return query(session, spec, params)
+        return counted
+
+    for method in ('query_one', 'query_all'):
+        monkeypatch.setattr(PostgresSession, method, trace_native(getattr(PostgresSession, method)))
     def read(path):
         sql.clear()
         response = admin.get('/api/admin/'+path)
@@ -778,7 +808,7 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     settings, config = read('settings')
     assert set(settings.json()) == {'settings','environment','mode'}
     assert 'unrelated' not in settings.json()['settings']
-    assert len(config) <= 4 and all('avatar_records' not in s for s in config)
+    assert len(config) <= 4 and all('avatars' not in s for s in config)
     first, queries = read('agents/operations')
     second, _ = read('agents/operations?offset=10')
     page = second.json()
@@ -803,7 +833,7 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     monkeypatch.setattr(app.state.personal_aip, 'settings', enabled)
     with connect(write=True) as db:
         db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES('owner-00',?)", (enabled.entity_aip_port,))
-        db.execute("INSERT INTO oidc_identities(issuer,subject,user_id,username) VALUES(?, 'bound','owner-01','bound')",
+        db.execute("INSERT INTO account_oidc_identities(issuer,subject,user_id,username) VALUES(?, 'bound','owner-01','bound')",
                    (enabled.oidc_issuer,))
     active, enabled_queries = read('agents/operations')
     for row in active.json()['items']:
@@ -822,10 +852,12 @@ def test_postgres_admin_operations_preserve_pages(tmp_path, postgres_url):
         database.initialize()
         with database.connect(write=True) as db:
             seed_agents(db)
-            db.execute("UPDATE avatar_records SET acs_document=? WHERE user_id='owner-11'",
+            db.execute("UPDATE avatars SET acs_document=?,acs_version='1.1.0',environment='production' WHERE user_id='owner-11'",
                        ('{"version":"1.1.0","entityMeta":{"environment":"production"}}',))
-        state = SimpleNamespace(database=database, settings=Settings(data_dir=tmp_path,entity_aip_enabled=True),
-                                service=SimpleNamespace(provider=object()),
+        settings = Settings(data_dir=tmp_path, entity_aip_enabled=True)
+        registration = RegistrationLifecycle(database, settings=settings)
+        state = SimpleNamespace(database=database, settings=settings,
+                                service=SimpleNamespace(provider=object(), identity_registration=registration),
                                 personal_aip=SimpleNamespace(online_count=lambda: 0,
                                     operation_protocol=lambda uid, endpoint: {'endpoint':endpoint}))
         first = operations(state,'',0)
@@ -868,7 +900,7 @@ def test_review_badge_tracks_transaction_and_session(context):
     assert saved_settings['web_app_url_template'] == 'avatars.example.test'
 
     with app.state.database.connect(write=True) as db:
-        job = db.execute("UPDATE provision_jobs SET status='failed' WHERE submission_id=? RETURNING id",
+        job = db.execute("UPDATE account_provision_jobs SET status='failed' WHERE submission_id=? RETURNING id",
                          (item,)).fetchone()[0]
     retry = f'/api/admin/jobs/{job}/retry'
     assert user.post(retry).status_code == 403
@@ -916,13 +948,14 @@ def redis_socket():
 
 def test_overview_push_uses_committed_owner_scope(pg_database, redis_socket):
     from avatar.core.dispatch import Changes
+    from avatar.runtime.ops_repository import take_dispatch_batch
 
     def save_profile():
         with pg_database.connect(write=True, account_scope='overview-owner') as db:
-            db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('overview-owner','overview-owner','hash','user','2026')")
-            db.execute("INSERT INTO profile_records(user_id,draft,status,updated_at) VALUES('overview-owner','{}','draft','2026')")
+            db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('overview-owner','overview-owner','hash','user',now())")
+            db.execute("INSERT INTO profiles(user_id,draft,status,updated_at) VALUES('overview-owner','{}','draft',now())")
     async def check():
-        changes = Changes(pg_database, redis_socket, '', lambda: None)
+        changes = Changes(pg_database, redis_socket, '', lambda: None, take_batch=take_dispatch_batch)
         worker = asyncio.create_task(changes.run())
         try:
             async with asyncio.timeout(10):
@@ -1000,7 +1033,7 @@ def test_unread_count_projects_visible_events_and_follows_read_state(context):
 
     account = current_user_id(user)
     with app.state.database.connect(write=True) as db:
-        token, *_ = issue_session(db, account, access_scope='profile')
+        token, *_ = issue_session(PostgresSession(db.raw), account, access_scope='profile')
     assert user.get(path, headers={'cookie': 'avatar_session=' + token}).status_code == 403
 
     # Lower sequence IDs can commit after higher IDs in different transactions.
@@ -1051,8 +1084,7 @@ def owner(tmp_path, pg_database):
     timestamp = now()
     with pg_database.connect(write=True) as db:
         db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES('owner','owner','unused','user',?)", (timestamp,))
-        ensure_user_table(db, 'owner')
-        db.execute("""INSERT INTO avatar_records(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
+        db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                       VALUES('owner','old-aic','{}','{}',?,?,?)""", (timestamp, timestamp, timestamp))
     identity = entity_identity_paths(tmp_path, 'owner').root
     identity.parent.mkdir(parents=True)
@@ -1156,7 +1188,10 @@ def test_identity_retries_startup_without_replaying_interrupted_renewal(owner, m
     from unittest.mock import Mock
     database, _, settings = owner
     maintainer = AsyncMock()
-    service = EntityLifecycleService(database, settings, runner=object(), maintainer=maintainer)
+    service = EntityLifecycleService(
+        database, settings, RegistrationLifecycle(database, settings=settings),
+        ConversationIdentityRepository(), runner=object(), maintainer=maintainer,
+    )
     job = service.enqueue({'id':'owner','username':'owner'}, 'owner', 'renew')
     with database.connect(write=True) as db:
         db.execute("UPDATE avatar_identity_jobs SET status='running' WHERE id=?", (job['id'],))
@@ -1198,17 +1233,23 @@ def test_unregister_waits_for_local_cleanup_and_resumes_without_remote_call(owne
     (other / 'keep').write_text('original')
     identity.symlink_to(other, target_is_directory=True)
     maintainer = AsyncMock(return_value={})
-    service = EntityLifecycleService(database, settings, runner=object(), maintainer=maintainer)
+    service = EntityLifecycleService(
+        database, settings, RegistrationLifecycle(database, settings=settings),
+        ConversationIdentityRepository(), runner=object(), maintainer=maintainer,
+    )
     admin = {'id': 'owner', 'username': 'owner'}
     job = service.enqueue(admin, 'owner', 'unregister')
     assert asyncio.run(service.once())
     with database.connect() as db:
         assert db.execute('SELECT status FROM avatar_identity_jobs WHERE id=?', (job['id'],)).fetchone()[0] == 'waiting'
-        assert db.execute('SELECT identity_status FROM avatar_records').fetchone()[0] == 'retired'
+        assert db.execute('SELECT identity_status FROM avatars').fetchone()[0] == 'retired'
         assert db.execute("SELECT COUNT(*) FROM audit_events WHERE action='个人身份维护完成'").fetchone()[0] == 0
     assert (other / 'keep').read_text() == 'original'
     identity.unlink()
-    resumed = EntityLifecycleService(database, settings, runner=object(), maintainer=maintainer)
+    resumed = EntityLifecycleService(
+        database, settings, RegistrationLifecycle(database, settings=settings),
+        ConversationIdentityRepository(), runner=object(), maintainer=maintainer,
+    )
     resumed.refresh(admin, job['id'])
     assert asyncio.run(resumed.once())
     assert not asyncio.run(resumed.once())
@@ -1219,14 +1260,18 @@ def test_unregister_waits_for_local_cleanup_and_resumes_without_remote_call(owne
 
 
 def test_restarted_acs_replacement_cleans_only_old_candidate(owner):
+    from avatar.conversation.identity_repository import ConversationIdentityRepository
+    from avatar.profiles.provision_repository import ProfileProvisionLifecycle
+    from avatar.protocols.registration.lifecycle import RegistrationLifecycle
+
     database, identity, settings = owner
     with database.connect(write=True) as db:
         timestamp = now()
-        db.execute("UPDATE avatar_records SET identity_status='retired'")
+        db.execute("UPDATE avatars SET identity_status='retired'")
         db.execute("""INSERT INTO profile_submissions(id,user_id,last_modified_at,snapshot,status,submitted_at)
                       VALUES('submission','owner',?,'{}','approved',?)""", (timestamp, timestamp))
-        db.execute("""INSERT INTO provision_jobs(id,submission_id,status,registration_phase,updated_at)
-                      VALUES('replacement','submission','running','identity_cleanup',?)""", (timestamp,))
+        db.execute("""INSERT INTO account_provision_jobs(id,user_id,submission_id,status,registration_phase,updated_at)
+                      VALUES('replacement','owner','submission','running','identity_cleanup',?)""", (timestamp,))
     identity.mkdir()
     old = identity / 'old'
     old.touch()
@@ -1239,11 +1284,14 @@ def test_restarted_acs_replacement_cleans_only_old_candidate(owner):
         candidate.touch()
         raise RegistrationPending('等待审核', phase='registry_review')
 
-    worker = ProvisionWorker(database, SimpleNamespace(mode='acps-direct', runner=SimpleNamespace(settings=settings), provision=provision))
+    provider = SimpleNamespace(mode='acps-direct', provision=provision)
+    registration = RegistrationLifecycle(database, provider, settings)
+    profiles = ProfileProvisionLifecycle(database, ConversationIdentityRepository())
+    worker = ProvisionWorker(database, registration, profiles)
     worker.recover()
     assert asyncio.run(worker.once())
     with database.connect(write=True) as db:
-        db.execute("UPDATE provision_jobs SET next_attempt_at=0 WHERE id='replacement'")
+        db.execute("UPDATE account_provision_jobs SET next_attempt_at=to_timestamp(0) WHERE user_id='owner' AND id='replacement'")
     assert asyncio.run(worker.once())
     assert restored == [(False, False), (False, True)]
 
@@ -1265,7 +1313,7 @@ def test_failed_endpoint_activation_waits_for_manual_health(provisioned_context,
     from dataclasses import replace
     app, user, admin = provisioned_context
     uid=current_user_id(user)
-    with app.state.database.connect(write=True) as db:db.execute("UPDATE avatar_records SET aic='TEST-FORMAL',identity_status='active' WHERE user_id=?",(uid,))
+    with app.state.database.connect(write=True) as db:db.execute("UPDATE avatars SET aic='TEST-FORMAL',identity_status='active' WHERE user_id=?",(uid,))
     runtime=app.state.personal_aip
     runtime.settings=replace(runtime.settings,entity_aip_enabled=True)
     attempts=[]
@@ -1343,61 +1391,81 @@ def test_login_rechecks_password_after_hashing_without_a_transaction(context, mo
 
 
 def test_existing_conversation_scope_is_read_only(context, monkeypatch):
-    from unittest.mock import Mock
+    from unittest.mock import Mock, call
+    from avatar.contracts.db import AccountScope
+
     app, user, _ = context
     uid = identity(user)['id']
     memory = app.state.chat.memory
-    session = memory.scope(uid, 'assistant', 'onboarding')
-    connect = Mock(wraps=memory.database.connect)
-    monkeypatch.setattr(memory.database, 'connect', connect)
-    assert memory.scope(uid, 'assistant', 'onboarding')['id'] == session['id']
-    with pytest.raises(HTTPException) as failure:
-        memory.scope(uid, 'assistant', 'other', session['id'])
+    with account_database_access(uid):
+        session = memory.scope(uid, 'assistant', 'onboarding')
+        read = Mock(wraps=memory.database.read)
+        write = Mock(wraps=memory.database.write)
+        monkeypatch.setattr(memory.database, 'read', read)
+        monkeypatch.setattr(memory.database, 'write', write)
+        assert memory.scope(uid, 'assistant', 'onboarding')['id'] == session['id']
+        with pytest.raises(HTTPException) as failure:
+            memory.scope(uid, 'assistant', 'other', session['id'])
     assert failure.value.status_code == 404
-    assert all(not call.kwargs.get('write') for call in connect.call_args_list)
+    assert read.call_args_list == [call(AccountScope(uid)), call(AccountScope(uid))]
+    write.assert_not_called()
 
 
 def test_placeholder_migration_rejects_user_owned_cascade_rows(context):
     import time
     from avatar.accounts.identity_migration import IdentityMigrationService
     from avatar.accounts.oidc import OidcService
-    app, _, _ = context
+    app, user, _ = context
     database = app.state.database
     migration = IdentityMigrationService(database, app.state.settings)
-    oidc = OidcService(database, app.state.settings)
+    oidc = OidcService(database, app.state.settings, initialize_profile=ProfileRepository.initial_draft)
     _, _, account, _ = oidc.identify({'sub': 'placeholder', 'exp': time.time() + 600}, {})
     owner = account['id']
+    reviewed_user = identity(user)['id']
     with database.connect(write=True) as db:
-        summary = migration.summary(db, owner)
-        migration.require_empty(db, owner, summary)
-        db.execute('INSERT INTO town_access_limits(owner_id,total_daily_limit) VALUES(?,?)', (owner, 3))
+        session = PostgresSession(db.raw)
+        summary = migration.summary(session, owner)
+        migration.require_empty(session, owner, summary)
+        with db.raw.transaction(force_rollback=True):
+            db.execute("""INSERT INTO account_reviews(user_id,reviewer,approved,reason,created_at)
+                VALUES (?,?,TRUE,'another account decision','2026-12-07T00:00:00+00:00')""",
+                (reviewed_user, owner))
+            with pytest.raises(HTTPException) as cross_account:
+                migration.require_empty(session, owner, summary)
+            assert cross_account.value.status_code == 409
+        db.execute('INSERT INTO town_access_limits(user_id,total_daily_limit) VALUES(?,?)', (owner, 3))
         with pytest.raises(HTTPException) as failure:
-            migration.require_empty(db, owner, summary)
+            migration.require_empty(session, owner, summary)
         assert failure.value.status_code == 409
 
 
-def test_placeholder_migration_drops_only_its_empty_message_table(context):
+def test_placeholder_migration_keeps_fixed_partitions_and_removes_only_its_records(context):
     import time
     from avatar.accounts.oidc import OidcService
+    from avatar.contracts.db import ServiceScope, StatementSpec
 
     app, user, root = context
     database = app.state.database
     migration = app.state.identity_migration
-    oidc = OidcService(database, app.state.settings)
+    oidc = OidcService(database, app.state.settings, initialize_profile=ProfileRepository.initial_draft)
     target_id = identity(user)['id']
     subject = 'empty-message-table-placeholder'
     _, _, account, _ = oidc.identify({'sub': subject, 'exp': time.time() + 600}, {})
     source_id = account['id']
-    conversation = app.state.chat.memory.scope(source_id, 'assistant', 'unused')
+    with account_database_access(source_id):
+        conversation = app.state.chat.memory.scope(source_id, 'assistant', 'unused')
     with database.connect() as db:
-        db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
-        source_table = assert_user_message_table(db, source_id)
+        source_partition = assert_user_message_partition(db, source_id)
+    with database.read(ServiceScope('Inspect identity migration locks'), repeatable_read=True) as db:
         summary = migration.summary(db, source_id)
         assert summary['messages'] == 0
         migration.require_empty(db, source_id, summary)
-        assert not db.execute('''SELECT 1 FROM pg_locks l
-            JOIN chat_message_tables t ON l.relation=to_regclass(t.table_name)
-            WHERE l.pid=pg_backend_pid() AND t.user_id<>?''', (source_id,)).fetchone()
+        assert db.query_one(StatementSpec('test.identity_migration_partition_locks', '''
+            SELECT 1 FROM pg_locks l
+            JOIN pg_inherits i ON l.relation=i.inhrelid
+            WHERE i.inhparent='chat_messages'::regclass AND l.pid=pg_backend_pid()
+            AND l.relation<>to_regclass(%s)
+        '''), (source_partition,)) is None
     assert user.get('/api/admin/identity-migration').status_code == 403
     inventory = root.get('/api/admin/identity-migration')
     assert inventory.status_code == 200
@@ -1413,7 +1481,7 @@ def test_placeholder_migration_drops_only_its_empty_message_table(context):
     plan = response.json()
     assert plan['action'] == 'transfer_empty' and plan['empty_account']['account']['id'] == source_id
     with database.connect() as db:
-        assert db.execute('SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?',
+        assert db.execute('SELECT user_id FROM account_oidc_identities WHERE issuer=? AND subject=?',
                           (migration.issuer, subject)).fetchone()[0] == source_id
 
     commit = {'preview_token': plan['preview_token'], 'identity_verified': True, 'reason': '回归测试'}
@@ -1423,34 +1491,34 @@ def test_placeholder_migration_drops_only_its_empty_message_table(context):
     assert (result.json()['action'], result.json()['user_id']) == ('transfer_empty', target_id)
     assert root.post('/api/admin/identity-migration/commit', json=commit).status_code == 410
     with database.connect() as db:
-        assert db.execute('SELECT user_id FROM oidc_identities WHERE issuer=? AND subject=?',
+        assert db.execute('SELECT user_id FROM account_oidc_identities WHERE issuer=? AND subject=?',
                           (migration.issuer, subject)).fetchone()[0] == target_id
         assert not db.execute('SELECT 1 FROM users WHERE id=?', (source_id,)).fetchone()
         assert not db.execute('SELECT 1 FROM chat_conversations WHERE id=?', (conversation['id'],)).fetchone()
-        assert not db.execute('SELECT 1 FROM chat_message_tables WHERE user_id=?', (source_id,)).fetchone()
-        assert db.execute('SELECT to_regclass(?)', (source_table,)).fetchone()[0] is None
-        assert_user_message_table(db, target_id)
+        assert not db.execute('SELECT 1 FROM chat_messages WHERE user_id=?', (source_id,)).fetchone()
+        assert db.execute('SELECT to_regclass(?)', (source_partition,)).fetchone()[0] == source_partition
+        assert_user_message_partition(db, target_id)
 
 
 def test_identity_remap_updates_messages_owned_by_another_account(context):
     app, user, admin = context
     responder = identity(admin)['id']
-    conversations = [app.state.chat.memory.scope(owner, 'assistant', 'old-aic')
-                     for owner in (identity(user)['id'], responder)]
+    conversations = []
+    for owner in (identity(user)['id'], responder):
+        with account_database_access(owner):
+            conversations.append(app.state.chat.memory.scope(owner, 'assistant', 'old-aic'))
     with app.state.database.connect(write=True) as db:
-        messages = []
-        for conversation in conversations:
-            owner = conversation['user_id']
-            table = assert_user_message_table(db, owner)
-            message_id = message_query(db, table, '''
-                INSERT INTO {messages}(user_id,channel,role,content,created_at,conversation_id,responder_aic)
-                VALUES(?,'assistant','assistant','reply',?,?,'old-aic') RETURNING id
-            ''', (owner, now(), conversation['id'])).fetchone()[0]
-            messages.append((table, message_id))
-        remap_identity(db, responder, 'old-aic', 'new-aic')
-        for table, message_id in messages:
-            assert message_query(db, table, 'SELECT responder_aic FROM {messages} WHERE id=?',
-                                 (message_id,)).fetchone()[0] == 'new-aic'
+        native = PostgresSession(db.raw)
+        messages = [
+            (conversation['user_id'], insert_message(native, conversation['user_id'], channel='assistant',
+                role='assistant', content='reply', created_at=now(), conversation_id=conversation['id'],
+                responder_aic='old-aic'))
+            for conversation in conversations
+        ]
+        ConversationIdentityRepository().remap_participant_aic(native, responder, 'old-aic', 'new-aic')
+        for owner, message_id in messages:
+            assert db.execute('SELECT responder_aic FROM chat_messages WHERE user_id=? AND id=?',
+                              (owner, message_id)).fetchone()[0] == 'new-aic'
 
 
 def test_chat_uses_one_reclaimable_lock_for_default_and_explicit_session(context):
@@ -1458,7 +1526,8 @@ def test_chat_uses_one_reclaimable_lock_for_default_and_explicit_session(context
     app, user, _ = context
     chat = app.state.chat
     actor = identity(user)
-    parent = chat.session(actor['id'], 'assistant')
+    with account_database_access(actor['id']):
+        parent = chat.session(actor['id'], 'assistant')
     request = ChatRequest(channel='assistant',message='消息')
 
     async def check():
@@ -1474,7 +1543,8 @@ def test_chat_uses_one_reclaimable_lock_for_default_and_explicit_session(context
             await first.aclose()
         assert not chat.locks
 
-    asyncio.run(check())
+    with account_database_access(actor['id']):
+        asyncio.run(check())
 
 
 def test_account_page_uses_one_snapshot_when_another_connection_registers(context, monkeypatch):
@@ -1482,29 +1552,33 @@ def test_account_page_uses_one_snapshot_when_another_connection_registers(contex
     app, _, admin = context
     actor = identity(admin)
     database = app.state.database
-    connect = database.connect
+    from avatar.contracts.db import ServiceScope, StatementSpec
+
+    read = database.read
     username = 'concurrent-page-user'
     inserted = False
 
     @contextmanager
     def insert_after_count(*args, **kwargs):
         nonlocal inserted
-        with connect(*args, **kwargs) as db:
-            execute = db.execute
-            def observed(sql, params=()):
+        with read(*args, **kwargs) as db:
+            query = db.query_one
+
+            def observed(spec, params=()):
                 nonlocal inserted
-                result = execute(sql, params)
-                if not inserted and sql.startswith('SELECT COUNT(*)'):
-                    with connect(write=True) as writer:
-                        writer.execute("SET LOCAL lock_timeout='5s'")
-                        writer.execute('INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,?,?,?)',
-                                       (str(uuid4()), username, 'unused', 'user', now()))
+                result = query(spec, params)
+                if not inserted and spec.name == 'account.admin.count_page':
+                    with database.write(ServiceScope('Register concurrent snapshot fixture')) as writer:
+                        writer.execute(StatementSpec('test.concurrent_account', """
+                            INSERT INTO users(id,username,password,role,created_at) VALUES(%s,%s,%s,%s,%s)
+                        """), (str(uuid4()), username, 'unused', 'user', now()))
                     inserted = True
                 return result
-            db.execute = observed
+
+            db.query_one = observed
             yield db
 
-    monkeypatch.setattr(database, 'connect', insert_after_count)
+    monkeypatch.setattr(database, 'read', insert_after_count)
     page = AccountManagement(database).list(actor, search=username)
     assert inserted and page['total'] == 0 and page['items'] == []
     assert AccountManagement(database).list(actor, search=username)['total'] == 1
@@ -1591,5 +1665,5 @@ def test_platform_model_defaults_are_private_and_independent(context, monkeypatc
     assert admin.delete(llm, params={'updated_at': updated.json()['updated_at']}).status_code == 200
     assert user.get(own_llm).json()['source'] == 'unconfigured'
     with app.state.database.connect() as db:
-        assert db.execute('SELECT COUNT(*) FROM model_settings').fetchone()[0] == 0
-        assert db.execute('SELECT COUNT(*) FROM embedding_settings').fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM account_model_settings WHERE kind='llm'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM account_model_settings WHERE kind='embedding'").fetchone()[0] == 0

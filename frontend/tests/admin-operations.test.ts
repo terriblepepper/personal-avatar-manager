@@ -56,7 +56,7 @@ it('confirms each task list selection and only offers eligible rows',async()=>{
     await card.get('input[type=checkbox]').setValue(true)
     const remove=card.findAll('button').find(button=>button.text()==='删除所选')!
     await remove.trigger('click');await flushPromises()
-    expect(request.mock.calls.some(([p])=>p==='/records/'+collection+'/delete')).toBe(false)
+    expect(request.mock.calls.some(([p])=>p==='/admin/records/'+collection+'/delete')).toBe(false)
     let accept!: () => void
     confirm.mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve(accepted) }))
     const prompts = confirm.mock.calls.length
@@ -64,17 +64,17 @@ it('confirms each task list selection and only offers eligible rows',async()=>{
     expect(confirm).toHaveBeenCalledTimes(prompts + 1)
     await card.get('input[type=checkbox]').setValue(false)
     accept(); await flushPromises()
-    expect(request.mock.calls.some(([p])=>p==='/records/'+collection+'/delete')).toBe(false)
+    expect(request.mock.calls.some(([p])=>p==='/admin/records/'+collection+'/delete')).toBe(false)
     await card.get('input[type=checkbox]').setValue(true)
     confirm.mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve(accepted) }))
     await remove.trigger('click')
     session.user.is_root = false
     session.user.is_root = true
     accept(); await flushPromises()
-    expect(request.mock.calls.some(([p])=>p==='/records/'+collection+'/delete')).toBe(false)
+    expect(request.mock.calls.some(([p])=>p==='/admin/records/'+collection+'/delete')).toBe(false)
     confirm.mockResolvedValueOnce(accepted)
     await remove.trigger('click');await flushPromises()
-    expect(request).toHaveBeenCalledWith('/records/'+collection+'/delete','POST',{ids:[...ids]})
+    expect(request).toHaveBeenCalledWith('/admin/records/'+collection+'/delete','POST',{ids:[...ids]})
   }
   wrapper.unmount()
 })
@@ -189,7 +189,7 @@ it('shows audience-specific visibility and ACS capabilities while omitting certi
 it('refreshes only the overview counts and ignores a superseded response',async()=>{
   let first!: (value:unknown)=>void
   request.mockImplementation((path:string)=>{
-    if(path.startsWith('/records/submissions?'))return {items:[],offset:0,total:0}
+    if(path.startsWith('/admin/records/submissions?'))return {items:[],offset:0,total:0}
     if(path==='/admin/overview'){
       if(!first)return new Promise(resolve=>{first=resolve})
       return {counts:{users:72}}

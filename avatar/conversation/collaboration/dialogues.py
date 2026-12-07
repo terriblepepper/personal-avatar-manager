@@ -1,19 +1,23 @@
 """Subagent 风格双分身委派：配对长期会话、独立任务、ACPS 传输及双方独立持久记忆。"""
 import asyncio
-from datetime import datetime, timedelta
 import json
 from weakref import WeakValueDictionary
 from types import SimpleNamespace
-from contextlib import nullcontext, ExitStack
+from contextlib import contextmanager, nullcontext, ExitStack
 from fastapi import HTTPException
-from avatar.core.database_access import service_database_access
-from avatar.core.chat_messages import existing_user_table, insert_message, message_query
+from avatar.contracts.db import AccountScope, PairAccountScope, ServiceScope
+from avatar.conversation.file_workspace_repository import WorkspaceRepository
+from avatar.conversation.message_repository import forget_shared_messages, insert_message
 from avatar.core.db import now, dump
 from avatar.core.execution import run_blocking
 from avatar.models.effort import with_chat_effort
 from avatar.conversation.schemas import ChatRequest
-from avatar.conversation.loop.peer import PeerTurn, pause_wire
-from avatar.conversation.collaboration import creation
+from avatar.conversation.loop.peer import PeerTurn, pause_wire, speaker, wire_id
+from avatar.conversation.loop.store import RunStore
+from avatar.contracts.ports import current_protocol
+from avatar.conversation.collaboration.tools import task_tool_result
+from avatar.conversation.collaboration.results import confirmed_message
+from avatar.conversation.collaboration import creation, repository
 from avatar.conversation.collaboration.creation import PeerRequest
 from avatar.conversation.collaboration.inbox import AgentInbox, notify
 from avatar.conversation.collaboration.intent import DialogueIntent
@@ -31,7 +35,7 @@ class AgentDialogues:
         self.database,self.chat,self.transport=database,chat,transport
         self.request_locks = WeakValueDictionary()
         self.calls={};self.inbox=AgentInbox(database);self.intent=DialogueIntent(self)
-        self.resources=PeerResources(self)
+        self.resources=PeerResources(self, workspace_access=WorkspaceRepository)
         transport = lambda: self.transport
         self.session_store = PeerSessions(database, self.resources, transport)
         self.executor = PeerTurnExecutor(
@@ -48,13 +52,52 @@ class AgentDialogues:
         return await self.intent.navigate(user, message, parent)
 
 
+    wire_id = staticmethod(wire_id)
+    turn_speaker = staticmethod(speaker)
+    confirmed_message = staticmethod(confirmed_message)
+    task_tool_result = staticmethod(task_tool_result)
+
+    @staticmethod
+    def resume_turn(db, task, owner):
+        key = (owner, 'dialogue', task['id'], 'turn')
+        state = RunStore.inspect_in(db, *key) or {}
+        return PeerTurn.resume_safe(state, initial=not state, read_batch=RunStore.archive_reader_in(db, *key))
+
+    def recoverable_turn(self, db, task):
+        return PeerTurn.recoverable(self.executor, db, task)
+
+    @staticmethod
+    def protocol_task(db, task_id, session_id, user_id=None):
+        return repository.protocol_task(db, task_id, session_id, user_id)
+
+    @staticmethod
+    def protocol_pair(db, session_id):
+        return repository.protocol_pair(db, session_id)
+
+    def prepare_peer_transport(self, job, leader_id, partner_id, mode, checkpoint):
+        with self.database.write(ServiceScope('Prepare transport for claimed peer task')) as db:
+            row = repository.locked_transport_task(db, (job['id'], job['user_id'], job['session_id']))
+            pair = repository.transport_pair(db, (job['session_id'],))
+            if not row or not pair or row['status'] != 'running' or row['revision'] != job['revision']:
+                raise HTTPException(409, '分身任务状态已变化，本次未发送')
+            own, target = self.session_store.participants(db, row['user_id'], row['target_aic'])
+            mode = ('internal' if checkpoint.get('resume_internal') else
+                    current_protocol(own['aic'], target['aic'], ready=mode == 'acps'))
+            peers = {leader_id, partner_id}
+            if (peers != {own['user_id'], target['user_id']} or partner_id != speaker(row)
+                    or peers != {pair['left_user_id'], pair['right_user_id']}):
+                raise HTTPException(403, '分身通信参与者不匹配')
+            if row['delivery_mode'] != 'message' and not row['accepted']:
+                raise HTTPException(409, '协商需等待目标本人同意')
+            repository.set_transport(db, (mode, row['id'], row['user_id']))
+            return mode, dict(row)
+
     def request_lock(self, user, request):
         # 单 worker 下同键仅执行一次计费意图判断；持久回执在写事务内再次核对。
         return self.request_locks.setdefault((user['id'], request.scope, request.key), asyncio.Lock())
 
     def replay(self, db, user, request, legacy_task=None):
-        row = db.execute('SELECT task_id,fingerprint FROM agent_request_receipts WHERE user_id=? AND scope=? AND request_id=?',
-                         (user['id'], request.scope, request.key)).fetchone()
+        row = repository.request_receipt(db, (user['id'], request.scope, request.key))
         if row:
             self.session_store.owned(db, user, row['task_id'])
             if row['fingerprint'] != request.fingerprint:
@@ -80,13 +123,34 @@ class AgentDialogues:
     def task_draft(self,user,identifier,body):
         return creation.task_draft(self,user,identifier,body)
 
+    @contextmanager
+    def task_transaction(self, user, identifier, *, session=False, service_reason=None):
+        with self.database.read(AccountScope(user['id'])) as db:
+            if session:
+                pair = self.session_store.member(db, user, identifier, hidden=True)
+            else:
+                task = self.session_store.owned(db, user, identifier)
+        if service_reason:
+            key = identifier if session else task['session_id']
+            with self.database.write(ServiceScope(service_reason), advisory_lock_key='peer:' + key) as db:
+                if not session:
+                    repository.lock_task(db, (identifier,))
+                yield db
+        else:
+            scope = (PairAccountScope(pair['left_user_id'], pair['right_user_id']) if session else
+                     PairAccountScope(task['user_id'], task['target_user_id']))
+            with self.database.write(scope) as db:
+                if not session:
+                    repository.lock_task(db, (identifier,))
+                yield db
+
     def accept(self,user,identifier,task_id=None,transaction=None):
         """仅目标用户可接受指定任务；普通聊天无需授权，不批量放行其他任务。"""
-        with (nullcontext(transaction) if transaction is not None else self.database.connect(write=True)) as db:
+        with (nullcontext(transaction) if transaction is not None else self.task_transaction(user, identifier, session=True)) as db:
             self.session_store.member(db,user,identifier,hidden=bool(task_id))
             if task_id:row=self.session_store.owned(db,user,task_id)
             else:
-                found=db.execute("SELECT * FROM agent_dialogues WHERE session_id=? AND target_user_id=? AND status='awaiting_acceptance' ORDER BY created_at,id LIMIT 1",(identifier,user['id'])).fetchone()
+                found = repository.awaiting_acceptance(db, (identifier, user['id']))
                 if not found:raise HTTPException(409,'没有需要本人同意的任务')
                 row=dict(found)
             if row['session_id']!=identifier or row['target_user_id']!=user['id']:raise HTTPException(403,'只有任务接收方可以同意')
@@ -96,8 +160,9 @@ class AgentDialogues:
                 if row['status']!='awaiting_acceptance':
                     raise HTTPException(409,'当前任务无需同意')
                 self.apply_inputs(db,row['id'])
-                db.execute("UPDATE agent_dialogues SET accepted=1,status='queued',next_speaker=0,updated_at=? WHERE id=?",(now(),row['id']))
-                db.execute('UPDATE agent_peer_sessions SET accepted=1,updated_at=? WHERE id=?',(now(),identifier))
+                if not repository.accept_task(db, (row['user_id'], row['id'])):
+                    raise HTTPException(409, '当前任务无需同意')
+                repository.accept_session(db, (identifier,))
                 notify(db,row['user_id'],'accepted',identifier,row['id'],'对方已确认任务','双方分身将自动开始处理本任务。','accept:'+row['id'])
                 self.mark_task_request_read(db,user['id'],row['id'])
         if transaction is None:
@@ -105,11 +170,10 @@ class AgentDialogues:
 
     @staticmethod
     def mark_task_request_read(db,user_id,identifier):
-        db.execute("UPDATE agent_notifications SET read_at=? WHERE user_id=? AND task_id=? AND kind='request' AND read_at IS NULL",
-                   (now(),user_id,identifier))
+        repository.read_task_request(db, (user_id, identifier))
 
     def reject(self,user,identifier):
-        with self.database.connect(write=True) as db:
+        with self.task_transaction(user, identifier, service_reason='Reject authorized peer task') as db:
             row=self.session_store.owned(db,user,identifier)
             if row['target_user_id']!=user['id']:
                 raise HTTPException(403,'只有任务接收方可以拒绝')
@@ -117,9 +181,9 @@ class AgentDialogues:
                 if row['delivery_mode']=='message' or row['status']!='awaiting_acceptance' or row['accepted']:
                     raise HTTPException(409,'当前任务已处理或无需拒绝')
                 self.close_record(db,identifier,'接收方拒绝了任务请求','cancel',remember=False,rejected=True)
-                db.execute('UPDATE agent_dialogues SET revision=revision+1 WHERE id=?',(identifier,))
-                db.execute('DELETE FROM agent_pending_inputs WHERE task_id=? AND applied=0',(identifier,))
-                db.execute('UPDATE agent_peer_sessions SET updated_at=? WHERE id=?',(now(),row['session_id']))
+                repository.bump_task(db, (identifier,row["user_id"]))
+                repository.drop_task_inputs(db, (identifier,row["user_id"],row["target_user_id"]))
+                repository.touch_pair(db, (now(),row['session_id']))
                 self.mark_task_request_read(db,user['id'],identifier)
         return self.session_store.get(user,identifier)
 
@@ -128,7 +192,7 @@ class AgentDialogues:
         action = 'accept' if initial else 'confirm'
         request = PeerRequest.from_body(action+':'+identifier, body.request_id, body) if body else None
         def read_approval():
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(user['id']), repeatable_read=True) as db:
                 row = self.session_store.owned(db, user, identifier)
                 previous = request and self.replay(db, user, request)
             return row, previous
@@ -155,16 +219,13 @@ class AgentDialogues:
 
     async def _send_session(self, user, identifier, body, request):
         def read_session():
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(user['id']), repeatable_read=True) as db:
                 row=self.session_store.member(db,user,identifier)
-                legacy = db.execute('SELECT id FROM agent_dialogues WHERE user_id=? AND request_id=? UNION ALL '
-                                    'SELECT p.task_id FROM agent_pending_inputs p JOIN agent_dialogues d ON d.id=p.task_id '
-                                    'WHERE d.session_id=? AND p.user_id=? AND p.request_id=? LIMIT 1',
-                                    (user['id'], body.request_id, identifier, user['id'], body.request_id)).fetchone()
-                prior = self.replay(db, user, request, legacy[0] if legacy else None)
-                current=db.execute("SELECT id FROM agent_dialogues WHERE session_id=? AND delivery_mode!='message' AND status NOT IN ('ended','failed') ORDER BY created_at,id LIMIT 1",(identifier,)).fetchone()
+                legacy = repository.legacy_session_request(db, (user['id'], body.request_id, identifier, user['id'], body.request_id))
+                prior = self.replay(db, user, request, legacy["id"] if legacy else None)
+                current=repository.ongoing_task(db, (identifier,))
                 peer=row['right_user_id'] if row['left_user_id']==user['id'] else row['left_user_id']
-                target=db.execute('SELECT aic FROM avatar_directory WHERE user_id=?',(peer,)).fetchone()
+                target=repository.peer_aic(db, (peer,))
             return prior, current, target
         prior, current, target = await run_blocking(read_session)
         if prior:
@@ -182,7 +243,7 @@ class AgentDialogues:
     async def cancel(self,user,identifier):
         def pause():
             # A verified task member can pause the other participant's active protocol command.
-            with service_database_access(), self.database.connect(write=True) as db:
+            with self.task_transaction(user, identifier, service_reason='Pause authorized peer turn') as db:
                 row=self.session_store.owned(db,user,identifier)
                 if row['status'] in ('ended','paused') or row['status']=='awaiting_input' and row['agent_checkpoint']:
                     return self.session_store.views(db,[row],user)[0]
@@ -194,8 +255,7 @@ class AgentDialogues:
                 checkpoint['activity']=[*checkpoint.get('activity', []), *(a for a in activity if a.get('user_id')==speaker_id)]
                 if row['status']=='running' and row['transport_mode']=='acps':
                     pause_wire(db,row,checkpoint)
-                db.execute("UPDATE agent_dialogues SET status='paused',agent_checkpoint=?,tool_activity='[]',revision=revision+1,active_speaker='',updated_at=? WHERE id=?",
-                           (dump(checkpoint),now(),identifier))
+                repository.pause_task(db, (dump(checkpoint),now(),identifier,row["user_id"]))
         existing = await run_blocking(pause)
         if existing is not None:
             return existing
@@ -214,11 +274,10 @@ class AgentDialogues:
 
     async def _resume(self, user, identifier, body, request, approval=None):
         def read_supplement():
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(user['id']), repeatable_read=True) as db:
                 initial=self.session_store.owned(db,user,identifier)
-                legacy = db.execute('SELECT task_id FROM agent_pending_inputs WHERE task_id=? AND user_id=? AND request_id=?',
-                                    (identifier,user['id'],body.request_id)).fetchone()
-                previous = self.replay(db, user, request, legacy[0] if legacy else None)
+                legacy = repository.legacy_input_request(db, (identifier,user['id'],body.request_id))
+                previous = self.replay(db, user, request, legacy["task_id"] if legacy else None)
             return initial, previous
         initial, previous = await run_blocking(read_supplement)
         if not previous:
@@ -257,7 +316,7 @@ class AgentDialogues:
         return waiting
 
     def _queue_input(self, user, identifier, body, request, approval, message, booking):
-        with self.database.connect(write=True) as db:
+        with self.task_transaction(user, identifier, service_reason='Queue input from authorized peer participant') as db:
             row=self.session_store.owned(db,user,identifier)
             previous = self.replay(db, user, request)
             if previous:
@@ -280,10 +339,8 @@ class AgentDialogues:
             if question:=checkpoint.get('user_question'):
                 checkpoint.pop('user_question')
                 checkpoint['question_answer']={**question,'answer':message}
-                updated=db.execute("""UPDATE agent_dialogues SET agent_checkpoint=?,status='queued',revision=revision+1,
-                    waiting_reason='',error='',rounds_done=0,updated_at=?
-                    WHERE id=? AND revision=? AND status='awaiting_input'""",(dump(checkpoint),now(),identifier,row['revision']))
-                if not updated.rowcount:raise HTTPException(409,'分身提问已改变，请刷新后回答')
+                updated=repository.answer_task_question(db, (dump(checkpoint),now(),identifier,row["revision"],row["user_id"]))
+                if not updated:raise HTTPException(409,'分身提问已改变，请刷新后回答')
                 self.resources.share(db,user,identifier,getattr(body,'file_ids',[]))
                 request.remember(db,user,identifier)
                 return identifier
@@ -294,95 +351,86 @@ class AgentDialogues:
                 return task_id
             accepted=bool(row['accepted'])
             # 等待接受也能补充草稿，保持待接受状态；不会因补充消息绕过对方授权。
-            if db.execute('SELECT 1 FROM agent_pending_inputs WHERE task_id=? AND user_id=? AND request_id=?',(identifier,user['id'],body.request_id)).fetchone():
+            if repository.legacy_input_request(db, (identifier,user['id'],body.request_id)):
                 raise HTTPException(409,'该请求已用于其他操作')
-            limits={r['user_id']:r['max_rounds'] for r in db.execute('SELECT * FROM agent_dialogue_preferences WHERE user_id IN (?,?)',(row['user_id'],row['target_user_id']))}
-            db.execute('UPDATE agent_dialogues SET round_limit=? WHERE id=?',(min(limits.get(row['user_id'],10),limits.get(row['target_user_id'],10)),identifier))
-            db.execute('INSERT INTO agent_pending_inputs(task_id,user_id,request_id,message) VALUES(?,?,?,?)',
-                       (identifier,user['id'],body.request_id,message))
+            limits={r['user_id']:r['max_rounds'] for r in repository.pair_round_limits(db, (row['user_id'],row['target_user_id']))}
+            repository.set_round_limit(db, (min(limits.get(row["user_id"],10),limits.get(row["target_user_id"],10)),identifier,row["user_id"]))
+            repository.queue_input(db, (identifier,user['id'],body.request_id,message))
             self.resources.share(db,user,identifier,getattr(body,'file_ids',[]))
             request.remember(db, user, identifier)
             if booking:
-                db.execute("UPDATE agent_dialogues SET task_kind='booking',initiator_confirmed=0,target_confirmed=0 WHERE id=?",(identifier,))
+                repository.set_booking(db, (identifier,row["user_id"]))
             if row['status']!='running' and accepted and not (approval or steering and row['message_prepared'] or row['status']=='awaiting_input' and row['confirmation_required']):
                 self.apply_inputs(db,identifier)
-                db.execute("UPDATE agent_dialogues SET status=?,rounds_done=0,error='',revision=revision+1,updated_at=? WHERE id=?",('queued' if accepted or row['delivery_mode']=='message' else 'awaiting_acceptance',now(),identifier))
+                repository.requeue_task(db, ('queued' if accepted or row['delivery_mode']=='message' else 'awaiting_acceptance',now(),identifier,row['user_id']))
             if approval == 'accept':
                 self.accept(user, row['session_id'], identifier, transaction=db)
             elif approval == 'confirm':
                 self.confirm(user, identifier, transaction=db)
         return identifier
 
-    def apply_inputs(self,db,identifier):
-        row=db.execute('SELECT * FROM agent_dialogues WHERE id=?',(identifier,)).fetchone()
-        for item in db.execute('SELECT * FROM agent_pending_inputs WHERE task_id=? AND applied=0 ORDER BY id',(identifier,)).fetchall():
-            turn=db.execute('SELECT COALESCE(MAX(turn),0)+1 FROM agent_dialogue_messages WHERE dialogue_id=?',(identifier,)).fetchone()[0]
-            uid=item['user_id'];aic=row['own_aic'] if uid==row['user_id'] else row['target_aic']
+    def apply_inputs(self, db, identifier):
+        row = repository.lock_task(db, (identifier,))
+        if not row:
+            raise HTTPException(404, '任务不存在')
+        owner = row['user_id']
+        inputs = repository.pending_task_inputs(db, (identifier, owner, row['target_user_id']))
+        for item in inputs:
+            uid = item['user_id']
             # 单独移出技能属于配置操作，不代替用户发送消息或恢复暂停任务。
-            if not item['message'].strip():
-                db.execute('UPDATE agent_pending_inputs SET applied=1 WHERE id=?',(item['id'],))
-                continue
-            db.execute("INSERT INTO agent_dialogue_messages(dialogue_id,turn,speaker_aic,speaker_name,speaker_role,content,usage,created_at) VALUES(?,?,?,'用户补充要求','user',?,'null',?)",(identifier,turn,aic,item['message'],now()))
-            db.execute('UPDATE agent_dialogue_messages SET speaker_user_id=? WHERE dialogue_id=? AND turn=?',(uid,identifier,turn))
-            db.execute('UPDATE agent_dialogues SET next_speaker=? WHERE id=?',(int(uid!=row['user_id']),identifier))
-            if item['message'].strip() and row['task_kind']=='booking':db.execute('UPDATE agent_dialogues SET initiator_confirmed=0,target_confirmed=0 WHERE id=?',(identifier,))
-            db.execute('UPDATE agent_pending_inputs SET applied=1 WHERE id=?',(item['id'],))
+            if item['message'].strip():
+                turn = repository.next_task_turn(db, (owner, identifier))['turn']
+                aic = row['own_aic'] if uid == owner else row['target_aic']
+                repository.insert_task_input(db, (owner, identifier, turn, aic, uid, item['message']))
+                repository.advance_input_turn(db, (int(uid != owner), owner, identifier))
+            repository.mark_input_applied(db, (uid, item['id']))
 
     def confirm(self,user,identifier,transaction=None):
         """仅放行当前待确认方的继续授权，不替本人决定预约结果。"""
-        with (nullcontext(transaction) if transaction is not None else self.database.connect(write=True)) as db:
+        with (nullcontext(transaction) if transaction is not None else self.task_transaction(user, identifier)) as db:
             row=self.session_store.owned(db,user,identifier)
             if row['status']=='ended':raise HTTPException(409,'任务已完成，请创建新任务')
             bit=1 if row['user_id']==user['id'] else 2
             if row['delivery_mode']=='message' or not row['confirmation_required']&bit:raise HTTPException(403,'当前无需本人确认')
             self.apply_inputs(db,identifier)
             # 确认只授权继续处理，不代表接受或拒绝预约。
-            db.execute('UPDATE agent_dialogues SET confirmation_required=confirmation_required&?,confirmation_acknowledged=confirmation_acknowledged|? WHERE id=?',(~bit,bit,identifier))
-            ready=not db.execute('SELECT confirmation_required FROM agent_dialogues WHERE id=?',(identifier,)).fetchone()[0]
-            if ready:db.execute("UPDATE agent_dialogues SET status='queued',confirmation_required=0,waiting_reason='',rounds_done=0,updated_at=? WHERE id=?",(now(),identifier))
+            repository.record_confirmation(db, (~bit,bit,identifier,row["user_id"]))
+            ready=not repository.remaining_confirmation(db, (identifier,row["user_id"]))["confirmation_required"]
+            if ready:repository.release_confirmation(db, (now(),identifier,row["user_id"]))
         if transaction is None:
             return self.session_store.get(user,identifier)
 
     # 删除本方历史游标和记忆，不改写对方记忆、任务账单或对方保留的原文。
     def clear_session(self,user,identifier,hide=False):
         # The last member may hide a shared workspace owned by the other member.
-        access = service_database_access() if hide else nullcontext()
-        with access, ExitStack() as resources, self.database.connect(write=True, account_scope=None if hide else user['id']) as db:
-            self.session_store.member(db,user,identifier,hidden=True)
+        transaction = (self.task_transaction(user, identifier, session=True, service_reason='Remove authorized peer workspace')
+                       if hide else self.database.write(AccountScope(user['id'])))
+        with ExitStack() as resources, transaction as db:
+            member = self.session_store.member(db,user,identifier,hidden=True)
             if hide:
-                if db.execute("SELECT 1 FROM agent_dialogues WHERE session_id=? AND delivery_mode='message' AND status NOT IN ('ended','failed')",(identifier,)).fetchone():
+                if repository.unfinished_messages(db, (identifier,)):
                     raise HTTPException(409,'会话仍有消息在处理，请结束后再删除')
-                row = db.execute('SELECT resource_conversation_id FROM agent_session_members WHERE session_id=? AND user_id=?',
-                                 (identifier,user['id'])).fetchone()
-                self.resources.release_workspaces(db,resources,[(user['id'],row[0])])
-            maximum=db.execute('SELECT COALESCE(MAX(m.id),0) FROM agent_dialogue_messages m JOIN agent_dialogues d ON d.id=m.dialogue_id WHERE d.session_id=?',(identifier,)).fetchone()[0]
-            db.execute("UPDATE agent_session_members SET hidden=?,cleared_through=?,summary='',summary_through=?,cleared_at=? WHERE session_id=? AND user_id=?",(int(hide),maximum,maximum,now(),identifier,user['id']))
+                self.resources.release_workspaces(db,resources,[(user['id'],member["resource_conversation_id"])])
+            maximum=repository.latest_session_message(db, (identifier,))["last_id"]
+            repository.clear_session_member(db, (hide,maximum,maximum,now(),identifier,user["id"]))
             if hide:self.resources.release_shared(db,resources,'session',identifier)
-            table = existing_user_table(db, user['id'])
-            if table is not None:
-                sources = db.execute("""SELECT source_message_id FROM agent_task_memories
-                    WHERE session_id=? AND user_id=? AND source_message_id IS NOT NULL""", (identifier,user['id'])).fetchall()
-                for source in sources:
-                    message_query(db, table, """UPDATE chat_conversations SET summary='',summary_through=0
-                        WHERE user_id=? AND id IN (SELECT conversation_id FROM {messages} WHERE id=?)""",
-                        (user['id'],source['source_message_id']))
-                    message_query(db, table, 'DELETE FROM {messages} WHERE id=?', (source['source_message_id'],))
-            db.execute('DELETE FROM agent_task_memories WHERE session_id=? AND user_id=?',(identifier,user['id']))
-            db.execute("UPDATE agent_task_members SET summary='',summary_through=? WHERE user_id=? AND task_id IN (SELECT id FROM agent_dialogues WHERE session_id=? AND delivery_mode='message')",(maximum,user['id'],identifier))
+            sources = repository.memory_sources(db, (identifier,user['id']))
+            if sources:
+                forget_shared_messages(db, user['id'],
+                                       [source['source_message_id'] for source in sources])
+            repository.clear_session_memories(db, (identifier,user['id']))
+            repository.clear_message_task_summaries(db, (maximum,user['id'],identifier))
         return {'cleared':True}
 
     def dismiss_all_history(self,user,session=None):
-        with service_database_access(), ExitStack() as resources, self.database.connect(write=True) as db:
+        with ExitStack() as resources, self.database.write(ServiceScope('Remove caller peer history')) as db:
             if session:self.session_store.member(db,user,session)
-            condition="d.status='ended'"+(' AND d.session_id=?' if session else '')
-            values=(user['id'],session) if session else (user['id'],)
-            tasks=db.execute("UPDATE agent_task_members SET hidden=1,summary='',summary_through=0,expired_files='[]' WHERE user_id=? AND hidden=0 AND task_id IN (SELECT d.id FROM agent_dialogues d WHERE "+condition+') RETURNING task_id,resource_conversation_id',values).fetchall()
+            tasks=repository.hide_completed_tasks(db, (user["id"],session,session))
             workspaces=[row['resource_conversation_id'] for row in tasks]
             if tasks:
-                db.execute('UPDATE agent_task_members SET resource_conversation_id=NULL WHERE user_id=? AND task_id=ANY(?::text[])',
-                           (user['id'],[row['task_id'] for row in tasks]))
+                repository.detach_task_workspaces(db, (user['id'],[row['task_id'] for row in tasks]))
             if not session:
-                sessions=db.execute("UPDATE agent_session_members SET hidden=1,summary='',cleared_at=?,cleared_through=(SELECT coalesce(max(m.id),0) FROM agent_dialogue_messages m JOIN agent_dialogues d ON d.id=m.dialogue_id WHERE d.session_id=agent_session_members.session_id),summary_through=0 WHERE user_id=? AND hidden=0 AND NOT EXISTS(SELECT 1 FROM agent_dialogues d WHERE d.session_id=agent_session_members.session_id AND d.status!='ended') RETURNING session_id,resource_conversation_id",(now(),user['id'])).fetchall()
+                sessions=repository.hide_completed_sessions(db, (now(),user['id']))
                 workspaces.extend(row['resource_conversation_id'] for row in sessions)
             else:sessions=[]
             self.resources.release_task_workspaces(db,resources,[(user['id'],workspace) for workspace in workspaces])
@@ -395,85 +443,78 @@ class AgentDialogues:
     async def delete(self,user,identifier):
         """删除本方记录；未完成任务先终止且不回传记忆，完成总结不随记录删除。"""
         def hide():
-            with service_database_access(), ExitStack() as resources, self.database.connect(write=True) as db:
+            with ExitStack() as resources, self.task_transaction(
+                    user, identifier, service_reason='Remove authorized peer task and workspace') as db:
                 row=self.session_store.owned(db,user,identifier)
                 if row['status']!='ended':
                     self.close_record(db,identifier,'任务已提前删除','cancel',remember=False)
-                    db.execute('UPDATE agent_dialogues SET revision=revision+1 WHERE id=?',(identifier,))
-                    db.execute('DELETE FROM agent_pending_inputs WHERE task_id=? AND applied=0',(identifier,))
-                member=db.execute("UPDATE agent_task_members SET hidden=1,summary='',summary_through=0,expired_files='[]' WHERE task_id=? AND user_id=? RETURNING resource_conversation_id",
-                                  (identifier,user['id'])).fetchone()
+                    repository.bump_task(db, (identifier,row["user_id"]))
+                    repository.drop_task_inputs(db, (identifier,row["user_id"],row["target_user_id"]))
+                member=repository.hide_task_member(db, (identifier,user['id']))
                 if member and row['delivery_mode']!='message':
-                    db.execute('UPDATE agent_task_members SET resource_conversation_id=NULL WHERE task_id=? AND user_id=?',
-                               (identifier,user['id']))
-                    self.resources.release_task_workspaces(db,resources,[(user['id'],member[0])])
+                    repository.detach_task_workspace(db, (identifier,user['id']))
+                    self.resources.release_task_workspaces(db,resources,[(user['id'],member["resource_conversation_id"])])
                     self.resources.release_shared(db,resources,'task',identifier)
-                db.execute('UPDATE agent_notifications SET deleted_at=? WHERE task_id=? AND user_id=?',(now(),identifier,user['id']))
+                repository.hide_task_notifications(db, (now(),identifier,user['id']))
             return row
         row = await run_blocking(hide)
         await self.interrupt(identifier)
         await self.recovery.flush_controls(identifier)
         return {'deleted':True,'memory_retained':row['status']=='ended'}
 
-    def close_record(self,db,identifier,reason,action='complete',remember=True,*,rejected=False):
-        stamp=now()
-        deadline=(datetime.fromisoformat(stamp)+timedelta(days=7)).isoformat(timespec='microseconds').replace('+00:00','Z')
-        task=db.execute("""UPDATE agent_dialogues SET status='ended',agent_checkpoint=NULL,ended_at=?,end_reason=?,
-            expires_at=CASE WHEN delivery_mode='message' THEN NULL ELSE ? END,active_speaker='',error='',
-            waiting_reason='',confirmation_required=0,rejected=?,updated_at=? WHERE id=? AND status!='ended' RETURNING *""",
-            (stamp,reason,deadline,rejected,stamp,identifier)).fetchone()
-        if not task:return
-        for owner in (task['user_id'],task['target_user_id']):
+    def close_record(self, db, identifier, reason, action='complete', remember=True, *, rejected=False):
+        task = repository.close_task(db, (reason, rejected, identifier))
+        if not task:
+            return
+        participants = (task['user_id'], task['target_user_id'])
+        for owner in participants:
             PeerTurn.clear(db, identifier, owner)
-        db.execute('UPDATE agent_dialogues SET pending_file_delivery=NULL WHERE id=?', (identifier,))
-        result_title=('消息已送达' if action=='complete' else '消息已取消') if task['delivery_mode']=='message' else ('任务已完成' if action=='complete' else '任务已终止')
-        if rejected:
-            result_title='任务已拒绝'
-        db.execute('INSERT INTO agent_protocol_controls(task_id,action) VALUES(?,?)',(identifier,action))
-        if task['delivery_mode']=='message':return
-        self.resources.sync_task_expiry(db,identifier)
-        for owner in (task['user_id'],task['target_user_id']):
-            cards=self.resources.expired_cards(db,identifier,owner)
-            if cards:
-                db.execute('UPDATE agent_task_members SET expired_files=? WHERE task_id=? AND user_id=?',
-                           (dump(cards),identifier,owner))
-        for member in db.execute('SELECT * FROM agent_session_members WHERE session_id=?',(task['session_id'],)).fetchall():
-            notify(db,member['user_id'],'result',task['session_id'],identifier,result_title,
-                   '任务文件将在结束七天后清理，需要保留请转存到资料库。\n'+reason,'result:'+identifier)
-            if not remember:continue
-            own_aic=task['own_aic'] if member['user_id']==task['user_id'] else task['target_aic']
-            messages=db.execute("SELECT coalesce(m.legacy_display_content,m.content) AS content,m.task_action FROM agent_dialogue_messages m WHERE dialogue_id=? AND m.id>? AND speaker_aic=? AND speaker_role='agent' ORDER BY id DESC LIMIT 1",(identifier,member['cleared_through'],own_aic)).fetchall()
-            own_conclusion=bool(messages)
-            if not messages:messages=db.execute('SELECT coalesce(legacy_display_content,content) AS content,task_action FROM agent_dialogue_messages WHERE dialogue_id=? AND id>? ORDER BY id DESC LIMIT 1',(identifier,member['cleared_through'])).fetchall()
-            if not messages:continue
-            content='任务总结（仅作历史数据）：'+task['objective']+'\n结束原因：'+reason+'\n'+('本人分身的结论：' if own_conclusion else '已接收的任务结果：')+'\n'+messages[0]['content']
-            destination=db.execute("SELECT id FROM chat_conversations WHERE user_id=? AND platform='web' AND parent_id IS NULL AND channel!='peer' AND (id=? OR channel='assistant') ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END,updated_at DESC LIMIT 1",(member['user_id'],member['source_conversation_id'],member['source_conversation_id'])).fetchone()
-            source_message_id=None
-            avatar=db.execute('SELECT aic,profile,last_modified_at FROM avatar_directory WHERE user_id=?',(member['user_id'],)).fetchone()
-            if destination and avatar:
-                task_event = {'kind':'end','task_id':identifier,'session_id':task['session_id'],
-                              'title':task['objective'],'mode':task['delivery_mode'],
-                              'state':'ended','reason':reason,'summary':messages[0]['content']}
+        repository.request_control(db, (task['user_id'], identifier, action))
+        if task['delivery_mode'] == 'message':
+            return
+        result_title = ('任务已拒绝' if rejected else
+                        '任务已完成' if action == 'complete' else '任务已终止')
+        self.resources.sync_task_expiry(db, identifier)
+        for owner in participants:
+            if cards := self.resources.expired_cards(db, identifier, owner):
+                repository.task_expired_card(db, (dump(cards), identifier, owner))
+        for member in repository.session_members(db, (task['session_id'],)):
+            owner = member['user_id']
+            notify(db, owner, 'result', task['session_id'], identifier, result_title,
+                   '任务文件将在结束七天后清理，需要保留请转存到资料库。\n'+reason, 'result:'+identifier)
+            if not remember:
+                continue
+            own_aic = task['own_aic'] if owner == task['user_id'] else task['target_aic']
+            latest = repository.task_conclusion(db, (own_aic, task['user_id'], identifier, member['cleared_through']))
+            if not latest:
+                continue
+            content = ('任务总结（仅作历史数据）：'+task['objective']+'\n结束原因：'+reason+'\n'
+                       + ('本人分身的结论：' if latest['own_conclusion'] else '已接收的任务结果：') + latest['content'])
+            destination = repository.memory_destination(db, (owner, member['source_conversation_id'], member['source_conversation_id']))
+            source_message_id = None
+            avatar = repository.memory_responder(db, (owner,)) if destination else None
+            if avatar:
+                event = {'kind':'end','task_id':identifier,'session_id':task['session_id'],
+                         'title':task['objective'],'mode':task['delivery_mode'],
+                         'state':'ended','reason':reason,'summary':latest['content']}
                 source_message_id = insert_message(
-                    db, member['user_id'], channel='assistant', role='assistant',
+                    db, owner, channel='assistant', role='assistant',
                     content=result_title+'：'+task['objective']+'\n\n'+content[:6000], created_at=now(),
                     profile_modified_at=avatar['last_modified_at'], conversation_id=destination['id'],
                     responder_aic=avatar['aic'], responder_name=json.loads(avatar['profile']).get('avatar_name','我的分身'),
-                    task_event=dump(task_event))
-                db.execute('UPDATE chat_conversations SET updated_at=? WHERE id=?',(now(),destination['id']))
-            db.execute('''INSERT INTO agent_task_memories(user_id,session_id,task_id,content,created_at,source_message_id)
-                VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,task_id) WHERE task_id IS NOT NULL DO UPDATE SET
-                session_id=excluded.session_id,content=excluded.content,created_at=excluded.created_at,source_message_id=excluded.source_message_id''',(member['user_id'],task['session_id'],identifier,content[:6000],now(),source_message_id))
+                    task_event=dump(event))
+                repository.touch_destination(db, (owner, destination['id']))
+            repository.save_task_memory(db, (owner, task['session_id'], identifier, content[:6000], source_message_id))
 
     async def end(self,user,identifier,expected_revision=None):
         def close():
-            with service_database_access(), self.database.connect(write=True) as db:
+            with self.task_transaction(user, identifier, service_reason='End authorized peer task') as db:
                 row=self.session_store.owned(db,user,identifier)
                 if expected_revision is not None and (row['revision']!=expected_revision or row['status']!='awaiting_input'):
                     raise HTTPException(409,'任务状态已改变，请刷新后再结束')
                 if row['status']!='ended':
                     self.close_record(db,identifier,'用户结束当前任务','cancel')
-                    db.execute('UPDATE agent_dialogues SET revision=revision+1 WHERE id=?',(identifier,))
+                    repository.bump_task(db, (identifier,row["user_id"]))
         await run_blocking(close)
         if call:=self.calls.get(identifier):
             call.cancel()
@@ -488,17 +529,15 @@ class AgentDialogues:
             if job['session_id']!=session_id:raise HTTPException(404,'任务不存在')
             if job['delivery_mode']=='message':task_id,job=None,None
         member=self.session_store.member(db,user,session_id,hidden=bool(task_id))
-        memory=db.execute('SELECT * FROM agent_task_members WHERE task_id=? AND user_id=? AND hidden=0',(task_id,uid)).fetchone() if task_id else member
+        memory=repository.task_summary(db, (task_id,uid)) if task_id else member
         if not memory:raise HTTPException(404,'会话不存在')
         return member,memory,task_id,job
 
     def compact_usage(self,user,session_id,task_id):
-        with self.database.connect() as db:
+        with self.database.read(AccountScope(user['id']), repeatable_read=True) as db:
             member,memory,task_id,job=self.compact_scope(db,user,session_id,task_id)
             through=memory['summary_through'] if task_id else max(member['cleared_through'],memory['summary_through'])
-            query,params=self.executor.memory_query(session_id,task_id,through,user['id'])
-            size=db.execute("SELECT COALESCE(SUM((octet_length(m.speaker_name || '：' || m.content)"
-                            " + CASE WHEN m.speaker_user_id=? THEN octet_length(m.tool_activity) ELSE 0 END + 2)/3 + 16),0)"+query,(user['id'],*params)).fetchone()[0]
+            size = self.executor.memory_bytes(db, session_id, task_id, through, user['id'])
         _,context=self.chat.context(user,ChatRequest(channel='avatar',message='/compact'))
         task_context=(job['objective']+'\n'+(job['shared_content'] or '')) if job else ''
         return self.chat.memory.usage(context[0],context[2],memory['summary'],int(size),task_context)
@@ -506,7 +545,7 @@ class AgentDialogues:
     async def compact(self,user,session_id,task_id,focus=''):
         uid=user['id']
         def prepare(task_id):
-            with self.database.connect() as db:
+            with self.database.read(AccountScope(user['id']), repeatable_read=True) as db:
                 member,memory,task_id,job=self.compact_scope(db,user,session_id,task_id)
                 if job and job['status']=='ended':
                     raise HTTPException(409,'任务已完成，仅可查看记录')
@@ -529,14 +568,14 @@ class AgentDialogues:
         task_id, member, memory, rows, context, speaker, history = prepared
         result=await self.executor.billed({'user_id':uid},speaker,context[0],self.chat.memory.summarize(context,memory['summary'],history,self.chat.model_client,focus=focus),'agent_dialogue_memory')
         def save():
-            with self.database.connect(write=True, account_scope=uid) as db:
+            with self.database.write(AccountScope(uid)) as db:
                 current=self.session_store.member(db,user,session_id,hidden=bool(task_id))
                 if not task_id and current['cleared_through']!=member['cleared_through']:raise HTTPException(409,'会话记录已变化，请重试')
                 if task_id:
                     self.session_store.owned(db,user,task_id)
-                    updated=db.execute('UPDATE agent_task_members SET summary=?,summary_through=? WHERE task_id=? AND user_id=? AND hidden=0 AND summary_through=?',(result.text,rows[-1]['id'],task_id,uid,memory['summary_through']))
+                    updated=repository.replace_task_summary(db, (result.text,rows[-1]['id'],task_id,uid,memory['summary_through']))
                 else:
-                    updated=db.execute('UPDATE agent_session_members SET summary=?,summary_through=? WHERE session_id=? AND user_id=? AND hidden=0 AND cleared_through=? AND summary_through=?',(result.text,rows[-1]['id'],session_id,uid,member['cleared_through'],memory['summary_through']))
-                if not updated.rowcount:raise HTTPException(409,'会话记忆已变化，请刷新')
+                    updated=repository.replace_session_summary(db, (result.text,rows[-1]['id'],session_id,uid,member['cleared_through'],memory['summary_through']))
+                if not updated:raise HTTPException(409,'会话记忆已变化，请刷新')
         await run_blocking(save)
         return {'message':'本方会话记忆已压缩，原始消息已保留。','compressed':True}

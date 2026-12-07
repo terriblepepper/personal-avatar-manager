@@ -9,6 +9,7 @@ from avatar.conversation import pauses
 from avatar.conversation.tools.activity import public_event
 from avatar.conversation.tools.reply_artifacts import is_html_output
 from avatar.conversation.tools.activity import ToolActivity
+from avatar.contracts.db import AccountScope
 from avatar.core.execution import AgentNeedsInput, run_blocking
 from avatar.core.execution import authorization, check_execution_async, current_generation
 from avatar.conversation.loop import personal
@@ -38,7 +39,7 @@ async def stream_chat(chat, user, request):
             request=request.model_copy(update={'conversation_id':parent['id']})
             original=request
             def checked_pause():
-                with chat.service.database.connect() as db:
+                with chat.service.database.read(AccountScope(user['id'])) as db:
                     return pauses.checked(db,user['id'],request)
             held=await asyncio.to_thread(checked_pause)
             if request.agent_control=='end':

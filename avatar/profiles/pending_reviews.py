@@ -8,20 +8,16 @@ from redis.backoff import NoBackoff
 from redis.retry import Retry
 
 
+from avatar.contracts.db import ServiceScope
+from avatar.profiles.repository import ProfileRepository
+
+
 def pending_count(db):
-    return db.execute(
-        "SELECT (SELECT count(*) FROM profile_submissions WHERE status='pending')"
-        "+(SELECT count(*) FROM soul_builds WHERE status='pending')"
-    ).fetchone()[0]
+    return ProfileRepository.pending_count(db)
 
 
 def _cache_key(database):
-    with database.connect() as db:
-        info = db.raw.info
-        projection = db.execute(
-            "SELECT current_database(), current_user, current_setting('search_path'), current_schemas(true)::text"
-        ).fetchone()
-        namespace = ('postgres', info.host, info.port, *projection)
+    namespace = ProfileRepository(database).pending_cache_namespace()
     digest = hashlib.sha256(json.dumps(namespace).encode()).hexdigest()
     return f'avatar:v1:{digest}:reviews:pending'
 
@@ -37,7 +33,7 @@ class PendingReviews:
                             retry=Retry(NoBackoff(), 0), max_connections=16) if socket_path else None
 
     def _read(self):
-        with self.database.connect() as db:
+        with self.database.read(ServiceScope('Read pending review count')) as db:
             return pending_count(db)
 
     def get(self):
@@ -54,9 +50,7 @@ class PendingReviews:
                 if raw is not None and raw.isdigit():
                     return int(raw)
                 value = self._read()
-                pipe.multi()
-                pipe.set(self.key, value, ex=self.ttl)
-                pipe.execute()
+                ProfileRepository.cache_pending_count(pipe, self.key, value, self.ttl)
         except RedisError:
             # A failed fill or concurrent invalidation cannot undo the SQL read.
             if value is None:

@@ -2,7 +2,9 @@
 import json
 from contextlib import contextmanager, nullcontext
 from fastapi import HTTPException
-from avatar.core.db import dump, now
+from avatar.contracts.db import AccountScope, PairAccountScope
+from avatar.conversation.tools import repository
+from avatar.core.db import dump
 from avatar.models.effort import levels
 from avatar.models.embedding import EmbeddingSettings
 from avatar.models.model_settings import ModelSettingsService
@@ -20,7 +22,7 @@ class ConversationTools:
 
     # 职责：返回目录和开关快照；未知工具不被历史配置意外启用。
     def get(self, user_id, conversation_id, *, db=None):
-        with (self.files.database.connect() if db is None else nullcontext(db)) as db:
+        with (self.files.database.read(AccountScope(user_id)) if db is None else nullcontext(db)) as db:
             row=self.files.session(db,user_id,conversation_id)
             saved=json.loads(row['tools_config'])
             agent_enabled=EmbeddingSettings.configured(db,user_id)
@@ -34,14 +36,15 @@ class ConversationTools:
 
     @contextmanager
     def settings_session(self, user_id, conversation_id, *, write, editable=False):
-        with self.files.database.connect() as db:
+        with self.files.database.read(AccountScope(user_id)) as db:
             row = self.files.session(db,user_id,conversation_id,editable=editable)
             if not write:
                 yield db, row
                 return
             owner = row['user_id']
         # A shared workspace owned by the peer combines their stored settings with the viewer's model.
-        with self.files.database.connect(write=True, account_scope=user_id if owner==user_id else None) as db:
+        scope = AccountScope(user_id) if owner == user_id else PairAccountScope(user_id, owner)
+        with self.files.database.write(scope) as db:
             row = self.files.session(db,user_id,conversation_id,editable=editable)
             if row['user_id'] != owner:
                 raise HTTPException(409,'文件工作区已改变，请重试')
@@ -56,7 +59,7 @@ class ConversationTools:
                 if selected is not None and selected not in available:
                     raise HTTPException(422, '当前模型不支持所选推理强度，请刷新后重试')
                 saved['reasoning_effort'] = selected
-                db.execute('UPDATE chat_conversations SET tools_config=? WHERE id=?', (dump(saved), conversation_id))
+                repository.save(db, row['user_id'], conversation_id, dump(saved), update_stamp=False)
             current = saved.get('reasoning_effort')
             return {'selected': current if current in available else None,
                     'default': config.get('reasoning_effort'), 'levels': available, 'model': config.get('model', '')}
@@ -75,5 +78,5 @@ class ConversationTools:
                 saved=json.loads(row['tools_config'])
                 saved.pop('python',None)
                 saved.update(settings)
-                db.execute('UPDATE chat_conversations SET tools_config=?,tools_updated_at=? WHERE id=?',(dump(saved),now(),conversation_id))
+                repository.save(db, row['user_id'], conversation_id, dump(saved), update_stamp=True)
         return self.get(user_id,conversation_id)

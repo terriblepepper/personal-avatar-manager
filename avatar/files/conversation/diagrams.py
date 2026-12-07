@@ -3,7 +3,9 @@ import asyncio
 import hashlib
 
 from fastapi import HTTPException
+from avatar.contracts.db import AccountScope
 from avatar.files.library.folders import renamed_filename
+from avatar.files.repository import FilesRepository
 
 SOURCE_FILENAME = 'Mermaid绘图.mmd'
 
@@ -15,11 +17,9 @@ async def save_mermaid(sessions,user,conversation_id,source,caption,visibility,n
     digest=hashlib.sha256(data).hexdigest()
     async with sessions.promotion_locks.setdefault(user['id'],asyncio.Lock()):
         def find_existing():
-            with sessions.database.connect() as db:
+            with sessions.database.read(AccountScope(user['id'])) as db:
                 sessions.session(db,user['id'],conversation_id)
-                return db.execute(
-                    "SELECT id,filename FROM attachments WHERE user_id=? AND sha256=? AND content_type='text/x-mermaid' AND saved_at IS NOT NULL LIMIT 1",
-                    (user['id'],digest)).fetchone()
+                return FilesRepository.saved_mermaid(db, user['id'], digest)
         existing=await asyncio.to_thread(find_existing)
         if existing:
             if new_name is not None and existing['filename']!=filename:

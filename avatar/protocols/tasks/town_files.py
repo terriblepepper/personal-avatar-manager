@@ -9,11 +9,13 @@ import shutil
 import stat
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from threading import Lock
 
 from fastapi import HTTPException
 
+from avatar.contracts.db import PublicReadScope, ServiceScope
+from avatar.protocols.repository import delivery_capability
 from avatar.core.execution import run_blocking
 from avatar.files.conversation.resources import validate_output
 from avatar.files.library.public import PublicMaterials
@@ -73,8 +75,8 @@ class TownFiles:
                     shutil.rmtree(path)
             self.idle.clear()
 
-    def public_item(self, db, owner, item):
-        row = PublicMaterials.validate(db, owner, item)
+    def public_item(self, db, owner, item, *, lock=True):
+        row = PublicMaterials.validate(db, owner, item, lock=lock)
         if not self.originals.available(owner, row['id'], row['size']):
             raise HTTPException(410, '公开原件已删除')
         return row
@@ -167,8 +169,7 @@ class TownFiles:
 
     @staticmethod
     def live(db, rowid, token, *, require_active=False):
-        delivery = db.execute('SELECT avatar_aip_delivery(?,?,?<>0)',(rowid,token,require_active)).fetchone()[0]
-        return json.loads(delivery) if delivery else None
+        return delivery_capability(db, rowid, token, require_active=require_active)
 
     def files_from_previous(self, rowid, deliveries):
         return {item['id']:{**item,'path':folder/item['id']}
@@ -178,21 +179,27 @@ class TownFiles:
                 if 'original' not in item and (folder/item['id']).is_file()}
 
     def download(self, rowid, token, identifier):
-        with self.database.connect() as db:
-            delivery = self.live(db, rowid, token, require_active=True)
-            item = next((file for file in delivery['files'] if file['id']==identifier), None) if delivery else None
-            if not item:
-                raise HTTPException(404, '任务文件不可用或已过期')
-            owner = delivery['owner']
-            if original := item.get('original'):
-                row = self.public_item(db, owner, original)
-                path = self.originals.new(owner, row['id']+'.blob')
-            else:
-                path = self.folder(rowid, token) / identifier
-            try:
-                stream = self.open_blob(path, item['size'])
-            except FileNotFoundError:
-                raise HTTPException(410, '任务文件已删除') from None
+        with ExitStack() as opened:
+            with self.database.read(PublicReadScope()) as db:
+                delivery = self.live(db, rowid, token, require_active=True)
+                item = next((file for file in delivery['files'] if file['id'] == identifier), None) if delivery else None
+                if not item:
+                    raise HTTPException(404, '任务文件不可用或已过期')
+                owner = delivery['owner']
+                if original := item.get('original'):
+                    row = self.public_item(db, owner, original, lock=False)
+                    path = self.originals.path(owner, row['id'] + '.blob')
+                else:
+                    path = self.folder(rowid, token) / identifier
+                try:
+                    stream = self.open_blob(path, item['size'])
+                except FileNotFoundError:
+                    raise HTTPException(410, '任务文件已删除') from None
+                opened.callback(stream.close)
+                if original:
+                    # Apply any revocation committed while opening the file before sending bytes.
+                    self.public_item(db, owner, original, lock=False)
+            opened.pop_all()
         return stream, item
 
     def discard_closed(self, rowid, token):
@@ -202,7 +209,7 @@ class TownFiles:
         with self.lock:
             if (rowid, token) in self.writing:
                 return
-        with self.database.connect() as db:
+        with self.database.read(ServiceScope('Check whether a town delivery is retained')) as db:
             if self.live(db, rowid, token):
                 return
         try:

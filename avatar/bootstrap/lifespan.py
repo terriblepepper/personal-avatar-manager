@@ -88,7 +88,8 @@ async def lifespan(app):
             start(state.rag_resources.run(), 'avatar-resource-budget')
             start(state.generations.run(), 'avatar-chat-generations')
             start(refresh_all(state.database, state.chat.model_client, state.service.vault,
-                              on_change=state.service.models.on_change), 'avatar-model-capabilities')
+                              on_change=state.service.models.on_change,
+                              dependent_owners=state.service.models.dependent_owners), 'avatar-model-capabilities')
             start(state.soul_builds.run(), 'avatar-soul-builds')
             start(state.chat.rag.run(), 'avatar-file-rag')
             start(state.dialogues.recovery.run(), 'avatar-dialogues')

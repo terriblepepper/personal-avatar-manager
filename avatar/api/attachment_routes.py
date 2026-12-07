@@ -17,6 +17,8 @@ from avatar.files.library.folders import rename_file
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 from avatar.files.uploads.batches import batch_id as upload_batch_id
 from avatar.files.uploads.batches import UploadComplete, complete
+from avatar.conversation.upload_repository import notify_upload
+from avatar.profiles.attachments_repository import count_uploads
 from avatar.core.revisions import ModifiedAt
 from avatar.files.uploads.validation import ARTIFACT_SUFFIXES
 from avatar.files.library.attachments import AttachmentDescriptionRequest
@@ -96,10 +98,7 @@ async def upload_attachment(request: Request, filename: str | None = Query(defau
     if filename is None:
         filename = unquote(request.headers.get("x-attachment-filename", ""))
     files = request.app.state.service.attachments
-    def read_quota():
-        with files.database.connect() as db:
-            return files.quota(db,user['id'])
-    quota = await asyncio.to_thread(read_quota)
+    quota = await asyncio.to_thread(files.quota_for, user['id'])
     remaining = max(0,quota['limit_bytes']-quota['used_bytes'])
     artifact_upload = filename.lower().endswith(ARTIFACT_SUFFIXES)
     limit = min(remaining,MAX_SOURCE_BYTES) if artifact_upload else remaining
@@ -177,4 +176,5 @@ def batch_attachments(body:BatchRequest,request:Request,user=Depends(auth.curren
 
 @router.post('/me/upload-batches/{batch_id}/complete')
 def complete_upload(batch_id:str,body:UploadComplete,request:Request,user=Depends(auth.current_user)):
-    return complete(request.app.state.database,user,batch_id,body)
+    return complete(request.app.state.database, user, batch_id, body,
+                    count_uploads=count_uploads, notify_upload=notify_upload)
