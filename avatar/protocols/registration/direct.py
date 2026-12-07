@@ -14,7 +14,7 @@ from avatar.protocols.identity.acs import resolve_input,build_acs,public_base_ur
 from avatar.protocols.registration.entity import EntityRegistrationRunner,entity_identity_paths,certificate_projection
 from avatar.protocols.errors import RegistrationPending,RegistrationFailure
 from avatar.protocols.identity.atr_config import read_atr_config
-from avatar.protocols.identity.web_app import web_app_host
+from avatar.protocols.identity.web_app import registry_web_app_url, web_app_host
 from avatar.protocols.identity.system import private_directory,create_identity_json,system_identity_paths
 from avatar.protocols.identity import document as identity_document
 from avatar.protocols.identity.document import wit_candidate_config, sync_component_acs, plain_json, publish_identity_document
@@ -110,7 +110,7 @@ def direct_candidate(settings,user_id,profile,stored,*,database,web_app_url=''):
         identity = entity_oidc_identity(settings, user_id, db=db) if endpoint else None
     if not endpoint:raise RegistrationFailure('个人实体通信端点尚未启用')
     content=content.model_copy(update={'icon_url':content.icon_url or base.rstrip('/')+'/static/system-avatar.svg','documentation_url':content.documentation_url or base.rstrip('/')+'/api/docs','provider':content.provider.model_copy(update={'url':content.provider.url or base})})
-    doc=build_acs(content,user_id,base,web_app_url=web_app_url)
+    doc=build_acs(content,user_id,base,web_app_url=registry_web_app_url(web_app_url))
     from urllib.parse import urlsplit
     import ipaddress
     host=urlsplit(endpoint['url']).hostname
@@ -180,6 +180,7 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
         return paths,config
 
     async def advance(self,user_id,profile,stored=None,*,web_app_url=''):
+        web_app_url = registry_web_app_url(web_app_url)
         async with asyncio.timeout(self.settings.system_atr_call_timeout):
             paths,config=await self.configuration(user_id,profile,stored,web_app_url=web_app_url)
             async with blocking_context(wit_candidate_config(config)) as input_config:

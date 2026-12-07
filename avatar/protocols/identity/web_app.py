@@ -18,6 +18,11 @@ def web_app_host(url):
         return ''
 
 
+def registry_web_app_url(value):
+    host = web_app_host(value)
+    return f'https://{host}' if host else ''
+
+
 def resolve_web_app_url(template, name, prefix, reserved):
     """Return the URL and any field error. None selects automatic generation."""
     if not template:

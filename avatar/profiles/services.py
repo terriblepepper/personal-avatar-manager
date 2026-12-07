@@ -273,7 +273,7 @@ class AvatarService:
                 active = active_input(agent)
                 if request.acs_edit and request.acs_input is not None:
                     reuse = int(content.model_copy(update={'web_app_url_prefix': active.web_app_url_prefix}) == active
-                                and url == agent['acs_document'].get('webAppUrl', ''))
+                                and web_app_host(url) == web_app_host(agent['acs_document'].get('webAppUrl')))
                 else:
                     original = self.personal_acs(previous.model_dump(),profile.model_dump())
                     if request.acs_input is not None and content != original.model_copy(update={'name':content.name}):

@@ -12,6 +12,7 @@ from avatar.profiles.services import AvatarService
 from avatar.protocols.identity.acs import resolve_input, build_acs, public_base_url
 from avatar.protocols.errors import RegistrationPending, RegistrationFailure
 from avatar.profiles.entity_lifecycle import remap_identity
+from avatar.protocols.identity.web_app import web_app_host
 from avatar.protocols.registration.direct import (
     personal_input,
     signed_input,
@@ -172,7 +173,7 @@ class ProvisionWorker:
                     raise RegistrationFailure('审核快照绑定的正式 ACS 已变化，请核对当前身份')
                 replacing = not reuse and (
                     incoming.model_copy(update={'web_app_url_prefix': existing.web_app_url_prefix}) != existing
-                    or web_app_url != (old['acs_document'].get('webAppUrl') or '')
+                    or web_app_host(web_app_url) != web_app_host(old['acs_document'].get('webAppUrl'))
                 )
                 if replacing or old['identity_status']=='unregistering':
                     await run_blocking(direct_candidate, self.provider.runner.settings, job['user_id'],

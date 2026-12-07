@@ -409,6 +409,7 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     from dataclasses import replace
     from types import SimpleNamespace
     from unittest.mock import Mock
+    from avatar.protocols.registration.direct import direct_candidate
     app, user, _ = context
     service = app.state.service
     uid = identity(user)['id']
@@ -466,6 +467,12 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     assert response.status_code==200,response.text
     with service.database.connect() as db:
         assert db.execute('SELECT port FROM avatar_entity_ports WHERE user_id=?',(uid,)).fetchone()[0]==settings.entity_aip_port
+    draft = response.json()['profile']
+    domain = draft['acs_document']['webAppUrl']
+    formal = direct_candidate(settings, uid, {**PROFILE, 'organization': 'Example University'},
+                              draft['acs_input'], database=service.database, web_app_url=domain)
+    assert formal['webAppUrl'] == 'https://' + domain
+    assert formal['endPoints'] == first
     connect.reset_mock()
     assert service.saved_acs({'id':uid},'draft')['document']['endPoints']==first
     assert connect.call_count==1 and not connect.call_args.kwargs.get('write')
