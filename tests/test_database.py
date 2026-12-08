@@ -1065,6 +1065,7 @@ def test_postgres_upgrade_preserves_original_skill(pg_database):
 
 
 def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url, monkeypatch):
+    from dataclasses import replace
     from datetime import datetime, timedelta, timezone
     from hashlib import sha256
     from time import time
@@ -1090,6 +1091,7 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
     from avatar.models.usage import insert_usage
     from avatar.runtime.domain_schema import install_domain_schema
     from avatar.runtime.schema import verify_schema
+    from avatar.runtime import schema_access
     from avatar.runtime.schema_access import install_target_security
 
     suffix = uuid4().hex
@@ -1237,8 +1239,30 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                     insert_usage(PostgresSession(raw), 'rls-a', 'fixture', 'answer', '{}', stamp,
                                  caller_id='rls-a', caller_user_id='rls-a')
 
-                admin.execute('UPDATE avatar_rls_configuration SET revision=1')
-                with pytest.raises(ValueError, match='RLS policy revision'):
+                with account_database_access('rls-a'), database.read(ServiceScope('Read service identity')) as db:
+                    assert db.query_one(query("SELECT current_setting('avatar.user_id') AS account")) == {'account': ''}
+
+                for statement, reason in (
+                    ('ALTER POLICY avatar_runtime_insert ON model_calls WITH CHECK (false)', 'catalog fingerprint'),
+                    ('ALTER FUNCTION avatar_admin_approved_profile(text) COST 123', 'catalog fingerprint'),
+                    ('GRANT SELECT (password) ON users TO {}', 'column privileges'),
+                    ('REVOKE UPDATE (student_id) ON users FROM {}', 'column privileges'),
+                    ('GRANT EXECUTE ON FUNCTION avatar_admin_approved_profile(text) TO {}', 'routine privileges'),
+                ):
+                    with pytest.raises(ValueError, match=reason), admin.transaction(force_rollback=True):
+                        admin.execute(sql.SQL(statement).format(sql.Identifier(runtime)) if '{}' in statement else statement)
+                        verify_schema(admin, runtime, service)
+
+                with monkeypatch.context() as changed:
+                    changed.setattr(schema_access, '_ACCESS', tuple(
+                        replace(item, insert_check='false') if item.name == 'model_calls' else item
+                        for item in schema_access._ACCESS
+                    ))
+                    with pytest.raises(ValueError, match='declaration fingerprint'):
+                        database.initialize()
+
+                admin.execute("UPDATE avatar_rls_configuration SET declaration_fingerprint=NULL")
+                with pytest.raises(ValueError, match='declaration fingerprint'):
                     database.initialize()
                 with admin.transaction():
                     install_target_security(admin, runtime, service)

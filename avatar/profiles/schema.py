@@ -194,7 +194,8 @@ ACCESS = (
     RelationAccess('account_reviews', owner_column='user_id', runtime_write=False),
     RelationAccess('avatar_identity_jobs', owner_column='user_id', runtime_write=False),
     RelationAccess('avatar_identity_changes', owner_column='user_id', runtime_write=False),
-    RelationAccess('avatar_entity_ports', owner_column='user_id', runtime_write=False),
+    RelationAccess('avatar_entity_ports', owner_column='user_id', runtime_write=False,
+                   insert_check="user_id=NULLIF(current_setting('avatar.user_id',true),'')"),
     RelationAccess('audit_events', owner_column='user_id', runtime_write=False, insert_check="user_id=NULLIF(current_setting('avatar.user_id',true),'')"),
     RelationAccess('record_dismissals', owner_column='user_id', runtime_write=True),
 )

@@ -1,10 +1,11 @@
 """Native PostgreSQL persistence for account-scoped inbox projections."""
 from avatar.contracts.db import StatementSpec
 
+# Index inference would require reading the recipient's notification under RLS.
 _NOTIFY = StatementSpec('inbox.notify', """
     INSERT INTO agent_notifications(user_id,kind,session_id,task_id,title,content,created_at,dedupe_key,category)
     VALUES (%s,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP,%s,%s)
-    ON CONFLICT (user_id,dedupe_key) DO NOTHING
+    ON CONFLICT DO NOTHING
 """)
 _CURSOR = StatementSpec('inbox.cursor', """
     SELECT pg_current_snapshot()::text AS current, (

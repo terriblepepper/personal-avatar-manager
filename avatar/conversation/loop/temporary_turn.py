@@ -7,7 +7,7 @@ import uuid
 from fastapi import HTTPException
 
 from avatar.contracts.db import AccountScope
-from avatar.contracts.ports import TemporaryTurnPersistenceError
+from avatar.contracts.ports import PROTOCOL_TURN_ERRORS, TemporaryTurnPersistenceError
 from avatar.core.db import dump, now
 from avatar.core.execution import AgentNeedsInput, run_blocking
 from avatar.conversation.schemas import ChatRequest
@@ -23,10 +23,10 @@ from avatar.models.trace import model_io_scope
 # 输入：target 为服务端固定目标，context 是认证 peer/group，session 来自协议会话。
 # 结果与约束：不创建或绑定外部平台账号；协议会话不混入 Web 历史，计费和压缩费用归目标所有者。
 async def answer_temporary(chat, files, target, context, session, *, principal=None, resume, store, progress, commit, stream_state, claim, guest_cutoff, guest_expired):
-    user = {'id': target['user_id'], 'username': target['username'], 'account_status': target['account_status']}
+    owner_account = {'id': target['user_id'], 'username': target['username'], 'account_status': target['account_status']}
     question = '\n\n用户补充：'.join(resume['inputs'])
     request = ChatRequest(channel='avatar', message=question)
-    overview, model = await run_blocking(chat.context, user, request, target, private_access=False, temporary=True)
+    overview, model = await run_blocking(chat.context, owner_account, request, target, private_access=False, temporary=True)
     config, key, system, history = model
     config = {**config, '_aip_stream_state':stream_state, '_omit_source_citations':True}
     if not config.get('_direct_chat'):
@@ -52,7 +52,7 @@ async def answer_temporary(chat, files, target, context, session, *, principal=N
     platform = 'acps-direct' if principal is None else 'town-guest' if principal.get('anonymous') else 'town-public'
     conversation_id = str(uuid.uuid5(uuid.NAMESPACE_URL, dump(['acps-direct', target['aic'], caller, context.group_id or '', session] if principal is None else [platform, target['aic'], context.peer_aic, caller, context.group_id or '', session])))
     memory = chat.memory
-    conversation = await run_blocking(memory.scope, user['id'], 'acps', target['aic'], conversation_id,
+    conversation = await run_blocking(memory.scope, owner_account['id'], 'acps', target['aic'], conversation_id,
                                 caller_id=caller, platform=platform, title='公开访客对话' if principal else '分身临时对话', create=True)
     if platform == 'town-guest' and iso_time(conversation['updated_at']) < guest_cutoff() and lease_time(conversation['lease_until']) <= time.time():
         raise guest_expired()
@@ -66,11 +66,11 @@ async def answer_temporary(chat, files, target, context, session, *, principal=N
                 result = await chat.model_client.generate(*model, question)
             else:
                 model = await memory.prepare(conversation, overview['agent']['last_modified_at'], model, question,
-                                             chat.model_client, user['id'], progress=progress)
+                                             chat.model_client, owner_account['id'], progress=progress)
                 previous = await run_blocking(files.files_from_previous,int(store.scope_id),
                                               resume.get('previous_deliveries',()))
                 async with files.workspace() as path:
-                    model = await bind_temporary_tools(chat,model,{**user,'aic':target['aic']},caller,
+                    model = await bind_temporary_tools(chat,model,{**owner_account,'aic':target['aic']},caller,
                         conversation,path,store,progress,previous)
                     result = await chat.rag.answer(model, question, progress=progress)
         if not result.text.strip():
@@ -91,22 +91,26 @@ async def answer_temporary(chat, files, target, context, session, *, principal=N
         overview['_target'] = {'aic': target['aic'], 'name': overview['agent']['profile']['avatar_name']}
         try:
             async with files.prepare(int(store.scope_id), outputs, originals) as delivery:
-                await run_blocking(chat.save, user, request.model_copy(update={'channel': 'acps', 'conversation_id': conversation_id}),
+                await run_blocking(chat.save, owner_account, request.model_copy(update={'channel': 'acps', 'conversation_id': conversation_id}),
                                    overview, reply, result.usage, caller_id=caller,
                                    commit_in=lambda db:commit(db,reply,files=delivery) if delivery else commit(db,reply))
+        except PROTOCOL_TURN_ERRORS:
+            raise
         except Exception as exc:
             raise TemporaryTurnPersistenceError('save_answer') from exc
         return reply
     except AgentNeedsInput as exc:
         def save_pause():
-            with chat.service.database.write(AccountScope(user['id'])) as db:
+            with chat.service.database.write(AccountScope(owner_account['id'])) as db:
                 store.check_in(db)
                 if exc.usage:
                     config = overview['agent']['model_config']
-                    insert_usage(db, user['id'], config['provider'], config['model'], dump(exc.usage), now(),
+                    insert_usage(db, owner_account['id'], config['provider'], config['model'], dump(exc.usage), now(),
                                  caller_id=caller, caller_user_id=None, conversation_id=conversation_id)
                 commit(db,exc.question or str(exc),pause=exc)
         try:
             await run_blocking(save_pause)
+        except PROTOCOL_TURN_ERRORS:
+            raise
         except Exception as cause:
             raise TemporaryTurnPersistenceError('save_pause') from cause

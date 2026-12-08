@@ -28,6 +28,7 @@ from avatar.models.client import ModelClient
 
 MARKER = 'personal-avatar pytest schema v1'
 OWNED = set()
+ROLE_OWNERS = {}
 CANDIDATES = """
     SELECT n.nspname FROM pg_namespace n
     WHERE n.nspowner = current_user::regrole
@@ -82,6 +83,39 @@ def isolated_schema():
             control.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(identifier))
 
 
+@pytest.fixture
+def postgres_roles(postgres_url):
+    from avatar.runtime.domain_schema import install_domain_schema
+    from avatar.runtime.schema_access import install_target_security
+
+    suffix = uuid.uuid4().hex
+    roles = ('runtime_'+suffix, 'service_'+suffix)
+    urls = tuple(make_conninfo(postgres_url, user=role, password=suffix) for role in roles)
+    with psycopg.connect(postgres_url, autocommit=True) as owner:
+        if not owner.execute('SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname=current_user').fetchone()[0]:
+            pytest.fail('API integration tests require a role administrator in the isolated PostgreSQL instance')
+        try:
+            with owner.transaction():
+                for role in roles:
+                    owner.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}')
+                                  .format(sql.Identifier(role), sql.Literal(suffix)))
+                install_domain_schema(owner)
+                install_target_security(owner, *roles)
+            OWNED.update(urls)
+            ROLE_OWNERS.update(dict.fromkeys(urls, postgres_url))
+            yield urls
+        finally:
+            for url in urls:
+                OWNED.discard(url)
+                ROLE_OWNERS.pop(url, None)
+            with owner.transaction():
+                for role in roles:
+                    if owner.execute('SELECT 1 FROM pg_roles WHERE rolname=%s', (role,)).fetchone():
+                        name = sql.Identifier(role)
+                        owner.execute(sql.SQL('DROP OWNED BY {}').format(name))
+                        owner.execute(sql.SQL('DROP ROLE {}').format(name))
+
+
 # 账户与模型
 
 PROFILE = {"student_id": "20260001", "name": "测试用户", "avatar_name": "测试分身", "bio": "从事智能体研究", "contact": "tester@example.com", "specialty": "智能体协作"}
@@ -105,9 +139,11 @@ def fake_completion(request):
 
 
 @pytest.fixture
-def context(tmp_path,monkeypatch,request,postgres_url):
+def context(tmp_path,monkeypatch,request,postgres_roles):
+    runtime, service = postgres_roles
     model_client = ModelClient(httpx.MockTransport(fake_completion), resolver=fake_dns)
-    app = create_app(Settings(data_dir=tmp_path, database_url=postgres_url), run_worker=False, model_client=model_client)
+    app = create_app(Settings(data_dir=tmp_path, database_url=runtime, database_service_url=service),
+                     run_worker=False, model_client=model_client)
     request.addfinalizer(app.state.database.close)
     request.addfinalizer(app.state.chat.rag.store.close)
     admin_password = (tmp_path / "initial-admin.txt").read_text().split("password: ")[1].strip()

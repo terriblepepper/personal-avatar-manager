@@ -21,6 +21,8 @@ _WITH_DEFAULT = StatementSpec('account_model_configuration_with_default', """SEL
     avatar_platform_model_reference(owner.id,owner.kind) AS fallback
     FROM (VALUES (%s::text,%s::text)) AS owner(id,kind)
     LEFT JOIN account_model_settings m ON m.user_id=owner.id AND m.kind=owner.kind""")
+_AUTHORIZED_TARGET = StatementSpec('account_model_configuration_authorized_target',
+    'SELECT avatar_peer_metadata_allowed(%s,false) AS allowed')
 _DEFAULT_REFERENCE = StatementSpec('platform_model_for_authorized_account',
     'SELECT avatar_platform_model_reference(%s,%s) AS config')
 _INHERITING = StatementSpec('accounts_inheriting_platform_model', """SELECT owner.id
@@ -135,6 +137,10 @@ def encrypted_model_exists(db):
 
 def configurations_for_probe(db):
     return [_revision(row) for row in db.query_all(_CONFIG_PROBES)]
+
+
+def target_model_allowed(db, owner):
+    return db.query_one(_AUTHORIZED_TARGET, (owner,))['allowed']
 
 
 def add_usage(db, owner, provider, model, usage, stamp, purpose, caller_id, caller_user_id, conversation_id):

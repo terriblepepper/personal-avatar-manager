@@ -18,6 +18,7 @@ ACCOUNT_WRITE_LOCK = 1096172628
 
 
 def set_database_user(raw, user_id):
+    # Account scopes bind the authorized DB actor, which may be a protocol target owner.
     # Transaction-local identity must never survive returning the connection to the pool.
     raw.execute(psql.SQL('SET LOCAL avatar.user_id TO {}').format(psql.Literal(user_id or '')))
 
@@ -83,6 +84,7 @@ class PostgresDatabase:
                                 'inet_server_addr(),inet_server_port()')
                 role, *location = raw.execute(location_sql).fetchone()
                 with self.service_pool.connection() as service:
+                    service.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
                     service_role, *service_location = service.execute(location_sql).fetchone()
                     if (role, service_role) != roles or location != service_location:
                         raise ValueError('Unexpected RLS database role or schema')
@@ -117,6 +119,7 @@ class PostgresDatabase:
             accounts = tuple(dict.fromkeys((scope.first_user_id, scope.second_user_id)))
         elif isinstance(scope, ServiceScope):
             pool = self.service_pool or self.pool
+            user_id = None
         elif isinstance(scope, PublicReadScope):
             if write:
                 raise ValueError('Public scope cannot write')

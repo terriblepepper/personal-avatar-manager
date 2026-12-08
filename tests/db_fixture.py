@@ -2,6 +2,7 @@
 import re
 from contextlib import contextmanager
 
+import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from avatar.contracts.db import StatementSpec
@@ -100,7 +101,7 @@ class FixtureSession(PostgresSession):
 
 @contextmanager
 def connect_fixture(database, write=False, *, account_scope=None):
-    from tests.support import OWNED, test_dsn
+    from tests.support import OWNED, ROLE_OWNERS, test_dsn
 
     _, test_database = test_dsn()
     user_id, privileged = database_access()
@@ -108,7 +109,9 @@ def connect_fixture(database, write=False, *, account_scope=None):
     schema = conninfo_to_dict(pool.conninfo).get('application_name', '')
     if not any(conninfo_to_dict(url).get('application_name') == schema for url in OWNED):
         raise RuntimeError('Fixture SQL requires a PostgreSQL schema owned by this test process')
-    with pool.connection() as raw:
+    # Direct test SQL prepares or inspects fixtures; production read/write never use this owner connection.
+    owner_url = ROLE_OWNERS.get(pool.conninfo)
+    with (psycopg.connect(owner_url) if owner_url else pool.connection()) as raw:
         if raw.execute('SELECT current_database(),current_schema()').fetchone() != (test_database, schema):
             raise RuntimeError('Fixture SQL connected to an unexpected database or schema')
         if database.service_pool:

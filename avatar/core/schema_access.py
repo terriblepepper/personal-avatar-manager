@@ -1,15 +1,18 @@
 """Install grants and row policies from the schema's access declarations."""
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
 
 from psycopg import sql
+
+from avatar.core.schema_acl import verify_relation_grants, verify_routine_grants
 
 
 _CURRENT_ACCOUNT = sql.SQL("NULLIF(current_setting('avatar.user_id', true), '')")
 _SERVICE_POLICY = 'avatar_service'
 _READ_POLICY = 'avatar_runtime_read'
 _WRITE_POLICY = 'avatar_runtime_write'
-# Bump when an installed policy or grant changes.
-_POLICY_REVISION = 2
+_METADATA_TABLE = 'avatar_rls_configuration'
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +56,11 @@ class RoutineAccess:
 
 def validate_roles(connection, runtime, service):
     owner, schema = connection.execute('SELECT current_user::text,current_schema()').fetchone()
+    _validate_role_boundary(connection, owner, runtime, service)
+    return owner, schema
+
+
+def _validate_role_boundary(connection, owner, runtime, service):
     if len({owner, runtime, service}) != 3:
         raise ValueError('Migration, runtime and service roles must be distinct')
     roles = connection.execute("""
@@ -67,7 +75,6 @@ def validate_roles(connection, runtime, service):
                 WHERE pg_has_role(%s::name,role,'MEMBER'))
         """, (prohibited, login)).fetchone()[0]:
             raise ValueError('RLS roles must not inherit one another or the schema owner')
-    return owner, schema
 
 
 def _relation_catalog(connection):
@@ -105,40 +112,68 @@ def _commands(item):
     return (('INSERT', item.insert_check), ('UPDATE', item.update_using), ('DELETE', item.delete_using))
 
 
+def _policies(item):
+    if item.service_access:
+        yield _SERVICE_POLICY, 'ALL', 'service', sql.SQL('true'), sql.SQL('true')
+    if (read := item.read_condition()) is not None:
+        yield _READ_POLICY, 'SELECT', 'runtime', read, None
+    if (write := item.write_condition()) is not None:
+        yield _WRITE_POLICY, 'ALL', 'runtime', write, write
+    for command, condition in _commands(item):
+        if condition:
+            predicate = sql.SQL(condition)
+            yield (_COMMAND_POLICIES[command], command, 'runtime',
+                   predicate if command != 'INSERT' else None,
+                   predicate if command != 'DELETE' else None)
+
+
+_SERVICE_GRANTS = dict.fromkeys(('SELECT', 'INSERT', 'UPDATE', 'DELETE'), ())
+
+
+def _grants(item, partition):
+    if partition:
+        return {}, {}
+    if item is None:
+        return {'SELECT': ()}, {'SELECT': ()}
+    runtime = {'SELECT': item.select_columns} if item.read_condition() is not None else {}
+    if item.runtime_write:
+        runtime.update(dict.fromkeys(('INSERT', 'UPDATE', 'DELETE'), ()))
+    for command, condition in _commands(item):
+        if condition:
+            runtime.setdefault(command, item.update_columns if command == 'UPDATE' else ())
+    return runtime, _SERVICE_GRANTS if item.service_access else {}
+
+
 def _install_policy(connection, relation, item, runtime, service):
     connection.execute(sql.SQL('ALTER TABLE {} ENABLE ROW LEVEL SECURITY').format(relation))
     for policy in (_SERVICE_POLICY, _READ_POLICY, _WRITE_POLICY, *_COMMAND_POLICIES.values()):
         connection.execute(sql.SQL('DROP POLICY IF EXISTS {} ON {}').format(sql.Identifier(policy), relation))
-    if item.service_access:
-        connection.execute(sql.SQL('CREATE POLICY {} ON {} TO {} USING (true) WITH CHECK (true)').format(
-            sql.Identifier(_SERVICE_POLICY), relation, service))
-        connection.execute(sql.SQL('GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO {}').format(relation, service))
-    if (read := item.read_condition()) is not None:
-        columns = (sql.SQL(' ({})').format(sql.SQL(',').join(map(sql.Identifier, item.select_columns)))
-                   if item.select_columns else sql.SQL(''))
-        connection.execute(sql.SQL('GRANT SELECT{} ON {} TO {}').format(columns, relation, runtime))
-        connection.execute(sql.SQL('CREATE POLICY {} ON {} FOR SELECT TO {} USING ({})').format(
-            sql.Identifier(_READ_POLICY), relation, runtime, read))
-    if (write := item.write_condition()) is not None:
-        connection.execute(sql.SQL('GRANT INSERT, UPDATE, DELETE ON {} TO {}').format(relation, runtime))
-        connection.execute(sql.SQL('CREATE POLICY {} ON {} TO {} USING ({}) WITH CHECK ({})').format(
-            sql.Identifier(_WRITE_POLICY), relation, runtime, write, write))
-    for command, condition in _commands(item):
-        if not condition:
-            continue
-        privilege = sql.SQL(command)
-        if command == 'UPDATE' and item.update_columns:
-            privilege += sql.SQL(' ({})').format(sql.SQL(',').join(map(sql.Identifier, item.update_columns)))
-        connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(privilege, relation, runtime))
-        predicate = sql.SQL(condition)
-        clause = (sql.SQL('WITH CHECK ({})').format(predicate) if command == 'INSERT' else
-                  sql.SQL('USING ({}) WITH CHECK ({})').format(predicate, predicate) if command == 'UPDATE' else
-                  sql.SQL('USING ({})').format(predicate))
-        connection.execute(sql.SQL('CREATE POLICY {} ON {} FOR {} TO {} {}').format(
-            sql.Identifier(_COMMAND_POLICIES[command]), relation, sql.SQL(command), runtime, clause))
+    for name, command, kind, using, check in _policies(item):
+        statement = sql.SQL('CREATE POLICY {} ON {} FOR {} TO {}').format(
+            sql.Identifier(name), relation, sql.SQL(command), service if kind == 'service' else runtime)
+        if using is not None:
+            statement += sql.SQL(' USING ({})').format(using)
+        if check is not None:
+            statement += sql.SQL(' WITH CHECK ({})').format(check)
+        connection.execute(statement)
 
 
-def install_schema_access(connection, runtime, service, *, access, routines=(), metadata=()):
+def _fingerprint(document):
+    return sha256(json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+
+
+def _declaration_fingerprint(access, routines, metadata, projections):
+    policies = [(item.name, name, verb, kind, using.as_string() if using is not None else None,
+                 check.as_string() if check is not None else None)
+                for item in access for name, verb, kind, using, check in _policies(item)]
+    return _fingerprint({
+        'relations': sorted((asdict(item) for item in access), key=lambda item:item['name']),
+        'routines': sorted((asdict(item) for item in routines), key=lambda item:item['signature']),
+        'policies': sorted(policies), 'metadata': sorted(metadata), 'projection_ddl': projections,
+    })
+
+
+def install_schema_access(connection, runtime, service, *, access, routines=(), metadata=(), projections=()):
     owner, schema = validate_roles(connection, runtime, service)
     runtime_role, service_role = map(sql.Identifier, (runtime, service))
     roles = sql.SQL(',').join((runtime_role, service_role))
@@ -154,18 +189,22 @@ def install_schema_access(connection, runtime, service, *, access, routines=(), 
         )
     """)
     connection.execute("""
+        ALTER TABLE avatar_rls_configuration
+            ADD COLUMN IF NOT EXISTS declaration_fingerprint text,
+            ADD COLUMN IF NOT EXISTS catalog_fingerprint text
+    """)
+    # Keep the legacy revision column readable by the previous release during rollback.
+    connection.execute("""
         INSERT INTO avatar_rls_configuration (revision,runtime_role,service_role)
-        VALUES (%s,%s,%s) ON CONFLICT (singleton) DO NOTHING
-    """, (_POLICY_REVISION, runtime, service))
-    revision, installed_runtime, installed_service = connection.execute(
-        'SELECT revision,runtime_role::text,service_role::text FROM avatar_rls_configuration'
+        VALUES (2,%s,%s) ON CONFLICT (singleton) DO NOTHING
+    """, (runtime, service))
+    installed = connection.execute(
+        'SELECT runtime_role::text,service_role::text FROM avatar_rls_configuration'
     ).fetchone()
-    if (installed_runtime, installed_service) != (runtime, service):
+    if installed != (runtime, service):
         raise ValueError('RLS role changes require an explicit migration')
-    if revision > _POLICY_REVISION:
-        raise ValueError(f'Unsupported RLS policy revision {revision}')
     catalog = _relation_catalog(connection)
-    declarations = _check_inventory(catalog, access, (*metadata, 'avatar_rls_configuration'))
+    declarations = _check_inventory(catalog, access, (*metadata, _METADATA_TABLE))
     for name, relation_owner, _, partition in catalog:
         if relation_owner != owner:
             raise ValueError(f'Migration role does not own {name}')
@@ -175,8 +214,12 @@ def install_schema_access(connection, runtime, service, *, access, routines=(), 
             connection.execute(sql.SQL('ALTER TABLE {} ENABLE ROW LEVEL SECURITY').format(relation))
         elif name in declarations:
             _install_policy(connection, relation, declarations[name], runtime_role, service_role)
-        else:
-            connection.execute(sql.SQL('GRANT SELECT ON {} TO {}').format(relation, roles))
+        for role, grants in zip((runtime_role, service_role), _grants(declarations.get(name), partition), strict=True):
+            for verb, fields in grants.items():
+                privilege = sql.SQL(verb)
+                if fields:
+                    privilege += sql.SQL(' ({})').format(sql.SQL(',').join(map(sql.Identifier, fields)))
+                connection.execute(sql.SQL('GRANT {} ON {} TO {}').format(privilege, relation, role))
     connection.execute(sql.SQL('REVOKE ALL ON ALL SEQUENCES IN SCHEMA {} FROM PUBLIC,{}').format(namespace, roles))
     connection.execute(sql.SQL('GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}').format(namespace, service_role))
     for (sequence,) in connection.execute("""
@@ -195,48 +238,47 @@ def install_schema_access(connection, runtime, service, *, access, routines=(), 
             connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {} TO {}').format(
                 sql.SQL(function), sql.SQL(',').join(selected)))
 
-    connection.execute('UPDATE avatar_rls_configuration SET revision=%s WHERE revision<>%s',
-                       (_POLICY_REVISION, _POLICY_REVISION))
+    snapshot = _catalog_fingerprint(connection, runtime, service, access, routines, metadata)
+    connection.execute("""
+        UPDATE avatar_rls_configuration SET declaration_fingerprint=%s,catalog_fingerprint=%s
+    """, (_declaration_fingerprint(access, routines, metadata, projections), snapshot))
 
 
-def _has_data_privileges(connection, role, relation):
-    return connection.execute("""
-        SELECT has_any_column_privilege(%s::name,%s::text,'SELECT, INSERT, UPDATE, REFERENCES')
-            OR has_table_privilege(%s::name,%s::text,'DELETE, TRUNCATE, TRIGGER')
-    """, (role, relation, role, relation)).fetchone()[0]
-
-
-def verify_schema_access(connection, runtime, service, *, access, metadata=()):
-    row = connection.execute('SELECT revision FROM avatar_rls_configuration').fetchone()
-    revision = row[0] if row else None
-    if revision != _POLICY_REVISION:
-        raise ValueError(f'Unexpected RLS policy revision {revision}, expected {_POLICY_REVISION}. '
-                         'Run python -m avatar.runtime.schema as the migration owner.')
+def _catalog_fingerprint(connection, runtime, service, access, routines, metadata):
     catalog = _relation_catalog(connection)
-    declarations = _check_inventory(catalog, access, (*metadata, 'avatar_rls_configuration'))
+    declarations = _check_inventory(catalog, access, (*metadata, _METADATA_TABLE))
+    owners = {owner for _, owner, _, _ in catalog}
+    if len(owners) != 1:
+        raise ValueError('RLS relations must share the migration owner')
+    _validate_role_boundary(connection, owners.pop(), runtime, service)
     policy_rows = connection.execute("""
-        SELECT tablename,policyname,roles FROM pg_policies WHERE schemaname=current_schema()
+        SELECT tablename,policyname,cmd,roles,permissive,qual,with_check
+        FROM pg_policies WHERE schemaname=current_schema() ORDER BY tablename,policyname
     """).fetchall()
-    policies = {(table, name): roles for table, name, roles in policy_rows}
+    expected_policies = set()
+    expected_grants = {}
     for name, _, rls, partition in catalog:
-        if not partition and name not in declarations:
-            continue
-        if not rls:
+        item = declarations.get(name)
+        if (partition or item is not None) and not rls:
             raise ValueError(f'Row security is not enabled on {name}')
-        if partition:
-            if any(_has_data_privileges(connection, role, name) for role in (runtime, service)):
-                raise ValueError(f'Partition {name} must only be accessed through its parent')
-            continue
-        item = declarations[name]
-        if not item.service_access and _has_data_privileges(connection, service, name):
-            raise ValueError(f'Service role must not have access to {name}')
-        expected = {_SERVICE_POLICY: [service]} if item.service_access else {}
-        if item.read_condition() is not None:
-            expected[_READ_POLICY] = [runtime]
-        if item.write_condition() is not None:
-            expected[_WRITE_POLICY] = [runtime]
-        for command, condition in _commands(item):
-            if condition:
-                expected[_COMMAND_POLICIES[command]] = [runtime]
-        if {policy: roles for (table, policy), roles in policies.items() if table == name} != expected:
-            raise ValueError(f'Unexpected row policies on {name}')
+        for role, grants in zip((runtime, service), _grants(item, partition), strict=True):
+            expected_grants[name, role] = grants
+        if item is not None:
+            for policy, command, kind, _, _ in _policies(item):
+                expected_policies.add((name, policy, command, (runtime if kind == 'runtime' else service,), 'PERMISSIVE'))
+    if {(name, policy, command, tuple(roles), mode) for name, policy, command, roles, mode, _, _ in policy_rows} != expected_policies:
+        raise ValueError('Unexpected installed row policies')
+    verify_relation_grants(connection, [runtime, service], expected_grants)
+    functions = verify_routine_grants(connection, [runtime, service], routines)
+    return _fingerprint((policy_rows, functions))
+
+
+def verify_schema_access(connection, runtime, service, *, access, routines=(), metadata=(), projections=()):
+    row = connection.execute("""
+        SELECT to_jsonb(c)->>'declaration_fingerprint',to_jsonb(c)->>'catalog_fingerprint'
+        FROM avatar_rls_configuration c
+    """).fetchone()
+    if not row or row[0] != _declaration_fingerprint(access, routines, metadata, projections):
+        raise ValueError('Unexpected RLS declaration fingerprint. Run python -m avatar.runtime.schema as the migration owner.')
+    if row[1] != _catalog_fingerprint(connection, runtime, service, access, routines, metadata):
+        raise ValueError('Unexpected RLS catalog fingerprint. Run python -m avatar.runtime.schema as the migration owner.')

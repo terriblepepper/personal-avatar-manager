@@ -143,7 +143,7 @@ def pause(chat, user, request, work, parent, session, overview, error, previous,
         if result['usage']:
             cfg=owner.get('model_config') or state.get('binding',{})
             insert_usage(db, owner['user_id'], cfg['provider'], cfg['model'], dump(result['usage']), now(),
-                         caller_id=user['id'], conversation_id=session['id'])
+                         caller_id=user['id'], caller_user_id=user['id'], conversation_id=session['id'])
             if state:
                 RunStore.mark_usage_recorded_for_in(db,user['id'],'chat',parent['id'],run_id)
         update_waiters(db,user['id'],parent['id'],request.agent_pause_id,'awaiting_input',result)

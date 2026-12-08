@@ -15,6 +15,17 @@ class RunConflict(RuntimeError):
     """The writer, cursor or checkpoint no longer matches the durable run."""
 
 
+class ManagementTaskError(ValueError):
+    """An error with a fixed description safe to return to a protocol peer."""
+
+    def __init__(self, code, message):
+        self.code, self.message = code, message
+        super().__init__(message)
+
+
+PROTOCOL_TURN_ERRORS = (RunConflict, TimeoutError, HTTPException, ManagementTaskError)
+
+
 class TemporaryTurnPersistenceError(RuntimeError):
     """An answer or pause failed to persist after model execution."""
 

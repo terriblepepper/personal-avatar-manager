@@ -158,3 +158,21 @@ class SchemaRegistry:
             for statement in definition.integrity:
                 connection.execute(statement)
         connection.execute("SELECT set_config('search_path', %s, true)", (path,))
+
+
+class SchemaProjectionPlan:
+    """Collect projection DDL while allowing server-dependent catalog lookups."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.adapters = connection.adapters
+        self.statements = []
+
+    def execute(self, statement):
+        text = statement.as_string(self.connection) if isinstance(statement, sql.Composable) else statement
+        if text.lstrip().upper().startswith('SELECT '):
+            return self.connection.execute(statement)
+        self.statements.append(text)
+
+    def install(self):
+        SchemaRegistry.install_objects(self.connection, *self.statements)

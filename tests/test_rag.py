@@ -409,19 +409,20 @@ def test_search_materials_returns_exact_query_evidence_and_notices(context, monk
         except RuntimeError:return read(*args,**kwargs)
         raise AssertionError('RAG retrieval opened a blocking DB connection on its event loop')
     monkeypatch.setattr(rag.database,'read',off_loop)
-    result = asyncio.run(rag.search_tool(scope, {'query':' retry after timeout ', 'folder':'notes'}))
+    with account_database_access(owner):
+        result = asyncio.run(rag.search_tool(scope, {'query':' retry after timeout ', 'folder':'notes'}))
 
-    async def stale_stream(*args):
-        yield {'type':'delta', 'text':'unreachable'}
+        async def stale_stream(*args):
+            yield {'type':'delta', 'text':'unreachable'}
 
-    async def read_stale():
-        proof = {'scope':scope, 'revisions':[(('profile', good), 'old-version')]}
-        async for _ in rag.stream(({'_rag_access':proof}, '', '', []), 'query'):
-            pytest.fail('revoked material reached the stream')
-    monkeypatch.setattr(rag.chat.model_client, 'stream', stale_stream)
-    with pytest.raises(HTTPException) as denied:
-        asyncio.run(read_stale())
-    assert denied.value.status_code == 409
+        async def read_stale():
+            proof = {'scope':scope, 'revisions':[(('profile', good), 'old-version')]}
+            async for _ in rag.stream(({'_rag_access':proof}, '', '', []), 'query'):
+                pytest.fail('revoked material reached the stream')
+        monkeypatch.setattr(rag.chat.model_client, 'stream', stale_stream)
+        with pytest.raises(HTTPException) as denied:
+            asyncio.run(read_stale())
+        assert denied.value.status_code == 409
 
     assert search.call_args.args[3] == ['retry after timeout']
     assert {(row['file_id'], row['relative_path']) for row in result.content['evidence']} == {(good, 'notes/retry.txt')}
@@ -523,29 +524,30 @@ def test_published_index_survives_failed_same_content_rebuild(context,monkeypatc
     with rag.database.connect() as db:
         row=rag.file(db,'profile',fid,uid)
         token=signature(EmbeddingSettings.current(db,uid),rag.chat.service.models.current(db,uid))
-    active=rag.active_index('profile',fid,uid,revision(row),token)
-    assert active and active['manifest']['expected_chunks']==2
     with account_database_access(uid):
-        rag.sync({'id':uid},force=True)
-    assert rag.active_index('profile',fid,uid,revision(row),token)['id']==active['id']
-    def fail(*args):raise RuntimeError('simulated vector storage outage')
-    with monkeypatch.context() as failed_storage, account_database_access(uid):
-        failed_storage.setattr(store,'write',fail)
-        asyncio.run(rag.index('profile',fid,uid))
-    assert rag.active_index('profile',fid,uid,revision(row),token)['id']==active['id']
+        active=rag.active_index('profile',fid,uid,revision(row),token)
+        assert active and active['manifest']['expected_chunks']==2
+        with account_database_access(uid):
+            rag.sync({'id':uid},force=True)
+        assert rag.active_index('profile',fid,uid,revision(row),token)['id']==active['id']
+        def fail(*args):raise RuntimeError('simulated vector storage outage')
+        with monkeypatch.context() as failed_storage, account_database_access(uid):
+            failed_storage.setattr(store,'write',fail)
+            asyncio.run(rag.index('profile',fid,uid))
+        assert rag.active_index('profile',fid,uid,revision(row),token)['id']==active['id']
 
-    with rag.database.connect(write=True) as db:
-        db.execute("UPDATE attachments SET caption='changed' WHERE id=?",(fid,))
-        changed=rag.file(db,'profile',fid,uid)
-    assert rag.active_index('profile',fid,uid,revision(changed),token) is None
-    with account_database_access(uid):
-        rag.sync({'id':uid})
-        asyncio.run(rag.index('profile',fid,uid))
-    replacement=rag.active_index('profile',fid,uid,revision(changed),token)
-    assert replacement and replacement['id'] != active['id']
-    with rag.database.connect() as db:
-        assert db.execute('SELECT id FROM file_rag_publications WHERE id=?', (active['id'],)).fetchone()
-        assert not db.execute('SELECT 1 FROM file_rag_vectors WHERE publication_id=?', (active['id'],)).fetchone()
+        with rag.database.connect(write=True) as db:
+            db.execute("UPDATE attachments SET caption='changed' WHERE id=?",(fid,))
+            changed=rag.file(db,'profile',fid,uid)
+        assert rag.active_index('profile',fid,uid,revision(changed),token) is None
+        with account_database_access(uid):
+            rag.sync({'id':uid})
+            asyncio.run(rag.index('profile',fid,uid))
+        replacement=rag.active_index('profile',fid,uid,revision(changed),token)
+        assert replacement and replacement['id'] != active['id']
+        with rag.database.connect() as db:
+            assert db.execute('SELECT id FROM file_rag_publications WHERE id=?', (active['id'],)).fetchone()
+            assert not db.execute('SELECT 1 FROM file_rag_vectors WHERE publication_id=?', (active['id'],)).fetchone()
 
 
 def test_lexical_index_finds_cjk_and_code_and_hides_staging(context,monkeypatch):
@@ -557,16 +559,17 @@ def test_lexical_index_finds_cjk_and_code_and_hides_staging(context,monkeypatch)
         document=db.execute('SELECT collection FROM file_rag_documents WHERE file_id=?',(fid,)).fetchone()
         ids=[row[0] for row in db.execute('SELECT record_id FROM file_rag_nodes WHERE file_id=?',(fid,))]
     collection=document[0]
-    assert lexical.search(uid,collection,ids,['智能体协议'],12)
-    assert lexical.search(uid,collection,ids,['retry_request'],12)
-    assert lexical.search('another-user',collection,ids,['智能体协议'],12)==[]
-    assert lexical.search(uid,collection,[],['retry_request'],12)==[]
-    staged=(['not-published'],[{'file_id':fid,'source':'profile','filename':'new.txt'}],['hidden secret'])
-    with account_database_access('another-user'), pytest.raises(PermissionError):
-        lexical.stage(uid,collection,staged)
     with account_database_access(uid):
-        lexical.stage(uid,collection,staged)
-    assert lexical.search(uid,collection,['not-published'],['hidden'],12)==[]
+        assert lexical.search(uid,collection,ids,['智能体协议'],12)
+        assert lexical.search(uid,collection,ids,['retry_request'],12)
+        assert lexical.search('another-user',collection,ids,['智能体协议'],12)==[]
+        assert lexical.search(uid,collection,[],['retry_request'],12)==[]
+        staged=(['not-published'],[{'file_id':fid,'source':'profile','filename':'new.txt'}],['hidden secret'])
+        with account_database_access('another-user'), pytest.raises(PermissionError):
+            lexical.stage(uid,collection,staged)
+        with account_database_access(uid):
+            lexical.stage(uid,collection,staged)
+        assert lexical.search(uid,collection,['not-published'],['hidden'],12)==[]
 
 
 def test_lexical_incomplete_write_does_not_publish(context,monkeypatch):
@@ -941,16 +944,17 @@ def test_atomic_original_read_preserves_cursor_and_checks_private_access(provisi
     rag = app.state.chat.rag
     monkeypatch.setattr(rag.chat.model_client, 'generate', generate)
     scope = (uid, aic, {'id':'named-read'}, [], True)
-    first = asyncio.run(rag.read_tool(scope, {'file_id':identifier}))
-    assert not first.content['complete']
-    second = asyncio.run(rag.read_tool(scope, {'file_id':identifier, **first.content['next']}))
-    assert first.content['pages'][0]['text'] + second.content['pages'][0]['text'] == content
-    assert second.content['complete']
-    assert first.sources == [{'file_id':identifier, 'filename':'private-notes.txt', 'type':'源文件'}]
-    assert first.revisions == second.revisions
-    with pytest.raises(HTTPException) as denied:
-        asyncio.run(rag.read_tool((*scope[:-1], False), {'file_id':identifier}))
-    assert denied.value.status_code == 404
+    with account_database_access(uid):
+        first = asyncio.run(rag.read_tool(scope, {'file_id':identifier}))
+        assert not first.content['complete']
+        second = asyncio.run(rag.read_tool(scope, {'file_id':identifier, **first.content['next']}))
+        assert first.content['pages'][0]['text'] + second.content['pages'][0]['text'] == content
+        assert second.content['complete']
+        assert first.sources == [{'file_id':identifier, 'filename':'private-notes.txt', 'type':'源文件'}]
+        assert first.revisions == second.revisions
+        with pytest.raises(HTTPException) as denied:
+            asyncio.run(rag.read_tool((*scope[:-1], False), {'file_id':identifier}))
+        assert denied.value.status_code == 404
 
 
 def test_atomic_pdf_read_keeps_a_cursor_through_blank_pages(tmp_path):

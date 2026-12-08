@@ -69,7 +69,7 @@ def settle_run_usage(db,user_id,parent_id,run_id):
     binding=state.get('binding',{})
     if state.get('usage') and binding.get('provider') and binding.get('model'):
         insert_usage(db, binding['owner'], binding['provider'], binding['model'], dump(state['usage']), now(),
-                     caller_id=user_id, conversation_id=binding['session_id'])
+                     caller_id=user_id, caller_user_id=user_id, conversation_id=binding['session_id'])
         RunStore.mark_usage_recorded_for_in(db,*key)
 
 

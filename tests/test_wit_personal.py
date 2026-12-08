@@ -460,23 +460,19 @@ def test_anonymous_gateway_limits_concurrent_sessions(endpoint, monkeypatch):
 
 
 def test_temporary_task_metering_with_native_roles(context, endpoint, postgres_url, monkeypatch, caplog):
-    from contextlib import closing
+    from fastapi import HTTPException
+    from avatar.contracts.ports import RunConflict
     from dataclasses import replace
 
     import httpx
     import jwt
     import psycopg
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from psycopg import sql
-    from psycopg.conninfo import make_conninfo
 
     from avatar.conversation.message_repository import list_conversations
     from avatar.conversation.schemas import ChatRequest
     from avatar.core.database_access import account_database_access
     from avatar.core.execution import AgentNeedsInput
-    from avatar.core.postgres import PostgresDatabase
-    from avatar.runtime.schema import verify_schema
-    from avatar.runtime.schema_access import install_target_security
     from avatar.contracts.db import AccountScope
 
     app, client, _ = context
@@ -560,99 +556,90 @@ def test_temporary_task_metering_with_native_roles(context, endpoint, postgres_u
         await asyncio.gather(*tuple(service.running))
         assert (await direct('get', 'paused'))['status']['state'] == 'awaiting-input'
 
-        def unavailable(*args, **kwargs):
-            raise psycopg.errors.InsufficientPrivilege('private fixture detail')
-
-        for stage, message in (
-            ('save_answer', '分身回答已生成，但结果保存失败，请稍后重试'),
-            ('save_pause', '分身暂停状态保存失败，请稍后重试'),
+        for stage, failure, message in (
+            ('save_answer', psycopg.errors.InsufficientPrivilege('private fixture detail'),
+             '分身回答已生成，但结果保存失败，请稍后重试'),
+            ('save_pause', psycopg.errors.InsufficientPrivilege('private fixture detail'),
+             '分身暂停状态保存失败，请稍后重试'),
+            ('save_answer', HTTPException(409, '公开资料或权限已变化，文件未发送，请重新请求'),
+             '公开资料或权限已变化，文件未发送，请重新请求'),
+            ('save_pause', RunConflict('当前任务已结束或已被其他执行者接管'),
+             '当前任务已结束或已被其他执行者接管'),
         ):
+            def unavailable(*args, **kwargs):
+                raise failure
+
+            task = f'{stage}-{type(failure).__name__}'
             with monkeypatch.context() as fault:
+                caplog.clear()
                 if stage == 'save_answer':
                     fault.setattr(service.chat, 'save', unavailable)
                 else:
                     fault.setattr('avatar.conversation.loop.temporary_turn.insert_usage', unavailable)
-                await direct('start', stage, **(pause if stage == 'save_pause' else {}))
+                await direct('start', task, **(pause if stage == 'save_pause' else {}))
                 await asyncio.gather(*tuple(service.running))
-                status = (await direct('get', stage))['status']
+                status = (await direct('get', task))['status']
                 assert status['state'] == 'failed'
                 assert status['dataItems'] == [{'type':'text','text':message}]
-                assert f'stage={stage} error=InsufficientPrivilege sqlstate=42501' in caplog.text
+                if isinstance(failure, psycopg.Error):
+                    assert f'stage={stage} error=InsufficientPrivilege sqlstate=42501' in caplog.text
+                else:
+                    assert f'stage={stage}' not in caplog.text
 
-    suffix = uuid4().hex
-    runtime, worker = 'runtime_'+suffix, 'service_'+suffix
     with psycopg.connect(postgres_url, autocommit=True) as admin:
-        if not admin.execute('SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname=current_user').fetchone()[0]:
-            pytest.skip('requires an isolated PostgreSQL test administrator')
-        try:
-            with admin.transaction():
-                for role in (runtime, worker):
-                    admin.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}')
-                                  .format(sql.Identifier(role), sql.Literal(suffix)))
-                admin.execute("UPDATE avatars SET is_published=true WHERE user_id=%s", (owner,))
-                admin.execute("""INSERT INTO account_oidc_identities(issuer,subject,user_id,username)
-                                 VALUES (%s,'bound-owner',%s,'tester')""", (issuer, owner))
-                install_target_security(admin, runtime, worker)
-            with closing(PostgresDatabase(
-                make_conninfo(postgres_url, user=runtime, password=suffix),
-                service_url=make_conninfo(postgres_url, user=worker, password=suffix), verify_schema=verify_schema,
-            )) as roles, monkeypatch.context() as access:
-                roles.initialize()
-                access.setattr(database, 'pool', roles.pool)
-                access.setattr(database, 'service_pool', roles.service_pool)
-                asyncio.run(exercise())
-                sessions = admin.execute("""SELECT id,platform,caller_id FROM chat_conversations
-                    WHERE user_id=%s AND platform<>'web' ORDER BY platform""", (owner,)).fetchall()
-                assert {platform for _, platform, _ in sessions} == {'acps-direct','town-public','town-guest'}
-                calls = admin.execute("""SELECT c.id,c.platform,m.caller_id,m.caller_user_id
-                    FROM model_calls m JOIN chat_conversations c ON (c.user_id,c.id)=(m.user_id,m.conversation_id)
-                    WHERE m.user_id=%s AND m.purpose='answer'""", (owner,)).fetchall()
-                assert sorted(platform for _, platform, _, _ in calls) == [
-                    'acps-direct','acps-direct','town-guest','town-public',
-                ]
-                callers = {identifier:caller for identifier, _, caller in sessions}
-                for identifier, platform, caller, local_caller in calls:
-                    assert caller == callers[identifier] and local_caller is None
-                    assert caller == 'verified-peer' if platform == 'acps-direct' else caller.startswith('visitor:')
+        admin.execute("UPDATE avatars SET is_published=true WHERE user_id=%s", (owner,))
+        admin.execute("""INSERT INTO account_oidc_identities(issuer,subject,user_id,username)
+                         VALUES (%s,'bound-owner',%s,'tester')""", (issuer, owner))
+        with account_database_access(owner), database.read(AccountScope(owner)) as db:
+            assert db.connection.info.user != admin.info.user
+        assert database.service_pool is not None
+        asyncio.run(exercise())
+        sessions = admin.execute("""SELECT id,platform,caller_id FROM chat_conversations
+            WHERE user_id=%s AND platform<>'web' ORDER BY platform""", (owner,)).fetchall()
+        assert {platform for _, platform, _ in sessions} == {'acps-direct','town-public','town-guest'}
+        calls = admin.execute("""SELECT c.id,c.platform,m.caller_id,m.caller_user_id
+            FROM model_calls m JOIN chat_conversations c ON (c.user_id,c.id)=(m.user_id,m.conversation_id)
+            WHERE m.user_id=%s AND m.purpose='answer'""", (owner,)).fetchall()
+        assert sorted(platform for _, platform, _, _ in calls) == [
+            'acps-direct','acps-direct','town-guest','town-public',
+        ]
+        callers = {identifier:caller for identifier, _, caller in sessions}
+        for identifier, platform, caller, local_caller in calls:
+            assert caller == callers[identifier] and local_caller is None
+            assert caller == 'verified-peer' if platform == 'acps-direct' else caller.startswith('visitor:')
 
-                monkeypatch.setattr(service.chat.memory, 'compaction_split', lambda config, system, summary, rows, message, **options: len(rows))
-                async def compact():
-                    for identifier, platform, caller, _ in calls:
-                        if platform == 'acps-direct' and not admin.execute(
-                            'SELECT 1 FROM chat_messages WHERE conversation_id=%s', (identifier,)
-                        ).fetchone():
-                            continue  # Paused turns only record usage.
-                        await service.chat.memory.prepare(
-                            {'id':identifier,'user_id':owner,'caller_id':caller}, stamp, model_context,
-                            'compact fixture', service.chat.model_client, owner, force=True,
-                        )
+        monkeypatch.setattr(service.chat.memory, 'compaction_split', lambda config, system, summary, rows, message, **options: len(rows))
+        async def compact():
+            for identifier, platform, caller, _ in calls:
+                if platform == 'acps-direct' and not admin.execute(
+                    'SELECT 1 FROM chat_messages WHERE conversation_id=%s', (identifier,)
+                ).fetchone():
+                    continue  # Paused turns only record usage.
+                await service.chat.memory.prepare(
+                    {'id':identifier,'user_id':owner,'caller_id':caller}, stamp, model_context,
+                    'compact fixture', service.chat.model_client, owner, force=True,
+                )
 
-                with account_database_access(owner):
-                    asyncio.run(compact())
-                assert admin.execute("""SELECT count(*) FROM model_calls WHERE user_id=%s AND purpose='memory'
-                                        AND caller_user_id IS NULL""", (owner,)).fetchone() == (3,)
+        with account_database_access(owner):
+            asyncio.run(compact())
+        assert admin.execute("""SELECT count(*) FROM model_calls WHERE user_id=%s AND purpose='memory'
+                                AND caller_user_id IS NULL""", (owner,)).fetchone() == (3,)
 
-                web = client.post('/api/conversations', json={'channel':'assistant','title':'Web fixture'})
-                assert web.status_code == 201, web.text
-                identifier = web.json()['id']
-                request = ChatRequest(conversation_id=identifier, channel='assistant', message='web question')
-                with account_database_access(owner):
-                    service.chat.save({'id':owner}, request, {**overview, '_target':{'aic':'local','name':'测试分身'}},
-                                      'web reply', {'total_tokens':8})
-                    with database.read(AccountScope(owner)) as db:
-                        assert [row['id'] for row in list_conversations(db, owner, 'assistant')] == [identifier]
-                        assert list_conversations(db, owner, 'acps') == []
-                history = client.get('/api/chat', params={'channel':'assistant','conversation_id':identifier})
-                assert history.status_code == 200, history.text
-                assert any(row['content']=='web reply' for row in history.json())
-                record = client.get('/api/records/model_calls')
-                assert record.status_code == 200, record.text
-                assert record.json()['total'] == 8
-                assert all(set(row) == {'id','provider','model','usage','created_at','purpose'}
-                           for row in record.json()['items'])
-        finally:
-            for role in (runtime, worker):
-                if admin.execute('SELECT 1 FROM pg_roles WHERE rolname=%s', (role,)).fetchone():
-                    identifier = sql.Identifier(role)
-                    admin.execute(sql.SQL('DROP OWNED BY {}').format(identifier))
-                    admin.execute(sql.SQL('DROP ROLE {}').format(identifier))
+        web = client.post('/api/conversations', json={'channel':'assistant','title':'Web fixture'})
+        assert web.status_code == 201, web.text
+        identifier = web.json()['id']
+        request = ChatRequest(conversation_id=identifier, channel='assistant', message='web question')
+        with account_database_access(owner):
+            service.chat.save({'id':owner}, request, {**overview, '_target':{'aic':'local','name':'测试分身'}},
+                              'web reply', {'total_tokens':8})
+            with database.read(AccountScope(owner)) as db:
+                assert [row['id'] for row in list_conversations(db, owner, 'assistant')] == [identifier]
+                assert list_conversations(db, owner, 'acps') == []
+        history = client.get('/api/chat', params={'channel':'assistant','conversation_id':identifier})
+        assert history.status_code == 200, history.text
+        assert any(row['content']=='web reply' for row in history.json())
+        record = client.get('/api/records/model_calls')
+        assert record.status_code == 200, record.text
+        assert record.json()['total'] == 8
+        assert all(set(row) == {'id','provider','model','usage','created_at','purpose'}
+                   for row in record.json()['items'])

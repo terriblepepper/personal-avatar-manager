@@ -1,5 +1,5 @@
 """Compose owner-defined PostgreSQL access policies and restricted projections."""
-from avatar.core.schema_registry import SchemaRegistry
+from avatar.core.schema_registry import SchemaProjectionPlan, SchemaRegistry
 from psycopg import sql
 
 from avatar.accounts import schema as accounts
@@ -70,7 +70,7 @@ _ROUTINES = (
 )
 
 
-def install_native_projections(connection):
+def _declare_native_projections(connection):
     from avatar.accounts.public_schema import install_account_projections
     from avatar.models.access_repository import install_model_projections
     from avatar.files.access_repository import install_file_search
@@ -137,12 +137,22 @@ def install_native_projections(connection):
     install_style_projection(connection)
 
 
+def install_native_projections(connection):
+    plan = SchemaProjectionPlan(connection)
+    _declare_native_projections(plan)
+    plan.install()
+    return plan.statements
+
+
 def install_target_security(connection, runtime_role, service_role):
-    install_native_projections(connection)
-    install_schema_access(connection, runtime_role, service_role,
-                          access=_ACCESS, routines=_ROUTINES, metadata=_METADATA)
+    projections = install_native_projections(connection)
+    install_schema_access(connection, runtime_role, service_role, access=_ACCESS, routines=_ROUTINES,
+                          metadata=_METADATA, projections=projections)
 
 
 def verify_target_security(connection, runtime_role, service_role):
+    plan = SchemaProjectionPlan(connection)
+    _declare_native_projections(plan)
     verify_public_account_status(connection)
-    verify_schema_access(connection, runtime_role, service_role, access=_ACCESS, metadata=_METADATA)
+    verify_schema_access(connection, runtime_role, service_role, access=_ACCESS, routines=_ROUTINES,
+                         metadata=_METADATA, projections=plan.statements)

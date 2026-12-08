@@ -19,6 +19,7 @@ def account_database_access(user_id):
 
 @contextmanager
 def service_database_access():
+    """Mark an internal operation for domain-level scope selection."""
     service = _service.set(True)
     try:
         yield

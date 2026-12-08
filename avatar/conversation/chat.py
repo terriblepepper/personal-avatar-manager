@@ -268,9 +268,11 @@ class AvatarChat:
                 overview['_run_sources']=source_snapshot(db,user['id'],run_parent,row['user_id'],row['aic'])
             agent=self.service.decode_agent(row) if own_agent else {**dict(row), 'profile':json.loads(row['profile'])}
             overview['agent']=agent
-            if row['user_id'] != user['id']:
+            if own_agent:
+                config, custom = self.service.models.resolve_current(db, row['user_id'])
+            else:
                 set_model_owner(db, row['user_id'])
-            config, custom = self.service.models.resolve_current(db, row['user_id'])
+                config, custom = self.service.models.resolve_target(db, row['user_id'])
             agent['model_config'] = public_config(config)
             if not custom:
                 agent['model_config'].pop('base_url', None)

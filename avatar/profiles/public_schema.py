@@ -23,13 +23,22 @@ def install_profile_projections(connection):
         CREATE OR REPLACE FUNCTION avatar_console_avatar_catalog(target text)
         RETURNS TABLE(user_id text,aic text,identity_status text,account_status text,
                       profile text,last_modified_at timestamptz)
-        LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
-            SELECT a.user_id,a.aic,a.identity_status::text,'active'::text,
+        LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
+        BEGIN
+            IF nullif(current_setting('avatar.user_id',true),'') IS NULL AND session_user<>current_user THEN
+                IF to_regclass('avatar_rls_configuration') IS NULL THEN
+                    RETURN;
+                END IF;
+                IF NOT EXISTS (SELECT FROM avatar_rls_configuration WHERE service_role=session_user) THEN
+                    RETURN;
+                END IF;
+            END IF;
+            RETURN QUERY SELECT a.user_id,a.aic,a.identity_status::text,'active'::text,
                    a.public_summary_json::text,a.last_modified_at
             FROM avatars a
-            WHERE (nullif(current_setting('avatar.user_id',true),'') IS NOT NULL OR session_user=current_user)
-              AND ($1='' OR a.aic=$1) AND a.identity_status='active' AND a.account_status='active'
-            ORDER BY a.aic
+            WHERE ($1='' OR a.aic=$1) AND a.identity_status='active' AND a.account_status='active'
+            ORDER BY a.aic;
+        END
         $body$;
 
         CREATE OR REPLACE FUNCTION avatar_public_acs(owner_id text, identity_aic text)
