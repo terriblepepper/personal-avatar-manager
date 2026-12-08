@@ -7,6 +7,7 @@ import uuid
 from fastapi import HTTPException
 
 from avatar.contracts.db import AccountScope
+from avatar.contracts.ports import TemporaryTurnPersistenceError
 from avatar.core.db import dump, now
 from avatar.core.execution import AgentNeedsInput, run_blocking
 from avatar.conversation.schemas import ChatRequest
@@ -88,10 +89,13 @@ async def answer_temporary(chat, files, target, context, session, *, principal=N
         if not reply and (outputs or originals):
             reply = '文件已随本轮答复交付。'
         overview['_target'] = {'aic': target['aic'], 'name': overview['agent']['profile']['avatar_name']}
-        async with files.prepare(int(store.scope_id), outputs, originals) as delivery:
-            await run_blocking(chat.save, user, request.model_copy(update={'channel': 'acps', 'conversation_id': conversation_id}),
-                           overview, reply, result.usage, caller_id=caller,
-                           commit_in=lambda db:commit(db,reply,files=delivery) if delivery else commit(db,reply))
+        try:
+            async with files.prepare(int(store.scope_id), outputs, originals) as delivery:
+                await run_blocking(chat.save, user, request.model_copy(update={'channel': 'acps', 'conversation_id': conversation_id}),
+                                   overview, reply, result.usage, caller_id=caller,
+                                   commit_in=lambda db:commit(db,reply,files=delivery) if delivery else commit(db,reply))
+        except Exception as exc:
+            raise TemporaryTurnPersistenceError('save_answer') from exc
         return reply
     except AgentNeedsInput as exc:
         def save_pause():
@@ -102,4 +106,7 @@ async def answer_temporary(chat, files, target, context, session, *, principal=N
                     insert_usage(db, user['id'], config['provider'], config['model'], dump(exc.usage), now(),
                                  caller_id=caller, caller_user_id=None, conversation_id=conversation_id)
                 commit(db,exc.question or str(exc),pause=exc)
-        await run_blocking(save_pause)
+        try:
+            await run_blocking(save_pause)
+        except Exception as cause:
+            raise TemporaryTurnPersistenceError('save_pause') from cause

@@ -1080,12 +1080,14 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
     from avatar.api.admin_routes import router as records_router
     from avatar.api.town_routes import router as town_router
     from avatar.protocols.tasks.visitor_authorization import PublicVisitorAuthorization
-    from avatar.contracts.db import AccountScope, PublicReadScope, ServiceScope, StatementSpec
+    from avatar.contracts.db import AccountScope, PairAccountScope, PublicReadScope, ServiceScope, StatementSpec
     from avatar.conversation.message_repository import insert_message
     from avatar.core.config import Settings
     from avatar.core.database_access import account_database_access
-    from avatar.core.postgres import PostgresDatabase
+    from avatar.core.db_session import PostgresSession
+    from avatar.core.postgres import PostgresDatabase, set_database_user
     from avatar.knowledge.everos_repository import EverOSScope, archive_blob, load_blob, queue_upsert
+    from avatar.models.usage import insert_usage
     from avatar.runtime.domain_schema import install_domain_schema
     from avatar.runtime.schema import verify_schema
     from avatar.runtime.schema_access import install_target_security
@@ -1198,6 +1200,49 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                     assert queue_upsert(db, owner_a, 'learning', entries) == 0
                     archive_blob(db, owner_a, 'synthetic', marker, b'fixture', 'application/octet-stream')
                     assert load_blob(db, owner_a, 'synthetic', marker)['payload'] == b'fixture'
+
+                with account_database_access('rls-a'), database.write(AccountScope('rls-a')) as db:
+                    for caller in ('visitor:anon-fixture', 'visitor:oidc-fixture', 'public-identity', 'rls-a'):
+                        insert_usage(db, 'rls-a', 'fixture', 'answer', '{}', stamp, caller_id=caller,
+                                     caller_user_id='rls-a' if caller == 'rls-a' else None)
+                    for caller, local_caller in (('public-identity', 'rls-b'), ('', None), (None, None)):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                            insert_usage(db, 'rls-a', 'fixture', 'answer', '{}', stamp, caller_id=caller,
+                                         caller_user_id=local_caller)
+                    for statement in ("UPDATE model_calls SET model='forged'", 'DELETE FROM model_calls'):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                            db.execute(query(statement))
+
+                with account_database_access('rls-b'), database.write(PairAccountScope('rls-b', 'rls-a')) as db:
+                    insert_usage(db, 'rls-a', 'fixture', 'answer', '{}', stamp, caller_id='rls-b', caller_user_id='rls-b')
+                    assert db.query_all(query('SELECT caller_id FROM model_calls')) == []
+                    for owner, caller, local_caller in (
+                        ('rls-a', 'visitor:forged', None), ('rls-a', 'rls-a', None),
+                        ('rls-a', 'rls-b', 'rls-a'), ('__system__', 'rls-b', 'rls-b'),
+                    ):
+                        with pytest.raises(psycopg.errors.InsufficientPrivilege), db.connection.transaction():
+                            insert_usage(db, owner, 'fixture', 'answer', '{}', stamp, caller_id=caller,
+                                         caller_user_id=local_caller)
+
+                with account_database_access('rls-a'), database.read(AccountScope('rls-a')) as db:
+                    assert [row['caller_id'] for row in db.query_all(query(
+                        'SELECT caller_id FROM model_calls ORDER BY id'
+                    ))] == ['visitor:anon-fixture', 'visitor:oidc-fixture', 'public-identity', 'rls-a', 'rls-b']
+                with database.read(PublicReadScope()) as db:
+                    assert db.query_all(query('SELECT caller_id FROM model_calls')) == []
+                with pytest.raises(ValueError, match='Public scope cannot write'), database.write(PublicReadScope()):
+                    pytest.fail('public write transaction opened')
+                with pytest.raises(psycopg.errors.InsufficientPrivilege), database.pool.connection() as raw:
+                    set_database_user(raw, None)
+                    insert_usage(PostgresSession(raw), 'rls-a', 'fixture', 'answer', '{}', stamp,
+                                 caller_id='rls-a', caller_user_id='rls-a')
+
+                admin.execute('UPDATE avatar_rls_configuration SET revision=1')
+                with pytest.raises(ValueError, match='RLS policy revision'):
+                    database.initialize()
+                with admin.transaction():
+                    install_target_security(admin, runtime, service)
+                database.initialize()
 
                 with pytest.raises(RuntimeError, match='rollback role state'):
                     with account_database_access('rls-b'), database.write(AccountScope('rls-b')) as db:
