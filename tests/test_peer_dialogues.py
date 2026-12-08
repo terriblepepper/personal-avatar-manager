@@ -301,6 +301,7 @@ def test_prune_old_delegated_snapshots_and_unreferenced_timestamps(supplemented_
 
 
 def test_peer_public_material_staging_reuses_verified_receipt(context, supplemented_task):
+    from avatar.core.database_access import account_database_access
     from avatar.conversation.loop.peer import PeerTurn
     from avatar.conversation.loop.runtime import load_checkpoint
     from avatar.conversation.loop.public_materials import bind_public_material_tools
@@ -317,54 +318,56 @@ def test_peer_public_material_staging_reuses_verified_receipt(context, supplemen
         db.execute("UPDATE agent_dialogues SET status='running',next_speaker=1 WHERE id=?", (task_id,))
         task = dict(service.session_store.owned(db, users[1], task_id))
 
-    library = SavedMaterials(app.state.chat.service.attachments, owner)
-
-    def bind():
-        run = PeerTurn.prepare(service.executor, task, owner)
-        store, state = run.open()
-        assert state['schema_version'] == 3
-        config = {}
-        bind_public_material_tools(app.state.chat, config, library, owner, state,
-                                   workspace=run.workspace, task_id=task_id)
-        return store, config
-
-    store, _ = bind()
-    legacy = {key:value for key,value in store.load().items() if key != 'schema_version'}
-    store.save({**legacy,
-        'phase':'external_handoff',
-        'handoff':{'name':'send_public_material'},
-        'peer_export':{'exports':[{'id':'legacy'}], 'receipts':[{'prepared_originals':[]}]},
-        'history_summary':{'text':'核对旧附件'},
-    })
-    store, config = bind()
-    migrated = asyncio.run(load_checkpoint(store))
-    assert migrated['schema_version'] == 3 and migrated['trajectory'] == []
-    assert migrated['legacy_summary'] == '核对旧附件' and not migrated.get('peer_export')
-    turn = config['_tool_turn']
-    send = turn.tools['deliver_materials'].execute
-    with pytest.raises(ValueError, match='可见'):
-        asyncio.run(send({'file_ids':[public]}))
-    found = asyncio.run(turn.browse_materials({}))
-    assert [row['file_id'] for row in found['items']] == [public]
-    with pytest.raises(ValueError, match='可见'):
-        asyncio.run(send({'file_ids':[private]}))
     with account_database_access(owner):
-        receipt = asyncio.run(send({'file_ids':[public,public]}))
-    assert 'public_files' not in store.load()
-    store.merge(turn.checkpoint_patch())
+        library = SavedMaterials(app.state.chat.service.attachments, owner)
 
-    store, config = bind()
-    with account_database_access(owner):
-        repeated = asyncio.run(config['_tool_turn'].tools['deliver_materials'].execute({'file_ids':[public]}))
-    assert receipt == repeated
-    output, = store.load()['public_files']
-    assert output['id'] == receipt['files'][0]['id']
-    with service.database.connect() as db:
-        assert PublicMaterials.validate(db, owner, output)['id'] == public
-        assert not db.execute('SELECT 1 FROM chat_files WHERE id=?', (output['id'],)).fetchone()
+        def bind():
+            run = PeerTurn.prepare(service.executor, task, owner)
+            store, state = run.open()
+            assert state['schema_version'] == 3
+            config = {}
+            bind_public_material_tools(app.state.chat, config, library, owner, state,
+                                       workspace=run.workspace, task_id=task_id)
+            return store, config
+
+        store, _ = bind()
+        legacy = {key:value for key,value in store.load().items() if key != 'schema_version'}
+        store.save({**legacy,
+            'phase':'external_handoff',
+            'handoff':{'name':'send_public_material'},
+            'peer_export':{'exports':[{'id':'legacy'}], 'receipts':[{'prepared_originals':[]}]},
+            'history_summary':{'text':'核对旧附件'},
+        })
+        store, config = bind()
+        migrated = asyncio.run(load_checkpoint(store))
+        assert migrated['schema_version'] == 3 and migrated['trajectory'] == []
+        assert migrated['legacy_summary'] == '核对旧附件' and not migrated.get('peer_export')
+        turn = config['_tool_turn']
+        send = turn.tools['deliver_materials'].execute
+        with pytest.raises(ValueError, match='可见'):
+            asyncio.run(send({'file_ids':[public]}))
+        found = asyncio.run(turn.browse_materials({}))
+        assert [row['file_id'] for row in found['items']] == [public]
+        with pytest.raises(ValueError, match='可见'):
+            asyncio.run(send({'file_ids':[private]}))
+        with account_database_access(owner):
+            receipt = asyncio.run(send({'file_ids':[public,public]}))
+        assert 'public_files' not in store.load()
+        store.merge(turn.checkpoint_patch())
+
+        store, config = bind()
+        with account_database_access(owner):
+            repeated = asyncio.run(config['_tool_turn'].tools['deliver_materials'].execute({'file_ids':[public]}))
+        assert receipt == repeated
+        output, = store.load()['public_files']
+        assert output['id'] == receipt['files'][0]['id']
+        with service.database.connect() as db:
+            assert PublicMaterials.validate(db, owner, output)['id'] == public
+            assert not db.execute('SELECT 1 FROM chat_files WHERE id=?', (output['id'],)).fetchone()
 
 
 def test_town_public_material_stages_with_marker_and_releases_outputs_on_completion(context, supplemented_task, monkeypatch):
+    from avatar.core.database_access import account_database_access
     import time
     from uuid import uuid4
     from avatar.conversation.loop.store import RunStore
@@ -396,46 +399,47 @@ def test_town_public_material_stages_with_marker_and_releases_outputs_on_complet
     monkeypatch.setattr(task_service.public_authorization, 'authorize', principal)
     wire = SimpleNamespace(peer_aic='town',group_id='',headers={'x-avatar-access':'public'})
     command = {'taskId':'town-task','sessionId':'town-session'}
-    store = RunStore(service.database, owner, 'protocol', str(rowid), 'run', uuid4().hex)
-    store.acquire()
-    store.merge({'schema_version':2, 'phase':'running'})
-    async def run():
-        async with files.workspace() as slot:
-            config = {'_run_store':store}
-            await bind_temporary_tools(chat, (config,'key','test\n{}',[]), {'id':owner,'aic':'peer-1'}, 'town',
-                                  {'id':'town-session'}, slot, store, None, {})
-            turn = config['_tool_turn']
-            assert {'search_materials', 'deliver_materials'} <= turn.tools.keys()
-            assert [row['file_id'] for row in (await turn.browse_materials({}))['items']] == [public]
-            receipt = await turn.tools['deliver_materials'].execute({'file_ids':[public]})
-            original, = turn.public_exports
-            assert receipt['files'][0]['marker'] == '[[attachment:'+original['id']+']]'
-            assert not config['_generated_files']
-            html = {'id':str(uuid4()), 'filename':'town.html', 'data':b'<!doctype html><html>town</html>'}
-            (slot/'draft').write_text('working')
-            async with files.prepare(rowid, [html], [original]) as staging:
-                with service.database.connect(write=True) as db:
-                    delivery, products = files.publish(db, rowid, owner, staging)
-                    document = {**command,'id':'reply','sentAt':now(),'status':{'state':'awaiting-completion'},'_file_deliveries':[delivery],
-                                'products':[{'dataItems':[{'type':'text','text':'town'},*products]}]}
-                    PersonalTaskRepository.save(db, owner, rowid, document, time.time()+60)
-                result = await task_service.handle({**command,'id':'get','command':'get'}, wire, owner, 'peer-1')
-                text = result['products'][0]['dataItems'][0]['text']
-                assert html['data'].decode() in text
-                stream, _ = files.download(rowid, delivery['token'], original['id'])
-                with stream:
-                    assert stream.read() == b'public'
-        assert list(slot.iterdir()) == []
-        result = await task_service.handle({**command,'id':'complete','command':'complete'}, wire, owner, 'peer-1')
-        assert result['status']['state'] == 'completed'
-        assert result['products'][0]['dataItems'] == [{'type':'text','text':'town'}]
-        assert not files.folder(rowid, delivery['token']).exists()
-        with pytest.raises(HTTPException) as failure:
-            files.download(rowid, delivery['token'], original['id'])
-        assert failure.value.status_code == 404
-        assert chat.service.attachments.directory.available(owner, public, len(b'public'))
+    with account_database_access(owner):
+        store = RunStore(service.database, owner, 'protocol', str(rowid), 'run', uuid4().hex)
+        store.acquire()
+        store.merge({'schema_version':2, 'phase':'running'})
+        async def run():
+            async with files.workspace() as slot:
+                config = {'_run_store':store}
+                await bind_temporary_tools(chat, (config,'key','test\n{}',[]), {'id':owner,'aic':'peer-1'}, 'town',
+                                      {'id':'town-session'}, slot, store, None, {})
+                turn = config['_tool_turn']
+                assert {'search_materials', 'deliver_materials'} <= turn.tools.keys()
+                assert [row['file_id'] for row in (await turn.browse_materials({}))['items']] == [public]
+                receipt = await turn.tools['deliver_materials'].execute({'file_ids':[public]})
+                original, = turn.public_exports
+                assert receipt['files'][0]['marker'] == '[[attachment:'+original['id']+']]'
+                assert not config['_generated_files']
+                html = {'id':str(uuid4()), 'filename':'town.html', 'data':b'<!doctype html><html>town</html>'}
+                (slot/'draft').write_text('working')
+                async with files.prepare(rowid, [html], [original]) as staging:
+                    with service.database.connect(write=True) as db:
+                        delivery, products = files.publish(db, rowid, owner, staging)
+                        document = {**command,'id':'reply','sentAt':now(),'status':{'state':'awaiting-completion'},'_file_deliveries':[delivery],
+                                    'products':[{'dataItems':[{'type':'text','text':'town'},*products]}]}
+                        PersonalTaskRepository.save(db, owner, rowid, document, time.time()+60)
+                    result = await task_service.handle({**command,'id':'get','command':'get'}, wire, owner, 'peer-1')
+                    text = result['products'][0]['dataItems'][0]['text']
+                    assert html['data'].decode() in text
+                    stream, _ = files.download(rowid, delivery['token'], original['id'])
+                    with stream:
+                        assert stream.read() == b'public'
+            assert list(slot.iterdir()) == []
+            result = await task_service.handle({**command,'id':'complete','command':'complete'}, wire, owner, 'peer-1')
+            assert result['status']['state'] == 'completed'
+            assert result['products'][0]['dataItems'] == [{'type':'text','text':'town'}]
+            assert not files.folder(rowid, delivery['token']).exists()
+            with pytest.raises(HTTPException) as failure:
+                files.download(rowid, delivery['token'], original['id'])
+            assert failure.value.status_code == 404
+            assert chat.service.attachments.directory.available(owner, public, len(b'public'))
 
-    asyncio.run(run())
+        asyncio.run(run())
 
 
 def test_acps_get_revalidates_saved_peer_reply(supplemented_task):
@@ -1774,29 +1778,30 @@ def test_react_entry_checkpoints_keep_proofs_written_before_model(context, suppl
     with service.database.connect(write=True) as db:
         db.execute("UPDATE agent_dialogues SET status='running',next_speaker=1 WHERE id=?", (task_id,))
         task = dict(service.session_store.owned(db, owner, task_id))
-    store, _ = PeerTurn.prepare(service.executor, task, owner['id']).open()
-    asyncio.run(assert_new(store))
-
-    task_service = PersonalTaskService(chat, app.state.settings)
-    scope = ('peer-1','town#public:visitor','','entry-town-session','entry-town-task')
-    result = {'id':'entry-writer','taskId':scope[4],'sessionId':scope[3],'sentAt':now()}
-    with service.database.connect(write=True) as db:
-        run = {'owner':owner['id'],'run_id':'entry-town-run','automatic':False,'skills':{},
-               'sources':personal_turns.source_revision(db, owner['id'], 'peer-1')}
-        document = {**result,'status':{'state':'working'},'_agent_resume':run}
-        rowid = PersonalTaskRepository.start(db, owner['id'], scope, 'start', document, time.time()+60)
-
-    async def bind(*args, store, **kwargs):
-        await assert_new(store)
-        raise AgentNeedsInput('保留测试证明')
-
-    monkeypatch.setattr(task_service,'target',lambda *_:owner)
-    monkeypatch.setattr(task_service,'approved_skills',lambda *_:[])
-    monkeypatch.setattr(task_service,'answer',bind)
-    progress = SimpleNamespace(deadline=lambda:time.time()+60, update=None, stream_state=None)
     with account_database_access(owner['id']):
-        outcome = asyncio.run(task_service.generate(scope,rowid,result,None,None,run,progress))
-    assert outcome['status']['state'] == 'awaiting-input'
+        store, _ = PeerTurn.prepare(service.executor, task, owner['id']).open()
+        asyncio.run(assert_new(store))
+
+        task_service = PersonalTaskService(chat, app.state.settings)
+        scope = ('peer-1','town#public:visitor','','entry-town-session','entry-town-task')
+        result = {'id':'entry-writer','taskId':scope[4],'sessionId':scope[3],'sentAt':now()}
+        with service.database.connect(write=True) as db:
+            run = {'owner':owner['id'],'run_id':'entry-town-run','automatic':False,'skills':{},
+                   'sources':personal_turns.source_revision(db, owner['id'], 'peer-1')}
+            document = {**result,'status':{'state':'working'},'_agent_resume':run}
+            rowid = PersonalTaskRepository.start(db, owner['id'], scope, 'start', document, time.time()+60)
+
+        async def bind(*args, store, **kwargs):
+            await assert_new(store)
+            raise AgentNeedsInput('保留测试证明')
+
+        monkeypatch.setattr(task_service,'target',lambda *_:owner)
+        monkeypatch.setattr(task_service,'approved_skills',lambda *_:[])
+        monkeypatch.setattr(task_service,'answer',bind)
+        progress = SimpleNamespace(deadline=lambda:time.time()+60, update=None, stream_state=None)
+        with account_database_access(owner['id']):
+            outcome = asyncio.run(task_service.generate(scope,rowid,result,None,None,run,progress))
+        assert outcome['status']['state'] == 'awaiting-input'
 
 
 def test_peer_mtls_tracks_delegation_and_signs_partner_audits(pg_database, postgres_url, tmp_path):

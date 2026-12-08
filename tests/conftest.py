@@ -64,6 +64,7 @@ def postgres_url(postgres_schema):
 
 @pytest.fixture
 def pg_database(tmp_path, postgres_url):
+    """Owner fixture for repository and schema operations. App tests use context."""
     from contextlib import closing
     from avatar.core.db import Database
     from avatar.profiles.provision_repository import audit_profile_event
@@ -89,7 +90,7 @@ def protect_runtime_database(monkeypatch):
     def isolated_init(self,data_dir,database_url='',**kwargs):
         if not Path(data_dir).resolve().is_relative_to(TEST_ROOT.resolve()):
             raise RuntimeError('测试数据库只能位于 data/test')
-        if database_url and database_url not in OWNED:
+        if any(url and url not in OWNED for url in (database_url, kwargs.get('service_url'))):
             raise RuntimeError('测试只允许使用本进程分配的 PostgreSQL schema')
         original(self, Path(data_dir), database_url, **kwargs)
     monkeypatch.setattr(Database,'__init__',isolated_init)

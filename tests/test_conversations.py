@@ -824,8 +824,13 @@ def test_dispatch_title_and_save_respect_thread_and_account_boundaries(context, 
 
 
 def test_pause_settlement_locks_the_accounts_being_billed(jobs):
+    from types import SimpleNamespace
+
     from avatar.contracts.db import StatementSpec
-    from avatar.conversation.pause_state import settlement_write
+    from avatar.conversation.pauses import pause
+    from avatar.conversation.schemas import ChatRequest
+    from avatar.core.execution import AgentNeedsInput
+    from avatar.conversation.pause_state import settle_run_usage, settlement_write
     from avatar.core.database_access import account_database_access
     from avatar.core.postgres import ACCOUNT_WRITE_LOCK, WRITE_LOCK
 
@@ -837,7 +842,8 @@ def test_pause_settlement_locks_the_accounts_being_billed(jobs):
         for run, payer in [('own', caller), ('held', peer)]:
             db.execute("""INSERT INTO agent_loop_runs(user_id,scope,scope_id,run_id,writer,state)
                 VALUES(?,'chat',?,?,'writer',?::jsonb)""",
-                (caller, cid, run, json.dumps({'binding': {'owner': payer}})))
+                (caller, cid, run, json.dumps({'binding': {'owner': payer, 'provider':'fixture', 'model':'pause',
+                                        'session_id':cid}, 'usage':{'total_tokens':3}})))
     lockset = StatementSpec('settlement_lockset', """SELECT
         ARRAY(SELECT owner FROM unnest(%s::text[]) AS owner
               WHERE EXISTS (SELECT FROM pg_locks WHERE pid=pg_backend_pid()
@@ -853,6 +859,26 @@ def test_pause_settlement_locks_the_accounts_being_billed(jobs):
                 'accounts': owners, 'global_write': False,
             }
 
+
+
+    with account_database_access(caller), settlement_write(store.database, caller, cid, 'held') as db:
+        settle_run_usage(db, caller, cid, 'held')
+    with store.database.connect(write=True) as db:
+        db.execute('DELETE FROM chat_agent_pauses WHERE user_id=? AND conversation_id=?', (caller,cid))
+    with account_database_access(caller):
+        request = ChatRequest(channel='assistant', conversation_id=cid, message='pause fixture')
+        chat = SimpleNamespace(service=SimpleNamespace(database=store.database))
+        overview = {'agent':{'user_id':peer, 'aic':'target',
+                             'model_config':{'provider':'fixture','model':'initial-pause'}}}
+        result = pause(chat, user, request, request, {'id':cid}, {'id':cid,'channel':'assistant'},
+                       overview, AgentNeedsInput('paused', usage={'total_tokens':2}), None)
+        assert result['state'] == 'awaiting_input'
+    with store.database.connect() as db:
+        bills = db.execute("SELECT model,caller_id,caller_user_id FROM model_calls WHERE user_id=? ORDER BY model",
+                           (peer,)).fetchall()
+        assert [dict(bill) for bill in bills] == [
+            {'model':model, 'caller_id':caller, 'caller_user_id':caller} for model in ('initial-pause','pause')
+        ]
 
 
 def test_web_conversation_list_ignores_a_child_with_another_caller(provisioned_context):
@@ -885,6 +911,8 @@ def test_context_reads_owner_overview_within_repeatable_read(provisioned_context
     user = client.get('/api/auth/me').json()['user']
     peer = admin.get('/api/auth/me').json()['user']
     service = app.state.service
+    with service.database.connect(write=True) as db:
+        db.execute("UPDATE avatars SET identity_status='active',is_published=true WHERE user_id=?", (user['id'],))
     original = service.overview
     reads = []
     def inspect(owner, *, db=None, **kwargs):

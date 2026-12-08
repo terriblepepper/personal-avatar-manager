@@ -78,6 +78,7 @@ class PersonalDirect:
         try:
             if target['user_id'] != owner:
                 raise ManagementTaskError(-32009, '当前账户无权执行此分身任务')
+            # TLS and the principal identify the caller; admitted work belongs to the target owner.
             with account_database_access(owner):
                 result = await self.admitted(command, context, owner, target, principal, authorize, audit)
             op = command['command']

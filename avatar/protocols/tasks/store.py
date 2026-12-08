@@ -9,19 +9,12 @@ from uuid import uuid4
 from wit.acps.aip import AipContext
 from wit.acps.aip.direct import DirectRpcError
 
+from avatar.contracts.ports import ManagementTaskError
 from avatar.core.db import dump, now
 from avatar.core.execution import finish_on_cancel, run_blocking
 
 log = logging.getLogger(__name__)
 TERMINAL = {'failed', 'rejected', 'completed', 'canceled'}
-
-
-class ManagementTaskError(ValueError):
-    """An error with a fixed description safe to return to a protocol peer."""
-
-    def __init__(self, code, message):
-        self.code, self.message = code, message
-        super().__init__(message)
 
 
 def fault(code, message):

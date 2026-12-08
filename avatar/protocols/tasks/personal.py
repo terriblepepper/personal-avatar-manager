@@ -14,7 +14,7 @@ from avatar.core.text_budget import fits_text_budget
 from avatar.core.db import dump, now
 from avatar.core.execution import AgentNeedsInput, execution_guard, finish_on_cancel, run_blocking
 from avatar.contracts.db import AccountScope, ServiceScope
-from avatar.contracts.ports import RunConflict, TemporaryTurnPersistenceError, TurnExecutionPort
+from avatar.contracts.ports import PROTOCOL_TURN_ERRORS, RunConflict, TemporaryTurnPersistenceError, TurnExecutionPort
 from avatar.profiles.repository import ProfileRepository
 from avatar.protocols.repository import PersonalExecutionAuthority, PersonalTaskRepository
 from avatar.protocols.identity.ontology import AVATAR_SKILL_IDS
@@ -205,7 +205,7 @@ class PersonalTaskService:
     async def _handle(self, command, context, user_id, aic):
         with account_database_access(None):
             target, principal, peer = await self.access(command, context, user_id, aic)
-        # Access already verified the internal user ID against the target AIC.
+        # The accepted task runs under its target owner; the protocol principal identifies the caller.
         with account_database_access(user_id):
             return await self._authorized(command, context, user_id, aic, target, principal, peer)
 
@@ -485,7 +485,7 @@ class PersonalTaskService:
             raise
         except turns.WorkDeadlineExceeded:
             return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed',turns.TIMEOUT_MESSAGE,reason='working_timeout')
-        except (RunConflict, TimeoutError, HTTPException, ManagementTaskError) as exc:
+        except PROTOCOL_TURN_ERRORS as exc:
             message = (str(exc.detail) if isinstance(exc,HTTPException) else
                        '此次模型或工具调用超时，请重新发起任务' if isinstance(exc,TimeoutError) else str(exc))
             return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed',message,reason=type(exc).__name__)

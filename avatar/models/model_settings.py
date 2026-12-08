@@ -4,7 +4,7 @@ import asyncio
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict
 from avatar.models.schemas import ModelConfigInput
-from avatar.contracts.db import AccountScope
+from avatar.contracts.db import AccountScope, ServiceScope
 from avatar.core.revisions import ModifiedAt, next_modified_at
 from avatar.models.model_config import complete, model_key, require_complete
 from avatar.core.db import dump, event
@@ -66,6 +66,16 @@ class ModelSettingsService:
         if complete(config):
             return automatic(db, user_id, config), True
         return default, False
+
+    def resolve_target(self, caller_db, owner):
+        if not repository.target_model_allowed(caller_db, owner):
+            raise HTTPException(409, '目标分身当前不可用')
+        with self.database.read(ServiceScope('Read authorized target model settings'), repeatable_read=True) as db:
+            config, _ = self.explicit(db, owner)
+            if complete(config):
+                return automatic(db, owner, config), True
+            default = repository.default_configuration(db, 'llm')
+            return (json.loads(default['config']) if default and default['is_complete'] else {}), False
 
     @staticmethod
     def current(db, user_id):
