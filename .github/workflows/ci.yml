@@ -29,6 +29,7 @@ jobs:
           # Each job discards its test cluster.
           POSTGRES_INITDB_ARGS: >-
             --set=max_locks_per_transaction=1024
+            --set=jit=off
             --set=fsync=off
             --set=synchronous_commit=off
         ports:

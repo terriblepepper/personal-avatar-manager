@@ -243,7 +243,7 @@ export TEST_POSTGRES_URL='postgresql:///avatar_test'
 (cd frontend && npm run test:browser)
 ```
 
-CI 的专用 PostgreSQL 设置 `max_locks_per_transaction=1024`，支持测试进程并发创建和回收独立 schema。v19 的分区数固定。生产按并发事务与实际锁数评估容量，在停写窗口调整并重启 PostgreSQL。
+CI 的专用 PostgreSQL 设置 `jit=off`，与生产一致，并设置 `max_locks_per_transaction=1024`，支持测试进程并发创建和回收独立 schema。v19 的分区数固定。生产按并发事务与实际锁数评估容量，在停写窗口调整并重启 PostgreSQL。
 
 测试后端实例使用独立的 `avatar_test_<uuid>` schema，原件使用 `data/test/run-*` 私有工作区。正常结束时各自清理。异常中断后，下次运行检查所属角色、测试标记、数据库锁及活动连接，再回收已停用的 schema；文件工作区按运行标记清理。Vitest 和前端静态构建可独立运行。
 
