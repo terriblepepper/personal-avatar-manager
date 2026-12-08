@@ -15,6 +15,14 @@ class RunConflict(RuntimeError):
     """The writer, cursor or checkpoint no longer matches the durable run."""
 
 
+class TemporaryTurnPersistenceError(RuntimeError):
+    """An answer or pause failed to persist after model execution."""
+
+    def __init__(self, stage: str):
+        super().__init__(stage)
+        self.stage = stage
+
+
 class PeerEndpointUnavailable(HTTPException):
     """The endpoint was unavailable before sending any command."""
 

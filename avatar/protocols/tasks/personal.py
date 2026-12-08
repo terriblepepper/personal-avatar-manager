@@ -14,7 +14,7 @@ from avatar.core.text_budget import fits_text_budget
 from avatar.core.db import dump, now
 from avatar.core.execution import AgentNeedsInput, execution_guard, finish_on_cancel, run_blocking
 from avatar.contracts.db import AccountScope, ServiceScope
-from avatar.contracts.ports import RunConflict, TurnExecutionPort
+from avatar.contracts.ports import RunConflict, TemporaryTurnPersistenceError, TurnExecutionPort
 from avatar.profiles.repository import ProfileRepository
 from avatar.protocols.repository import PersonalExecutionAuthority, PersonalTaskRepository
 from avatar.protocols.identity.ontology import AVATAR_SKILL_IDS
@@ -490,9 +490,17 @@ class PersonalTaskService:
                        '此次模型或工具调用超时，请重新发起任务' if isinstance(exc,TimeoutError) else str(exc))
             return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed',message,reason=type(exc).__name__)
         except Exception as exc:
-            log.error('Personal AIP generation taskId=%r sessionId=%r run_id=%s error=%s',
-                      *progress.ids, type(exc).__name__)
-            return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed','模型问答失败，请检查目标分身的模型配置或稍后再试')
+            stage, cause = 'generation', exc
+            message = '模型问答失败，请检查目标分身的模型配置或稍后再试'
+            if isinstance(exc, TemporaryTurnPersistenceError):
+                stage, cause = exc.stage, exc.__cause__ or exc
+                message = ('分身回答已生成，但结果保存失败，请稍后重试' if stage == 'save_answer'
+                           else '分身暂停状态保存失败，请稍后重试')
+            reason = type(cause).__name__
+            log.exception('Personal AIP generation taskId=%r sessionId=%r run_id=%s stage=%s error=%s sqlstate=%s',
+                          *progress.ids, stage, reason, getattr(cause, 'sqlstate', None))
+            return await run_blocking(turns.finish, self.turn_execution, self.database,rowid,result,run,'failed',
+                                      message,reason=reason)
         finally:
             if not task.done():
                 task.cancel()

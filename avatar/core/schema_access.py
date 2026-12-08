@@ -8,6 +8,8 @@ _CURRENT_ACCOUNT = sql.SQL("NULLIF(current_setting('avatar.user_id', true), '')"
 _SERVICE_POLICY = 'avatar_service'
 _READ_POLICY = 'avatar_runtime_read'
 _WRITE_POLICY = 'avatar_runtime_write'
+# Bump when an installed policy or grant changes.
+_POLICY_REVISION = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,11 +155,15 @@ def install_schema_access(connection, runtime, service, *, access, routines=(), 
     """)
     connection.execute("""
         INSERT INTO avatar_rls_configuration (revision,runtime_role,service_role)
-        VALUES (1,%s,%s) ON CONFLICT (singleton) DO NOTHING
-    """, (runtime, service))
-    configured = connection.execute('SELECT runtime_role::text,service_role::text FROM avatar_rls_configuration').fetchone()
-    if configured != (runtime, service):
+        VALUES (%s,%s,%s) ON CONFLICT (singleton) DO NOTHING
+    """, (_POLICY_REVISION, runtime, service))
+    revision, installed_runtime, installed_service = connection.execute(
+        'SELECT revision,runtime_role::text,service_role::text FROM avatar_rls_configuration'
+    ).fetchone()
+    if (installed_runtime, installed_service) != (runtime, service):
         raise ValueError('RLS role changes require an explicit migration')
+    if revision > _POLICY_REVISION:
+        raise ValueError(f'Unsupported RLS policy revision {revision}')
     catalog = _relation_catalog(connection)
     declarations = _check_inventory(catalog, access, (*metadata, 'avatar_rls_configuration'))
     for name, relation_owner, _, partition in catalog:
@@ -189,6 +195,9 @@ def install_schema_access(connection, runtime, service, *, access, routines=(), 
             connection.execute(sql.SQL('GRANT EXECUTE ON FUNCTION {} TO {}').format(
                 sql.SQL(function), sql.SQL(',').join(selected)))
 
+    connection.execute('UPDATE avatar_rls_configuration SET revision=%s WHERE revision<>%s',
+                       (_POLICY_REVISION, _POLICY_REVISION))
+
 
 def _has_data_privileges(connection, role, relation):
     return connection.execute("""
@@ -198,6 +207,11 @@ def _has_data_privileges(connection, role, relation):
 
 
 def verify_schema_access(connection, runtime, service, *, access, metadata=()):
+    row = connection.execute('SELECT revision FROM avatar_rls_configuration').fetchone()
+    revision = row[0] if row else None
+    if revision != _POLICY_REVISION:
+        raise ValueError(f'Unexpected RLS policy revision {revision}, expected {_POLICY_REVISION}. '
+                         'Run python -m avatar.runtime.schema as the migration owner.')
     catalog = _relation_catalog(connection)
     declarations = _check_inventory(catalog, access, (*metadata, 'avatar_rls_configuration'))
     policy_rows = connection.execute("""

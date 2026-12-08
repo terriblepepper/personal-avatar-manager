@@ -84,7 +84,16 @@ ACCESS = (
     RelationAccess('account_model_settings', owner_column='user_id', runtime_write=True),
     RelationAccess('platform_model_defaults'),
     RelationAccess('model_artifact_cache', owner_column='user_id', runtime_write=True),
-    RelationAccess('model_calls', owner_column='user_id', runtime_write=False, insert_check="caller_id=NULLIF(current_setting('avatar.user_id',true),'')"),
+    RelationAccess(
+        'model_calls', owner_column='user_id', runtime_write=False,
+        # Bill as the authenticated caller or as the owner of an accepted protocol turn.
+        insert_check=(
+            "user_id <> '__system__' AND caller_id IS NOT NULL AND caller_id <> ''"
+            " AND (caller_user_id IS NULL OR caller_user_id = NULLIF(current_setting('avatar.user_id', true), ''))"
+            " AND (caller_id = NULLIF(current_setting('avatar.user_id', true), '')"
+            " OR user_id = NULLIF(current_setting('avatar.user_id', true), ''))"
+        ),
+    ),
 )
 
 

@@ -457,3 +457,202 @@ def test_anonymous_gateway_limits_concurrent_sessions(endpoint, monkeypatch):
         finally:
             await service.direct.stop('local')
     asyncio.run(run())
+
+
+def test_temporary_task_metering_with_native_roles(context, endpoint, postgres_url, monkeypatch, caplog):
+    from contextlib import closing
+    from dataclasses import replace
+
+    import httpx
+    import jwt
+    import psycopg
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    from avatar.conversation.message_repository import list_conversations
+    from avatar.conversation.schemas import ChatRequest
+    from avatar.core.database_access import account_database_access
+    from avatar.core.execution import AgentNeedsInput
+    from avatar.core.postgres import PostgresDatabase
+    from avatar.runtime.schema import verify_schema
+    from avatar.runtime.schema_access import install_target_security
+    from avatar.contracts.db import AccountScope
+
+    app, client, _ = context
+    original, owner = endpoint
+    database = original.database
+    issuer = 'https://issuer.example.test'
+    settings = replace(original.settings, oidc_enabled=True, oidc_issuer=issuer, oidc_client_id='owner-fixture',
+                       public_visitor_enabled=True, visitor_oidc_issuer=issuer, visitor_oidc_client_id='town-fixture',
+                       visitor_oidc_audiences=('town-api',))
+    service = PersonalTaskService(app.state.chat, settings)
+    monkeypatch.setattr(app.state, 'settings', replace(app.state.settings, public_visitor_enabled=True))
+    monkeypatch.setattr(app.state.personal_aip, 'tasks', service)
+    model = {'provider':'openai', 'model':'rls-fixture', '_direct_chat':True}
+    stamp = now()
+    overview = {'agent':{'profile':{'avatar_name':'测试分身'}, 'user_id':owner,
+                         'model_config':model, 'last_modified_at':stamp}}
+    model_context = (model, None, 'fixture', [])
+    monkeypatch.setattr(service.chat, 'context', lambda *args, **kwargs: (overview.copy(), model_context))
+
+    async def prepare(model, *_):
+        return model
+
+    async def generate(*args):
+        if args[-1] == 'pause':
+            raise AgentNeedsInput('paused', usage={'total_tokens':3})
+        return SimpleNamespace(text='fixture reply', usage={'total_tokens':7})
+
+    async def summarize(*args):
+        return SimpleNamespace(text='fixture summary', usage={'total_tokens':4})
+
+    monkeypatch.setattr(service.chat, 'prepare_direct', prepare)
+    monkeypatch.setattr(service.chat.model_client, 'generate', generate)
+    monkeypatch.setattr(service.chat.memory, 'summarize', summarize)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = {**jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True), 'kid':'fixture'}
+    issued = int(datetime.now(UTC).timestamp())
+    bearer = 'Bearer ' + jwt.encode(
+        {'iss':issuer, 'sub':'bound-owner', 'aud':'town-api', 'azp':'town-fixture',
+         'iat':issued, 'exp':issued+300, 'scope':'openid'},
+        key, algorithm='RS256', headers={'kid':'fixture'},
+    )
+
+    async def discovery():
+        return {'jwks_uri':issuer+'/keys', 'userinfo_endpoint':issuer+'/me'}
+
+    async def provider(method, url, **kwargs):
+        assert method == 'GET'
+        if url == issuer+'/keys':
+            return {'keys':[jwk]}
+        assert url == issuer+'/me' and kwargs['headers']['Authorization'] == bearer
+        return {'sub':'bound-owner'}
+
+    for authorization in (service.public_authorization, service.authorization):
+        monkeypatch.setattr(authorization.oidc, 'discovery', discovery)
+        monkeypatch.setattr(authorization.oidc, 'request_json', provider)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url='http://testserver') as browser:
+            for platform, headers in (('town-guest', {}), ('town-public', {'Authorization':bearer})):
+                for op, state in (('start','awaiting-completion'), ('get','awaiting-completion'), ('complete','completed')):
+                    response = await browser.post('/api/town/avatars/local/tasks', headers=headers, json={
+                        'command_id':op, 'task_id':platform, 'session_id':platform,
+                        'operation':op, 'message':'fixture question' if op == 'start' else '',
+                    })
+                    assert response.status_code == 200, response.text
+                    assert response.json()['status']['state'] == state, response.text
+
+        wire = SimpleNamespace(local_aic='local', peer_aic='verified-peer', group_id=None,
+                               headers={'Authorization':bearer})
+        async def direct(op, task='direct', **extra):
+            return await service.handle(command(op, taskId=task, sessionId=task, **extra), wire, owner, 'local')
+
+        assert (await direct('start'))['status']['state'] == 'awaiting-completion'
+        await asyncio.gather(*tuple(service.running))
+        assert (await direct('get'))['status']['state'] == 'awaiting-completion'
+        assert (await direct('complete'))['status']['state'] == 'completed'
+
+        pause = {'dataItems':[{'type':'text','text':'pause'}]}
+        await direct('start', 'paused', **pause)
+        await asyncio.gather(*tuple(service.running))
+        assert (await direct('get', 'paused'))['status']['state'] == 'awaiting-input'
+
+        def unavailable(*args, **kwargs):
+            raise psycopg.errors.InsufficientPrivilege('private fixture detail')
+
+        for stage, message in (
+            ('save_answer', '分身回答已生成，但结果保存失败，请稍后重试'),
+            ('save_pause', '分身暂停状态保存失败，请稍后重试'),
+        ):
+            with monkeypatch.context() as fault:
+                if stage == 'save_answer':
+                    fault.setattr(service.chat, 'save', unavailable)
+                else:
+                    fault.setattr('avatar.conversation.loop.temporary_turn.insert_usage', unavailable)
+                await direct('start', stage, **(pause if stage == 'save_pause' else {}))
+                await asyncio.gather(*tuple(service.running))
+                status = (await direct('get', stage))['status']
+                assert status['state'] == 'failed'
+                assert status['dataItems'] == [{'type':'text','text':message}]
+                assert f'stage={stage} error=InsufficientPrivilege sqlstate=42501' in caplog.text
+
+    suffix = uuid4().hex
+    runtime, worker = 'runtime_'+suffix, 'service_'+suffix
+    with psycopg.connect(postgres_url, autocommit=True) as admin:
+        if not admin.execute('SELECT rolcreaterole OR rolsuper FROM pg_roles WHERE rolname=current_user').fetchone()[0]:
+            pytest.skip('requires an isolated PostgreSQL test administrator')
+        try:
+            with admin.transaction():
+                for role in (runtime, worker):
+                    admin.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {}')
+                                  .format(sql.Identifier(role), sql.Literal(suffix)))
+                admin.execute("UPDATE avatars SET is_published=true WHERE user_id=%s", (owner,))
+                admin.execute("""INSERT INTO account_oidc_identities(issuer,subject,user_id,username)
+                                 VALUES (%s,'bound-owner',%s,'tester')""", (issuer, owner))
+                install_target_security(admin, runtime, worker)
+            with closing(PostgresDatabase(
+                make_conninfo(postgres_url, user=runtime, password=suffix),
+                service_url=make_conninfo(postgres_url, user=worker, password=suffix), verify_schema=verify_schema,
+            )) as roles, monkeypatch.context() as access:
+                roles.initialize()
+                access.setattr(database, 'pool', roles.pool)
+                access.setattr(database, 'service_pool', roles.service_pool)
+                asyncio.run(exercise())
+                sessions = admin.execute("""SELECT id,platform,caller_id FROM chat_conversations
+                    WHERE user_id=%s AND platform<>'web' ORDER BY platform""", (owner,)).fetchall()
+                assert {platform for _, platform, _ in sessions} == {'acps-direct','town-public','town-guest'}
+                calls = admin.execute("""SELECT c.id,c.platform,m.caller_id,m.caller_user_id
+                    FROM model_calls m JOIN chat_conversations c ON (c.user_id,c.id)=(m.user_id,m.conversation_id)
+                    WHERE m.user_id=%s AND m.purpose='answer'""", (owner,)).fetchall()
+                assert sorted(platform for _, platform, _, _ in calls) == [
+                    'acps-direct','acps-direct','town-guest','town-public',
+                ]
+                callers = {identifier:caller for identifier, _, caller in sessions}
+                for identifier, platform, caller, local_caller in calls:
+                    assert caller == callers[identifier] and local_caller is None
+                    assert caller == 'verified-peer' if platform == 'acps-direct' else caller.startswith('visitor:')
+
+                monkeypatch.setattr(service.chat.memory, 'compaction_split', lambda config, system, summary, rows, message, **options: len(rows))
+                async def compact():
+                    for identifier, platform, caller, _ in calls:
+                        if platform == 'acps-direct' and not admin.execute(
+                            'SELECT 1 FROM chat_messages WHERE conversation_id=%s', (identifier,)
+                        ).fetchone():
+                            continue  # Paused turns only record usage.
+                        await service.chat.memory.prepare(
+                            {'id':identifier,'user_id':owner,'caller_id':caller}, stamp, model_context,
+                            'compact fixture', service.chat.model_client, owner, force=True,
+                        )
+
+                with account_database_access(owner):
+                    asyncio.run(compact())
+                assert admin.execute("""SELECT count(*) FROM model_calls WHERE user_id=%s AND purpose='memory'
+                                        AND caller_user_id IS NULL""", (owner,)).fetchone() == (3,)
+
+                web = client.post('/api/conversations', json={'channel':'assistant','title':'Web fixture'})
+                assert web.status_code == 201, web.text
+                identifier = web.json()['id']
+                request = ChatRequest(conversation_id=identifier, channel='assistant', message='web question')
+                with account_database_access(owner):
+                    service.chat.save({'id':owner}, request, {**overview, '_target':{'aic':'local','name':'测试分身'}},
+                                      'web reply', {'total_tokens':8})
+                    with database.read(AccountScope(owner)) as db:
+                        assert [row['id'] for row in list_conversations(db, owner, 'assistant')] == [identifier]
+                        assert list_conversations(db, owner, 'acps') == []
+                history = client.get('/api/chat', params={'channel':'assistant','conversation_id':identifier})
+                assert history.status_code == 200, history.text
+                assert any(row['content']=='web reply' for row in history.json())
+                record = client.get('/api/records/model_calls')
+                assert record.status_code == 200, record.text
+                assert record.json()['total'] == 8
+                assert all(set(row) == {'id','provider','model','usage','created_at','purpose'}
+                           for row in record.json()['items'])
+        finally:
+            for role in (runtime, worker):
+                if admin.execute('SELECT 1 FROM pg_roles WHERE rolname=%s', (role,)).fetchone():
+                    identifier = sql.Identifier(role)
+                    admin.execute(sql.SQL('DROP OWNED BY {}').format(identifier))
+                    admin.execute(sql.SQL('DROP ROLE {}').format(identifier))
