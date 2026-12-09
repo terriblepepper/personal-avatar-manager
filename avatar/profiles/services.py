@@ -20,7 +20,7 @@ from avatar.core.revisions import next_modified_at
 from avatar.models.model_settings import ModelSettingsService
 from avatar.profiles.identity import save_identity
 from avatar.profiles.identity_repository import IdentityRepository
-from avatar.profiles.hostname_repository import ReservedIdentityHostnames, web_app_url_template
+from avatar.profiles.hostname_repository import ReservedIdentityHostnames
 
 
 # 职责：协调个人资料、审核、任务、分身和平台设置业务。
@@ -66,7 +66,7 @@ class AvatarService:
             return self.identity_registration.personal_input(stored,profile)
         return self.identity_registration.resolve_input(stored,profile)
 
-    def deployment_acs(self, document, user_id, db, *, allocate=True, require_dual=False):
+    def deployment_acs(self, document, user_id, db, *, allocate=True, required=False):
         """草稿即保留固定端口；正式监听仍须审核和证书核验。"""
         settings=getattr(getattr(self.provider,'runner',None),'settings',None)
         if getattr(self.provider,'mode','demo')!='acps-direct' or settings is None:
@@ -74,7 +74,7 @@ class AvatarService:
         try:
             endpoints = self.identity_registration.entity_endpoints(
                 settings, user_id, db=db, allocate=allocate, web_app_url=document.get('webAppUrl', ''),
-                require_dual=require_dual,
+                required=required,
             )
         except RegistrationFailure as exc:
             raise HTTPException(409, str(exc)) from None
@@ -88,10 +88,13 @@ class AvatarService:
     def _web_app_url(self, db, user_id, content, name):
         if getattr(self.provider, 'mode', 'demo') != 'acps-direct':
             return None, '', ''
-        configured = web_app_url_template(db)
-        template = json.loads(configured) if configured else ''
+        settings = self.provider.runner.settings
+        template = settings.web_app_base_domain
+        endpoint_domain = settings.aip_endpoint_base_domain
         url, error = self.identity_registration.resolve_web_app_url(
-            template, name, content.web_app_url_prefix, ReservedIdentityHostnames(db, user_id),
+            template, name, content.web_app_url_prefix,
+            ReservedIdentityHostnames(db, user_id, match_prefix=bool(endpoint_domain)),
+            endpoint_domain=endpoint_domain,
         )
         return url, error, template
 
@@ -333,7 +336,7 @@ class AvatarService:
                     raise HTTPException(422, url_error)
                 document = self.identity_registration.build_acs(content, user['id'], self.identity_registration.public_base_url(db), current['aic'] if current else '',
                                      web_app_url=url)
-                document = self.deployment_acs(document, user['id'], db, require_dual=True)
+                document = self.deployment_acs(document, user['id'], db, required=True)
             ProfileRepository.insert_submission(db, str(uuid.uuid4()), user['id'], p['last_modified_at'],
                                                 dump(validated.model_dump(exclude={'attachments'})),
                                                 dump(submitted_input), dump(document), reuse)

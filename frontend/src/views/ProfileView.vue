@@ -25,7 +25,6 @@ interface Profile {
   acs_active_input: AcsInput | null
   acs_active_document: unknown
   acs_direct: boolean
-  acs_validation?: { web_app_url_template?: string }
   acs_editing: boolean
   acs_inheritance?: { enabled: boolean; registered?: boolean; document: unknown }
 }
@@ -368,7 +367,6 @@ onMounted(load)
       :inherited="!!profile.acs_inheritance?.enabled"
       :registered="profile.acs_inheritance?.registered"
       :direct="profile.acs_direct"
-      :web-app-template="profile.acs_validation?.web_app_url_template"
       :profile="{ ...values, avatar_name: avatarName, visibility }"
       @edit="editAcs"
     />

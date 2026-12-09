@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef } from 'vue'
+import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { request, notifyError } from '../../api/client'
 import { usePolling } from '../../composables/usePolling'
@@ -18,17 +18,16 @@ const urls = {
   registry_entity_mtls_url: '实体注册 mTLS URL（可选）',
   public_url: '系统对外访问 URL'
 }
-type IdentitySettings = Record<keyof typeof urls | 'web_app_url_template', string>
-type AipMode = 'ip_port' | 'domain' | 'dual'
-interface AipRuntime { aip_mode: AipMode; aip_domain_port: number; aip_domain_public_port: number }
-interface SettingsResponse extends AipRuntime {
+type IdentitySettings = Record<keyof typeof urls, string>
+interface SettingsResponse {
   settings: Partial<IdentitySettings>
+  web_app_base_domain: string
+  aip_endpoint_base_domain: string
   environment?: { registration_mode?: string }
   mode?: string
 }
-const aipLabels: Record<AipMode, string> = { ip_port: '仅模板（IP+端口）', domain: '域名访问', dual: '双模并行' }
 const settings = ref(editableSettings({}))
-const aip = shallowRef<AipRuntime | null>(null)
+const identityDomains = ref<Pick<SettingsResponse, 'web_app_base_domain' | 'aip_endpoint_base_domain'> | null>(null)
 const mode=ref(''), busy=ref(false), active=ref(true)
 
 function editableSettings(values: Partial<IdentitySettings>): IdentitySettings {
@@ -36,8 +35,7 @@ function editableSettings(values: Partial<IdentitySettings>): IdentitySettings {
     registry_url: values.registry_url ?? '',
     certificate_authority_url: values.certificate_authority_url ?? '',
     registry_entity_mtls_url: values.registry_entity_mtls_url ?? '',
-    public_url: values.public_url ?? '',
-    web_app_url_template: values.web_app_url_template ?? ''
+    public_url: values.public_url ?? ''
   }
 }
 let disposed=false
@@ -68,11 +66,10 @@ async function loadSettings(){
     const data = await request<SettingsResponse>('/admin/settings')
     if(disposed)return
     settings.value = editableSettings(data.settings)
-    aip.value = data.aip_mode ? {
-      aip_mode: data.aip_mode,
-      aip_domain_port: data.aip_domain_port,
-      aip_domain_public_port: data.aip_domain_public_port
-    } : null
+    identityDomains.value = {
+      web_app_base_domain: data.web_app_base_domain,
+      aip_endpoint_base_domain: data.aip_endpoint_base_domain
+    }
     mode.value=data.environment?.registration_mode||data.mode||'未配置'
   }catch(e){if(!disposed)notifyError(e)}
 }
@@ -122,31 +119,13 @@ onBeforeUnmount(() => { disposed = true })
       <form @submit.prevent="save">
         <div class="formgrid">
           <label v-for="(label,key) in urls" :key="key" class="field">{{ label }}<input placeholder=" " class="form-control" v-model="settings[key]" type="url" maxlength="500"></label>
-          <div class="field wide">
-            <label for="web-app-root-domain">根域名</label>
-            <div class="root-domain-control">
-              <input id="web-app-root-domain" class="form-control" v-model.trim="settings.web_app_url_template"
-                placeholder="avatars.example.org" maxlength="251" autocomplete="off" autocapitalize="none" :spellcheck="false"
-                aria-describedby="web-app-template-hint">
-              <div v-if="aip" class="domain-mode-capsule" data-locked="true" role="radiogroup"
-                aria-label="AIP 运行模式（只读）" aria-describedby="web-app-template-hint">
-                <button type="button" class="domain-mode-option" role="radio" :aria-checked="aip.aip_mode === 'ip_port'" disabled>仅模板</button>
-                <button type="button" class="domain-mode-option" role="radio" :aria-checked="aip.aip_mode !== 'ip_port'" disabled>域名访问</button>
-              </div>
-              <span v-if="aip?.aip_mode === 'dual'" class="tag">双模并行</span>
-            </div>
-            <small id="web-app-template-hint">
-              根域名是个人分身 Web App URL 与域名型 AIP 端点的共同后缀。例如，前缀 alice 对应 alice.avatars.example.org。
-              <template v-if="aip">
-                当前运行模式为 {{ aipLabels[aip.aip_mode] }}。
-                <template v-if="aip.aip_mode !== 'ip_port'">共享监听端口 {{ aip.aip_domain_port }}，对外端口 {{ aip.aip_domain_public_port }}。</template>
-              </template>
-              调整模式需修改服务器 .env 中的 AVATAR_AIP_MODE 并重启服务。
-            </small>
-          </div>
         </div>
         <button class="button primary" :disabled="busy || !mode">保存配置</button>
       </form>
+      <dl v-if="identityDomains" class="kv">
+        <dt>Web App URL 根域名</dt><dd>{{ identityDomains.web_app_base_domain || '未配置' }}</dd>
+        <dt>AIP 端点根域名</dt><dd>{{ identityDomains.aip_endpoint_base_domain || '未配置' }}</dd>
+      </dl>
     </section>
     <section class="card">
       <div class="cardhead"><h2>平台证书</h2><div>
@@ -163,47 +142,3 @@ onBeforeUnmount(() => { disposed = true })
     </section>
   </div>
 </template>
-
-<style scoped>
-.root-domain-control {
-  display: flex;
-  align-items: center;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-}
-.root-domain-control .form-control {
-  flex: 1 1 16rem;
-  min-width: 0;
-}
-.root-domain-control .form-control:focus-visible {
-  outline: 2px solid var(--accent);
-}
-.domain-mode-capsule {
-  display: inline-flex;
-  flex: 0 0 auto;
-  align-items: center;
-  padding: 3px;
-  gap: 2px;
-  border-radius: 999px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
-}
-.domain-mode-option:disabled {
-  border: 0;
-  border-radius: 999px;
-  padding: 0.4375rem 0.875rem;
-  font-family: inherit;
-  font-size: var(--type-control);
-  line-height: 1.25;
-  color: var(--text-secondary);
-  background: transparent;
-  cursor: not-allowed;
-  opacity: 1;
-}
-.domain-mode-option[aria-checked="true"]:disabled {
-  background: var(--accent);
-  color: var(--on-accent);
-  font-weight: 500;
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--shadow-color) 18%, transparent);
-}
-</style>

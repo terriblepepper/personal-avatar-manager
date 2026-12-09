@@ -79,7 +79,7 @@ def configure(state, settings, provider, run_worker, model_client):
     state.identity_migration = IdentityMigrationService(state.database, settings)
 
     state.aip_ingress = None
-    if settings.aip_mode != 'ip_port' and (run_worker and settings.entity_aip_enabled
+    if settings.aip_port_reuse_enabled and (run_worker and settings.entity_aip_enabled
                                            or settings.system_aip_enabled and settings.system_aip_shares_domain_port):
         state.aip_ingress = SharedMtlsIngress(
             bind_address=settings.system_aip_bind_address, bind_port=settings.aip_domain_bind_port,

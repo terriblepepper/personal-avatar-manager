@@ -43,7 +43,7 @@ def copy_release_dependencies(staging):
                      'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py')),
         ('scripts', ('prepare_sandbox.py', 'install_runtime.py', 'manage_accounts.py', 'manage_entities.py',
                      'init_system_identity.py', 'wit_identity.py', 'migrate_domain_storage.py',
-                     'upgrade_dual_endpoint_identities.py')),
+                     'upgrade_aip_identities.py')),
     ):
         target = staging / folder
         target.mkdir(exist_ok=True)

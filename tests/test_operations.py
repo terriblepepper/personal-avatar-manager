@@ -48,6 +48,7 @@ def test_environment_provider_controls_runtime_and_admin_mode(monkeypatch, tmp_p
     monkeypatch.setenv('DATABASE_URL', postgres_url)
     monkeypatch.setenv('AVATAR_DATA_DIR', str(tmp_path))
     monkeypatch.setenv('AVATAR_PROVIDER', mode)
+    monkeypatch.setenv('AVATAR_WEB_APP_BASE_DOMAIN', 'id.example.test')
     app = create_app(run_worker=False)
     client = TestClient(app)
     try:
@@ -78,7 +79,7 @@ def test_runtime_environment_reads_package_versions_and_manual_resources(monkeyp
     monkeypatch.setattr(config, 'ROOT', tmp_path)
     versions = {'wit': '8.7.6', 'acps-sdk': '5.4.3'}
     monkeypatch.setattr(metadata, 'version', lambda name: versions[name])
-    settings = config.Settings(provider='acps-direct', oidc_public_url='https://platform.test',
+    settings = config.Settings(provider='acps-direct', web_app_base_domain='id.example.test', oidc_public_url='https://platform.test',
                                system_aip_enabled=True, system_aip_public_url='https://system.test/aip/rpc',
                                entity_aip_enabled=True, entity_aip_port=12001, entity_aip_port_end=12010)
     environment = config.runtime_environment(settings, SimpleNamespace(mode='acps-direct'))
@@ -86,7 +87,7 @@ def test_runtime_environment_reads_package_versions_and_manual_resources(monkeyp
         'registration_adapter': 'SimpleNamespace', 'registration_mode': 'acps-direct',
         'communication': [{'name': 'Web', 'value': 'https://platform.test'},
                           {'name': '系统 mTLS AIP', 'value': 'https://system.test/aip/rpc'},
-                          {'name': '个人分身 mTLS AIP', 'value': '12001-12010', 'aip_mode': 'ip_port',
+                          {'name': '个人分身 mTLS AIP', 'value': '12001-12010', 'aip_port_reuse_enabled': False,
                            'aip_domain_port': 10443, 'aip_domain_public_port': 443,
                            'entity_aip_port': 12001, 'entity_aip_port_end': 12010}],
         'sandbox': {'backend': 'OpenSandbox', 'enabled': False, 'managed': False},
@@ -106,7 +107,7 @@ def test_runtime_environment_uses_actual_injected_adapter_mode():
     from avatar.core.config import Settings, runtime_environment
     from avatar.protocols.registration.base import DemoRegistrationProvider
 
-    environment = runtime_environment(Settings(provider='acps-direct'), DemoRegistrationProvider())
+    environment = runtime_environment(Settings(provider='acps-direct', web_app_base_domain='id.example.test'), DemoRegistrationProvider())
     assert environment['registration_adapter'] == 'DemoRegistrationProvider'
     assert environment['registration_mode'] == 'demo', 'An injected adapter must not be labelled with a different configured mode'
 
@@ -678,23 +679,35 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     assert configured.amp_heartbeat_kafka_brokers == ('monitor.test:9092', 'backup.test:9093')
 
 
-def test_aip_mode_is_frozen_at_startup_and_ports_do_not_overlap(monkeypatch):
+def test_aip_port_reuse_requires_endpoint_domain_and_is_frozen(monkeypatch):
     from avatar.core.config import Settings
 
     monkeypatch.setenv('DATABASE_URL', 'postgresql:///avatar_test')
-    monkeypatch.setenv('AVATAR_AIP_MODE', 'dual')
+    monkeypatch.setenv('AVATAR_PROVIDER', 'acps-direct')
+    monkeypatch.setenv('AVATAR_WEB_APP_BASE_DOMAIN', 'Identity.Example.Test')
+    monkeypatch.delenv('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', raising=False)
+    monkeypatch.setenv('AVATAR_AIP_PORT_REUSE_ENABLED', 'false')
+    monkeypatch.setenv('AVATAR_ENTITY_AIP_PORT_END', '10442')
     monkeypatch.setenv('AVATAR_PORT', '18080')
     monkeypatch.setenv('AVATAR_AIP_DOMAIN_PORT', '10443')
     monkeypatch.setenv('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '11443')
-    monkeypatch.setenv('AVATAR_AIP_PROXY_PROTOCOL', '1')
-    monkeypatch.setenv('AVATAR_SYSTEM_AIP_DOMAIN_URL', 'https://system.example:11443/aip/rpc')
-    settings = Settings.from_env()
-    monkeypatch.setenv('AVATAR_AIP_MODE', 'domain')
-    assert settings.aip_mode == 'dual'
-    assert (settings.aip_domain_bind_port, settings.aip_domain_public_port) == (10443, 11443)
-    assert settings.aip_proxy_protocol and settings.system_aip_domain_url.endswith(':11443/aip/rpc')
+    fixed = Settings.from_env()
+    assert not fixed.aip_port_reuse_enabled and fixed.aip_endpoint_base_domain == ''
+    assert fixed.web_app_base_domain == 'identity.example.test'
+
+    monkeypatch.setenv('AVATAR_AIP_PORT_REUSE_ENABLED', 'true')
+    with pytest.raises(ValueError, match='AVATAR_AIP_ENDPOINT_BASE_DOMAIN'):
+        Settings.from_env()
+    monkeypatch.setenv('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', 'rpc.example.test')
+    reusable = Settings.from_env()
+    assert reusable.aip_port_reuse_enabled
+    assert reusable.aip_endpoint_base_domain == 'rpc.example.test'
+    assert (reusable.aip_domain_bind_port, reusable.aip_domain_public_port) == (10443, 11443)
+
     for name, value in (
-        ('AVATAR_AIP_MODE', 'other'),
+        ('AVATAR_AIP_PORT_REUSE_ENABLED', 'dual'),
+        ('AVATAR_WEB_APP_BASE_DOMAIN', ''),
+        ('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', 'https://rpc.example.test'),
         ('AVATAR_AIP_DOMAIN_PORT', '10001'),
         ('AVATAR_AIP_DOMAIN_PORT', '443'),
         ('AVATAR_AIP_DOMAIN_PORT', '18080'),

@@ -23,11 +23,11 @@ def registry_web_app_url(value):
     return f'https://{host}' if host else ''
 
 
-def resolve_web_app_url(template, name, prefix, reserved):
+def resolve_web_app_url(template, name, prefix, reserved, *, endpoint_domain=''):
     """Return the URL and any field error. None selects automatic generation."""
     if not template:
         return '', '请联系管理员设置根域名'
-    limit = min(63, 252 - len(template))
+    limit = min(63, 252 - max(len(template), len(endpoint_domain)))
     if prefix is not None:
         prefix = prefix.lower()
         if not prefix:

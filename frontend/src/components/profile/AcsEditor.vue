@@ -8,14 +8,15 @@ import { request } from '../../api/client'
 interface Skill {id:string;name:string;description:string;version:string;tags:string[];examples:string[];input_modes:string[];output_modes:string[]}
 interface Provider {country_code:string;organization:string;department:string;name:string;url:string;license:string;email:string;domain_registrations:{domain:string;registration_number:string;registration_type:string}[]}
 export interface AcsInput {template_owner?:string;name:string;description:string;version:string;icon_url:string;documentation_url:string;location:string;web_app_url_prefix?:string|null;provider:Provider;default_input_modes:string[];default_output_modes:string[];skills:Skill[]}
-const props=defineProps<{modelValue:AcsInput|null; document:unknown; modified:string; locked:boolean; online:boolean; editing:boolean; inherited:boolean; registered?:boolean; direct:boolean; webAppTemplate?:string; profile:Record<string,unknown>}>()
+const props=defineProps<{modelValue:AcsInput|null; document:unknown; modified:string; locked:boolean; online:boolean; editing:boolean; inherited:boolean; registered?:boolean; direct:boolean; profile:Record<string,unknown>}>()
 const emit=defineEmits<{ 'update:modelValue':[value:AcsInput|null]; edit:[value:boolean] }>()
 const editing=computed(()=>props.editing || !props.online), preview=ref<unknown>(props.document), errors=ref(''), valid=ref(props.inherited||props.online&&!props.editing), downloadUrl=ref('')
 watch(preview,value=>{if(downloadUrl.value)URL.revokeObjectURL(downloadUrl.value);downloadUrl.value=value?URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:'application/json'})):''},{immediate:true})
 const webAppError = ref('')
+const identityPreview = computed(() => preview.value as { webAppUrl?: string; endPoints?: { url: string }[] } | null)
+const aipEndpoint = computed(() => identityPreview.value?.endPoints?.[0]?.url)
 const webAppHost = computed(() => {
-  const doc = preview.value as { webAppUrl?: string } | null
-  return doc?.webAppUrl?.replace(/^https?:\/\//, '').replace(/\/$/, '') || ''
+  return identityPreview.value?.webAppUrl?.replace(/^https?:\/\//, '').replace(/\/$/, '') || ''
 })
 const domainPrefix = computed(() =>
   props.modelValue?.web_app_url_prefix ?? webAppHost.value.split('.')[0] ?? ''
@@ -114,17 +115,18 @@ function setEdit(value:boolean){emit('edit',value)}
                 </span>
               </label>
               <div v-if="direct" class="field wide">
-                <label for="acs-web-app-url">Web App URL *</label>
-                <div v-if="editing" class="form-control-group">
-                  <input id="acs-web-app-url" class="form-control" :value="domainPrefix"
-                    :aria-invalid="!!webAppError" aria-describedby="acs-web-app-hint acs-web-app-error"
-                    aria-required="true" autocomplete="off" autocapitalize="none" :spellcheck="false"
-                    maxlength="253" @input="modelValue.web_app_url_prefix = ($event.target as HTMLInputElement).value">
-                  <span v-if="webAppTemplate" class="acs-url-suffix">.{{ webAppTemplate }}</span>
-                </div>
-                <input v-else id="acs-web-app-url" class="form-control" :value="webAppHost" readonly>
+                <label for="acs-domain-prefix">域名前缀 *</label>
+                <input v-if="editing" id="acs-domain-prefix" class="form-control" :value="domainPrefix"
+                  :aria-invalid="!!webAppError" aria-describedby="acs-web-app-hint acs-web-app-error"
+                  aria-required="true" autocomplete="off" autocapitalize="none" :spellcheck="false"
+                  maxlength="63" @input="modelValue.web_app_url_prefix = ($event.target as HTMLInputElement).value">
+                <input v-else id="acs-domain-prefix" class="form-control" :value="webAppHost.split('.')[0]" readonly>
+                <dl v-if="webAppHost" class="kv domain-preview">
+                  <dt>Web App URL</dt><dd>{{ webAppHost }}</dd>
+                  <template v-if="aipEndpoint"><dt>AIP 端点</dt><dd>{{ aipEndpoint }}</dd></template>
+                </dl>
                 <div v-if="editing" class="acs-field-footer">
-                  <small id="acs-web-app-hint">用于身份识别。可修改自动生成的前缀，只能填写一级。</small>
+                  <small id="acs-web-app-hint">只填写一级前缀。Web App URL 和域名型 AIP 端点使用同一前缀。</small>
                   <button v-if="modelValue.web_app_url_prefix != null" type="button" class="button small"
                     @click="modelValue.web_app_url_prefix = null">恢复自动生成</button>
                 </div>
@@ -192,10 +194,8 @@ function setEdit(value:boolean){emit('edit',value)}
 </template>
 
 <style scoped>
-.acs-url-suffix {
-  max-width: 60%;
+.domain-preview dd {
   overflow-wrap: anywhere;
-  padding: .25rem .5rem;
 }
 .skill-description-prefix {
   flex: 0 1 auto;

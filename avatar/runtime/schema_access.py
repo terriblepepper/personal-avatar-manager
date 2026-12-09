@@ -35,7 +35,6 @@ _ROUTINES = (
     RoutineAccess('avatar_platform_model_reference(text,text)', runtime=True),
     RoutineAccess('avatar_peer_metadata_allowed(text,boolean)', runtime=True),
     RoutineAccess('avatar_public_url()', runtime=True),
-    RoutineAccess('avatar_web_app_template()', runtime=True),
     RoutineAccess('avatar_web_app_hostname_taken(text,text)', runtime=True),
     RoutineAccess('avatar_audit_event_rows(text,boolean,pg_snapshot)', runtime=True),
     RoutineAccess('avatar_emit(text[])'),

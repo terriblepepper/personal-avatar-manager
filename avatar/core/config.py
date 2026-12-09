@@ -4,8 +4,9 @@ import ipaddress
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
 from urllib.parse import urlsplit
+
+from avatar.core.platform_settings import normalized_base_domain
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,13 @@ def require_database_url(value):
     return value
 
 
+def read_port_reuse():
+    value = os.getenv('AVATAR_AIP_PORT_REUSE_ENABLED', 'false').strip().lower()
+    if value not in ('true', 'false'):
+        raise ValueError('AVATAR_AIP_PORT_REUSE_ENABLED 须为 true 或 false')
+    return value == 'true'
+
+
 def application_version():
     """部署环境优先；源码读取项目元数据，安装包读取发行元数据。"""
     configured = os.getenv('AVATAR_VERSION', '').strip()
@@ -59,14 +67,14 @@ def runtime_environment(settings, provider):
         except PackageNotFoundError:
             frameworks[package] = None
     manual = ROOT / 'docs' / '操作手册.md'
-    personal = {'name': '个人分身 mTLS AIP', 'value': None, 'aip_mode': settings.aip_mode,
+    personal = {'name': '个人分身 mTLS AIP', 'value': None, 'aip_port_reuse_enabled': settings.aip_port_reuse_enabled,
                 'aip_domain_port': settings.aip_domain_bind_port,
                 'aip_domain_public_port': settings.aip_domain_public_port,
                 'entity_aip_port': settings.entity_aip_port, 'entity_aip_port_end': settings.entity_aip_port_end}
     if settings.entity_aip_enabled:
         fixed = f'{settings.entity_aip_port}-{settings.entity_aip_port_end}'
         domain = f'域名入口 {settings.aip_domain_public_port}（监听 {settings.aip_domain_bind_port}）'
-        personal['value'] = {'ip_port': fixed, 'domain': domain, 'dual': f'{fixed} · {domain}'}[settings.aip_mode]
+        personal['value'] = domain if settings.aip_port_reuse_enabled else fixed
     return {
         'registration_adapter': type(provider).__name__,
         'registration_mode': getattr(provider, 'mode', settings.provider),
@@ -155,7 +163,9 @@ class Settings:
     amp_heartbeat_kafka_brokers: tuple[str, ...] = ()
     database_service_url: str = field(default="", repr=False)
     log_retention_days: int = 30
-    aip_mode: Literal['ip_port', 'domain', 'dual'] = 'ip_port'
+    aip_port_reuse_enabled: bool = False
+    web_app_base_domain: str = ''
+    aip_endpoint_base_domain: str = ''
     aip_domain_bind_port: int = 10443
     aip_domain_public_port: int = 443
     aip_proxy_protocol: bool = False
@@ -166,8 +176,14 @@ class Settings:
         return self.system_aip_port == self.aip_domain_bind_port
 
     def __post_init__(self):
-        if self.aip_mode not in ('ip_port', 'domain', 'dual'):
-            raise ValueError('AVATAR_AIP_MODE 须为 ip_port、domain 或 dual')
+        web_app_domain = normalized_base_domain(self.web_app_base_domain, 'AVATAR_WEB_APP_BASE_DOMAIN')
+        endpoint_domain = normalized_base_domain(self.aip_endpoint_base_domain, 'AVATAR_AIP_ENDPOINT_BASE_DOMAIN')
+        if self.provider == 'acps-direct' and not web_app_domain:
+            raise ValueError('正式个人注册必须配置 AVATAR_WEB_APP_BASE_DOMAIN')
+        if self.aip_port_reuse_enabled and not endpoint_domain:
+            raise ValueError('AIP 端口复用必须配置 AVATAR_AIP_ENDPOINT_BASE_DOMAIN')
+        object.__setattr__(self, 'web_app_base_domain', web_app_domain)
+        object.__setattr__(self, 'aip_endpoint_base_domain', endpoint_domain)
         web = urlsplit(self.oidc_public_url)
         web_ports = (int(os.getenv('AVATAR_PORT', '18080')), web.port or (443 if web.scheme == 'https' else 80))
         if (not 1024 <= self.aip_domain_bind_port <= 65535
@@ -274,7 +290,9 @@ class Settings:
                    amp_heartbeat_log_max_bytes=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
                    amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
                    log_retention_days=int(os.getenv('AVATAR_LOG_RETENTION_DAYS', '30')),
-                   aip_mode=os.getenv('AVATAR_AIP_MODE', 'ip_port'),
+                   aip_port_reuse_enabled=read_port_reuse(),
+                   web_app_base_domain=os.getenv('AVATAR_WEB_APP_BASE_DOMAIN', ''),
+                   aip_endpoint_base_domain=os.getenv('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', ''),
                    aip_domain_bind_port=int(os.getenv('AVATAR_AIP_DOMAIN_PORT', '10443')),
                    aip_domain_public_port=int(os.getenv('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '443')),
                    aip_proxy_protocol=os.getenv('AVATAR_AIP_PROXY_PROTOCOL', '0') == '1',

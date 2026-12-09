@@ -18,7 +18,7 @@ from avatar.profiles.entity_lifecycle import EntityLifecycleService
 from avatar.profiles.repository import ProfileRepository
 from avatar.protocols.registration.lifecycle import RegistrationLifecycle
 from avatar.protocols.registration.entity import staged_entity_metadata
-from avatar.protocols.transport.endpoints import entity_endpoint, entity_oidc_identity
+from avatar.protocols.transport.endpoints import entity_endpoints, entity_oidc_identity
 
 
 async def execute(args):
@@ -35,12 +35,14 @@ async def manage(args, settings, database):
         with database.read(ServiceScope('Preview personal identity endpoint')) as db:
             rows = ProfileRepository.identity_inventory(db, user_id=args.user_id, demo_only=args.all_demo)
             for row in rows:
-                endpoint = entity_endpoint(settings,row['user_id'],allocate=False,db=db)
+                web_app_url = json.loads(row['acs_document']).get('webAppUrl', '')
+                endpoints = entity_endpoints(settings, row['user_id'], allocate=False, db=db, web_app_url=web_app_url)
+                endpoint = endpoints[0] if endpoints else None
                 staged = staged_entity_metadata(settings.data_dir, row['user_id']) or {}
                 print(json.dumps({'user_id': row['user_id'], 'current_aic': row['aic'],
                                   'staged_aic': staged.get('aic'), 'endpoint': endpoint,
                                   'entityMeta': entity_oidc_identity(settings, row['user_id'], db=db),
-                                  'notice': '只读规划；未分配端口仅展示当前可用候选，执行注册时在事务内固定端口'}, ensure_ascii=False))
+                                  'notice': '只读规划。单端口注册会保留固定端口，域名端点需要已保存的 Web App URL 前缀。'}, ensure_ascii=False))
         return
     service = EntityLifecycleService(
         database, settings, RegistrationLifecycle(database, settings=settings), ConversationIdentityRepository(),

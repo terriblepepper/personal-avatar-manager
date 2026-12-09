@@ -99,7 +99,7 @@ _IDENTITY_QUEUE_DEPTH = StatementSpec('profile.identity_queue_depth', """SELECT
     count(*) FILTER (WHERE status='queued') AS queued,
     count(*) FILTER (WHERE status='running') AS running
     FROM avatar_identity_jobs WHERE status IN ('queued','running')""")
-_IDENTITY_INVENTORY = StatementSpec('profile.identity_inventory', """SELECT user_id,aic
+_IDENTITY_INVENTORY = StatementSpec('profile.identity_inventory', """SELECT user_id,aic,acs_document
     FROM avatars WHERE (%s::text IS NULL OR user_id=%s)
       AND (NOT %s OR aic LIKE 'DEMO-%%') AND (NOT %s OR identity_status='active')
     ORDER BY CASE WHEN %s THEN created_at END, user_id""")
