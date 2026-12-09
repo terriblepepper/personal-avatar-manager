@@ -11,7 +11,7 @@ from wit.acps.identity.acs import (
 )
 from avatar.core.config import aip_public_url, application_version, public_url
 from avatar.protocols.identity.acs import AcsInput, AcsProviderInput, AcsSkillInput, build_acs, endpoint_alt_names
-from avatar.protocols.transport.endpoints import classify_endpoint_mode
+from avatar.protocols.transport.endpoints import classify_endpoint_mode, ordered_entity_endpoints
 
 SYSTEM_ENTITY_ID = "personal-avatar-manager-system"
 
@@ -62,7 +62,7 @@ def system_aip_endpoints(aip_url, aip_domain_url=None):
     if (classify_endpoint_mode(aip_domain_url) != 'domain'
             or classify_endpoint_mode(aip_url) != 'ip_port'):
         raise ValueError('系统 AIP 双端点需要分别配置域名和 IP 地址')
-    return [domain, endpoint]
+    return ordered_entity_endpoints(endpoint, domain)
 
 
 # 职责：集中表达一个服务或本体的持久身份文件路径。

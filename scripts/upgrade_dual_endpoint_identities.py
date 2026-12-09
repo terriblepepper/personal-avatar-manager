@@ -100,7 +100,7 @@ def make_candidate(settings, row, config):
             or fixed[0]['url'] != entity_url(configured_host, port)):
         raise UpgradeError('The current ACS does not match the reserved fixed endpoint')
     domain_endpoint = {**fixed[0], 'url': domain_endpoint_url(domain, settings.aip_domain_public_port)}
-    expected = ordered_entity_endpoints(settings.aip_mode, fixed[0], domain_endpoint)
+    expected = ordered_entity_endpoints(fixed[0], domain_endpoint)
     certificate = dict(original['certificate'], altNames=endpoint_alt_names(ep['url'] for ep in expected))
     replacement = {**original, 'endPoints': expected, 'certificate': certificate}
     validate_registration_candidate_acs(replacement)

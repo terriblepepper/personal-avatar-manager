@@ -499,8 +499,9 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
         alternate = direct_candidate(replace(settings, aip_mode=mode), uid,
                                      {**PROFILE, 'organization': 'Example University'},
                                      draft['acs_input'], database=service.database, web_app_url=domain)
-        assert alternate['endPoints'] == formal['endPoints'][::-1]
-        assert service.identity_registration.same_endpoint_identity(formal, alternate)
+        assert alternate['endPoints'] == formal['endPoints']
+    legacy_order = {**formal, 'endPoints': formal['endPoints'][::-1]}
+    assert service.identity_registration.same_endpoint_identity(formal, legacy_order)
     assert formal['certificate']['altNames'] == {'dns': [domain], 'ip': ['127.0.0.1']}
     from avatar.contracts.registration import RegistrationFailure
     with pytest.raises(RegistrationFailure, match='根域名'):
