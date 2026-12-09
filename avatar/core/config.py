@@ -4,6 +4,8 @@ import ipaddress
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -57,13 +59,21 @@ def runtime_environment(settings, provider):
         except PackageNotFoundError:
             frameworks[package] = None
     manual = ROOT / 'docs' / '操作手册.md'
+    personal = {'name': '个人分身 mTLS AIP', 'value': None, 'aip_mode': settings.aip_mode,
+                'aip_domain_port': settings.aip_domain_bind_port,
+                'aip_domain_public_port': settings.aip_domain_public_port,
+                'entity_aip_port': settings.entity_aip_port, 'entity_aip_port_end': settings.entity_aip_port_end}
+    if settings.entity_aip_enabled:
+        fixed = f'{settings.entity_aip_port}-{settings.entity_aip_port_end}'
+        domain = f'域名入口 {settings.aip_domain_public_port}（监听 {settings.aip_domain_bind_port}）'
+        personal['value'] = {'ip_port': fixed, 'domain': domain, 'dual': f'{fixed} · {domain}'}[settings.aip_mode]
     return {
         'registration_adapter': type(provider).__name__,
         'registration_mode': getattr(provider, 'mode', settings.provider),
         'communication': [
             {'name': 'Web', 'value': settings.oidc_public_url},
             {'name': '系统 mTLS AIP', 'value': settings.system_aip_public_url if settings.system_aip_enabled else None},
-            {'name': '个人分身 mTLS AIP', 'value': f'{settings.entity_aip_port}-{settings.entity_aip_port_end}' if settings.entity_aip_enabled else None},
+            personal,
         ],
         'framework_versions': frameworks,
         'sandbox': {'backend': 'OpenSandbox', 'enabled': settings.sandbox_enabled,
@@ -100,7 +110,7 @@ class Settings:
     system_atr_call_timeout: float = 60.0
     entity_aip_enabled: bool = False
     entity_aip_port: int = 10001
-    entity_aip_port_end: int = 15000
+    entity_aip_port_end: int = 10442
 
     public_visitor_enabled: bool = False
     visitor_oidc_issuer: str = ''
@@ -145,8 +155,27 @@ class Settings:
     amp_heartbeat_kafka_brokers: tuple[str, ...] = ()
     database_service_url: str = field(default="", repr=False)
     log_retention_days: int = 30
+    aip_mode: Literal['ip_port', 'domain', 'dual'] = 'ip_port'
+    aip_domain_bind_port: int = 10443
+    aip_domain_public_port: int = 443
+    aip_proxy_protocol: bool = False
+    system_aip_domain_url: str = ''
+
+    @property
+    def system_aip_shares_domain_port(self):
+        return self.system_aip_port == self.aip_domain_bind_port
 
     def __post_init__(self):
+        if self.aip_mode not in ('ip_port', 'domain', 'dual'):
+            raise ValueError('AVATAR_AIP_MODE 须为 ip_port、domain 或 dual')
+        web = urlsplit(self.oidc_public_url)
+        web_ports = (int(os.getenv('AVATAR_PORT', '18080')), web.port or (443 if web.scheme == 'https' else 80))
+        if (not 1024 <= self.aip_domain_bind_port <= 65535
+                or self.entity_aip_port <= self.aip_domain_bind_port <= self.entity_aip_port_end
+                or self.aip_domain_bind_port in web_ports):
+            raise ValueError('AVATAR_AIP_DOMAIN_PORT 须为 1024 至 65535，且不可与 Web 或个人固定端口段重叠')
+        if not 1 <= self.aip_domain_public_port <= 65535:
+            raise ValueError('AVATAR_AIP_DOMAIN_PUBLIC_PORT 须为 1 至 65535')
         if not 1 <= self.log_retention_days <= 3650:
             raise ValueError('AVATAR_LOG_RETENTION_DAYS 须为 1 至 3650')
         if not 1 <= self.visitor_gateway_concurrency <= 8:
@@ -232,7 +261,7 @@ class Settings:
                    float(os.getenv('AVATAR_SYSTEM_ATR_CALL_TIMEOUT', '60')),
                    os.getenv('AVATAR_ENTITY_AIP_ENABLED', '0') == '1',
                    int(os.getenv('AVATAR_ENTITY_AIP_PORT', '10001')),
-                   int(os.getenv('AVATAR_ENTITY_AIP_PORT_END', '15000')),
+                   int(os.getenv('AVATAR_ENTITY_AIP_PORT_END', '10442')),
                    os.getenv('AVATAR_PUBLIC_VISITOR_ENABLED', os.getenv('AVATAR_TOWN_PUBLIC_ENABLED', '0')) == '1',
                    os.getenv('AVATAR_VISITOR_OIDC_ISSUER', os.getenv('AVATAR_TOWN_OIDC_ISSUER', '')).rstrip('/'),
                    tuple(v.strip() for v in os.getenv('AVATAR_VISITOR_OIDC_AUDIENCES', os.getenv('AVATAR_TOWN_OIDC_AUDIENCES', '')).split(',') if v.strip()),
@@ -245,6 +274,11 @@ class Settings:
                    amp_heartbeat_log_max_bytes=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
                    amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
                    log_retention_days=int(os.getenv('AVATAR_LOG_RETENTION_DAYS', '30')),
+                   aip_mode=os.getenv('AVATAR_AIP_MODE', 'ip_port'),
+                   aip_domain_bind_port=int(os.getenv('AVATAR_AIP_DOMAIN_PORT', '10443')),
+                   aip_domain_public_port=int(os.getenv('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '443')),
+                   aip_proxy_protocol=os.getenv('AVATAR_AIP_PROXY_PROTOCOL', '0') == '1',
+                   system_aip_domain_url=os.getenv('AVATAR_SYSTEM_AIP_DOMAIN_URL', '').strip(),
                    amp_kafka_brokers=brokers,
                    amp_heartbeat_kafka_brokers=heartbeat_brokers,
                    database_service_url=os.getenv("AVATAR_PG_SERVICE_URL", ""),

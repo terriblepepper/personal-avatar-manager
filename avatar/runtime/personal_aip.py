@@ -1,4 +1,4 @@
-# 模块说明：个人分身独占端口 mTLS 入口，每账户独立证书、Endpoint 与动态就绪检查。
+# 模块说明：个人分身 mTLS 入口，每账户独立证书、Endpoint 与动态就绪检查。
 import asyncio
 import json
 import logging
@@ -13,8 +13,9 @@ from wit.acps.aip.direct import DirectRpcError, DIRECT_MTLS_SERVER
 from avatar.protocols.transport.direct_leader import DirectLeaderComponent
 from wit.acps.identity import current_local_entity
 from avatar.protocols.identity.atr_config import read_atr_config
+from avatar.protocols.identity.web_app import web_app_host
 from avatar.protocols.registration.entity import entity_identity_paths
-from avatar.protocols.transport.endpoints import entity_ingress_config, entity_url
+from avatar.protocols.transport.endpoints import domain_endpoint_url, entity_ingress_config, entity_url
 from avatar.protocols.errors import RegistrationFailure
 from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
 from avatar.protocols.transport.request_logs import AipRequestLog
@@ -22,7 +23,8 @@ from avatar.protocols.transport.components import install_amp_components, stop_e
 from wit_acps_task_runtime import TASK_AUDIT
 from wit_acps_task_runtime.authorization import AipAuthorization
 from wit_acps_amp import EMITTER
-from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
+from avatar.protocols.transport.directory import CachedEntityDirectory, PassiveTlsListener
+from avatar.protocols.transport.tls_listener import SharedEntityListenerAdapter
 from avatar.protocols.identity.document import LocalEntityDirectory
 from avatar.protocols.repository import peer_receipt_retention
 from avatar.protocols.tasks.personal import PersonalTaskService
@@ -112,10 +114,10 @@ class PersonalPartnerHandler(LoggedDirectPartnerComponent):
 prune_peer_command_times = peer_receipt_retention(peer_task_present, peer_wire_retained)
 
 
-# 职责：为每个个人 Endpoint 装配原生独占端口监听器；拓扑变化先关入口再重建。
+# 职责：按启动模式为每个个人实体装配 mTLS 入口；拓扑变化先关该实体入口再重建。
 # 证书仍由账户独立 ATR 目录维护；不能通过消息或路径覆盖 TLS 选定的目标所有者。
 class PersonalAipRuntime:
-    def __init__(self, settings, chat, *, heartbeat=None, peer_dialogues=None, turn_execution=None):
+    def __init__(self, settings, chat, *, heartbeat=None, peer_dialogues=None, turn_execution=None, ingress=None):
         self.heartbeat = heartbeat or AmpHeartbeatScheduler(settings)
         self.owns_heartbeat = heartbeat is None
         self.request_log = AipRequestLog(settings, 'avatar')
@@ -128,11 +130,12 @@ class PersonalAipRuntime:
         self.failure_reasons = {}
         self.health_checks={}
         self.sync_lock=asyncio.Lock()
-        self.ingress = None
+        self.ingress = ingress
+        self.endpoint_urls = {}
         self._topology = None
         self.batch_size = 1
 
-    # 职责：核验 ACS、OIDC、端点与证书，并启动独占端口的单实体 Partner。
+    # 职责：核验 ACS、OIDC、端点与证书，并按启动模式选用该实体自己的端点。
     # 任意字段不一致拒绝该实体，不能降级为匿名或共用其他账户的证书。
     def _materials(self, row):
         # 旧 ACS 的身份由下方可信绑定核验；切换登录 issuer 不重新分配端口。
@@ -142,54 +145,78 @@ class PersonalAipRuntime:
         port, bound = self.endpoint_repository.reserved_identity(row['user_id'], document.get('entityMeta', {}))
         if port is None or not start <= port <= end:
             raise RegistrationFailure('个人正式身份缺少当前服务器端口段内的固定端口')
-        endpoint = {'url': entity_url(host, port), 'transport': 'JSONRPC', 'security': [{'mtls': []}]}
+        ip_url = entity_url(host, port)
+        ip_endpoint = {'url': ip_url, 'transport': 'JSONRPC', 'security': [{'mtls': []}]}
+        declared = document.get('endPoints', [])
         if (document.get('aic') != row['aic'] or document.get('entityUserId') != row['user_id']
-                or document.get('endPoints') != [endpoint]
-                or not bound):
+                or ip_endpoint not in declared or not bound):
             raise ValueError('正式个人 ACS 与当前账户、OIDC 或固定端点不一致')
+
+        domain_url = None
+        if declared != [ip_endpoint]:
+            domain = web_app_host(document.get('webAppUrl'))
+            if not domain:
+                raise RegistrationFailure('正式个人 ACS 的域名与 Web App URL 不一致')
+            domain_url = domain_endpoint_url(domain, self.settings.aip_domain_public_port)
+            domain_endpoint = {**ip_endpoint, 'url': domain_url}
+            if domain_url == ip_url or len(declared) != 2 or domain_endpoint not in declared:
+                raise RegistrationFailure('正式个人 ACS 的域名、共享公开端口或端点格式不一致')
+        mode = self.settings.aip_mode
+        if mode != 'ip_port' and not domain_url:
+            raise RegistrationFailure('该实体 ACS 尚未包含域名端点，请完成双端点换证')
+        endpoints = {}
+        if mode != 'domain':
+            endpoints['ip_port'] = ip_url
+        if mode != 'ip_port':
+            endpoints['domain'] = domain_url
         config = read_atr_config(paths.registration)
         if config.mode not in ('entity','integrated'):
             raise ValueError('个人端点必须使用正式实体证书')
-        return endpoint, config
+        return endpoints, config
 
     async def activate(self, row):
         if self.owns_heartbeat:
             self.heartbeat.start()
-        endpoint, config = await run_blocking(self._materials, row)
-        directory = CachedEntityDirectory({row['aic']: config}, LocalEntityDirectory({row['aic']: config}), ttl=60)
-        await directory.select(row['aic'])
-        parsed = urlsplit(endpoint['url'])
-        if any(urlsplit(item[3]).port == parsed.port for item in self.instances.values()):
+        aic = row['aic']
+        endpoints, config = await run_blocking(self._materials, row)
+        directory = CachedEntityDirectory({aic: config}, LocalEntityDirectory({aic: config}), ttl=60)
+        await directory.select(aic)
+        ip_url, domain_url = endpoints.get('ip_port'), endpoints.get('domain')
+        if ip_url and any(urls.get('ip_port') == ip_url for urls in self.endpoint_urls.values()):
             raise ValueError('重复的个人端口，拒绝覆盖其他实体绑定')
+        options = dict(max_streams=1, request_timeout=180, max_body_bytes=65536, request_log=self.request_log)
+        fixed = (PassiveTlsListener(directory, local_aic=aic, endpoint_url=ip_url,
+                    bind_address=self.settings.system_aip_bind_address, bind_port=urlsplit(ip_url).port,
+                    max_connections=128, **options) if ip_url else None)
+        if domain_url and self.ingress is None:
+            raise RuntimeError('个人分身共享 mTLS 入口未装配')
+        listener = (SharedEntityListenerAdapter(self.ingress, directory, local_aic=aic, domain_endpoint=domain_url,
+                                                fixed_listener=fixed, **options) if domain_url else fixed)
+        public_endpoint = domain_url or ip_url
         agent = WitAgent(metadata={'application': 'personal-avatar-manager', 'entry': 'personal-avatar'})
         identity_root = entity_identity_paths(self.settings.data_dir, row['user_id']).root
-        install_amp_components(agent, directory, row['aic'], identity_root, self.heartbeat.kafka)
+        install_amp_components(agent, directory, aic, identity_root, self.heartbeat.kafka)
         agent.install(DirectLeaderComponent(directory=directory), required=True)
-        listener=PassiveTlsListener(directory,local_aic=row['aic'],
-            bind_address=self.settings.system_aip_bind_address,bind_port=parsed.port,
-            max_connections=128,max_streams=1,request_timeout=180,max_body_bytes=65536,
-            request_log=self.request_log)
-        handler = await run_blocking(PersonalPartnerHandler, self.tasks, row['user_id'], row['aic'],
-                                     admission_directory=directory, server_name=parsed.hostname,
-                                     base_path='/aip', public_endpoint=endpoint['url'], listener=listener)
+        handler = await run_blocking(PersonalPartnerHandler, self.tasks, row['user_id'], aic,
+                                     admission_directory=directory, server_name=urlsplit(public_endpoint).hostname,
+                                     base_path='/aip', public_endpoint=public_endpoint, listener=listener)
         agent.install(handler, required=True)
         try:
             await agent.start()
             server = agent.context.get(DIRECT_MTLS_SERVER)
-            await self.heartbeat.register('personal', row['user_id'], row['aic'], identity_root,
+            await self.heartbeat.register('personal', row['user_id'], aic, identity_root,
                                           server, batch_size=self.batch_size)
         except BaseException:
-            await finish_on_cancel(stop_entity_agent(agent, directory, row['aic']))
+            await finish_on_cancel(stop_entity_agent(agent, directory, aic))
             raise
         self.directories[row['user_id']] = directory
-        self.instances[row['user_id']] = (row['aic'], agent, server, endpoint['url'])
+        self.endpoint_urls[row['user_id']] = endpoints
+        # 同平台直连在双模优先使用固定端口；域名仍独立探测并对外服务。
+        self.instances[row['user_id']] = (aic, agent, server, ip_url or domain_url)
 
     # 职责：关闭各实体监听器；允许重复调用，部分启动失败也能清理。
     async def stop(self):
         await asyncio.gather(*(self.heartbeat.unregister('personal', uid) for uid in tuple(self.instances)))
-        if self.ingress:
-            await self.ingress.stop()
-            self.ingress = None
         await asyncio.gather(*(stop_entity_agent(agent, self.directories[uid], aic)
                                for uid, (aic, agent, _, _) in self.instances.items()), return_exceptions=True)
         if self.owns_heartbeat:
@@ -197,6 +224,7 @@ class PersonalAipRuntime:
         await self.tasks.stop()
         self.instances.clear()
         self.directories.clear()
+        self.endpoint_urls.clear()
         self._topology = None
 
     # 职责：协调注册、注销、账号改名后的拓扑；启动失败等待手动 Health。
@@ -229,6 +257,7 @@ class PersonalAipRuntime:
                 finally:
                     self.instances.pop(uid, None)
                     self.directories.pop(uid, None)
+                    self.endpoint_urls.pop(uid, None)
                     self.failures.pop(uid, None)
                     self.failure_reasons.pop(uid, None)
                     self.health_checks.pop(uid, None)
@@ -250,7 +279,12 @@ class PersonalAipRuntime:
                 except Exception as exc:
                     self.failures[row['user_id']] = float('inf')
                     import httpx
-                    self.failure_reasons[row['user_id']] = ('证书平台限流，请手动 Health 检查' if isinstance(exc,httpx.HTTPStatusError) and exc.response.status_code==429 else '入口尚未就绪，请手动 Health 检查')
+                    reason = '入口尚未就绪，请手动 Health 检查'
+                    if isinstance(exc, RegistrationFailure):
+                        reason = str(exc)
+                    elif isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                        reason = '证书平台限流，请手动 Health 检查'
+                    self.failure_reasons[row['user_id']] = reason
                     log.warning('个人协议未就绪：user=%s type=%s', row['user_id'], type(exc).__name__,
                                 extra={'local_aic': row['aic']})
             self._topology = topology
@@ -284,7 +318,9 @@ class PersonalAipRuntime:
 
     def operation_protocol(self, user_id, fallback_endpoint):
         instance = self.instances.get(user_id)
-        return {'endpoint': (instance[3] if instance else None) or fallback_endpoint, 'health': self.health_checks.get(user_id)}
+        endpoint = instance[3] if instance else fallback_endpoint if self.settings.aip_mode != 'domain' else None
+        return {'endpoint': endpoint, 'endpoints': dict(self.endpoint_urls.get(user_id, {})),
+                'aip_mode': self.settings.aip_mode, 'health': self.health_checks.get(user_id)}
 
     def online_count(self):
         return sum(bool(instance[2] and instance[2].serving) for instance in tuple(self.instances.values()))
@@ -306,7 +342,7 @@ class PersonalAipRuntime:
         else:
             state,reason='offline','正式身份尚未上线或已停用'
         endpoint=instance[3] if instance else None
-        if not endpoint and self.settings.entity_aip_enabled:
+        if not endpoint and self.settings.entity_aip_enabled and self.settings.aip_mode != 'domain':
             if endpoint_result is not None:
                 endpoint, error = endpoint_result
                 if error and user_id not in self.failures and not instance:
@@ -324,39 +360,52 @@ class PersonalAipRuntime:
                 except RegistrationFailure as exc:
                     if user_id not in self.failures and not instance:reason=str(exc)
         return {'enabled': self.settings.entity_aip_enabled, 'serving':serving,'health':self.health_checks.get(user_id),
-                'state':state,'reason':reason,'endpoint':endpoint, 'heartbeat': self.heartbeat.status('personal', user_id)}
+                'state': state, 'reason': reason, 'endpoint': endpoint, 'endpoints': dict(self.endpoint_urls.get(user_id, {})),
+                'aip_mode': self.settings.aip_mode, 'heartbeat': self.heartbeat.status('personal', user_id)}
 
-    async def health(self,user_id):
+    async def health(self, user_id):
         from fastapi import HTTPException
+        from uuid import uuid4
+        from wit.acps.aip.base import AipContext
+        from wit.acps.identity import use_local_entity
+        from wit.acps.aip.direct import DIRECT_LEADER
+
         identity_status = await asyncio.to_thread(self.endpoint_repository.identity_status, user_id)
         if identity_status != 'active':
             raise HTTPException(409, '正式身份尚未部署，请先完成注册和证书签发')
+        checks, endpoints = {}, {}
         try:
             async with asyncio.timeout(30):
-                starting=user_id not in self.instances
-                if starting:
-                    self.failures[user_id]=0
+                if user_id not in self.instances:
+                    self.failures[user_id] = 0
                     await self.sync()
-                instance=self.instances.get(user_id)
-                if not instance:raise ValueError('端点未成功启动')
-                directory=self.directories[user_id]
-                entity=await directory.select(instance[0])
-                if not instance[2].serving:raise ValueError('端点未监听')
-                import uuid
-                from wit.acps.aip.base import AipContext
-                from wit.acps.identity import use_local_entity
-                from wit.acps.aip.direct import DIRECT_LEADER,DirectRpcError
-                token=uuid.uuid4().hex
-                command={'type':'task-command','id':uuid.uuid4().hex,'sentAt':now(),'senderRole':'leader',
-                    'senderId':instance[0],'mentions':[instance[0]],'command':'get','taskId':'health-'+token,'sessionId':'health-'+token,'dataItems':[]}
-                with use_local_entity(entity):
-                    try:
-                        await instance[1].context.get(DIRECT_LEADER).get_task(command,context=AipContext(local_aic=instance[0],peer_aic=instance[0]),endpoint=instance[3])
-                        raise ValueError('探测任务标识不应存在')
-                    except DirectRpcError as error:
-                        if error.error.get('code')!=-32001:raise
-            result={'ok':True,'checked_at':now(),'message':'分身 URL 的 mTLS 及 ACPS 只读请求检查通过'}
+                aic, agent, listener, _ = self.instances[user_id]
+                endpoints = self.endpoint_urls[user_id]
+                entity = await self.directories[user_id].select(aic)
+            leader = agent.context.get(DIRECT_LEADER)
+            context = AipContext(local_aic=aic, peer_aic=aic)
+            serving_for = getattr(listener, 'serving_for', lambda _: listener.serving)
+            with use_local_entity(entity):
+                for mode, url in endpoints.items():
+                    ok = False
+                    if serving_for(url):
+                        probe = 'health-' + uuid4().hex
+                        command = {'type': 'task-command', 'id': uuid4().hex, 'sentAt': now(), 'senderRole': 'leader',
+                                   'senderId': aic, 'mentions': [aic], 'command': 'get',
+                                   'taskId': probe, 'sessionId': probe, 'dataItems': []}
+                        try:
+                            async with asyncio.timeout(30):
+                                await leader.get_task(command, context=context, endpoint=url)
+                        except DirectRpcError as error:
+                            ok = error.error.get('code') == -32001
+                        except Exception:
+                            pass
+                    checks[mode] = {'endpoint': url, 'ok': ok}
         except Exception:
-            result={'ok':False,'checked_at':now(),'message':'分身 URL 的 mTLS / ACPS 检查未通过；未查询注册服务器，部署记录保留'}
-        self.health_checks[user_id]=result
+            pass
+        ok = bool(checks) and len(checks) == len(endpoints) and all(check['ok'] for check in checks.values())
+        message = ('分身 URL 的 mTLS 及 ACPS 只读请求检查通过' if ok else
+                   '分身 URL 的 mTLS / ACPS 检查未通过；未查询注册服务器，部署记录保留')
+        result = {'ok': ok, 'checked_at': now(), 'message': message, 'endpoints': checks}
+        self.health_checks[user_id] = result
         return result

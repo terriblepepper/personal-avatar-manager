@@ -82,7 +82,8 @@ class SystemRegistrationRuntime:
         paths = system_identity_paths(self.settings.data_dir)
         if not paths.acs.exists() and not paths.registration.exists():
             initialize_system_identity(self.settings.data_dir, base_url=self.settings.oidc_public_url,
-                                       aip_url=self.settings.system_aip_public_url)
+                                       aip_url=self.settings.system_aip_public_url,
+                                       aip_domain_url=self.settings.system_aip_domain_url)
         config = system_registration_config(self.settings.data_dir)
         config = replace(config, registry_credentials=RegistryServerCredentials(
             username=self.settings.registry_username, password=self.settings.registry_password))

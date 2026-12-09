@@ -643,3 +643,154 @@ def test_temporary_task_metering_with_native_roles(context, endpoint, postgres_u
         assert record.json()['total'] == 8
         assert all(set(row) == {'id','provider','model','usage','created_at','purpose'}
                    for row in record.json()['items'])
+
+def test_shared_mtls_selects_certificate_and_isolates_entities():
+    import json
+    import ssl
+    from contextlib import suppress
+    from dataclasses import replace
+    from http.client import HTTPResponse
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from cryptography.x509.oid import ExtendedKeyUsageOID
+    from wit import WitAgent
+    from wit.acps.aip.direct import BaseDirectPartnerComponent, DIRECT_MTLS_SERVER, DirectRequest, DirectRpcError
+    from wit.acps.identity import LocalEntity, current_local_entity, peer_aic_from_certificate
+    from wit.acps.identity.models import IdentityMaterial
+
+    from avatar.protocols.transport.tls_listener import SharedEntityListenerAdapter, SharedMtlsIngress, load_cert_chain
+    from tests.test_wit_transport import command as wire_command, issue, key_pem, new_aic, pem
+
+    class Directory:
+        async def select(self, aic):
+            return self.entities[aic]
+
+    class Partner(BaseDirectPartnerComponent):
+        async def _handle(self, command, *, context):
+            assert current_local_entity().aic == context.local_aic, command
+            raise DirectRpcError({'code': -32001, 'message': context.local_aic})
+
+    async def check():
+        ca = issue('Isolated mTLS test CA')
+        peer = new_aic(810)
+        client_cert, client_key = issue(peer, ca=ca, usage=ExtendedKeyUsageOID.CLIENT_AUTH)
+        tls = ssl.create_default_context(cadata=pem(ca[0]))
+        load_cert_chain(tls, pem(client_cert), key_pem(client_key))
+        ingress = SharedMtlsIngress(bind_address='127.0.0.1')
+        await ingress.start()
+        agents = []
+        directory = Directory()
+        directory.entities = {}
+        routes = {}
+
+        def log_request(scope, aic, peer_aic, body):
+            if b'revoke-during-log' in body:
+                directory.entities.pop(aic)
+
+        try:
+            for number, host in ((811, 'alpha.example.test'), (812, 'beta.example.test')):
+                aic = new_aic(number)
+                url = f'https://{host}/aip/rpc'
+                server_cert, server_key = issue(aic, ca=ca, usage=ExtendedKeyUsageOID.SERVER_AUTH, dns=(host,))
+                source_cert, source_key = issue(aic, ca=ca, usage=ExtendedKeyUsageOID.CLIENT_AUTH)
+                material = IdentityMaterial(
+                    aic=aic, certificate=pem(source_cert), private_key=key_pem(source_key),
+                    server_certificate=pem(server_cert), server_private_key=key_pem(server_key),
+                    trust_bundle=pem(ca[0]), acs_fingerprint=f'fixture-{number}', acs={'endPoints': [{'url': url}]})
+                directory.entities[aic] = LocalEntity(aic, material, hostname=host)
+                listener = SharedEntityListenerAdapter(ingress, directory, local_aic=aic,
+                                                       domain_endpoint=url, max_body_bytes=4096, request_log=log_request)
+                agent = WitAgent()
+                agent.install(Partner(server_name=host, base_path='/aip', public_endpoint=url, listener=listener),
+                              required=True)
+                agents.append(agent)
+                await agent.start()
+                routes[host] = (aic, url, agent.context.get(DIRECT_MTLS_SERVER))
+
+            async def request(host, authority=None, *, body=None, path='/aip/rpc', target=None, task='probe'):
+                aic, url, _ = routes[host]
+                if body is None:
+                    cmd = wire_command(SimpleNamespace(aic=peer), SimpleNamespace(aic=target or aic), task, 'get')
+                    body = json.dumps(DirectRequest(aic, url, 'rpc', {'command': cmd}).document()).encode()
+                reader, writer = await asyncio.open_connection('127.0.0.1', ingress.port,
+                                                               ssl=tls, server_hostname=host)
+                try:
+                    peer_cert = writer.get_extra_info('ssl_object').getpeercert(binary_form=True)
+                    assert peer_aic_from_certificate(peer_cert) == aic
+                    host_header = authority or f'Host: {host}'
+                    writer.write((f'POST {path} HTTP/1.1\r\n{host_header}\r\n'
+                                  f'Content-Type: application/json\r\nContent-Length: {len(body)}\r\n'
+                                  'Connection: close\r\n\r\n').encode() + body)
+                    await writer.drain()
+                    return await asyncio.wait_for(reader.read(), 3)
+                finally:
+                    writer.close()
+                    with suppress(ConnectionError, ssl.SSLError):
+                        await writer.wait_closed()
+
+            first, second = tuple(routes)
+            assert all(server.port == ingress.port and server.serving for _, _, server in routes.values())
+            for host in routes:
+                reply = await request(host)
+                response = HTTPResponse(SimpleNamespace(makefile=lambda *args: BytesIO(reply)))
+                response.begin()
+                assert response.status == 200
+                assert json.loads(response.read())['error'] == {
+                    'code': -32001, 'message': routes[host][0]}
+            route = ingress.registry.select_for_sni(first).route
+            with pytest.raises(ValueError, match='已绑定'):
+                await ingress.registry.register(replace(route, aic=routes[second][0]))
+            assert (await request(first, f'Host: {second}')).startswith(b'HTTP/1.1 403')
+            assert (await request(first, f'Host: {first}:444')).startswith(b'HTTP/1.1 403')
+            assert (await request(first, f'Host: {first}\r\nHost: {first}')).startswith(b'HTTP/1.1 400')
+            assert (await request(first, body=b'x' * 4097)).startswith(b'HTTP/1.1 413')
+            assert (await request(first, path='/aip-other/rpc')).startswith(b'HTTP/1.1 403')
+            assert (await request(first, target=routes[second][0])).startswith(b'HTTP/1.1 403')
+            for sni in ('unknown.example.test', ''):
+                with pytest.raises((ConnectionError, ssl.SSLError)):
+                    await asyncio.open_connection('127.0.0.1', ingress.port, ssl=tls, server_hostname=sni)
+
+            assert (await request(first, task='revoke-during-log')).startswith(b'HTTP/1.1 403')
+            async with asyncio.timeout(3):
+                while routes[first][2].serving:
+                    await asyncio.sleep(.02)
+            assert (await request(second)).startswith(b'HTTP/1.1 200')
+            await agents[0].stop()
+            assert routes[second][2].serving
+        finally:
+            for agent in agents:
+                await agent.stop()
+            await ingress.stop()
+
+    asyncio.run(check())
+
+
+def test_proxy_protocol_consumes_only_trusted_headers():
+    import ipaddress
+    import socket
+    import struct
+
+    from avatar.protocols.transport.proxy_protocol import ProxyProtocolDecoder
+
+    async def check(decoder, payload, source, remaining):
+        loop = asyncio.get_running_loop()
+        with socket.create_server(('127.0.0.1', 0)) as server, socket.socket() as upstream:
+            server.setblocking(False)
+            upstream.setblocking(False)
+            await loop.sock_connect(upstream, server.getsockname())
+            connection, _ = await loop.sock_accept(server)
+            with connection:
+                await loop.sock_sendall(upstream, payload)
+                assert await asyncio.wait_for(decoder.source(connection), 2) == source
+                assert await loop.sock_recv(connection, 1) == remaining
+
+    source = ('192.0.2.1', 12345)
+    address = socket.inet_aton(source[0]) + socket.inet_aton('192.0.2.2') + struct.pack('!HH', source[1], 443)
+    v1 = b'PROXY TCP4 192.0.2.1 192.0.2.2 12345 443\r\n\x16'
+    v2 = b'\r\n\r\n\x00\r\nQUIT\n\x21\x11' + struct.pack('!H', len(address)) + address + b'\x16'
+    trusted = ProxyProtocolDecoder((ipaddress.ip_network('127.0.0.1/32'),))
+    for payload in (v1, v2):
+        asyncio.run(check(trusted, payload, source, b'\x16'))
+        asyncio.run(check(ProxyProtocolDecoder(), payload, None, payload[:1]))
+    asyncio.run(check(trusted, b'\x16', None, b'\x16'))

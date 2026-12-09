@@ -85,6 +85,13 @@ class CachedEntityDirectory:
         except (OSError, ValueError):
             return False
 
+    async def select_for_tls(self, aic):
+        token = _tls_background.set(True)
+        try:
+            return await self.select(aic)
+        finally:
+            _tls_background.reset(token)
+
     # 职责：选择仍处于有效缓存窗口的身份，或执行完整 ATR/CA 校验。
     # 输入：aic 必须在服务器显式配置的注册映射中。
     # 结果与约束：并发请求共用一次刷新；过期或文件变化时先丢弃旧材料；CA 限流期间拒绝接入，不返回陈旧快照或绕过证书校验。

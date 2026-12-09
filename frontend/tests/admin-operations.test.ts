@@ -24,6 +24,68 @@ async function mountSettings(tab: string) {
   return mount(SettingsPanel, { global: { plugins: [router] } })
 }
 
+it('shows the server-selected AIP mode and submits only editable identity fields',async()=>{
+  const settings = {
+    registry_url: 'https://registry.example.org', certificate_authority_url: '',
+    registry_entity_mtls_url: '', public_url: '', web_app_url_template: 'avatars.example.org'
+  }
+  request.mockImplementation(async (path: string, method?: string, body?: unknown) => {
+    if (path === '/admin/settings') return method === 'PUT' ? body : {
+      settings: {...settings, aip_mode: 'ip_port'}, mode: 'acps-direct',
+      aip_mode: 'dual', aip_domain_port: 10443, aip_domain_public_port: 443
+    }
+    if (path.endsWith('/registration')) return {enabled: false, phase: 'initial'}
+    return {certificate: null, renewal: {}}
+  })
+  const wrapper = await mountSettings('identity')
+  await flushPromises()
+  try {
+    const input = wrapper.get<HTMLInputElement>('#web-app-root-domain')
+    expect(wrapper.get('label[for=web-app-root-domain]').text()).toBe('根域名')
+    expect(input.element.value).toBe(settings.web_app_url_template)
+    const modes = wrapper.get('[role=radiogroup][data-locked=true]').findAll('button[role=radio]')
+    expect(modes.map(mode => [mode.text(), mode.attributes('aria-checked'), mode.attributes('disabled') !== undefined]))
+      .toEqual([['仅模板','false',true],['域名访问','true',true]])
+    await modes[0]!.trigger('click')
+    expect(wrapper.get('#web-app-template-hint').text()).toContain('双模并行')
+    expect(wrapper.get('#web-app-template-hint').text()).toContain('AVATAR_AIP_MODE')
+    await input.setValue('example.org')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(request).toHaveBeenCalledWith('/admin/settings','PUT',{...settings, web_app_url_template: 'example.org'})
+  } finally {
+    wrapper.unmount()
+  }
+})
+
+it.each([
+  ['ip_port','IP+端口',true,false],
+  ['domain','域名共享端口',false,true],
+  ['dual','双模并行',true,true]
+])('shows the matching %s listeners and counters in the entry card',async(aip_mode,label,fixed,shared)=>{
+  request.mockResolvedValue({
+    items: [], total: 0, offset: 0, mode: 'acps-direct', entity_registration_enabled: true,
+    entity_port_pool: {
+      aip_mode, domain: 'avatars.example.org', domain_port: 10443, domain_public_port: 443,
+      host: '192.0.2.10', start: 10001, end: 10442, allocated: 4, registered: 3, online: 2
+    }
+  })
+  const wrapper = mount(OperationsPanel,{props:{page:'agents'}})
+  await flushPromises()
+  const card = wrapper.get('.info-card').text()
+  expect(card).toContain('个人分身通信入口')
+  expect(card).toContain(label)
+  expect(card).toContain('avatars.example.org')
+  if (fixed) expect(card).toContain('10001–10442')
+  else expect(card).not.toContain('192.0.2.10')
+  if (shared) expect(card).toContain('10443')
+  else expect(card).not.toContain('10443')
+  expect(card).toContain('已分配 4')
+  expect(card).toContain('正式身份 3')
+  expect(card).toContain('在线监听 2')
+  wrapper.unmount()
+})
+
 it('reports each health result once, including a stale list and an unsuccessful probe',async()=>{
   const agent={user_id:'u',username:'alice',aic:'real',identity_status:'active',certificate:{id:'cert'},profile:{}}
   const results=[{message:'探测成功'},{ok:false,message:'探测未通过'},new Error('无法连接')]

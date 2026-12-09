@@ -1,4 +1,4 @@
-# 模块说明：系统独立 AIP mTLS 服务，读取 wit 已注册身份并提供平台管理技能。
+# 模块说明：系统 AIP mTLS 服务，读取 wit 已注册身份并提供平台管理技能。
 import asyncio
 import json
 import logging
@@ -18,7 +18,8 @@ from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
 from avatar.protocols.transport.request_logs import AipRequestLog
 from avatar.protocols.transport.components import install_amp_components, stop_entity_agent
 from avatar.protocols.identity.atr_config import read_atr_config
-from avatar.protocols.transport.directory import CachedEntityDirectory,PassiveTlsListener
+from avatar.protocols.transport.directory import CachedEntityDirectory, PassiveTlsListener
+from avatar.protocols.transport.tls_listener import SharedEntityListenerAdapter, SharedMtlsIngress
 from avatar.protocols.identity.document import LocalEntityDirectory
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ class SystemAipRuntime:
     # 职责：准备协议组件持有者，不打开端口、不创建注册任务。
     # 输入：settings 为配置，database 为已初始化的应用业务存储。
     # 结果与约束：默认关闭，组件按系统身份持久化协议任务。
-    def __init__(self, settings, database, model_client=None, vault=None, *, heartbeat=None):
+    def __init__(self, settings, database, model_client=None, vault=None, *, heartbeat=None, ingress=None):
         self.heartbeat = heartbeat or AmpHeartbeatScheduler(settings)
         self.owns_heartbeat = heartbeat is None
         self.request_log = AipRequestLog(settings, 'platform')
@@ -49,6 +50,9 @@ class SystemAipRuntime:
         self.listener = None
         self.directory = self.aic = None
         self.reason = 'disabled'
+        self.ingress = ingress
+        self.owned_ingress = None
+        self.endpoints = {}
 
     # 职责：校验端点配置与证书身份，启动框架原生 TLS 监听和持久任务容器。
     # 输入：无参数；仅 AVATAR_SYSTEM_AIP_ENABLED=1 时读取现有 ATR 身份。
@@ -56,13 +60,19 @@ class SystemAipRuntime:
     async def start(self, aic=None):
         if not self.settings.system_aip_enabled or self.agent is not None:
             return
-        agent = None
+        agent = owned_ingress = None
         try:
             if self.owns_heartbeat:
                 self.heartbeat.start()
             settings = self.settings
-            endpoint = system_aip_endpoint(settings.system_aip_public_url)
-            parsed = urlsplit(endpoint['url'])
+            fixed_endpoint = system_aip_endpoint(settings.system_aip_public_url)
+            domain_endpoint = system_aip_endpoint(settings.system_aip_domain_url) if settings.system_aip_domain_url else None
+            use_domain = domain_endpoint is not None and settings.aip_mode != 'ip_port'
+            use_fixed = not use_domain or settings.aip_mode == 'dual'
+            options = dict(max_streams=1, request_timeout=15.0, max_body_bytes=65536, request_log=self.request_log)
+            fixed_url = fixed_endpoint['url'] if use_fixed else None
+            domain_url = domain_endpoint['url'] if use_domain else None
+            public_endpoint = domain_url or fixed_url
             selected_aic = aic or settings.system_aip_aic
             if aic and settings.system_aip_aic and aic != settings.system_aip_aic:
                 raise ValueError('自动注册身份与运维固定 AIC 不一致')
@@ -78,38 +88,60 @@ class SystemAipRuntime:
             if candidate.get('entityUserId') != SYSTEM_ENTITY_ID:
                 raise ValueError('个人身份不能作为管理系统身份')
             declared = candidate.get('endPoints', [])
-            if endpoint not in declared:
+            if fixed_endpoint not in declared or (use_domain and domain_endpoint not in declared):
                 raise ValueError('ACS 与配置中的协议端点不一致')
             registrations = {selected_aic: config}
             directory = CachedEntityDirectory(registrations, LocalEntityDirectory(registrations), ttl=60)
             # 在创建任务库或监听器之前核验证书、ACS 与 CA 状态；失败不产生半启用状态。
-            await directory.select(selected_aic)
+            for attempt in range(6):
+                try:
+                    await directory.select(selected_aic)
+                    break
+                except BlockingIOError:
+                    # ATR 续证可能短暂持有状态锁，等已提交材料可读再开放入口。
+                    if attempt == 5:
+                        raise
+                    await asyncio.sleep(.2 * 2 ** attempt)
             private_directory(paths.root)
             agent = WitAgent(metadata={'application': 'personal-avatar-manager', 'entry': 'town-management'})
-            listener = PassiveTlsListener(directory, local_aic=selected_aic,
-                                                      bind_address=settings.system_aip_bind_address, bind_port=settings.system_aip_port,
-                                                      max_connections=64, max_streams=1, request_timeout=15.0, max_body_bytes=65536,
-                                                      request_log=self.request_log)
+            if use_domain or (self.ingress is not None and settings.system_aip_shares_domain_port):
+                ingress = self.ingress if settings.system_aip_shares_domain_port else None
+                if ingress is None:
+                    ingress = owned_ingress = SharedMtlsIngress(
+                        bind_address=settings.system_aip_bind_address, bind_port=settings.system_aip_port,
+                        trusted_proxies=settings.trusted_proxies, proxy_protocol=settings.aip_proxy_protocol)
+                    await ingress.start()
+                listener = SharedEntityListenerAdapter(ingress, directory, local_aic=selected_aic,
+                                                       domain_endpoint=domain_url, ip_endpoint=fixed_url, **options)
+            else:
+                listener = PassiveTlsListener(directory, local_aic=selected_aic,
+                                              bind_address=settings.system_aip_bind_address,
+                                              bind_port=settings.system_aip_port, **options)
             install_amp_components(agent, directory, selected_aic, paths.root, self.heartbeat.kafka)
             agent.install(SystemPartnerHandler(directory, selected_aic, self.management,
-                                               server_name=parsed.hostname, base_path='/aip', public_endpoint=endpoint['url'],
-                                               listener=listener), required=True)
+                                               server_name=urlsplit(public_endpoint).hostname, base_path='/aip',
+                                               public_endpoint=public_endpoint, listener=listener), required=True)
             await agent.start()
             server = agent.context.get(DIRECT_MTLS_SERVER)
             await self.heartbeat.register('system', 'system', selected_aic, paths.root, server)
             self.agent, self.listener = agent, server
             self.directory, self.aic = directory, selected_aic
+            self.owned_ingress = owned_ingress
+            self.endpoints = {key: url for key, url in (('ip_port', fixed_url), ('domain', domain_url)) if url}
             self.reason = 'ready'
         except (asyncio.CancelledError, Exception) as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
             self.reason = 'stopped' if cancelled else 'identity_or_configuration_not_ready'
-            if agent is not None:
-                try:
+            try:
+                if agent is not None:
                     await finish_on_cancel(stop_entity_agent(agent, directory, selected_aic))
-                except Exception as cleanup_error:
-                    if cancelled:
-                        raise exc from cleanup_error
-                    raise
+            except Exception as cleanup_error:
+                if cancelled:
+                    raise exc from cleanup_error
+                raise
+            finally:
+                if owned_ingress is not None:
+                    await finish_on_cancel(owned_ingress.stop())
             if cancelled:
                 raise
             logger.warning('系统 AIP 未启用（%s）；请核对正式身份、证书、CA 和端点配置。', type(exc).__name__)
@@ -119,13 +151,17 @@ class SystemAipRuntime:
     # 结果与约束：幂等关闭，不删除持久任务或正式证书，不影响 Web 会话数据。
     async def stop(self):
         await self.heartbeat.unregister('system', 'system')
-        if self.agent is not None:
-            await stop_entity_agent(self.agent, self.directory, self.aic)
-            self.agent = None
-            self.listener = None
-            self.directory = self.aic = None
-        if self.owns_heartbeat:
-            await self.heartbeat.close()
+        try:
+            if self.agent is not None:
+                await stop_entity_agent(self.agent, self.directory, self.aic)
+        finally:
+            self.agent = self.listener = self.directory = self.aic = None
+            self.endpoints = {}
+            if self.owned_ingress is not None:
+                await self.owned_ingress.stop()
+                self.owned_ingress = None
+            if self.owns_heartbeat:
+                await self.heartbeat.close()
         self.reason = 'stopped' if self.settings.system_aip_enabled else 'disabled'
 
     # 职责：返回可公开的协议就绪状态。
@@ -135,6 +171,7 @@ class SystemAipRuntime:
         serving = bool(self.listener is not None and self.listener.serving)
         return {'enabled': self.settings.system_aip_enabled, 'serving': serving,
                 'amp_heartbeat': self.heartbeat.status('system', 'system'),
-                'endpoint': self.settings.system_aip_public_url, 'transport': 'JSONRPC',
+                'endpoint': self.endpoints.get('domain') or self.settings.system_aip_public_url,
+                'endpoints': dict(self.endpoints), 'aip_mode': self.settings.aip_mode, 'transport': 'JSONRPC',
                 'security': 'mutualTLS', 'reason': 'ready' if serving else self.reason if self.reason != 'ready' else 'identity_unavailable',
                 'avatar_answers': serving and bool(self.management.model()), 'requester_identity_api_connected': False}

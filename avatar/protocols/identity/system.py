@@ -10,7 +10,8 @@ from wit.acps.identity.acs import (
     validate_registry_acs,
 )
 from avatar.core.config import aip_public_url, application_version, public_url
-from avatar.protocols.identity.acs import AcsInput, AcsProviderInput, AcsSkillInput, build_acs
+from avatar.protocols.identity.acs import AcsInput, AcsProviderInput, AcsSkillInput, build_acs, endpoint_alt_names
+from avatar.protocols.transport.endpoints import classify_endpoint_mode
 
 SYSTEM_ENTITY_ID = "personal-avatar-manager-system"
 
@@ -53,6 +54,17 @@ def system_aip_endpoint(url):
     return {"url": url, "transport": "JSONRPC", "security": [{"mtls": []}]}
 
 
+def system_aip_endpoints(aip_url, aip_domain_url=None):
+    endpoint = system_aip_endpoint(aip_url)
+    if not aip_domain_url:
+        return [endpoint]
+    domain = system_aip_endpoint(aip_domain_url)
+    if (classify_endpoint_mode(aip_domain_url) != 'domain'
+            or classify_endpoint_mode(aip_url) != 'ip_port'):
+        raise ValueError('系统 AIP 双端点需要分别配置域名和 IP 地址')
+    return [domain, endpoint]
+
+
 # 职责：集中表达一个服务或本体的持久身份文件路径。
 # 输入：root 是身份独占目录；管理系统和个人分身本体各自提供不同路径，不包含用户账号标识。
 # 结果与约束：ACS、注册配置、证书状态及 CA 信任材料均在该目录；不指向账户数据库或个人分身目录。
@@ -82,7 +94,7 @@ def system_identity_paths(data_dir):
 # 职责：生成管理系统唯一服务身份的完整 ACS 注册候选。
 # 输入：base_url 为 Web 根地址，aip_url 为独立 mTLS RPC 地址，不读取个人档案或登录信息。
 # 结果与约束：候选保留空 AIC 和 active=false，提前声明 RPC 端点；以普通服务注册，不派生第二个管理身份。
-def build_system_acs(base_url=None, aip_url=None):
+def build_system_acs(base_url=None, aip_url=None, aip_domain_url=None):
     base_url = (base_url or public_url()).rstrip("/")
     content = AcsInput(
         name="镜像 · 个人分身智能体管理系统",
@@ -140,7 +152,9 @@ def build_system_acs(base_url=None, aip_url=None):
         serviceMode="personal-avatar-management",
         aipRole="partner",
     )
-    document["endPoints"] = [system_aip_endpoint(aip_url or aip_public_url())]
+    endpoints = system_aip_endpoints(aip_url or aip_public_url(), aip_domain_url)
+    document["endPoints"] = endpoints
+    document["certificate"]["altNames"] = endpoint_alt_names([ep['url'] for ep in endpoints] + [base_url])
     validate_registration_candidate_acs(document)
     return document
 
@@ -186,13 +200,14 @@ def initialize_system_identity(
     ca_url=None,
     aip_url=None,
     mtls_url=None,
+    aip_domain_url=None,
 ):
     data_dir = Path(data_dir)
     paths = system_identity_paths(data_dir)
     for directory in (data_dir, paths.root, paths.certificates, paths.ca_bundle.parent):
         private_directory(directory)
     urls = {} if paths.registration.exists() else registration_urls(registry_url, ca_url, mtls_url)
-    candidate = create_identity_json(paths.acs, build_system_acs(base_url, aip_url))
+    candidate = create_identity_json(paths.acs, build_system_acs(base_url, aip_url, aip_domain_url))
     if candidate.get("entityUserId") != SYSTEM_ENTITY_ID:
         raise ValueError("已有 ACS 不属于管理系统，拒绝覆盖或复用")
     (
