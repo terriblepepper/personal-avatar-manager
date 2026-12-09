@@ -85,7 +85,7 @@ avatar_load_env() {
     for python in "${AVATAR_PYTHON:-}" "$PWD/.venv/bin/python" "$(command -v python3 || :)"; do
       [[ -n "$python" ]] || continue
       if [[ "$python" != */* ]]; then python=$(command -v -- "$python") || continue; fi
-      [[ -x "$python" ]] && "$python" -c 'import yaml, pydantic' 2>/dev/null || continue
+      [[ -x "$python" ]] && "$python" -c 'import yaml, pydantic, avatar.core.config' 2>/dev/null || continue
       output=$(AVATAR_CONFIG_FILE="$cfg" PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
         "$python" -m avatar.core.config --export-shell) || return 1
       while IFS= read -r line; do
