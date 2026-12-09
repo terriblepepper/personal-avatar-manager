@@ -23,7 +23,9 @@ def settings_view(state):
     keys = tuple(PlatformSettings.model_fields)
     rows = state.service.system_settings.settings(keys)
     values = {row['key']: json.loads(row['value']) for row in rows}
-    return {'settings': values, 'environment': state.environment, 'mode': getattr(state.service.provider, 'mode', 'demo')}
+    return {'settings': values, 'environment': state.environment, 'mode': getattr(state.service.provider, 'mode', 'demo'),
+            'aip_mode': state.settings.aip_mode, 'aip_domain_port': state.settings.aip_domain_bind_port,
+            'aip_domain_public_port': state.settings.aip_domain_public_port}
 
 
 def agent_detail(state, user_id):

@@ -1,7 +1,7 @@
 """Validated platform configuration values."""
 import re
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', re.ASCII)
@@ -11,6 +11,8 @@ DNS_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', re.ASCII)
 # 输入：各 URL 为可选配置字符串并限制长度。
 # 结果与约束：仅保存配置，不启用真实注册或证书签发；字段由统一 URL 校验器处理。
 class PlatformSettings(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
     registry_url: str = Field(default="", max_length=500)
     certificate_authority_url: str = Field(default="", max_length=500)
     registry_entity_mtls_url: str = Field(default="", max_length=500)

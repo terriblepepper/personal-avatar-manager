@@ -17,7 +17,10 @@ def system_acs(request: Request):
     paths = system_identity_paths(settings.data_dir)
     path = paths.acs
     try:
-        return json.loads(path.read_text()) if path.exists() else build_system_acs(settings.oidc_public_url, settings.system_aip_public_url)
+        if path.exists():
+            return json.loads(path.read_text())
+        return build_system_acs(settings.oidc_public_url, settings.system_aip_public_url,
+                                settings.system_aip_domain_url)
     except (ValueError, OSError):
         raise HTTPException(503, '系统 ACS 暂不可用') from None
 

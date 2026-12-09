@@ -120,6 +120,7 @@ class ProvisionWorker:
                 replacing = not reuse and (
                     incoming.model_copy(update={'web_app_url_prefix': existing.web_app_url_prefix}) != existing
                     or registration.web_app_host(web_app_url) != registration.web_app_host(old['acs_document'].get('webAppUrl'))
+                    or not registration.same_endpoint_identity(approved_document, old['acs_document'])
                 )
                 if replacing or old['identity_status']=='unregistering':
                     await run_blocking(registration.ensure_registration_candidate, job['user_id'],

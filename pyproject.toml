@@ -1,6 +1,6 @@
 [project]
 name = "personal-avatar-manager"
-version = "1.6.0"
+version = "1.6.10"
 description = "Personal avatar platform with Web UI and embeddable WitComponent"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"

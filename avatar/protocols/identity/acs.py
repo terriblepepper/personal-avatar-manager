@@ -1,6 +1,7 @@
 # 模块说明：ACS 固定表单契约与生成器，分离用户内容、平台维护字段和正式身份；不触发 Registry 或 CA 请求。
 import ipaddress
 import uuid
+from collections.abc import Iterable
 from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field
 from acps_sdk.acs.models import AgentCapabilitySpec
@@ -73,6 +74,30 @@ def resolve_input(stored, profile):
                                       'description': description, 'skills': skills})
 
 
+def endpoint_alt_names(urls_or_hosts: Iterable[str]) -> dict[str, list[str]]:
+    """Canonical certificate identities in endpoint order."""
+    result = {'dns': [], 'ip': []}
+    for value in urls_or_hosts:
+        try:
+            kind, name = 'ip', str(ipaddress.ip_address(value))
+        except ValueError:
+            host = urlsplit(value if '://' in value else f'//{value}').hostname
+            if not host:
+                raise ValueError('证书 SAN 地址缺少主机名') from None
+            try:
+                kind, name = 'ip', str(ipaddress.ip_address(host))
+            except ValueError:
+                kind, name = 'dns', host.lower().rstrip('.')
+        if name not in result[kind]:
+            result[kind].append(name)
+    return result
+
+
+def same_endpoint_identity(document, previous):
+    return (document.get('endPoints', []) == previous.get('endPoints', [])
+            and document.get('certificate', {}).get('altNames') == previous.get('certificate', {}).get('altNames'))
+
+
 # 职责：根据表单与平台状态生成示例结构的完整 ACS 候选。
 # 输入：content 为 AcsInput，user_id 为内部账户 ID，base_url 为平台设置地址，aic 与时间由平台提供。
 # 结果与约束：未正式注册时 active=false、协议端点为空；不复制示例身份、不包含 Key 或私密资料，保留证书申请元数据但不签发证书。
@@ -81,11 +106,6 @@ def build_acs(content, user_id, base_url, aic='', modified=None, *, web_app_url=
     hostname = parsed.hostname
     if parsed.scheme not in ('http', 'https') or not hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise ValueError('系统对外访问 URL 无效，请管理员检查平台设置')
-    try:
-        ipaddress.ip_address(hostname)
-        dns, ips = [], [hostname]
-    except ValueError:
-        dns, ips = [hostname], []
     from datetime import datetime, timezone, timedelta
     modified_at = modified if isinstance(modified, datetime) else datetime.fromisoformat(modified or now())
     timestamp = modified_at.astimezone(timezone(timedelta(hours=8))).isoformat()
@@ -107,7 +127,7 @@ def build_acs(content, user_id, base_url, aic='', modified=None, *, web_app_url=
         'entityMeta': {'location': content.location, 'environment': '1.0.0', 'userRelation': 'personal-avatar',
                        'aipRole': 'partner', 'framework': 'wit-framework', 'frameworkVersion': wit_version,
                        'serviceMode': 'personal-avatar-qa'},
-        'certificate': {'altNames': {'dns': dns, 'ip': ips}, 'requestedValidity': 49},
+        'certificate': {'altNames': endpoint_alt_names([hostname]), 'requestedValidity': 49},
     }
     if web_app_url is None:
         web_app_url = base_url.rstrip('/') + '/'

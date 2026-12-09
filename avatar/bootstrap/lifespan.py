@@ -69,6 +69,9 @@ async def lifespan(app):
         stack.push_async_callback(state.capability_probes.close)
         await state.runtime.start()
         stack.push_async_callback(state.runtime.stop)
+        if state.aip_ingress is not None:
+            await state.aip_ingress.start()
+            stack.push_async_callback(state.aip_ingress.stop)
         stack.push_async_callback(state.system_aip.stop)
         stack.push_async_callback(state.system_registration.stop)
         if state.runtime.run_worker and settings.public_visitor_enabled and not settings.entity_aip_enabled:

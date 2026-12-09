@@ -35,7 +35,7 @@ def new_aic(instance):
     return prefix + '.' + calculate_aic_checksum(prefix)
 
 
-def issue(name, *, ca=None, usage=None, lifetime=timedelta(days=1)):
+def issue(name, *, ca=None, usage=None, lifetime=timedelta(days=1), dns=()):
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     issuer, issuer_key = (ca[0].subject, ca[1]) if ca else (subject, key)
@@ -50,7 +50,7 @@ def issue(name, *, ca=None, usage=None, lifetime=timedelta(days=1)):
     if ca:
         cert = (cert.add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
                 .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier('acps://' + name),
-                    x509.IPAddress(ipaddress.ip_address('127.0.0.1'))]), critical=False))
+                    x509.IPAddress(ipaddress.ip_address('127.0.0.1')), *(x509.DNSName(host) for host in dns)]), critical=False))
     return cert.sign(issuer_key, hashes.SHA256()), key
 
 
@@ -64,18 +64,26 @@ def key_pem(key):
 
 
 class Identity:
-    def __init__(self, paths, aic, ca, user_id):
+    def __init__(self, paths, aic, ca, user_id, *, port=None, domain=None, domain_port=None):
         self.paths, self.aic, self.ca = paths, aic, ca
-        with socket.socket() as sock:
-            sock.bind(('127.0.0.1', 0))
-            self.port = sock.getsockname()[1]
-        self.url = f'https://127.0.0.1:{self.port}/aip/rpc'
+        self.domain = domain
+        if port is None:
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                port = sock.getsockname()[1]
+        self.port = port
+        self.url = f'https://127.0.0.1:{port}/aip/rpc'
+        self.domain_url = f'https://{domain}:{domain_port}/aip/rpc' if domain else None
         if user_id == SYSTEM_ENTITY_ID:
-            candidate = build_system_acs('https://127.0.0.1', self.url)
+            candidate = build_system_acs('https://127.0.0.1', self.url, self.domain_url) if domain else build_system_acs('https://127.0.0.1', self.url)
         else:
             ontology = dict(build_avatar_ontology_acs('https://example.test'), aic=new_aic(0), active=True)
             candidate = build_entity_candidate(ontology, user_id, {}, system_aip_endpoint(self.url),
                 {'keycloakIssuer':'https://issuer.example.test', 'keycloakSubject':user_id})
+            if domain:
+                candidate['endPoints'].insert(0, system_aip_endpoint(self.domain_url))
+                candidate['certificate']['altNames'] = {'dns': [domain], 'ip': ['127.0.0.1']}
+                candidate['webAppUrl'] = f'https://{domain}'
         document = dict(candidate, aic=aic, active=True, lastModifiedTime=datetime.now(UTC).isoformat())
         paths.certificates.mkdir(mode=0o700, parents=True)
         (paths.certificates / '.atr.lock').touch(mode=0o600)
@@ -90,7 +98,8 @@ class Identity:
     def rotate(self, lifetime=timedelta(days=1)):
         records = []
         for kind, usage in [('client', ExtendedKeyUsageOID.CLIENT_AUTH), ('server', ExtendedKeyUsageOID.SERVER_AUTH)]:
-            cert, key = issue(self.aic, ca=self.ca, usage=usage, lifetime=lifetime)
+            cert, key = issue(self.aic, ca=self.ca, usage=usage, lifetime=lifetime,
+                              dns=(self.domain,) if self.domain else ())
             records.append(dict(usage=kind, status='issued', aic=self.aic, certificate=pem(cert),
                                 fingerprint=cert.fingerprint(hashes.SHA256()).hex(), private_key=key_pem(key),
                                 trust=pem(self.ca[0])))
@@ -104,6 +113,31 @@ class Identity:
     @property
     def leaf(self):
         return self.state['certificates'][0]['certificate']
+
+
+def test_registered_acs_requires_san_for_every_endpoint(tmp_path):
+    from avatar.protocols.identity.atr_config import read_atr_config
+    from avatar.protocols.identity.document import LocalEntityDirectory
+    from wit.acps.identity.certificates import CertificateValidationError
+
+    identity = Identity(system_identity_paths(tmp_path), new_aic(1), issue('Test CA'), SYSTEM_ENTITY_ID)
+    domain = 'https://aip.example.test/aip/rpc'
+    candidate = build_system_acs('https://platform.example.test', identity.url, domain)
+    assert [ep['url'] for ep in candidate['endPoints']] == [domain, identity.url]
+    assert candidate['certificate']['altNames'] == {
+        'dns': ['aip.example.test', 'platform.example.test'], 'ip': ['127.0.0.1'],
+    }
+    # Leave the working IP endpoint first to ensure a missing SAN on the second one is caught.
+    candidate['endPoints'].reverse()
+    state = identity.state
+    document = dict(state['final_acs'], endPoints=candidate['endPoints'], certificate=candidate['certificate'])
+    fingerprint = hashlib.sha256(json.dumps(candidate, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    state.update(candidate=candidate, final_acs=document, fingerprint=fingerprint)
+    identity.paths.acs.write_text(json.dumps(document))
+    (identity.paths.certificates / 'atr-state.json').write_text(json.dumps(state))
+    config = read_atr_config(identity.paths.registration)
+    with pytest.raises(CertificateValidationError, match='server_public_endpoint_san_mismatch'):
+        LocalEntityDirectory.load(config, identity.aic)
 
 
 def command(source, target, task, operation, *, question=None):
@@ -403,6 +437,20 @@ def add_personal_identity(db, identity, owner):
     db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
 
 
+def test_domain_runtime_rejects_legacy_personal_identity(tmp_path):
+    from avatar.protocols.errors import RegistrationFailure
+
+    identity = Identity(entity_identity_paths(tmp_path, 'owner'), new_aic(9), issue('Fixture CA'), 'owner')
+    settings = Settings(data_dir=tmp_path, entity_aip_enabled=True, entity_aip_port=identity.port,
+                        entity_aip_port_end=identity.port, aip_mode='domain')
+    runtime = PersonalAipRuntime.__new__(PersonalAipRuntime)
+    runtime.settings = settings
+    runtime.endpoint_repository = SimpleNamespace(reserved_identity=lambda *_: (identity.port, True))
+
+    with pytest.raises(RegistrationFailure, match='尚未包含域名端点'):
+        runtime._materials({'user_id': 'owner', 'aic': identity.aic})
+
+
 def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, monkeypatch, caplog):
     ca = issue('Ephemeral test CA')
     identity = Identity(entity_identity_paths(tmp_path, 'owner'), new_aic(3), ca, 'owner')
@@ -511,6 +559,85 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
         assert sorted((b['direction'], b['outcome']) for b in starts) == [('inbound','success'), ('outbound','success')]
         directions = [r['body']['direction'] for r in access if r.get('correlationId') == health['taskId']]
         assert sorted(directions) == ['inbound', 'outbound']
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize(('mode', 'system_shared'), (
+    ('ip_port', True), ('domain', True), ('dual', True), ('dual', False),
+))
+def test_shared_port_serves_personal_and_system_identities(tmp_path, pg_database, monkeypatch, mode, system_shared):
+    from contextlib import ExitStack
+    from avatar.protocols.transport.tls_listener import SharedMtlsIngress
+
+    with ExitStack() as sockets:
+        ports = []
+        for _ in range(4):
+            reservation = sockets.enter_context(socket.socket())
+            reservation.bind(('127.0.0.1', 0))
+            ports.append(reservation.getsockname()[1])
+        shared, first, second, independent = sorted(ports)
+    system_port = shared if system_shared else independent
+    ca = issue('AIP domain topology CA')
+    system, owner, other = [
+        Identity(paths, new_aic(number), ca, user_id, port=port,
+                 domain=f'{label}.aip.example.test', domain_port=system_port if label == 'system' else shared)
+        for paths, number, user_id, port, label in (
+            (system_identity_paths(tmp_path), 40, SYSTEM_ENTITY_ID, system_port, 'system'),
+            (entity_identity_paths(tmp_path, 'owner'), 41, 'owner', first, 'owner'),
+            (entity_identity_paths(tmp_path, 'other'), 42, 'other', second, 'other'),
+        )
+    ]
+    lookup = socket.getaddrinfo
+    domains = {identity.domain for identity in (system, owner, other)}
+
+    def local_lookup(host, *args, **kwargs):
+        name = host.decode('ascii') if isinstance(host, bytes) else host
+        return lookup('127.0.0.1' if name in domains else host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', local_lookup)
+    settings = Settings(data_dir=tmp_path, aip_mode=mode, aip_domain_bind_port=shared,
+                        aip_domain_public_port=shared, entity_aip_enabled=True,
+                        entity_aip_port=first, entity_aip_port_end=second,
+                        system_aip_enabled=True, system_aip_aic=system.aic, system_aip_bind_address='127.0.0.1',
+                        system_aip_port=system_port, system_aip_public_url=system.url, system_aip_domain_url=system.domain_url)
+    chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
+    ingress = SharedMtlsIngress(bind_address='127.0.0.1', bind_port=shared) if mode != 'ip_port' else None
+    personal = PersonalAipRuntime(settings, chat, ingress=ingress)
+    platform = SystemAipRuntime(settings, pg_database, ingress=ingress)
+    with pg_database.connect(write=True) as db:
+        add_personal_identity(db, owner, 'owner')
+        add_personal_identity(db, other, 'other')
+
+    async def check():
+        if ingress is not None:
+            await ingress.start()
+        try:
+            await platform.start()
+            await personal.sync()
+            assert set(personal.instances) == {'owner', 'other'}, personal.failure_reasons
+            channels = {'domain', 'ip_port'} if mode == 'dual' else {mode}
+            assert set(platform.status()['endpoints']) == channels
+            for label in ('owner', 'other'):
+                result = await personal.health(label)
+                assert result['ok'] and set(result['endpoints']) == channels, result
+            for url in platform.status()['endpoints'].values():
+                target = SimpleNamespace(aic=system.aic, ca=ca, url=url)
+                result = await rpc(system, target, command(system, system, 'unknown-' + uuid4().hex, 'get'))
+                assert result['error']['code'] == -32001, result
+
+            owner.state['certificates'][1]['status'] = 'revoked'
+            (owner.paths.certificates / 'atr-state.json').write_text(json.dumps(owner.state))
+            async with asyncio.timeout(5):
+                while personal.status('owner')['serving']:
+                    await asyncio.sleep(.05)
+            assert (await personal.health('other'))['ok']
+            assert platform.status()['serving']
+        finally:
+            await personal.stop()
+            await platform.stop()
+            if ingress is not None:
+                await ingress.stop()
 
     asyncio.run(check())
 

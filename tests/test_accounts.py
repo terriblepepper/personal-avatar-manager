@@ -445,6 +445,9 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     payload = {k: profile[k] for k in ('acs_input', 'last_modified_at')}
     generated = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
     assert generated.json()['document']['webAppUrl'] == 'lc.avatars.example.test'
+    assert [ep['url'] for ep in generated.json()['document']['endPoints']] == [
+        'https://lc.avatars.example.test/aip/rpc', f'https://127.0.0.1:{settings.entity_aip_port}/aip/rpc',
+    ]
     english = user.post('/api/me/acs/preview', json={**payload, 'profile_name': "Ada Lovelace"})
     assert english.json()['document']['webAppUrl'] == 'ada-lovelace.avatars.example.test'
     invalid = user.post('/api/me/acs/preview', json={**payload, 'acs_input': {
@@ -473,6 +476,7 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     assert not any(call.kwargs.get('write') for call in connect.call_args_list)
     first = user.get('/api/me').json()['profile']['acs_document']['endPoints']
     assert len(first) == 1 and first == candidate
+    assert first[0]['url'].endswith(f':{settings.entity_aip_port}/aip/rpc')
     assert user.get('/api/me/acs?source=draft').json()['document']['endPoints']==first
     with service.database.connect() as db:
         connect.reset_mock()
@@ -489,13 +493,19 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     formal = direct_candidate(settings, uid, {**PROFILE, 'organization': 'Example University'},
                               draft['acs_input'], database=service.database, web_app_url=domain)
     assert formal['webAppUrl'] == 'https://' + domain
-    assert formal['endPoints'] == first
+    assert formal['endPoints'] == draft['acs_document']['endPoints']
+    assert [ep['url'] for ep in formal['endPoints']] == [f'https://{domain}/aip/rpc', first[0]['url']]
+    assert formal['certificate']['altNames'] == {'dns': [domain], 'ip': ['127.0.0.1']}
+    from avatar.contracts.registration import RegistrationFailure
+    with pytest.raises(RegistrationFailure, match='根域名'):
+        direct_candidate(settings, uid, {**PROFILE, 'organization': 'Example University'},
+                         draft['acs_input'], database=service.database)
     read = Mock(wraps=service.database.read)
     write = Mock(wraps=service.database.write)
     monkeypatch.setattr(service.database, 'read', read)
     monkeypatch.setattr(service.database, 'write', write)
     with account_database_access(uid):
-        assert service.saved_acs({'id':uid},'draft')['document']['endPoints']==first
+        assert service.saved_acs({'id':uid},'draft')['document']['endPoints'] == formal['endPoints']
     assert read.call_count == 1
     write.assert_not_called()
 
@@ -806,7 +816,9 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     overview, stats = read('overview')
     assert overview.json()['counts']['agents'] == 12
     settings, config = read('settings')
-    assert set(settings.json()) == {'settings','environment','mode'}
+    assert set(settings.json()) == {
+        'settings', 'environment', 'mode', 'aip_mode', 'aip_domain_port', 'aip_domain_public_port',
+    }
     assert 'unrelated' not in settings.json()['settings']
     assert len(config) <= 4 and all('avatars' not in s for s in config)
     first, queries = read('agents/operations')
@@ -893,9 +905,16 @@ def test_review_badge_tracks_transaction_and_session(context):
     settings = {'public_url': 'https://avatar.example', 'web_app_url_template': 'Avatars.Example.Test'}
     malformed = {**settings, 'web_app_url_template': 'https://avatars.example.test/path'}
     assert admin.put('/api/admin/settings', json=malformed).status_code == 422
+    for field in ('aip_mode', 'aip_domain_port', 'aip_domain_public_port'):
+        assert admin.put('/api/admin/settings', json={**settings, field: 'dual'}).status_code == 422
     assert user.put('/api/admin/settings', json=settings).status_code == 403
     assert admin.put('/api/admin/settings', json=settings).status_code == 200
-    saved_settings = admin.get('/api/admin/settings').json()['settings']
+    platform = admin.get('/api/admin/settings').json()
+    assert platform['aip_mode'] == app.state.settings.aip_mode
+    assert platform['aip_domain_port'] == app.state.settings.aip_domain_bind_port
+    assert platform['aip_domain_public_port'] == app.state.settings.aip_domain_public_port
+    saved_settings = platform['settings']
+    assert not {'aip_mode', 'aip_domain_port', 'aip_domain_public_port'} & saved_settings.keys()
     assert saved_settings['public_url'] == settings['public_url']
     assert saved_settings['web_app_url_template'] == 'avatars.example.test'
 

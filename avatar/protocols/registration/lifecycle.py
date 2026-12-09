@@ -2,7 +2,7 @@
 import json
 
 from avatar.core.config import public_url
-from avatar.protocols.identity.acs import build_acs, resolve_input
+from avatar.protocols.identity.acs import build_acs, endpoint_alt_names, resolve_input, same_endpoint_identity
 from avatar.protocols.identity.acs import public_base_url as configured_base_url
 from avatar.protocols.identity.errors import identity_error_detail
 from avatar.protocols.identity.ontology import avatar_ontology_paths
@@ -15,7 +15,7 @@ from avatar.protocols.registration.entity import EntityRegistrationRunner, stage
 from avatar.protocols.registration.maintenance import (
     RENEWAL_SCAN_SECONDS, maintain_entity, remove_retired_identity,
 )
-from avatar.protocols.transport.endpoints import entity_endpoint, entity_port_pool, preview_entity_urls
+from avatar.protocols.transport.endpoints import entity_endpoint, entity_endpoints, entity_port_pool, preview_entity_urls
 
 
 class RegistrationLifecycle:
@@ -32,6 +32,9 @@ class RegistrationLifecycle:
     signed_input = staticmethod(signed_input)
     require_profile = staticmethod(require_profile)
     entity_endpoint = staticmethod(entity_endpoint)
+    entity_endpoints = staticmethod(entity_endpoints)
+    endpoint_alt_names = staticmethod(endpoint_alt_names)
+    same_endpoint_identity = staticmethod(same_endpoint_identity)
     staged_entity_metadata = staticmethod(staged_entity_metadata)
     entity_port_pool = staticmethod(entity_port_pool)
     preview_entity_urls = staticmethod(preview_entity_urls)

@@ -86,7 +86,9 @@ def test_runtime_environment_reads_package_versions_and_manual_resources(monkeyp
         'registration_adapter': 'SimpleNamespace', 'registration_mode': 'acps-direct',
         'communication': [{'name': 'Web', 'value': 'https://platform.test'},
                           {'name': '系统 mTLS AIP', 'value': 'https://system.test/aip/rpc'},
-                          {'name': '个人分身 mTLS AIP', 'value': '12001-12010'}],
+                          {'name': '个人分身 mTLS AIP', 'value': '12001-12010', 'aip_mode': 'ip_port',
+                           'aip_domain_port': 10443, 'aip_domain_public_port': 443,
+                           'entity_aip_port': 12001, 'entity_aip_port_end': 12010}],
         'sandbox': {'backend': 'OpenSandbox', 'enabled': False, 'managed': False},
         'framework_versions': versions, 'manual_path': str(manual.resolve()),
     }, 'Every environment field must describe the supplied deployment'
@@ -676,6 +678,33 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     assert configured.amp_heartbeat_kafka_brokers == ('monitor.test:9092', 'backup.test:9093')
 
 
+def test_aip_mode_is_frozen_at_startup_and_ports_do_not_overlap(monkeypatch):
+    from avatar.core.config import Settings
+
+    monkeypatch.setenv('DATABASE_URL', 'postgresql:///avatar_test')
+    monkeypatch.setenv('AVATAR_AIP_MODE', 'dual')
+    monkeypatch.setenv('AVATAR_PORT', '18080')
+    monkeypatch.setenv('AVATAR_AIP_DOMAIN_PORT', '10443')
+    monkeypatch.setenv('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '11443')
+    monkeypatch.setenv('AVATAR_AIP_PROXY_PROTOCOL', '1')
+    monkeypatch.setenv('AVATAR_SYSTEM_AIP_DOMAIN_URL', 'https://system.example:11443/aip/rpc')
+    settings = Settings.from_env()
+    monkeypatch.setenv('AVATAR_AIP_MODE', 'domain')
+    assert settings.aip_mode == 'dual'
+    assert (settings.aip_domain_bind_port, settings.aip_domain_public_port) == (10443, 11443)
+    assert settings.aip_proxy_protocol and settings.system_aip_domain_url.endswith(':11443/aip/rpc')
+    for name, value in (
+        ('AVATAR_AIP_MODE', 'other'),
+        ('AVATAR_AIP_DOMAIN_PORT', '10001'),
+        ('AVATAR_AIP_DOMAIN_PORT', '443'),
+        ('AVATAR_AIP_DOMAIN_PORT', '18080'),
+        ('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '0'),
+    ):
+        with monkeypatch.context() as env, pytest.raises(ValueError, match=name):
+            env.setenv(name, value)
+            Settings.from_env()
+
+
 def test_cli_port_sets_default_public_origin(monkeypatch):
     import uvicorn
     from avatar import cli
@@ -800,7 +829,8 @@ def test_system_aip_partial_start_releases_agent(tmp_path,monkeypatch,failure):
     monkeypatch.setattr(module,'LocalEntityDirectory',Mock())
     from wit.acps.identity import IdentityMaterial, LocalEntity, current_local_entity
     entity = LocalEntity('system', IdentityMaterial('system', 'leaf', 'key', 'trust', 'fingerprint'))
-    monkeypatch.setattr(module,'CachedEntityDirectory',Mock(return_value=SimpleNamespace(select=AsyncMock(return_value=entity))))
+    select = AsyncMock(side_effect=[BlockingIOError('ATR 正在写入'), entity, entity])
+    monkeypatch.setattr(module, 'CachedEntityDirectory', Mock(return_value=SimpleNamespace(select=select)))
     monkeypatch.setattr(module,'PassiveTlsListener',Mock())
     monkeypatch.setattr(module,'SystemPartnerHandler',Mock())
 
@@ -825,7 +855,8 @@ def test_system_aip_partial_start_releases_agent(tmp_path,monkeypatch,failure):
         registration.aic='system'
         task=asyncio.create_task(runtime.start() if failure=='listener_lookup' else registration.activate(None))
         registration.task=task
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert select.await_count == 2
         signal=asyncio.create_task(stopping.wait())
         closing=None
         try:

@@ -1,6 +1,7 @@
 # 模块说明：离线创建系统/个人本体唯一 ACS、注册配置及私有目录；保留已有身份，不发起注册和签证。
 """初始化管理系统及个人分身本体的独立 ACS/证书目录；不进行真实注册，不处理用户实体。"""
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -19,6 +20,8 @@ def main():
     parser.add_argument('--registry-url')
     parser.add_argument('--ca-url')
     parser.add_argument('--aip-url')
+    parser.add_argument('--aip-domain-url', default=os.getenv('AVATAR_SYSTEM_AIP_DOMAIN_URL'),
+                        help='可选系统域名 AIP 地址，同时保留 --aip-url 的 IP 端点')
     parser.add_argument('--mtls-url', help='默认使用 WIT_REGISTRY_MTLS_URL')
     parser.add_argument('--kind', choices=('management', 'personal', 'all'), default='management', help='选择管理系统或个人本体，默认只初始化管理系统')
     args = parser.parse_args()
@@ -26,7 +29,8 @@ def main():
         if args.data_dir is None:
             args.data_dir = Settings.from_env().data_dir
         if args.kind in ('management', 'all'):
-            paths = initialize_system_identity(args.data_dir, args.base_url, args.registry_url, args.ca_url, args.aip_url, args.mtls_url)
+            paths = initialize_system_identity(args.data_dir, args.base_url, args.registry_url, args.ca_url,
+                                               args.aip_url, args.mtls_url, aip_domain_url=args.aip_domain_url)
             print('管理系统 ACS：', paths.acs.resolve())
         if args.kind in ('personal', 'all'):
             paths = initialize_avatar_ontology(args.data_dir, args.base_url, args.registry_url, args.ca_url, args.mtls_url)

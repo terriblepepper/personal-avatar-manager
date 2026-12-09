@@ -1,6 +1,12 @@
-"""个人分身使用服务器 IP 和稳定独占端口。"""
+"""个人分身域名及稳定固定端口的 ACS 声明。"""
+import ipaddress
+import json
+from typing import Literal
 from urllib.parse import urlsplit
 from avatar.accounts.identity_repository import entity_bindings, owns_subject
+from avatar.core.platform_settings import DNS_LABEL
+from avatar.profiles.hostname_repository import web_app_url_template
+from avatar.protocols.identity.web_app import web_app_host
 from avatar.profiles.endpoint_repository import available_port, entity_port_counts, entity_ports, reserve_entity_port
 from avatar.protocols.errors import RegistrationFailure
 
@@ -16,7 +22,6 @@ def entity_oidc_identity(settings, user_id, *, db):
 
 # 验证服务器 IP 和端口段；不要求 DNS/hosts，不把客户端输入当作监听地址。
 def entity_ingress_config(settings):
-    import ipaddress
     start,end=settings.entity_aip_port,settings.entity_aip_port_end
     try:
         public=urlsplit(settings.system_aip_public_url)
@@ -31,14 +36,40 @@ def entity_ingress_config(settings):
 
 
 def entity_port_pool(settings, *, db):
-    try:start,end,host=entity_ingress_config(settings)
-    except RegistrationFailure as exc:return {'error':str(exc)}
-    return {'mode':'ports','host':host,'start':start,'end':end,**entity_port_counts(db)}
+    template = web_app_url_template(db)
+    metadata = {'aip_mode': settings.aip_mode, 'domain': json.loads(template) if template else '',
+                'domain_port': settings.aip_domain_bind_port, 'domain_public_port': settings.aip_domain_public_port}
+    try:
+        start, end, host = entity_ingress_config(settings)
+    except RegistrationFailure as exc:
+        return {**metadata, 'error': str(exc)}
+    return {**metadata, 'mode': 'ports', 'host': host, 'start': start, 'end': end, **entity_port_counts(db)}
 
 
 def entity_url(host, port):
     authority = '['+host+']' if ':' in host else host
     return f'https://{authority}:{port}/aip/rpc'
+
+
+def classify_endpoint_mode(endpoint_url: str) -> Literal['ip_port', 'domain']:
+    host = urlsplit(endpoint_url).hostname
+    if host is None:
+        raise ValueError('AIP 端点缺少主机名')
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return 'domain'
+    return 'ip_port'
+
+
+def domain_endpoint_url(host: str, public_port: int = 443) -> str:
+    host = host.lower()
+    labels = host.split('.')
+    if (not 1 <= public_port <= 65535 or len(host) > 253 or len(labels) < 2
+            or not labels[-1][:1].isalpha() or not all(map(DNS_LABEL.fullmatch, labels))):
+        raise ValueError('AIP 域名或端口无效')
+    authority = host if public_port == 443 else f'{host}:{public_port}'
+    return f'https://{authority}/aip/rpc'
 
 
 def preview_entity_urls(settings, db, user_ids, pool, *, errors=None):
@@ -85,6 +116,31 @@ def entity_endpoint(settings,user_id,*,db,allocate=True,existing_only=False):
         if port is None:raise RegistrationFailure('个人分身固定端口段已用尽')
         if allocate:reserve_entity_port(db, user_id, port)
     return {'url':entity_url(host,port),'transport':'JSONRPC','security':[{'mtls':[]}]}
+
+
+def entity_endpoints(settings, user_id, *, db, allocate=True, existing_only=False, web_app_url='', require_dual=False):
+    if not settings.entity_aip_enabled:
+        if require_dual:
+            raise RegistrationFailure('个人实体通信端点尚未启用')
+        return []
+    try:
+        host = web_app_host(web_app_url)
+        domain = domain_endpoint_url(host, settings.aip_domain_public_port)
+        if require_dual:
+            template = web_app_url_template(db)
+            if not template or host.partition('.')[2] != json.loads(template):
+                raise ValueError('分身域名必须是配置根域名的直接子域名')
+    except ValueError:
+        if require_dual:
+            raise RegistrationFailure('注册双端点身份前请先配置根域名并生成有效的分身域名') from None
+        domain = ''
+    fixed = entity_endpoint(settings, user_id, db=db, allocate=allocate, existing_only=existing_only)
+    if fixed is None:
+        if require_dual:
+            raise RegistrationFailure('注册双端点身份前请先配置个人分身固定端口')
+        return []
+    endpoints = [{'url': domain, 'transport': 'JSONRPC', 'security': [{'mtls': []}]}] if domain else []
+    return [*endpoints, fixed]
 
 
 def registered_oidc_matches(settings, user_id, metadata, *, db):

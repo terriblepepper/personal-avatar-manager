@@ -66,20 +66,23 @@ class AvatarService:
             return self.identity_registration.personal_input(stored,profile)
         return self.identity_registration.resolve_input(stored,profile)
 
-    def deployment_acs(self, document, user_id, db, *, allocate=True):
+    def deployment_acs(self, document, user_id, db, *, allocate=True, require_dual=False):
         """草稿即保留固定端口；正式监听仍须审核和证书核验。"""
         settings=getattr(getattr(self.provider,'runner',None),'settings',None)
         if getattr(self.provider,'mode','demo')!='acps-direct' or settings is None:
             return document
         try:
-            endpoint = self.identity_registration.entity_endpoint(settings, user_id, db=db, allocate=allocate)
+            endpoints = self.identity_registration.entity_endpoints(
+                settings, user_id, db=db, allocate=allocate, web_app_url=document.get('webAppUrl', ''),
+                require_dual=require_dual,
+            )
         except RegistrationFailure as exc:
             raise HTTPException(409, str(exc)) from None
-        document={**document,'endPoints':[endpoint] if endpoint else []}
+        document={**document,'endPoints':endpoints}
         document['entityMeta']={**document.get('entityMeta',{}),'environment':'1.0.0'}
-        if endpoint:
-            from urllib.parse import urlsplit
-            document['certificate']={**document['certificate'],'altNames':{'dns':[],'ip':[urlsplit(endpoint['url']).hostname]}}
+        if endpoints:
+            names = self.identity_registration.endpoint_alt_names(ep['url'] for ep in endpoints)
+            document['certificate']={**document['certificate'],'altNames':names}
         return document
 
     def _web_app_url(self, db, user_id, content, name):
@@ -285,6 +288,8 @@ class AvatarService:
             document = self.identity_registration.build_acs(content, user['id'], self.identity_registration.public_base_url(db), agent['aic'] if agent else '', modified,
                                  web_app_url=url)
             document=self.deployment_acs(document,user['id'],db)
+            if reuse and request.acs_edit and request.acs_input is not None:
+                reuse = int(self.identity_registration.same_endpoint_identity(document, agent['acs_document']))
             ProfileRepository.save_draft(db, user['id'], dump(profile.model_dump(exclude={'attachments'})),
                                          dump(content.model_dump()), dump(agent['acs_document'] if reuse else document),
                                          reuse, modified)
@@ -328,7 +333,7 @@ class AvatarService:
                     raise HTTPException(422, url_error)
                 document = self.identity_registration.build_acs(content, user['id'], self.identity_registration.public_base_url(db), current['aic'] if current else '',
                                      web_app_url=url)
-                document = self.deployment_acs(document, user['id'], db)
+                document = self.deployment_acs(document, user['id'], db, require_dual=True)
             ProfileRepository.insert_submission(db, str(uuid.uuid4()), user['id'], p['last_modified_at'],
                                                 dump(validated.model_dump(exclude={'attachments'})),
                                                 dump(submitted_input), dump(document), reuse)

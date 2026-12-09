@@ -67,6 +67,18 @@ def wit_candidate_config(config):
         yield replace(config, paths=replace(config.paths, acs_path=path))
 
 
+def validate_advertised_endpoints(material, endpoints):
+    from wit.acps.identity.certificates import validate_certificate_material
+
+    for endpoint in endpoints:
+        validate_certificate_material(
+            aic=material.aic, client_certificate_pem=material.certificate.encode(),
+            client_private_key_pem=material.private_key.encode(), server_certificate_pem=material.server_certificate.encode(),
+            server_private_key_pem=material.server_private_key.encode(), trust_bundle_pem=material.trust_bundle.encode(),
+            public_endpoint=endpoint['url'],
+        )
+
+
 class LocalEntityDirectory:
     """只装载已提交的 active 材料；日常通信不查询 Registry 或 CA。"""
     local_only=True
@@ -81,7 +93,6 @@ class LocalEntityDirectory:
         from urllib.parse import urlsplit
         from wit.acps.atr.storage import lock_file
         from wit.acps.identity import LocalEntity,IdentityMaterial
-        from wit.acps.identity.certificates import validate_certificate_material
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes
         root=config.paths.state_dir
@@ -113,9 +124,7 @@ class LocalEntityDirectory:
             material=IdentityMaterial(aic=aic,certificate=client['certificate'],private_key=client['private_key'],
                 trust_bundle=client['trust'],acs_fingerprint=fingerprint,
                 server_certificate=server['certificate'],server_private_key=server['private_key'],acs=document)
-            validate_certificate_material(aic=aic,client_certificate_pem=material.certificate.encode(),
-                client_private_key_pem=material.private_key.encode(),server_certificate_pem=material.server_certificate.encode(),
-                server_private_key_pem=material.server_private_key.encode(),trust_bundle_pem=material.trust_bundle.encode(),public_endpoint=endpoint)
+            validate_advertised_endpoints(material, endpoints)
             return LocalEntity(aic=aic,material=material,generation=state['identity_generation'],hostname=urlsplit(endpoint).hostname)
         finally:os.close(descriptor)
 
