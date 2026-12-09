@@ -431,13 +431,12 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     service = app.state.service
     uid = identity(user)['id']
     profile = user.get('/api/me').json()['profile']
-    settings = replace(app.state.settings, entity_aip_enabled=True)
+    settings = replace(app.state.settings, entity_aip_enabled=True, web_app_base_domain='avatars.example.test',
+                       system_aip_public_url='https://127.0.0.1:10000/aip/rpc')
     monkeypatch.setattr(service, 'provider', SimpleNamespace(mode='acps-direct', runner=SimpleNamespace(settings=settings)))
     with service.database.connect(write=True) as db:
         db.execute('INSERT INTO account_oidc_identities(issuer,subject,username,user_id) VALUES(?,?,?,?)',
                    (settings.oidc_issuer, 'overview-test', 'tester', uid))
-        db.execute("INSERT INTO system_settings(key,value) VALUES('web_app_url_template',?)",
-                   ('"avatars.example.test"',))
     connect = Mock(wraps=service.database.connect)
     monkeypatch.setattr(service.database, 'connect', connect)
     preview = user.post('/api/me/acs/preview', json={k:profile[k] for k in ('acs_input','last_modified_at')})
@@ -446,7 +445,7 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     generated = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
     assert generated.json()['document']['webAppUrl'] == 'lc.avatars.example.test'
     assert [ep['url'] for ep in generated.json()['document']['endPoints']] == [
-        f'https://127.0.0.1:{settings.entity_aip_port}/aip/rpc', 'https://lc.avatars.example.test/aip/rpc',
+        f'https://127.0.0.1:{settings.entity_aip_port}/aip/rpc',
     ]
     english = user.post('/api/me/acs/preview', json={**payload, 'profile_name': "Ada Lovelace"})
     assert english.json()['document']['webAppUrl'] == 'ada-lovelace.avatars.example.test'
@@ -468,6 +467,15 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
         'profile': PROFILE, 'acs_input': duplicate_input, 'last_modified_at': profile['last_modified_at'],
     })
     assert duplicate.status_code == 422 and '已被占用' in duplicate.json()['detail']
+    with service.database.connect(write=True) as db:
+        db.execute('UPDATE profiles SET acs_document=? WHERE user_id=?',
+                   ('{"webAppUrl":"https://lc.old.example.test"}', identity(other)['id']))
+    with monkeypatch.context() as changed:
+        changed.setattr(service.provider.runner, 'settings',
+                        replace(settings, aip_port_reuse_enabled=True, aip_endpoint_base_domain='rpc.example.test'))
+        shared_preview = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'}).json()['document']
+        assert shared_preview['webAppUrl'] == 'lc-2.avatars.example.test'
+        assert [ep['url'] for ep in shared_preview['endPoints']] == ['https://lc-2.rpc.example.test/aip/rpc']
     connect.reset_mock()
     preview = user.post('/api/me/acs/preview', json=payload)
     candidate = preview.json()['document']['endPoints']
@@ -494,15 +502,20 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
                               draft['acs_input'], database=service.database, web_app_url=domain)
     assert formal['webAppUrl'] == 'https://' + domain
     assert formal['endPoints'] == draft['acs_document']['endPoints']
-    assert [ep['url'] for ep in formal['endPoints']] == [first[0]['url'], f'https://{domain}/aip/rpc']
-    for mode in ('domain', 'dual'):
-        alternate = direct_candidate(replace(settings, aip_mode=mode), uid,
-                                     {**PROFILE, 'organization': 'Example University'},
-                                     draft['acs_input'], database=service.database, web_app_url=domain)
-        assert alternate['endPoints'] == formal['endPoints']
-    legacy_order = {**formal, 'endPoints': formal['endPoints'][::-1]}
-    assert service.identity_registration.same_endpoint_identity(formal, legacy_order)
-    assert formal['certificate']['altNames'] == {'dns': [domain], 'ip': ['127.0.0.1']}
+    assert [ep['url'] for ep in formal['endPoints']] == [first[0]['url']]
+    assert formal['certificate']['altNames'] == {'dns': [], 'ip': ['127.0.0.1']}
+    label = domain.partition('.')[0]
+    for reuse in (False, True):
+        alternate = direct_candidate(
+            replace(settings, aip_port_reuse_enabled=reuse, aip_endpoint_base_domain='rpc.example.test'),
+            uid, {**PROFILE, 'organization': 'Example University'}, draft['acs_input'],
+            database=service.database, web_app_url=domain,
+        )
+        port = '' if reuse else f':{settings.entity_aip_port}'
+        endpoint_host = f'{label}.rpc.example.test'
+        assert alternate['webAppUrl'] == 'https://' + domain
+        assert [ep['url'] for ep in alternate['endPoints']] == [f'https://{endpoint_host}{port}/aip/rpc']
+        assert alternate['certificate']['altNames'] == {'dns': [endpoint_host], 'ip': []}
     from avatar.contracts.registration import RegistrationFailure
     with pytest.raises(RegistrationFailure, match='根域名'):
         direct_candidate(settings, uid, {**PROFILE, 'organization': 'Example University'},
@@ -824,7 +837,7 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     assert overview.json()['counts']['agents'] == 12
     settings, config = read('settings')
     assert set(settings.json()) == {
-        'settings', 'environment', 'mode', 'aip_mode', 'aip_domain_port', 'aip_domain_public_port',
+        'settings', 'environment', 'mode', 'web_app_base_domain', 'aip_endpoint_base_domain',
     }
     assert 'unrelated' not in settings.json()['settings']
     assert len(config) <= 4 and all('avatars' not in s for s in config)
@@ -909,21 +922,17 @@ def test_review_badge_tracks_transaction_and_session(context):
     fields = user.get('/api/profile-fields')
     assert fields.status_code == 200 and fields.json()
 
-    settings = {'public_url': 'https://avatar.example', 'web_app_url_template': 'Avatars.Example.Test'}
-    malformed = {**settings, 'web_app_url_template': 'https://avatars.example.test/path'}
-    assert admin.put('/api/admin/settings', json=malformed).status_code == 422
-    for field in ('aip_mode', 'aip_domain_port', 'aip_domain_public_port'):
-        assert admin.put('/api/admin/settings', json={**settings, field: 'dual'}).status_code == 422
+    settings = {'public_url': 'https://avatar.example'}
+    fields = {'web_app_url_template', 'web_app_base_domain', 'aip_endpoint_base_domain', 'aip_port_reuse_enabled', 'aip_mode'}
+    for field in fields:
+        assert admin.put('/api/admin/settings', json={**settings, field: 'example.test'}).status_code == 422
     assert user.put('/api/admin/settings', json=settings).status_code == 403
     assert admin.put('/api/admin/settings', json=settings).status_code == 200
     platform = admin.get('/api/admin/settings').json()
-    assert platform['aip_mode'] == app.state.settings.aip_mode
-    assert platform['aip_domain_port'] == app.state.settings.aip_domain_bind_port
-    assert platform['aip_domain_public_port'] == app.state.settings.aip_domain_public_port
-    saved_settings = platform['settings']
-    assert not {'aip_mode', 'aip_domain_port', 'aip_domain_public_port'} & saved_settings.keys()
-    assert saved_settings['public_url'] == settings['public_url']
-    assert saved_settings['web_app_url_template'] == 'avatars.example.test'
+    assert platform['web_app_base_domain'] == app.state.settings.web_app_base_domain
+    assert platform['aip_endpoint_base_domain'] == app.state.settings.aip_endpoint_base_domain
+    assert not fields & platform['settings'].keys()
+    assert platform['settings']['public_url'] == settings['public_url']
 
     with app.state.database.connect(write=True) as db:
         job = db.execute("UPDATE account_provision_jobs SET status='failed' WHERE submission_id=? RETURNING id",

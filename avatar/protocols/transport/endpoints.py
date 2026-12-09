@@ -1,11 +1,9 @@
 """个人分身域名及稳定固定端口的 ACS 声明。"""
 import ipaddress
-import json
 from typing import Literal
 from urllib.parse import urlsplit
 from avatar.accounts.identity_repository import entity_bindings, owns_subject
 from avatar.core.platform_settings import DNS_LABEL
-from avatar.profiles.hostname_repository import web_app_url_template
 from avatar.protocols.identity.web_app import web_app_host
 from avatar.profiles.endpoint_repository import available_port, entity_port_counts, entity_ports, reserve_entity_port
 from avatar.protocols.errors import RegistrationFailure
@@ -20,25 +18,26 @@ def entity_oidc_identity(settings, user_id, *, db):
     return {'keycloakUserId': row['username'], 'keycloakSubject': row['subject'], 'keycloakIssuer': row['issuer']}
 
 
-# 验证服务器 IP 和端口段；不要求 DNS/hosts，不把客户端输入当作监听地址。
+# 验证公示地址和端口段。域名只用于公示和 TLS 核验，不作为监听地址。
 def entity_ingress_config(settings):
     start,end=settings.entity_aip_port,settings.entity_aip_port_end
     try:
         public=urlsplit(settings.system_aip_public_url)
-        host=str(ipaddress.ip_address(public.hostname))
+        host=settings.aip_endpoint_base_domain or str(ipaddress.ip_address(public.hostname))
         web=urlsplit(settings.oidc_public_url)
         web_port=web.port or (443 if web.scheme=='https' else 80)
     except ValueError:
-        raise RegistrationFailure('固定端口模式需要有效的服务器 IP 与 Web 地址') from None
+        raise RegistrationFailure('单端口模式需要有效的服务器 IP 或端点根域名，以及 Web 地址') from None
     if not 1024<=start<=end<=65535 or any(start<=p<=end for p in (settings.system_aip_port,web_port)):
         raise RegistrationFailure('个人端口段无效或与 Web/管理入口冲突')
     return start,end,host
 
 
 def entity_port_pool(settings, *, db):
-    template = web_app_url_template(db)
-    metadata = {'aip_mode': settings.aip_mode, 'domain': json.loads(template) if template else '',
+    metadata = {'aip_port_reuse_enabled': settings.aip_port_reuse_enabled, 'domain': settings.aip_endpoint_base_domain,
                 'domain_port': settings.aip_domain_bind_port, 'domain_public_port': settings.aip_domain_public_port}
+    if settings.aip_port_reuse_enabled:
+        return {**metadata, **entity_port_counts(db)}
     try:
         start, end, host = entity_ingress_config(settings)
     except RegistrationFailure as exc:
@@ -74,7 +73,8 @@ def domain_endpoint_url(host: str, public_port: int = 443) -> str:
 
 def preview_entity_urls(settings, db, user_ids, pool, *, errors=None):
     """批量投影一页的固定或候选端点，不为预览分配端口。"""
-    if not user_ids or not settings.entity_aip_enabled or 'error' in pool:
+    if (not user_ids or not settings.entity_aip_enabled or 'error' in pool
+            or settings.aip_endpoint_base_domain):
         return {}
     ports = entity_ports(db, user_ids)
     rows = entity_bindings(db, user_ids, settings.oidc_issuer.rstrip('/'))
@@ -123,30 +123,52 @@ def ordered_entity_endpoints(fixed, domain=None):
     return [fixed, domain] if domain is not None else [fixed]
 
 
-def entity_endpoints(settings, user_id, *, db, allocate=True, existing_only=False, web_app_url='', require_dual=False):
+def personal_endpoint_url(settings, web_app_url, port=None):
+    base = settings.aip_endpoint_base_domain
+    if base:
+        label, dot, _ = web_app_host(web_app_url).partition('.')
+        if not dot or not DNS_LABEL.fullmatch(label):
+            raise RegistrationFailure('请先生成有效的 Web App URL 前缀')
+        host = f'{label}.{base}'
+    else:
+        host = None
+    if not settings.aip_port_reuse_enabled:
+        start, end, fixed_host = entity_ingress_config(settings)
+        if port is None or not start <= port <= end:
+            raise RegistrationFailure('个人正式身份缺少当前服务器端口段内的固定端口')
+        if host is None:
+            return entity_url(fixed_host, port)
+    try:
+        return domain_endpoint_url(host, settings.aip_domain_public_port if settings.aip_port_reuse_enabled else port)
+    except ValueError:
+        raise RegistrationFailure('个人端点域名或端口无效') from None
+
+
+def personal_endpoint(settings, web_app_url, port=None):
+    return {'url': personal_endpoint_url(settings, web_app_url, port),
+            'transport': 'JSONRPC', 'security': [{'mtls': []}]}
+
+
+def entity_endpoints(settings, user_id, *, db, allocate=True, existing_only=False, web_app_url='', required=False):
     if not settings.entity_aip_enabled:
-        if require_dual:
+        if required:
             raise RegistrationFailure('个人实体通信端点尚未启用')
         return []
-    try:
-        host = web_app_host(web_app_url)
-        domain = domain_endpoint_url(host, settings.aip_domain_public_port)
-        if require_dual:
-            template = web_app_url_template(db)
-            if not template or host.partition('.')[2] != json.loads(template):
-                raise ValueError('分身域名必须是配置根域名的直接子域名')
-    except ValueError:
-        if require_dual:
-            raise RegistrationFailure('注册双端点身份前请先配置根域名并生成有效的分身域名') from None
-        domain = ''
+    if not web_app_host(web_app_url):
+        if required:
+            raise RegistrationFailure('请先配置 Web App 根域名并填写有效的 Web App URL')
+        if settings.aip_endpoint_base_domain:
+            return []
+    if settings.aip_port_reuse_enabled:
+        return [personal_endpoint(settings, web_app_url)]
     fixed = entity_endpoint(settings, user_id, db=db, allocate=allocate, existing_only=existing_only)
     if fixed is None:
-        if require_dual:
-            raise RegistrationFailure('注册双端点身份前请先配置个人分身固定端口')
+        if required:
+            raise RegistrationFailure('注册前请先配置个人分身固定端口')
         return []
-    domain_endpoint = {**fixed, 'url': domain} if domain else None
-    return ordered_entity_endpoints(fixed, domain_endpoint)
-
+    if settings.aip_endpoint_base_domain:
+        return [personal_endpoint(settings, web_app_url, urlsplit(fixed['url']).port)]
+    return [fixed]
 
 def registered_oidc_matches(settings, user_id, metadata, *, db):
     """已签发 ACS 保留原绑定；显式链接新 issuer 不改证书或已审核 ACS。"""

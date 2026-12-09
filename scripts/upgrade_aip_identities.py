@@ -29,11 +29,10 @@ from avatar.protocols.identity.document import (
     wit_candidate_config,
 )
 from avatar.protocols.identity.system import create_identity_json, private_directory
-from avatar.protocols.identity.web_app import web_app_host
 from avatar.protocols.registration.entity import certificate_projection, entity_identity_paths
 from avatar.protocols.registration.maintenance import maintain_registered
 from avatar.protocols.transport.certificates import registration_component
-from avatar.protocols.transport.endpoints import classify_endpoint_mode, domain_endpoint_url, entity_url, ordered_entity_endpoints
+from avatar.protocols.transport.endpoints import entity_ingress_config, personal_endpoint
 from avatar.protocols.transport.ready import RegistryReadyTransport
 
 
@@ -90,21 +89,26 @@ def make_candidate(settings, row, config):
     user_id, port = row['user_id'], row['port']
     if config.mode != 'integrated' or document.get('entityUserId') != user_id:
         raise UpgradeError('Only standalone personal identities may be migrated')
-    domain = web_app_host(document.get('webAppUrl'))
-    if not domain or '.' not in domain:
-        raise UpgradeError('The current ACS needs a valid Web App domain before rollover')
-    endpoints = document.get('endPoints', [])
-    fixed = [item for item in endpoints if classify_endpoint_mode(item['url']) == 'ip_port']
-    configured_host = urlsplit(settings.system_aip_public_url).hostname
-    if (not configured_host or not port or len(fixed) != 1
-            or fixed[0]['url'] != entity_url(configured_host, port)):
-        raise UpgradeError('The current ACS does not match the reserved fixed endpoint')
-    domain_endpoint = {**fixed[0], 'url': domain_endpoint_url(domain, settings.aip_domain_public_port)}
-    expected = ordered_entity_endpoints(fixed[0], domain_endpoint)
+    expected = [personal_endpoint(settings, document.get('webAppUrl'), port)]
     certificate = dict(original['certificate'], altNames=endpoint_alt_names(ep['url'] for ep in expected))
     replacement = {**original, 'endPoints': expected, 'certificate': certificate}
     validate_registration_candidate_acs(replacement)
     return replacement
+
+
+def plan_ports(settings, connection, rows):
+    if settings.aip_port_reuse_enabled or all(row['port'] is not None for row in rows):
+        return rows
+    start, end, _ = entity_ingress_config(settings)
+    reserved = {row['port'] for row in connection.execute('SELECT port FROM avatar_entity_ports')}
+    free = (port for port in range(start, end + 1) if port not in reserved)
+    result = []
+    for row in rows:
+        port = row['port'] if row['port'] is not None else next(free, None)
+        if port is None:
+            raise UpgradeError('The fixed port pool has no remaining ports')
+        result.append({**row, 'port': port})
+    return result
 
 
 def reference_columns(connection):
@@ -390,14 +394,18 @@ async def run(args, dsn):
                 rows = select_identity(connection, args.user_id)
                 if not rows:
                     raise UpgradeError('No active personal identity matched')
-                for row in rows:
+                visited = set()
+                for row in plan_ports(settings, connection, rows):
                     paths = entity_identity_paths(settings.data_dir, row['user_id'])
                     config = configuration(settings, paths.root)
                     LocalEntityDirectory.load(config, row['aic'])
                     stable_trust_bundle(config, paths.root)
                     candidate = make_candidate(settings, row, config)
-                    primary = classify_endpoint_mode(candidate['endPoints'][0]['url'])
-                    print(f"eligible port {row['port']}; {len(candidate['endPoints'])} endpoints; preferred {primary}")
+                    endpoint = candidate['endPoints'][0]['url']
+                    if endpoint in visited:
+                        raise UpgradeError('Multiple personal identities would publish the same endpoint')
+                    visited.add(endpoint)
+                    print(f'eligible endpoint {endpoint}')
             return
         ensure_stopped()
         backup = args.backup_dir
@@ -423,7 +431,11 @@ async def run(args, dsn):
             ).fetchone()['busy']
             if busy:
                 raise UpgradeError('Finish outstanding provisioning or identity maintenance before rollover')
-            print(await roll_over(settings, connection, rows[0], backup))
+            row, = plan_ports(settings, connection, rows)
+            if rows[0]['port'] is None and row['port'] is not None:
+                connection.execute('INSERT INTO avatar_entity_ports(user_id,port) VALUES(%s,%s)',
+                                   (row['user_id'], row['port']))
+            print(await roll_over(settings, connection, row, backup))
 
 
 def main():

@@ -411,22 +411,18 @@ class SharedMtlsIngress:
 
 
 class _SharedEntityServer:
-    def __init__(self, ingress, routes, fixed_url=None):
-        self.ingress, self.routes, self.fixed_url = ingress, routes, fixed_url
-        self.fixed = None
+    def __init__(self, ingress, routes):
+        self.ingress, self.routes = ingress, routes
         self.draining = []
         self.closed = False
 
     @property
     def serving(self):
-        return all(self.serving_for(route.public_endpoint) for route in self.routes) and (
-            self.fixed is None or self.fixed.serving)
+        return all(self.serving_for(route.public_endpoint) for route in self.routes)
 
     def serving_for(self, url):
         if self.closed:
             return False
-        if self.fixed is not None and url == self.fixed_url:
-            return self.fixed.serving
         return self.ingress.serving and any(route.public_endpoint == url and self.ingress.registry.ready(route)
                                             for route in self.routes)
 
@@ -439,33 +435,25 @@ class _SharedEntityServer:
             self.closed = True
             for route in self.routes:
                 self.draining.extend(self.ingress.registry.remove(route))
-            if self.fixed is not None:
-                await self.fixed.close_admission()
 
     async def drain(self):
         await asyncio.gather(*self.draining, return_exceptions=True)
         self.draining.clear()
-        if self.fixed is not None:
-            await self.fixed.drain()
 
     async def stop(self):
         await self.close_admission()
-        if self.fixed is not None:
-            await self.fixed.stop()
         await self.drain()
 
 
 class SharedEntityListenerAdapter(BaseAipListenerComponent):
     requires = (DIRECT_PARTNER_ENDPOINT,)
 
-    def __init__(self, ingress, directory, *, local_aic, domain_endpoint=None, ip_endpoint=None,
-                 fixed_listener=None, **limits):
+    def __init__(self, ingress, directory, *, local_aic, domain_endpoint=None, ip_endpoint=None, **limits):
         super().__init__()
         if not (domain_endpoint or ip_endpoint):
             raise ValueError('需要已注册的共享 AIP 端点')
         self.ingress, self.directory, self.local_aic = ingress, directory, local_aic
         self.domain_endpoint, self.ip_endpoint = domain_endpoint, ip_endpoint
-        self.fixed_listener = fixed_listener
         self.adapter = AipRequestAdapter(**limits)
 
     async def _open_listener(self, ctx):
@@ -477,14 +465,10 @@ class SharedEntityListenerAdapter(BaseAipListenerComponent):
         for route in routes:
             if not route.require_sni:
                 ipaddress.ip_address(route.domain)
-        fixed_url = (self.fixed_listener.endpoint_url or endpoint.public_endpoint) if self.fixed_listener else None
-        server = _SharedEntityServer(self.ingress, routes, fixed_url)
+        server = _SharedEntityServer(self.ingress, routes)
         try:
             for route in routes:
                 await self.ingress.registry.register(route)
-            if self.fixed_listener is not None:
-                self.fixed_listener.adapter = self.adapter
-                server.fixed = await self.fixed_listener._open_listener(ctx)
         except BaseException:
             await server.stop()
             raise

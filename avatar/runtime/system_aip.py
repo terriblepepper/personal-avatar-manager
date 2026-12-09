@@ -67,8 +67,8 @@ class SystemAipRuntime:
             settings = self.settings
             fixed_endpoint = system_aip_endpoint(settings.system_aip_public_url)
             domain_endpoint = system_aip_endpoint(settings.system_aip_domain_url) if settings.system_aip_domain_url else None
-            use_domain = domain_endpoint is not None and settings.aip_mode != 'ip_port'
-            use_fixed = not use_domain or settings.aip_mode == 'dual'
+            use_domain = domain_endpoint is not None and settings.aip_port_reuse_enabled
+            use_fixed = not use_domain
             options = dict(max_streams=1, request_timeout=15.0, max_body_bytes=65536, request_log=self.request_log)
             fixed_url = fixed_endpoint['url'] if use_fixed else None
             domain_url = domain_endpoint['url'] if use_domain else None
@@ -172,6 +172,6 @@ class SystemAipRuntime:
         return {'enabled': self.settings.system_aip_enabled, 'serving': serving,
                 'amp_heartbeat': self.heartbeat.status('system', 'system'),
                 'endpoint': self.endpoints.get('domain') or self.settings.system_aip_public_url,
-                'endpoints': dict(self.endpoints), 'aip_mode': self.settings.aip_mode, 'transport': 'JSONRPC',
+                'endpoints': dict(self.endpoints), 'aip_port_reuse_enabled': self.settings.aip_port_reuse_enabled, 'transport': 'JSONRPC',
                 'security': 'mutualTLS', 'reason': 'ready' if serving else self.reason if self.reason != 'ready' else 'identity_unavailable',
                 'avatar_answers': serving and bool(self.management.model()), 'requester_identity_api_connected': False}

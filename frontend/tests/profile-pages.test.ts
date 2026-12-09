@@ -162,21 +162,36 @@ it('clears the session after a successful password change', async () => {
   expect(session.user).toBeNull()
 })
 
-it('previews ACS against the current profile revision', async () => {
+it('previews both ACS domains from the same prefix and profile revision', async () => {
   const { default: ProfileView } = await import('../src/views/ProfileView.vue')
   const { useSessionStore } = await import('../src/stores/session')
   const session=useSessionStore();session.user={id:'u',username:'alice',role:'user',person_type:'student',account_status:'active'}
   vi.stubGlobal('URL',Object.assign(URL,{createObjectURL:vi.fn().mockReturnValue('blob:test'),revokeObjectURL:vi.fn()}))
   const input={name:'Alice',description:'desc',version:'1.0.0',icon_url:'',documentation_url:'',location:'',default_input_modes:['text/plain'],default_output_modes:['text/plain'],skills:[],provider:{country_code:'CN',organization:'',department:'',name:'',url:'',license:'',email:'',domain_registrations:[]}}
-  request.mockImplementation(async (path:string) => {
+  request.mockImplementation(async (path:string, _method?: string, body?: { acs_input: { web_app_url_prefix?: string } }) => {
     if(path==='/profile-fields')return [{key:'name',label:'姓名',type:'text',audience:'both',visibility:'public',fixed_public:true}]
     if(path==='/me')return {profile:{draft:{name:'Alice',person_type:'student',visibility:{name:'public'}},last_modified_at:'rev-1',status:'draft',acs_input:input,acs_document:{},acs_online:false,acs_direct:true,acs_editing:false}}
-    if(path==='/me/acs/preview')return {document:{name:'Alice',description:'desc'},validation:{valid:true,errors:[]}}
+    if(path==='/me/acs/preview'){
+      const prefix = body?.acs_input.web_app_url_prefix ?? 'alice'
+      return {document:{name:'Alice',description:'desc',webAppUrl:`${prefix}.id.example.test`,
+        endPoints:[{url:`https://${prefix}.rpc.example.test/aip/rpc`}]},validation:{valid:true,errors:[]}}
+    }
     return {}
   })
   const wrapper=mount(ProfileView);await flushPromises()
   const acs=wrapper.findAll('button').find(x=>x.text()==='ACS 配置');expect(acs).toBeTruthy();await acs!.trigger('click');await flushPromises()
   expect(request).toHaveBeenCalledWith('/me/acs/preview','POST',expect.objectContaining({last_modified_at:'rev-1',name_visibility:'public',acs_input:expect.objectContaining({name:'Alice'})}))
+  const prefix = wrapper.get<HTMLInputElement>('#acs-domain-prefix')
+  expect(wrapper.get('label[for=acs-domain-prefix]').text()).toBe('域名前缀 *')
+  expect(prefix.element.value).toBe('alice')
+  await prefix.setValue('lab-alice')
+  await wrapper.findAll('button').find(button => button.text() === '校验并预览')!.trigger('click')
+  await flushPromises()
+  expect(request).toHaveBeenLastCalledWith('/me/acs/preview','POST',expect.objectContaining({
+    acs_input:expect.objectContaining({web_app_url_prefix:'lab-alice'})
+  }))
+  expect(wrapper.get('.domain-preview').text()).toContain('lab-alice.id.example.test')
+  expect(wrapper.get('.domain-preview').text()).toContain('https://lab-alice.rpc.example.test/aip/rpc')
   expect(wrapper.text()).toContain('默认输入格式');expect(wrapper.find('a[download="avatar-acs.json"]').exists()).toBe(true)
   wrapper.unmount();vi.unstubAllGlobals()
 })

@@ -64,7 +64,7 @@ def key_pem(key):
 
 
 class Identity:
-    def __init__(self, paths, aic, ca, user_id, *, port=None, domain=None, domain_port=None, host='127.0.0.1'):
+    def __init__(self, paths, aic, ca, user_id, *, port=None, domain=None, domain_port=None, host='127.0.0.1', web_app_domain=None):
         self.paths, self.aic, self.ca = paths, aic, ca
         self.domain, self.host = domain, host
         if port is None:
@@ -85,7 +85,10 @@ class Identity:
             if domain:
                 candidate['endPoints'].insert(0, system_aip_endpoint(self.domain_url))
                 candidate['certificate']['altNames'] = {'dns': [domain], 'ip': [host]}
-                candidate['webAppUrl'] = f'https://{domain}'
+                candidate['webAppUrl'] = f'https://{web_app_domain or domain}'
+                if web_app_domain:
+                    candidate['endPoints'] = candidate['endPoints'][:1]
+                    candidate['certificate']['altNames']['ip'] = []
         document = dict(candidate, aic=aic, active=True, lastModifiedTime=datetime.now(UTC).isoformat())
         paths.certificates.mkdir(mode=0o700, parents=True)
         (paths.certificates / '.atr.lock').touch(mode=0o600)
@@ -432,13 +435,14 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
     asyncio.run(check())
 
 
-def add_personal_identity(db, identity, owner):
+def add_personal_identity(db, identity, owner, *, reserve=True):
     db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user',now())", (owner, owner))
     db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                   VALUES(?,?,'{}','{}',now(),now(),now())""", (owner, identity.aic))
     db.execute("""INSERT INTO account_oidc_identities(issuer,subject,user_id,username)
                   VALUES('https://issuer.example.test',?,?,?)""", (owner, owner, owner))
-    db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
+    if reserve:
+        db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
 
 
 def test_domain_runtime_rejects_legacy_personal_identity(tmp_path):
@@ -446,12 +450,13 @@ def test_domain_runtime_rejects_legacy_personal_identity(tmp_path):
 
     identity = Identity(entity_identity_paths(tmp_path, 'owner'), new_aic(9), issue('Fixture CA'), 'owner')
     settings = Settings(data_dir=tmp_path, entity_aip_enabled=True, entity_aip_port=identity.port,
-                        entity_aip_port_end=identity.port, aip_mode='domain')
+                        entity_aip_port_end=identity.port, aip_port_reuse_enabled=True,
+                        aip_endpoint_base_domain='aip.example.test')
     runtime = PersonalAipRuntime.__new__(PersonalAipRuntime)
     runtime.settings = settings
     runtime.endpoint_repository = SimpleNamespace(reserved_identity=lambda *_: (identity.port, True))
 
-    with pytest.raises(RegistrationFailure, match='尚未包含域名端点'):
+    with pytest.raises(RegistrationFailure, match='Web App URL 前缀'):
         runtime._materials({'user_id': 'owner', 'aic': identity.aic})
 
 
@@ -567,10 +572,8 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
     asyncio.run(check())
 
 
-@pytest.mark.parametrize(('mode', 'system_shared'), (
-    ('ip_port', True), ('domain', True), ('dual', True), ('dual', False),
-))
-def test_shared_port_serves_personal_and_system_identities(tmp_path, pg_database, monkeypatch, mode, system_shared):
+@pytest.mark.parametrize(('reuse', 'system_shared'), ((False, False), (True, True), (True, False)))
+def test_single_endpoint_personal_tls_topology(tmp_path, pg_database, monkeypatch, reuse, system_shared):
     from contextlib import ExitStack
     from avatar.protocols.transport.tls_listener import SharedMtlsIngress
 
@@ -596,7 +599,8 @@ def test_shared_port_serves_personal_and_system_identities(tmp_path, pg_database
     ca = issue('AIP domain topology CA')
     system, owner, other = [
         Identity(paths, new_aic(number), ca, user_id, port=port,
-                 domain=f'{label}.aip.example.test', domain_port=system_port if label == 'system' else shared)
+                 domain=f'{label}.aip.example.test', domain_port=shared if reuse and label != 'system' else port,
+                 web_app_domain=f'{label}.identity.example.test' if label != 'system' else None)
         for paths, number, user_id, port, label in (
             (system_identity_paths(tmp_path), 40, SYSTEM_ENTITY_ID, system_port, 'system'),
             (entity_identity_paths(tmp_path, 'owner'), 41, 'owner', first, 'owner'),
@@ -611,18 +615,19 @@ def test_shared_port_serves_personal_and_system_identities(tmp_path, pg_database
         return lookup('127.0.0.1' if name in domains else host, *args, **kwargs)
 
     monkeypatch.setattr(socket, 'getaddrinfo', local_lookup)
-    settings = Settings(data_dir=tmp_path, aip_mode=mode, aip_domain_bind_port=shared,
+    settings = Settings(data_dir=tmp_path, aip_port_reuse_enabled=reuse, aip_domain_bind_port=shared,
+                        aip_endpoint_base_domain='aip.example.test', web_app_base_domain='identity.example.test',
                         aip_domain_public_port=shared, entity_aip_enabled=True,
                         entity_aip_port=first, entity_aip_port_end=second,
                         system_aip_enabled=True, system_aip_aic=system.aic, system_aip_bind_address='127.0.0.1',
                         system_aip_port=system_port, system_aip_public_url=system.url, system_aip_domain_url=system.domain_url)
     chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
-    ingress = SharedMtlsIngress(bind_address='127.0.0.1', bind_port=shared) if mode != 'ip_port' else None
+    ingress = SharedMtlsIngress(bind_address='127.0.0.1', bind_port=shared) if reuse else None
     personal = PersonalAipRuntime(settings, chat, ingress=ingress)
     platform = SystemAipRuntime(settings, pg_database, ingress=ingress)
     with pg_database.connect(write=True) as db:
-        add_personal_identity(db, owner, 'owner')
-        add_personal_identity(db, other, 'other')
+        add_personal_identity(db, owner, 'owner', reserve=not reuse)
+        add_personal_identity(db, other, 'other', reserve=not reuse)
 
     async def check():
         if ingress is not None:
@@ -631,17 +636,18 @@ def test_shared_port_serves_personal_and_system_identities(tmp_path, pg_database
             await platform.start()
             await personal.sync()
             assert set(personal.instances) == {'owner', 'other'}, personal.failure_reasons
-            channels = {'domain', 'ip_port'} if mode == 'dual' else {mode}
-            assert set(platform.status()['endpoints']) == channels
-            for label in ('owner', 'other'):
+            assert set(platform.status()['endpoints']) == ({'domain'} if reuse else {'ip_port'})
+            personal_channel = 'shared' if reuse else 'fixed'
+            for identity, label in ((owner, 'owner'), (other, 'other')):
                 result = await personal.health(label)
-                assert result['ok'] and set(result['endpoints']) == channels, result
+                assert result['ok'] and set(result['endpoints']) == {personal_channel}, result
+                assert personal.status(label)['endpoint'] == identity.domain_url
             for url in platform.status()['endpoints'].values():
                 target = SimpleNamespace(aic=system.aic, ca=ca, url=url)
                 result = await rpc(system, target, command(system, system, 'unknown-' + uuid4().hex, 'get'))
                 assert result['error']['code'] == -32001, result
 
-            assert delivered == [aic for aic in (owner.aic, other.aic, system.aic) for _ in channels]
+            assert delivered == [owner.aic, other.aic, system.aic]
 
             owner.state['certificates'][1]['status'] = 'revoked'
             (owner.paths.certificates / 'atr-state.json').write_text(json.dumps(owner.state))

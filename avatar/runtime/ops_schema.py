@@ -38,7 +38,7 @@ ACCESS = (
 
 
 def install_public_settings_projection(connection):
-    """Expose only the origin and identity-domain template needed by ACS."""
+    """Expose the public origin needed by ACS."""
     from psycopg import sql
 
     schema = SchemaRegistry.namespace(connection)
@@ -46,12 +46,8 @@ def install_public_settings_projection(connection):
         LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $function$
             SELECT value FROM {}.system_settings WHERE key='public_url'
         $function$""").format(schema))
-    SchemaRegistry.install_objects(connection, sql.SQL("""CREATE OR REPLACE FUNCTION avatar_web_app_template() RETURNS text
-        LANGUAGE sql STABLE SECURITY DEFINER SET search_path=pg_catalog,pg_temp AS $function$
-            SELECT value FROM {}.system_settings WHERE key='web_app_url_template'
-        $function$""").format(schema))
-    SchemaRegistry.install_objects(connection,
-        'REVOKE ALL ON FUNCTION avatar_public_url(), avatar_web_app_template() FROM PUBLIC')
+    SchemaRegistry.install_objects(connection, 'DROP FUNCTION IF EXISTS avatar_web_app_template()')
+    SchemaRegistry.install_objects(connection, 'REVOKE ALL ON FUNCTION avatar_public_url() FROM PUBLIC')
 
 
 def install_dispatch_outbox(connection, triggers):

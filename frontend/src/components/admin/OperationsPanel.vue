@@ -19,9 +19,8 @@ interface Agent {
   model_config?:Record<string,unknown>; attachments?:{visibility?:string;size?:number}[];
 }
 interface Job {id:string;status:string;action?:string;error?:string}
-type AipMode = 'ip_port' | 'domain' | 'dual'
 interface EntityPortPool {
-  aip_mode?: AipMode
+  aip_port_reuse_enabled?: boolean
   domain?: string
   domain_port?: number
   domain_public_port?: number
@@ -34,11 +33,10 @@ interface EntityPortPool {
   online?: number
 }
 interface AgentPage {items:Agent[];total:number;offset:number;mode?:string;entity_registration_enabled:boolean;personal_registration_mode:string;entity_port_pool?:EntityPortPool}
-const entryLabels: Record<AipMode, string> = { ip_port: 'IP+端口', domain: '域名共享端口', dual: '双模并行' }
 const confirmAction = useConfirmation()
 const props=defineProps<{page:string}>(), data=ref<AgentPage|null>(null), agentDetail=ref<Agent|null>(null), busy=ref(false)
 const portPool = computed(() => data.value?.entity_port_pool)
-const ingressMode = computed(() => portPool.value?.aip_mode ?? 'ip_port')
+const portsShared = computed(() => portPool.value?.aip_port_reuse_enabled ?? false)
 const processing=ref(''), feedback=ref<Record<string,string>>({}), checks=ref<Record<string,Health & {aic:string}>>({})
 const search=ref(''), offset=ref(0), detailTitle=ref(''), detailError=ref('')
 let listSequence=0, detailSequence=0, disposed=false
@@ -133,9 +131,9 @@ onBeforeUnmount(()=>{disposed=true;listSequence++;detailSequence++})
     <p v-if="portPool.error" role="alert">{{ portPool.error }}</p>
     <template v-else>
       <p class="info-value">
-        {{ entryLabels[ingressMode] }} · 根域名 {{ portPool.domain || '未配置' }}
-        <template v-if="ingressMode !== 'ip_port'"> · 共享监听端口 {{ portPool.domain_port }} · 对外端口 {{ portPool.domain_public_port }}</template>
-        <template v-if="ingressMode !== 'domain' && portPool.host"> · {{ portPool.host }} · 固定端口 {{ portPool.start }}–{{ portPool.end }}</template>
+        {{ portsShared ? '端口复用模式' : '单端口模式' }} · 端点根域名 {{ portPool.domain || '未配置' }}
+        <template v-if="portsShared"> · 共享监听端口 {{ portPool.domain_port }} · 对外端口 {{ portPool.domain_public_port }}</template>
+        <template v-if="!portsShared && portPool.host"> · {{ portPool.host }} · 固定端口 {{ portPool.start }}–{{ portPool.end }}</template>
       </p>
       <p class="info-value">已分配 {{ portPool.allocated ?? 0 }} · 正式身份 {{ portPool.registered ?? 0 }} · 在线监听 {{ portPool.online ?? 0 }}</p>
     </template>

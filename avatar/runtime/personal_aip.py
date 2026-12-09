@@ -13,9 +13,8 @@ from wit.acps.aip.direct import DirectRpcError, DIRECT_MTLS_SERVER
 from avatar.protocols.transport.direct_leader import DirectLeaderComponent
 from wit.acps.identity import current_local_entity
 from avatar.protocols.identity.atr_config import read_atr_config
-from avatar.protocols.identity.web_app import web_app_host
 from avatar.protocols.registration.entity import entity_identity_paths
-from avatar.protocols.transport.endpoints import domain_endpoint_url, entity_ingress_config, entity_url
+from avatar.protocols.transport.endpoints import entity_ingress_config, entity_url, personal_endpoint
 from avatar.protocols.errors import RegistrationFailure
 from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
 from avatar.protocols.transport.request_logs import AipRequestLog
@@ -141,34 +140,13 @@ class PersonalAipRuntime:
         # 旧 ACS 的身份由下方可信绑定核验；切换登录 issuer 不重新分配端口。
         paths = entity_identity_paths(self.settings.data_dir, row['user_id'])
         document = json.loads(paths.acs.read_text())
-        start, end, host = entity_ingress_config(self.settings)
         port, bound = self.endpoint_repository.reserved_identity(row['user_id'], document.get('entityMeta', {}))
-        if port is None or not start <= port <= end:
-            raise RegistrationFailure('个人正式身份缺少当前服务器端口段内的固定端口')
-        ip_url = entity_url(host, port)
-        ip_endpoint = {'url': ip_url, 'transport': 'JSONRPC', 'security': [{'mtls': []}]}
-        declared = document.get('endPoints', [])
+        endpoint = personal_endpoint(self.settings, document.get('webAppUrl'), port)
         if (document.get('aic') != row['aic'] or document.get('entityUserId') != row['user_id']
-                or ip_endpoint not in declared or not bound):
-            raise ValueError('正式个人 ACS 与当前账户、OIDC 或固定端点不一致')
-
-        domain_url = None
-        if declared != [ip_endpoint]:
-            domain = web_app_host(document.get('webAppUrl'))
-            if not domain:
-                raise RegistrationFailure('正式个人 ACS 的域名与 Web App URL 不一致')
-            domain_url = domain_endpoint_url(domain, self.settings.aip_domain_public_port)
-            domain_endpoint = {**ip_endpoint, 'url': domain_url}
-            if domain_url == ip_url or len(declared) != 2 or domain_endpoint not in declared:
-                raise RegistrationFailure('正式个人 ACS 的域名、共享公开端口或端点格式不一致')
-        mode = self.settings.aip_mode
-        if mode != 'ip_port' and not domain_url:
-            raise RegistrationFailure('该实体 ACS 尚未包含域名端点，请完成双端点换证')
-        endpoints = {}
-        if mode != 'domain':
-            endpoints['ip_port'] = ip_url
-        if mode != 'ip_port':
-            endpoints['domain'] = domain_url
+                or endpoint not in document.get('endPoints', []) or not bound):
+            raise RegistrationFailure('正式个人 ACS 与当前账户、OIDC 或配置端点不一致，请核对换证')
+        channel = 'shared' if self.settings.aip_port_reuse_enabled else 'fixed'
+        endpoints = {channel: endpoint['url']}
         config = read_atr_config(paths.registration)
         if config.mode not in ('entity','integrated'):
             raise ValueError('个人端点必须使用正式实体证书')
@@ -181,18 +159,18 @@ class PersonalAipRuntime:
         endpoints, config = await run_blocking(self._materials, row)
         directory = CachedEntityDirectory({aic: config}, LocalEntityDirectory({aic: config}), ttl=60)
         await directory.select(aic)
-        ip_url, domain_url = endpoints.get('ip_port'), endpoints.get('domain')
-        if ip_url and any(urls.get('ip_port') == ip_url for urls in self.endpoint_urls.values()):
+        fixed_url, shared_url = endpoints.get('fixed'), endpoints.get('shared')
+        if fixed_url and any(urls.get('fixed') == fixed_url for urls in self.endpoint_urls.values()):
             raise ValueError('重复的个人端口，拒绝覆盖其他实体绑定')
         options = dict(max_streams=1, request_timeout=180, max_body_bytes=65536, request_log=self.request_log)
-        fixed = (PassiveTlsListener(directory, local_aic=aic, endpoint_url=ip_url,
-                    bind_address=self.settings.system_aip_bind_address, bind_port=urlsplit(ip_url).port,
-                    max_connections=128, **options) if ip_url else None)
-        if domain_url and self.ingress is None:
+        fixed = (PassiveTlsListener(directory, local_aic=aic, endpoint_url=fixed_url,
+                    bind_address=self.settings.system_aip_bind_address, bind_port=urlsplit(fixed_url).port,
+                    max_connections=128, **options) if fixed_url else None)
+        if shared_url and self.ingress is None:
             raise RuntimeError('个人分身共享 mTLS 入口未装配')
-        listener = (SharedEntityListenerAdapter(self.ingress, directory, local_aic=aic, domain_endpoint=domain_url,
-                                                fixed_listener=fixed, **options) if domain_url else fixed)
-        public_endpoint = domain_url or ip_url
+        listener = (SharedEntityListenerAdapter(self.ingress, directory, local_aic=aic, domain_endpoint=shared_url,
+                                                **options) if shared_url else fixed)
+        public_endpoint = shared_url or fixed_url
         agent = WitAgent(metadata={'application': 'personal-avatar-manager', 'entry': 'personal-avatar'})
         identity_root = entity_identity_paths(self.settings.data_dir, row['user_id']).root
         install_amp_components(agent, directory, aic, identity_root, self.heartbeat.kafka)
@@ -211,8 +189,7 @@ class PersonalAipRuntime:
             raise
         self.directories[row['user_id']] = directory
         self.endpoint_urls[row['user_id']] = endpoints
-        # 同平台直连在双模优先使用固定端口；域名仍独立探测并对外服务。
-        self.instances[row['user_id']] = (aic, agent, server, ip_url or domain_url)
+        self.instances[row['user_id']] = (aic, agent, server, public_endpoint)
 
     # 职责：关闭各实体监听器；允许重复调用，部分启动失败也能清理。
     async def stop(self):
@@ -318,9 +295,9 @@ class PersonalAipRuntime:
 
     def operation_protocol(self, user_id, fallback_endpoint):
         instance = self.instances.get(user_id)
-        endpoint = instance[3] if instance else fallback_endpoint if self.settings.aip_mode != 'domain' else None
+        endpoint = instance[3] if instance else fallback_endpoint
         return {'endpoint': endpoint, 'endpoints': dict(self.endpoint_urls.get(user_id, {})),
-                'aip_mode': self.settings.aip_mode, 'health': self.health_checks.get(user_id)}
+                'aip_port_reuse_enabled': self.settings.aip_port_reuse_enabled, 'health': self.health_checks.get(user_id)}
 
     def online_count(self):
         return sum(bool(instance[2] and instance[2].serving) for instance in tuple(self.instances.values()))
@@ -342,7 +319,7 @@ class PersonalAipRuntime:
         else:
             state,reason='offline','正式身份尚未上线或已停用'
         endpoint=instance[3] if instance else None
-        if not endpoint and self.settings.entity_aip_enabled and self.settings.aip_mode != 'domain':
+        if not endpoint and self.settings.entity_aip_enabled and not self.settings.aip_endpoint_base_domain:
             if endpoint_result is not None:
                 endpoint, error = endpoint_result
                 if error and user_id not in self.failures and not instance:
@@ -361,7 +338,7 @@ class PersonalAipRuntime:
                     if user_id not in self.failures and not instance:reason=str(exc)
         return {'enabled': self.settings.entity_aip_enabled, 'serving':serving,'health':self.health_checks.get(user_id),
                 'state': state, 'reason': reason, 'endpoint': endpoint, 'endpoints': dict(self.endpoint_urls.get(user_id, {})),
-                'aip_mode': self.settings.aip_mode, 'heartbeat': self.heartbeat.status('personal', user_id)}
+                'aip_port_reuse_enabled': self.settings.aip_port_reuse_enabled, 'heartbeat': self.heartbeat.status('personal', user_id)}
 
     async def health(self, user_id):
         from fastapi import HTTPException

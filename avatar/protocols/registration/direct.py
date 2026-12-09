@@ -21,7 +21,7 @@ from avatar.protocols.identity import document as identity_document
 from avatar.protocols.identity.document import (
     wit_candidate_config, sync_component_acs, plain_json, publish_identity_document, validate_advertised_endpoints,
 )
-from avatar.protocols.transport.endpoints import classify_endpoint_mode, entity_endpoints, entity_oidc_identity
+from avatar.protocols.transport.endpoints import entity_endpoints, entity_oidc_identity
 from avatar.contracts.profile_fields import public_profile
 from avatar.protocols.registration.demo import DemoRegistrationProvider
 
@@ -110,7 +110,7 @@ def direct_candidate(settings,user_id,profile,stored,*,database,web_app_url=''):
     with database.write(ServiceScope('Reserve personal registration endpoint'),
                                 advisory_lock_key='profiles:entity-reservations') as db:
         base = public_base_url(db)
-        endpoints = entity_endpoints(settings, user_id, db=db, web_app_url=web_app_url, require_dual=True)
+        endpoints = entity_endpoints(settings, user_id, db=db, web_app_url=web_app_url, required=True)
         identity = entity_oidc_identity(settings, user_id, db=db)
     content=content.model_copy(update={'icon_url':content.icon_url or base.rstrip('/')+'/static/system-avatar.svg','documentation_url':content.documentation_url or base.rstrip('/')+'/api/docs','provider':content.provider.model_copy(update={'url':content.provider.url or base})})
     doc=build_acs(content,user_id,base,web_app_url=registry_web_app_url(web_app_url))
@@ -174,14 +174,10 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
         if original.get('entityMeta',{}).get('environment') in ('demo','production'):
             original={**original,'entityMeta':{**original['entityMeta'],'environment':'1.0.0'}}
         if original != candidate and state.get('registration_id') and state.get('phase') in ('pending_review', 'approved', 'active'):
-            # Once submitted, finish with the same frozen order or legacy IP-only ACS.
-            if (same_endpoint_identity(original, candidate)
-                    and original == {**candidate, 'endPoints': original['endPoints']}):
-                return paths, config
-            fixed = [ep for ep in candidate['endPoints'] if classify_endpoint_mode(ep['url']) == 'ip_port']
-            old_sans = endpoint_alt_names(ep['url'] for ep in fixed)
-            compatible = {**candidate, 'endPoints': fixed, 'certificate': {**candidate['certificate'], 'altNames': old_sans}}
-            if original == compatible:
+            # A submitted candidate keeps its signed endpoints while its other fields still match.
+            frozen = {**candidate, 'endPoints': original['endPoints'],
+                      'certificate': {**candidate['certificate'], 'altNames': original['certificate']['altNames']}}
+            if original == frozen:
                 return paths, config
         if original != candidate:
             raise RegistrationFailure('当前候选与正在审核的 ACS 不同；保留原申请，禁止自动覆盖或重复注册')
