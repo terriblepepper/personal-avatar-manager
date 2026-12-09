@@ -26,7 +26,7 @@ def registry_web_app_url(value):
 def resolve_web_app_url(template, name, prefix, reserved):
     """Return the URL and any field error. None selects automatic generation."""
     if not template:
-        return '', '请联系管理员设置 Web App URL 模板'
+        return '', '请联系管理员设置根域名'
     limit = min(63, 252 - len(template))
     if prefix is not None:
         prefix = prefix.lower()

@@ -35,7 +35,7 @@ def new_aic(instance):
     return prefix + '.' + calculate_aic_checksum(prefix)
 
 
-def issue(name, *, ca=None, usage=None, lifetime=timedelta(days=1), dns=()):
+def issue(name, *, ca=None, usage=None, lifetime=timedelta(days=1), dns=(), ip='127.0.0.1'):
     key = ec.generate_private_key(ec.SECP256R1())
     subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
     issuer, issuer_key = (ca[0].subject, ca[1]) if ca else (subject, key)
@@ -50,7 +50,7 @@ def issue(name, *, ca=None, usage=None, lifetime=timedelta(days=1), dns=()):
     if ca:
         cert = (cert.add_extension(x509.ExtendedKeyUsage([usage]), critical=False)
                 .add_extension(x509.SubjectAlternativeName([x509.UniformResourceIdentifier('acps://' + name),
-                    x509.IPAddress(ipaddress.ip_address('127.0.0.1')), *(x509.DNSName(host) for host in dns)]), critical=False))
+                    x509.IPAddress(ipaddress.ip_address(ip)), *(x509.DNSName(host) for host in dns)]), critical=False))
     return cert.sign(issuer_key, hashes.SHA256()), key
 
 
@@ -64,15 +64,17 @@ def key_pem(key):
 
 
 class Identity:
-    def __init__(self, paths, aic, ca, user_id, *, port=None, domain=None, domain_port=None):
+    def __init__(self, paths, aic, ca, user_id, *, port=None, domain=None, domain_port=None, host='127.0.0.1'):
         self.paths, self.aic, self.ca = paths, aic, ca
-        self.domain = domain
+        self.domain, self.host = domain, host
         if port is None:
-            with socket.socket() as sock:
-                sock.bind(('127.0.0.1', 0))
+            family = socket.AF_INET6 if ':' in host else socket.AF_INET
+            with socket.socket(family) as sock:
+                sock.bind((host, 0))
                 port = sock.getsockname()[1]
         self.port = port
-        self.url = f'https://127.0.0.1:{port}/aip/rpc'
+        authority = f'[{host}]' if ':' in host else host
+        self.url = f'https://{authority}:{port}/aip/rpc'
         self.domain_url = f'https://{domain}:{domain_port}/aip/rpc' if domain else None
         if user_id == SYSTEM_ENTITY_ID:
             candidate = build_system_acs('https://127.0.0.1', self.url, self.domain_url) if domain else build_system_acs('https://127.0.0.1', self.url)
@@ -82,7 +84,7 @@ class Identity:
                 {'keycloakIssuer':'https://issuer.example.test', 'keycloakSubject':user_id})
             if domain:
                 candidate['endPoints'].insert(0, system_aip_endpoint(self.domain_url))
-                candidate['certificate']['altNames'] = {'dns': [domain], 'ip': ['127.0.0.1']}
+                candidate['certificate']['altNames'] = {'dns': [domain], 'ip': [host]}
                 candidate['webAppUrl'] = f'https://{domain}'
         document = dict(candidate, aic=aic, active=True, lastModifiedTime=datetime.now(UTC).isoformat())
         paths.certificates.mkdir(mode=0o700, parents=True)
@@ -99,7 +101,7 @@ class Identity:
         records = []
         for kind, usage in [('client', ExtendedKeyUsageOID.CLIENT_AUTH), ('server', ExtendedKeyUsageOID.SERVER_AUTH)]:
             cert, key = issue(self.aic, ca=self.ca, usage=usage, lifetime=lifetime,
-                              dns=(self.domain,) if self.domain else ())
+                              dns=(self.domain,) if self.domain else (), ip=self.host)
             records.append(dict(usage=kind, status='issued', aic=self.aic, certificate=pem(cert),
                                 fingerprint=cert.fingerprint(hashes.SHA256()).hex(), private_key=key_pem(key),
                                 trust=pem(self.ca[0])))
@@ -188,12 +190,14 @@ def signing_leaves(identity, audit):
     return leaves
 
 
-def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeypatch):
+@pytest.mark.parametrize('host', ['127.0.0.1', pytest.param(
+    '::1', marks=pytest.mark.skipif(not socket.has_ipv6, reason='IPv6 unavailable'))])
+def test_system_mtls_audits_rotation_and_shutdown(tmp_path, pg_database, monkeypatch, host):
     ca = issue('Ephemeral test CA')
-    system = Identity(system_identity_paths(tmp_path), new_aic(1), ca, SYSTEM_ENTITY_ID)
+    system = Identity(system_identity_paths(tmp_path), new_aic(1), ca, SYSTEM_ENTITY_ID, host=host)
     peer = Identity(entity_identity_paths(tmp_path, 'caller'), new_aic(2), ca, 'caller')
     settings = Settings(data_dir=tmp_path, system_aip_enabled=True, system_aip_aic=system.aic,
-                        system_aip_bind_address='127.0.0.1', system_aip_port=system.port, system_aip_public_url=system.url)
+                        system_aip_bind_address=host, system_aip_port=system.port, system_aip_public_url=system.url)
     runtime = SystemAipRuntime(settings, pg_database)
     question, token = 'private-question-' + uuid4().hex, 'private-bearer-' + uuid4().hex
     started, finish = asyncio.Queue(), asyncio.Event()
@@ -570,6 +574,17 @@ def test_shared_port_serves_personal_and_system_identities(tmp_path, pg_database
     from contextlib import ExitStack
     from avatar.protocols.transport.tls_listener import SharedMtlsIngress
 
+    from avatar.protocols.transport.access import LoggedDirectPartnerComponent
+
+    delivered = []
+    deliver_asgi = LoggedDirectPartnerComponent.deliver_asgi
+
+    async def observe_delivery(self, scope, *args, entity, **kwargs):
+        delivered.append(entity.aic)
+        return await deliver_asgi(self, scope, *args, entity=entity, **kwargs)
+
+    monkeypatch.setattr(LoggedDirectPartnerComponent, 'deliver_asgi', observe_delivery)
+
     with ExitStack() as sockets:
         ports = []
         for _ in range(4):
@@ -625,6 +640,8 @@ def test_shared_port_serves_personal_and_system_identities(tmp_path, pg_database
                 target = SimpleNamespace(aic=system.aic, ca=ca, url=url)
                 result = await rpc(system, target, command(system, system, 'unknown-' + uuid4().hex, 'get'))
                 assert result['error']['code'] == -32001, result
+
+            assert delivered == [aic for aic in (owner.aic, other.aic, system.aic) for _ in channels]
 
             owner.state['certificates'][1]['status'] = 'revoked'
             (owner.paths.certificates / 'atr-state.json').write_text(json.dumps(owner.state))

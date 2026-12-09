@@ -738,7 +738,21 @@ def test_shared_mtls_selects_certificate_and_isolates_entities():
                 assert response.status == 200
                 assert json.loads(response.read())['error'] == {
                     'code': -32001, 'message': routes[host][0]}
-            route = ingress.registry.select_for_sni(first).route
+            binding = replace(ingress.registry.select_for_sni(first), sni=first)
+            route = binding.route
+            scope = {'path': '/aip/rpc', 'method': 'POST', 'headers': [(b'host', first.encode())]}
+            for value, expected in ((b'abc', 400), (b'+3', 400), (b'-3', 400), (b'', 400),
+                                    (b'4097', 413), (b'9' * 5000, 413), (b'0' * 5000, None)):
+                sent = []
+                async def deliver_message(message):
+                    sent.append(message)
+                async def disconnected():
+                    assert expected is None
+                    return {'type': 'http.disconnect'}
+                await route.adapter.deliver(
+                    {**scope, 'headers': [*scope['headers'], (b'content-length', value)]},
+                    disconnected, deliver_message, binding, SimpleNamespace(aic=peer))
+                assert (sent[0]['status'] if sent else None) == expected
             with pytest.raises(ValueError, match='已绑定'):
                 await ingress.registry.register(replace(route, aic=routes[second][0]))
             assert (await request(first, f'Host: {second}')).startswith(b'HTTP/1.1 403')
