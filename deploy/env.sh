@@ -2,9 +2,13 @@
 avatar_paths() {
   local name value
   export AVATAR_DATA_DIR="${AVATAR_DATA_DIR:-$PWD/data}"
-  for name in AVATAR_DATA_DIR AVATAR_PYTHON AVATAR_UV AVATAR_SANDBOX_WHEELHOUSE; do
+  for name in AVATAR_DATA_DIR AVATAR_PYTHON AVATAR_UV AVATAR_SANDBOX_WHEELHOUSE AVATAR_CONFIG_FILE; do
     value=${!name-}
-    if [[ -n "$value" && "$value" != /* && ( "$value" == */* || "$name" == AVATAR_DATA_DIR || "$name" == AVATAR_SANDBOX_WHEELHOUSE ) ]]; then
+    if [[ "$name" == AVATAR_CONFIG_FILE && -v AVATAR_CONFIG_FILE && "$value" =~ ^[[:space:]]*$ ]]; then
+      export AVATAR_CONFIG_FILE=''
+      continue
+    fi
+    if [[ -n "$value" && "$value" != /* && ( "$value" == */* || "$name" == AVATAR_DATA_DIR || "$name" == AVATAR_SANDBOX_WHEELHOUSE || "$name" == AVATAR_CONFIG_FILE ) ]]; then
       export "$name=$PWD/$value"
     fi
   done
@@ -20,35 +24,82 @@ avatar_config_names() {
   done < <(compgen -e)
 }
 
+avatar_yaml_path() {
+  if [[ -v AVATAR_CONFIG_FILE ]]; then
+    [[ $AVATAR_CONFIG_FILE =~ ^[[:space:]]*$ ]] && return 0
+    [[ -f "$AVATAR_CONFIG_FILE" ]] || {
+      echo "AVATAR_CONFIG_FILE 须指向现有普通文件：$AVATAR_CONFIG_FILE" >&2
+      return 1
+    }
+    printf '%s' "$AVATAR_CONFIG_FILE"
+  elif [[ -e "$PWD/config.yaml" || -L "$PWD/config.yaml" ]]; then
+    [[ -f "$PWD/config.yaml" ]] || { echo "config.yaml 须为普通文件" >&2; return 1; }
+    printf '%s' "$PWD/config.yaml"
+  fi
+}
+
+avatar_imported_value() {
+  local name=$1 digest
+  digest=$(printf '%s' "${!name}" | /usr/bin/sha256sum) || return 2
+  [[ " ${AVATAR_ENV_IMPORTED:-} " == *" $name=${digest%% *} "* ]]
+}
+
 avatar_load_env() {
-  local revision=missing name digest old_flags=$-
+  local env_digest=missing cfg cfg_digest=missing revision name digest old_flags=$- python output line
   local -A supplied=()
-  if [[ -f .env ]]; then revision=$(/usr/bin/sha256sum < .env) || return 1; fi
-  if [[ ${AVATAR_ENV_ROOT:-} == "$PWD" && ${AVATAR_ENV_REVISION:-} == "$revision" ]]; then
+  if [[ -f .env ]]; then env_digest=$(/usr/bin/sha256sum < .env) || return 1; fi
+  # The hint can come from a previous .env. Re-resolve after applying the current file.
+  cfg=$(avatar_yaml_path 2>/dev/null) || cfg=
+  if [[ -n "$cfg" ]]; then cfg_digest=$(/usr/bin/sha256sum < "$cfg") || return 1; fi
+  revision="$env_digest:$cfg:$cfg_digest:${AVATAR_CONFIG_FILE-<auto>}"
+  if [[ ${AVATAR_ENV_ROOT:-} == "$PWD" && ${AVATAR_ENV_REVISION:-} == "$revision" &&
+        ${AVATAR_ENV_YAML_PENDING:-0} == 0 ]]; then
     avatar_paths
     avatar_clean_path
     return
   fi
-  # Forget unchanged file values before reloading, including keys removed from .env.
   while IFS= read -r name; do
-    if [[ " ${AVATAR_ENV_IMPORTED:-}" == *" $name="* ]]; then
-      digest=$(printf '%s' "${!name}" | /usr/bin/sha256sum)
-      if [[ " $AVATAR_ENV_IMPORTED" == *" $name=${digest%% *} "* ]]; then
-        unset "$name"
-        continue
-      fi
+    if avatar_imported_value "$name"; then
+      unset "$name"
+    else
+      supplied["$name"]=${!name}
     fi
-    supplied["$name"]=${!name}
   done < <(avatar_config_names)
   if [[ -v AVATAR_ENV_BASE_PATH && "${AVATAR_ENV_CLEAN_PATH:-}" == "$PATH" ]]; then PATH=$AVATAR_ENV_BASE_PATH; fi
   export AVATAR_ENV_BASE_PATH=$PATH
   if [[ -f .env ]]; then
     set -a
-    source ./.env
-    if [[ "$old_flags" != *a* ]]; then set +a; fi
+    if ! source ./.env; then
+      [[ "$old_flags" == *a* ]] || set +a
+      return 1
+    fi
+    [[ "$old_flags" == *a* ]] || set +a
   fi
   for name in "${!supplied[@]}"; do export "$name=${supplied[$name]}"; done
   avatar_paths
+  cfg=$(avatar_yaml_path) || return 1
+  export AVATAR_ENV_YAML_PENDING=0
+  if [[ -n "$cfg" ]]; then
+    cfg_digest=$(/usr/bin/sha256sum < "$cfg") || return 1
+    export AVATAR_ENV_YAML_PENDING=1
+    for python in "${AVATAR_PYTHON:-}" "$PWD/.venv/bin/python" "$(command -v python3 || :)"; do
+      [[ -n "$python" ]] || continue
+      if [[ "$python" != */* ]]; then python=$(command -v -- "$python") || continue; fi
+      [[ -x "$python" ]] && "$python" -c 'import yaml, pydantic' 2>/dev/null || continue
+      output=$(AVATAR_CONFIG_FILE="$cfg" PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}" \
+        "$python" -m avatar.core.config --export-shell) || return 1
+      while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        name=${line%%=*}
+        [[ "$name" =~ ^AVATAR_[A-Z0-9_]+$ ]] || return 1
+        if [[ ! -v $name ]]; then export "$line"; fi
+      done <<< "$output"
+      export AVATAR_ENV_YAML_PENDING=0
+      break
+    done
+  else
+    cfg_digest=missing
+  fi
   AVATAR_ENV_IMPORTED=''
   while IFS= read -r name; do
     if [[ ! -v 'supplied[$name]' ]]; then
@@ -57,7 +108,15 @@ avatar_load_env() {
     fi
   done < <(avatar_config_names)
   avatar_clean_path
+  revision="$env_digest:$cfg:$cfg_digest:${AVATAR_CONFIG_FILE-<auto>}"
   export AVATAR_ENV_IMPORTED AVATAR_ENV_REVISION="$revision" AVATAR_ENV_ROOT="$PWD" AVATAR_ENV_CLEAN_PATH="$PATH"
+}
+
+avatar_require_yaml() {
+  if [[ ${AVATAR_ENV_YAML_PENDING:-0} == 1 ]]; then
+    echo '配置 YAML 需要平台 Python（PyYAML 和 Pydantic），请先安装发布 wheel 或执行 uv sync --locked。' >&2
+    return 1
+  fi
 }
 
 # Snap and Flatpak export command shims into PATH, sometimes through directory symlinks.
@@ -112,8 +171,8 @@ avatar_native_tool() {
   return 1
 }
 
-avatar_load_env
-unset -f avatar_paths avatar_config_names avatar_load_env avatar_clean_path
+avatar_load_env || return $?
+unset -f avatar_paths avatar_config_names avatar_load_env avatar_clean_path avatar_yaml_path avatar_imported_value
 
 # Called under the component lock. Wait for teardown before reusing a transient name.
 avatar_prepare_unit() {

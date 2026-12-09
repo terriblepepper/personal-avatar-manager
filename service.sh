@@ -24,7 +24,11 @@ if [[ "$action" != stop && ! -x "$python" ]]; then
     echo '缺少平台 Python，请先安装发布 wheel 或配置 AVATAR_PYTHON。' >&2; exit 1
   fi
 fi
-if [[ "$action" != stop ]]; then python=$(avatar_native_tool "$python"); fi
+if [[ "$action" != stop ]]; then
+  if [[ ${AVATAR_ENV_YAML_PENDING:-0} == 1 ]]; then source deploy/env.sh; fi
+  avatar_require_yaml
+  python=$(avatar_native_tool "$python")
+fi
 if [[ "$action" == check-sandbox ]]; then exec ./run.sh --check-sandbox; fi
 
 owned_process() {

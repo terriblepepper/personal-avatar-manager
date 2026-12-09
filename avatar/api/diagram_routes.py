@@ -2,7 +2,7 @@
 import asyncio
 import base64
 import io
-import os
+from avatar.core.yaml_config import config_value
 from typing import Literal
 from urllib.parse import urlsplit
 import httpx
@@ -76,12 +76,14 @@ class DiagramIconsRequest(BaseModel):
 
 # 按需取得少量图标的 SVG 路径数据；最终仍由沙箱清理，不写业务资料或数据库。
 @router.post('/diagrams/icons')
-async def diagram_icons(body: DiagramIconsRequest,user=Depends(current_user)):
+async def diagram_icons(body: DiagramIconsRequest, request: Request, user=Depends(current_user)):
     if any(not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,79}',name) for name in body.names):
         raise HTTPException(422,'图标名称无效')
     try:
         async with _limit, asyncio.timeout(20):
-            host=os.getenv('AVATAR_ICONIFY_HOST', 'api.iconify.design');ip=await resolve_public(host,443)
+            settings = getattr(request.app.state, 'settings', None)
+            host = settings.iconify_host if settings is not None else config_value('AVATAR_ICONIFY_HOST', 'api.iconify.design')
+            ip = await resolve_public(host, 443)
             async with httpx.AsyncClient(trust_env=False,follow_redirects=False,timeout=10) as client:
                 endpoint=httpx.URL('https://'+host+'/'+body.prefix+'.json',params={'icons':','.join(body.names)}).copy_with(host=ip)
                 async with client.stream('GET',endpoint,headers={'Host':host},extensions={'sni_hostname':host}) as response:

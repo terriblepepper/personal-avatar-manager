@@ -1,0 +1,39 @@
+# 将需要的节合并到 config.yaml。密钥及 Registry 账号密码仍只写 .env。
+app:
+  provider: acps-direct
+  public_url: https://avatar.example.org
+  secure_cookie: true
+oidc:
+  enabled: true
+  issuer: https://id.example.org/realms/example
+  client_id: example-client
+visitor:
+  enabled: true
+  gateway_concurrency: 4
+  oidc:
+    issuer: https://id.example.org/realms/example
+    client_id: example-town-client
+    audiences: [example-town-client]
+aip:
+  web_app_base_domain: avatars.example.org
+  endpoint_base_domain: ""
+  port_reuse_enabled: false
+  domain_port: 10443
+  domain_public_port: 443
+  proxy_protocol: false
+  system:
+    port: 10000
+    public_url: https://192.0.2.10:10000/aip/rpc
+    domain_url: ""
+  entity:
+    aip_enabled: true
+    port_start: 10001
+    port_end: 10442
+kafka:
+  amp:
+    # 按需填写同环境的 AMP Monitor broker。
+    heartbeat_brokers: []
+wit:
+  registry_url: ""
+  ca_url: ""
+  registry_mtls_url: ""

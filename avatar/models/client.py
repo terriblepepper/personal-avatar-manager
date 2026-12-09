@@ -39,7 +39,7 @@ class ModelClient:
     # 职责：保存模型传输、DNS 解析器和可选代理配置。
     # 输入：transport 可替换网络层，resolver 为异步解析函数，proxy 为显式 HTTP/HTTPS 代理 URL。
     # 结果与约束：非法代理结构抛出 ValueError；默认直接连接，未在构造时发送模型请求。
-    def __init__(self, transport=None, resolver=resolve_public, proxy=None):
+    def __init__(self, transport=None, resolver=resolve_public, proxy=None, *, http_allowlist=None, https_allowlist=None, catalog_url=None):
         if proxy:
             from urllib.parse import urlsplit
             parsed = urlsplit(proxy)
@@ -47,7 +47,8 @@ class ModelClient:
                 raise ValueError("AVATAR_MODEL_PROXY 必须为 HTTP/HTTPS 代理地址")
         self.transport, self.resolver, self.proxy = transport, resolver, proxy
         self.http_pool = HttpTransportPool()
-        self.allowlists = {scheme: model_allowlist(scheme) for scheme in ('http', 'https')}
+        self.allowlists = {'http': model_allowlist('http', http_allowlist), 'https': model_allowlist('https', https_allowlist)}
+        self.catalog_url = catalog_url
 
     def validate_endpoint(self,url):
         if url.scheme not in ('http','https'):

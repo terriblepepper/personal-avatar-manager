@@ -628,8 +628,9 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     for name in ('run.sh', 'service.sh', 'deploy/personal-avatar.service.in', 'deploy/env.sh',
                  'scripts/prepare_sandbox.py', 'scripts/install_runtime.py', 'scripts/manage_accounts.py',
                  'scripts/manage_entities.py', 'scripts/init_system_identity.py', 'scripts/wit_identity.py',
-                 'scripts/migrate_domain_storage.py'):
+                 'scripts/migrate_domain_storage.py', 'deploy/town-integration.yaml.example'):
         assert (tmp_path / name).is_file(), f'Release 缺少 {name}'
+    assert not (tmp_path / 'deploy/town-integration.env.example').exists()
     wheels = {f.name for f in (tmp_path / 'dependencies').iterdir()}
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
     for distribution in ("wit_acps_identity", "wit_acps_amp", "wit_acps_task_runtime"):
@@ -718,19 +719,23 @@ def test_aip_port_reuse_requires_endpoint_domain_and_is_frozen(monkeypatch):
             Settings.from_env()
 
 
-def test_cli_port_sets_default_public_origin(monkeypatch):
+def test_cli_port_sets_default_public_origin(monkeypatch, tmp_path):
     import uvicorn
     from avatar import cli
     from avatar.core.config import public_url
 
     monkeypatch.setenv('AVATAR_PORT', '18080')
     monkeypatch.delenv('AVATAR_PUBLIC_URL', raising=False)
-    monkeypatch.setattr(sys, 'argv', ['avatar-platform', '--port', '19000'])
+    config = tmp_path / 'custom.yaml'
+    config.write_text('app: {iconify_host: icons.example.test}\n')
+    monkeypatch.setenv('AVATAR_CONFIG_FILE', '')
+    monkeypatch.setattr(sys, 'argv', ['avatar-platform', '--port', '19000', '--config', str(config)])
     listen = {}
     monkeypatch.setattr(uvicorn, 'run', lambda app, **options: listen.update(options))
     cli.main()
     assert listen['port'] == 19000
     assert public_url() == 'http://127.0.0.1:19000'
+    assert os.environ['AVATAR_CONFIG_FILE'] == str(config)
 
 
 def test_amp_kafka_shared_connection_and_strict_ack(monkeypatch):
@@ -2219,3 +2224,126 @@ def test_ops_login_history_and_system_http_permissions(context, tmp_path):
             assert admin.get(route).status_code == 200
             assert user.get(route).status_code == 403
         assert user.post('/aip/rpc', json={}).status_code == 403
+
+
+def test_yaml_config_rejects_unknown_keys_secrets_and_missing_explicit_file(tmp_path, monkeypatch):
+    from avatar.core.yaml_config import load_yaml_config
+
+    config = tmp_path / 'config.yaml'
+    monkeypatch.setenv('AVATAR_CONFIG_FILE', str(config))
+    with pytest.raises(FileNotFoundError):
+        load_yaml_config()
+    for body, message in (
+        ('- invalid', '键值映射'),
+        ('aip: {domain_por: 443}', 'domain_por'),
+        ('oidc: {client_secret: do-not-print}', '凭据与数据库 DSN'),
+        ('app: {trusted_proxies: [1]}', 'trusted_proxies'),
+    ):
+        config.write_text(body)
+        with pytest.raises(ValueError, match=message) as error:
+            load_yaml_config()
+        assert 'do-not-print' not in str(error.value)
+
+
+
+def test_yaml_config_loads_all_categories_and_respects_env_override(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from avatar.core.config import Settings, aip_public_url, public_url
+    from avatar.core import postgres
+    from avatar.core.yaml_config import config_fields, YamlConfigModel
+    from avatar.models.model_config import catalog
+    from avatar.models.model_network import model_allowlist
+    from avatar.protocols.identity.system import registration_urls
+    from avatar.sandbox.https_inputs import configured_resources
+
+    for _, name, _ in config_fields(YamlConfigModel(), explicit=False):
+        monkeypatch.delenv(name, raising=False)
+    config = tmp_path / 'config.yaml'
+    config.write_text("""
+app: {public_url: 'https://avatar.example.test', iconify_host: icons.example.test, enable_api_docs: true}
+database: {pool: {min_size: 2, max_size: 8, timeout: 3.5}}
+redis: {socket: redis/test.sock}
+kafka: {bootstrap: 'broker.example.test:9092', amp: {brokers: [], heartbeat_interval: 12}}
+oidc: {issuer: 'https://id.example.test/realm', client_id: platform-test}
+visitor: {enabled: true, oidc: {audiences: [test-client]}}
+wit: {registry_url: 'https://reg.example.test', ca_url: 'https://ca.example.test', registry_mtls_url: 'https://mtls.example.test'}
+aip: {web_app_base_domain: avatar.example.test, system: {port: 11000}}
+models:
+  https_allowlist: [model.example.test]
+  base_urls: {openai: 'https://api.example.test/v1'}
+  siliconflow_catalog_url: 'https://catalog.example.test/models'
+sandbox:
+  managed: true
+  pool: {max_warm: 7}
+  https_resources: {sample: 'https://assets.example.test/sample.csv'}
+""")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv('AVATAR_CONFIG_FILE', raising=False)
+    monkeypatch.setenv('DATABASE_URL', 'postgresql:///avatar_test')
+    settings = Settings.from_env()
+    assert public_url() == 'https://avatar.example.test'
+    assert aip_public_url() == 'https://127.0.0.1:11000/aip/rpc'
+    assert settings.enable_api_docs and settings.iconify_host == 'icons.example.test'
+    assert settings.redis_socket == 'redis/test.sock'
+    assert settings.kafka_bootstrap == 'broker.example.test:9092'
+    assert settings.amp_kafka_brokers == () and settings.amp_heartbeat_interval == 12
+    assert settings.oidc_client_id == 'platform-test' and settings.public_visitor_enabled
+    assert settings.visitor_oidc_audiences == ('test-client',)
+    assert settings.web_app_base_domain == 'avatar.example.test'
+    assert settings.siliconflow_catalog_url == 'https://catalog.example.test/models'
+    assert catalog()[0]['base_url'] == 'https://api.example.test/v1'
+    assert model_allowlist('https')
+    assert settings.sandbox_enabled and settings.sandbox_pool_max_warm == 7
+    assert configured_resources() == {'sample': 'https://assets.example.test/sample.csv'}
+    assert registration_urls('', '', '')['registry_url'] == 'https://reg.example.test'
+    pool = Mock()
+    monkeypatch.setattr(postgres, 'ConnectionPool', pool)
+    postgres.PostgresDatabase('postgresql:///avatar_test')
+    assert {key: pool.call_args.kwargs[key] for key in ('min_size', 'max_size', 'timeout')} == {
+        'min_size': 2, 'max_size': 8, 'timeout': 3.5,
+    }
+    monkeypatch.setenv('AVATAR_REDIS_SOCKET', '')
+    monkeypatch.setenv('AVATAR_KAFKA_BOOTSTRAP', '')
+    monkeypatch.setenv('AVATAR_TOWN_PUBLIC_ENABLED', '0')
+    overridden = Settings.from_env()
+    assert overridden.redis_socket == overridden.kafka_bootstrap == ''
+    assert not overridden.public_visitor_enabled
+    monkeypatch.setenv('AVATAR_CONFIG_FILE', '')
+    assert public_url().startswith('http://127.0.0.1:')
+
+def test_env_sh_loads_reloads_and_unsets_yaml_values(service_workspace):
+    workspace = service_workspace
+    env = {**workspace.env, 'PYTHONPATH': str(ROOT), 'AVATAR_PUBLIC_URL': 'https://override.example.test'}
+    for key in ('AVATAR_CONFIG_FILE', 'AVATAR_REDIS_SOCKET', 'AVATAR_KAFKA_MANAGED'):
+        env.pop(key, None)
+    (workspace.root / '.env').write_text('AVATAR_CONFIG_FILE=ops.yaml\nAVATAR_REDIS_SOCKET=\n')
+    config = workspace.root / 'ops.yaml'
+    config.write_text(
+        "app: {public_url: 'https://yaml.example.test'}\n"
+        "redis: {socket: redis/yaml.sock}\n"
+        "kafka: {managed: false, bootstrap: 'broker.example.test:9092'}\n"
+    )
+
+    def load(current, check=True):
+        result = subprocess.run(['bash', '-ec', 'source deploy/env.sh && env -0'], cwd=workspace.root,
+                                env=current, capture_output=True, timeout=15)
+        if not check:
+            return result
+        assert result.returncode == 0, result.stderr.decode()
+        return dict(line.split('=', 1) for line in result.stdout.decode().split(chr(0)) if line)
+
+    loaded = load(env)
+    assert loaded['AVATAR_CONFIG_FILE'] == str(config)
+    assert loaded['AVATAR_PUBLIC_URL'] == 'https://override.example.test'
+    assert loaded['AVATAR_REDIS_SOCKET'] == ''
+    assert loaded['AVATAR_KAFKA_MANAGED'] == '0'
+    assert loaded['AVATAR_KAFKA_BOOTSTRAP'] == 'broker.example.test:9092'
+    for component in ('kafka', 'redis'):
+        result = subprocess.run(['bash', f'{component}/service.sh', 'start'], cwd=workspace.root, env=env,
+                                capture_output=True, timeout=15)
+        assert result.returncode == 0, result.stderr.decode()
+    config.write_text('kafka: {managed: false}')
+    assert 'AVATAR_KAFKA_BOOTSTRAP' not in load(loaded)
+    config.write_text('kafka: [')
+    failure = load(loaded, check=False)
+    assert failure.returncode and 'YAML 配置格式无效' in failure.stderr.decode()

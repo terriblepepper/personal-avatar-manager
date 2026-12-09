@@ -3,6 +3,7 @@ set -euo pipefail
 cd -- "$(dirname -- "$(readlink -f -- "$0")")"
 umask 077
 source deploy/env.sh
+avatar_require_yaml
 python="${AVATAR_PYTHON:-$PWD/.venv/bin/python}"
 [[ -x "$python" ]] || { echo '缺少平台 Python，请先安装发布 wheel 或执行 uv sync --locked。' >&2; exit 1; }
 

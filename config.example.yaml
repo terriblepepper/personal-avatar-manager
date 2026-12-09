@@ -1,0 +1,193 @@
+# 常规部署配置。复制为 config.yaml，按部署修改并限制权限为 0600。
+# 数据库 DSN、密钥和宿主路径放在 .env。已设置的环境变量覆盖这里的值。
+app:
+  # 注册适配器模式开关
+  provider: 'demo'
+  # 对外 Web URL（空值回退 http://127.0.0.1:<AVATAR_PORT>）
+  public_url: ""
+  # 会话与访客 Cookie Secure 开关
+  secure_cookie: false
+  # /api/docs 与 /api/openapi.json 开关
+  enable_api_docs: false
+  # 可信反代 IP/CIDR 列表
+  trusted_proxies: []
+  # 运行归档与入站 JSON 日志保留天数（1–3650）
+  log_retention_days: 30
+  # 对话上下文保留最近消息条数
+  memory_recent_messages: 6
+  # 绘图图标服务域名
+  iconify_host: 'api.iconify.design'
+database:
+  pool:
+    # psycopg 连接池最小连接数
+    min_size: 1
+    # psycopg 连接池最大连接数
+    max_size: 10
+    # 连接借出超时秒数
+    timeout: 30.0
+redis:
+  # Redis Unix 套接字路径；设 "" 关闭
+  socket: 'redis/redis.sock'
+kafka:
+  # 是否托管启动本地 KRaft Kafka
+  managed: true
+  # Kafka bootstrap 地址；设 "" 关闭唤醒
+  bootstrap: '127.0.0.1:19092'
+  # 托管 Kafka broker 端口
+  port: 19092
+  # 托管 Kafka KRaft 控制器端口
+  controller_port: 19093
+  # 托管 Kafka Docker 镜像覆写
+  image: ""
+  amp:
+    # null 表示继承 kafka.bootstrap；显式 [] 表示禁用 AMP Kafka
+    brokers: null
+    # 心跳专用 Kafka broker（[] 复用 amp.brokers）
+    heartbeat_brokers: []
+    # 心跳周期（0 关闭，或 5–300 秒）
+    heartbeat_interval: 30.0
+    # 心跳本地日志轮转阈值字节
+    heartbeat_log_max_bytes: 10485760
+    # 心跳本地日志保留份数（0–100）
+    heartbeat_log_backups: 3
+oidc:
+  # Keycloak 统一认证总开关
+  enabled: false
+  # Keycloak OIDC Issuer URL
+  issuer: ""
+  # OIDC Client ID
+  client_id: 'personal-avatar'
+visitor:
+  # 公开访客访问开关（兼容旧 AVATAR_TOWN_PUBLIC_ENABLED）
+  enabled: false
+  # 匿名共享网关单分身并发（1–8，兼容旧 AVATAR_TOWN_GATEWAY_CONCURRENCY）
+  gateway_concurrency: 4
+  oidc:
+    # 访客令牌 Issuer URL（兼容旧 AVATAR_TOWN_OIDC_ISSUER）
+    issuer: ""
+    # 访客令牌 azp Client ID（兼容旧 AVATAR_TOWN_OIDC_CLIENT_ID）
+    client_id: ""
+    # 访客令牌允许受众列表（兼容旧 AVATAR_TOWN_OIDC_AUDIENCES）
+    audiences: []
+wit:
+  # Registry 服务 URL
+  registry_url: ""
+  # CA 服务 HTTPS URL
+  ca_url: ""
+  # Registry mTLS 服务 URL
+  registry_mtls_url: ""
+aip:
+  # 个人分身身份纯根域名
+  web_app_base_domain: ""
+  # 个人分身端点纯根域名
+  endpoint_base_domain: ""
+  # AIP 端口复用模式开关
+  port_reuse_enabled: false
+  # 域名复用共享监听端口
+  domain_port: 10443
+  # 域名复用公开端口
+  domain_public_port: 443
+  # 启用 PROXY protocol v1/v2 开关
+  proxy_protocol: false
+  system:
+    # 系统级 mTLS AIP 开关
+    aip_enabled: false
+    # 系统级 AIC 标识
+    aic: ""
+    # 系统 AIP 监听地址
+    host: '0.0.0.0'
+    # 系统 AIP 监听端口
+    port: 10000
+    # 系统 AIP 公开 URL（空值回退 https://127.0.0.1:<port>/aip/rpc）
+    public_url: ""
+    # 可选系统 AIP 域名 RPC URL
+    domain_url: ""
+    # 系统 ATR 自动注册轮询开关
+    atr_enabled: false
+    # ATR 轮询间隔秒数（代码下限 3600）
+    atr_poll_interval: 3600.0
+    # ATR 单次调用超时秒数
+    atr_call_timeout: 60.0
+  entity:
+    # 个人分身实体 mTLS AIP 总开关
+    aip_enabled: false
+    # 个人分身固定端口池起点
+    port_start: 10001
+    # 个人分身固定端口池终点
+    port_end: 10442
+models:
+  # 模型直连失败备用 HTTP/HTTPS 代理 URL
+  proxy: ""
+  # 模型 API 域名到 CDN DNS 别名映射
+  dns_aliases: {}
+  # 私网 HTTP 模型网关白名单
+  http_allowlist: []
+  # 私网 HTTPS 模型网关白名单
+  https_allowlist: []
+  # 硅基流动公开模型目录 URL
+  siliconflow_catalog_url: 'https://www.siliconflow.cn/models'
+  base_urls:
+    # OpenAI 基础 URL
+    openai: 'https://api.openai.com/v1'
+    # DeepSeek 基础 URL
+    deepseek: 'https://api.deepseek.com/v1'
+    # 通义千问基础 URL
+    qwen: 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+    # Moonshot 基础 URL
+    moonshot: 'https://api.moonshot.cn/v1'
+    # 智谱 GLM 基础 URL
+    glm: 'https://open.bigmodel.cn/api/paas/v4'
+    # 硅基流动基础 URL
+    siliconflow: 'https://api.siliconflow.cn/v1'
+    # OpenRouter 基础 URL
+    openrouter: 'https://openrouter.ai/api/v1'
+    # Anthropic 基础 URL
+    anthropic: 'https://api.anthropic.com/v1'
+    # Gemini 基础 URL
+    gemini: 'https://generativelanguage.googleapis.com/v1beta'
+sandbox:
+  # 是否本地托管 OpenSandbox 控制端
+  managed: false
+  # null 时由 managed or bool(url显式配置) 自动推导；布尔值显式覆写
+  enabled: null
+  # 离线准备控制端开关
+  offline: false
+  # 区分“未显式配置（""）”与“显式配置外/内网 URL”以正确触发 enabled 自动推导
+  url: ""
+  # 若设置须与 <AVATAR_DATA_DIR>/sandbox 一致
+  data_dir: null
+  # 沙箱容器镜像
+  image: 'avatar-sandbox:2.0'
+  # 是否经控制端代理访问数据面
+  use_server_proxy: false
+  # 出网策略（仅允许 deny）
+  network_policy: 'deny'
+  # 单容器 CPU 配额
+  cpu: '1'
+  # 单容器内存配额
+  memory: '512Mi'
+  # 单容器 PID 上限
+  pids_limit: 128
+  # 单次命令超时秒数
+  timeout: 60.0
+  # 容器就绪等待秒数
+  ready_timeout: 45.0
+  # 单次运行磁盘容量 MiB
+  storage_mib: 5120
+  # 总并发默认上限
+  concurrency: 4
+  # 单账户并发上限
+  per_user: 1
+  pool:
+    # 预热容器池开关
+    enabled: true
+    # 最小温池数量
+    min_warm: 2
+    # 最大温池数量
+    max_warm: 12
+    # 空闲轮换 TTL 秒数
+    idle_ttl: 600.0
+    # 扩缩容统计窗口秒数
+    scale_window: 300.0
+  # 沙箱授权只读 HTTPS 资源名称到 URL 映射
+  https_resources: {}

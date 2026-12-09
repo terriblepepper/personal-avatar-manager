@@ -63,14 +63,17 @@ class ApplicationServices:
     def create(cls, settings: Settings, provider=None, model_client=None, sandbox=None, *, dialogue_dispatch=None):
         database = Database(settings.data_dir, settings.database_url, schema=install_schema,
                             service_url=settings.database_service_url, verify_schema=verify_schema,
-                            existing_account=has_existing_account, audit=audit_profile_event)
+                            existing_account=has_existing_account, audit=audit_profile_event,
+                            pool_min=settings.pg_pool_min, pool_max=settings.pg_pool_max, pool_timeout=settings.pg_pool_timeout)
         database.initialize()
         try:
             bootstrap(database, settings.data_dir, initialize_profile=ProfileRepository.initial_draft)
             provider = provider or build_provider(settings.provider, settings, database)
-            vault = SecretVault(settings.data_dir, database)
+            vault = SecretVault(settings.data_dir, database, base_urls=settings.model_base_urls)
             model_client = model_client or ModelClient(
-                proxy=settings.model_proxy, resolver=ModelResolver(settings.model_dns_aliases))
+                proxy=settings.model_proxy, resolver=ModelResolver(settings.model_dns_aliases),
+                http_allowlist=settings.model_http_allowlist, https_allowlist=settings.model_https_allowlist,
+                catalog_url=settings.siliconflow_catalog_url)
             operations = OpsRepository(database)
             registration = RegistrationLifecycle(
                 database, provider, settings, setting=operations.setting,

@@ -1,7 +1,7 @@
 """目录参数补全：API 优先，官方公开目录次之，未知值不猜测；不向公共来源转发 Key。"""
 import asyncio
 import json
-import os
+from avatar.core.yaml_config import config_value
 import re
 import time
 import httpx
@@ -9,7 +9,8 @@ from avatar.models.model_network import pinned_request_url
 from fastapi import HTTPException
 from avatar.models.limits import limits
 
-SILICON_MODELS=os.getenv('AVATAR_SILICONFLOW_CATALOG_URL', 'https://www.siliconflow.cn/models')
+SILICON_MODELS = None
+_catalog_url = None
 EMBEDDINGS={
     'BAAI/bge-m3':(8192,1024,False),
     'BAAI/bge-large-zh-v1.5':(512,1024,False),
@@ -118,12 +119,13 @@ def parse_silicon_catalog(html):
     return rows
 
 
-async def silicon_catalog(client):
-    global _catalog
-    if _catalog[0]>time.monotonic():return _catalog[1]
+async def silicon_catalog(client, catalog_url=None):
+    global _catalog, _catalog_url
+    location = SILICON_MODELS or catalog_url or config_value('AVATAR_SILICONFLOW_CATALOG_URL', 'https://www.siliconflow.cn/models')
+    if _catalog_url == location and _catalog[0]>time.monotonic():return _catalog[1]
     try:
         async with asyncio.timeout(10):
-            url=httpx.URL(SILICON_MODELS)
+            url=httpx.URL(location)
             async with client.session(url, httpx.Timeout(8, connect=6)) as (addresses, session):
                 async with session.stream('GET',pinned_request_url(url, addresses),headers={'Host':url.netloc.decode()},extensions={'sni_hostname':url.host}) as response:
                     if response.status_code!=200:return {}
@@ -132,14 +134,15 @@ async def silicon_catalog(client):
                         raw.extend(part)
                         if len(raw)>4*1024*1024:return {}
         rows=parse_silicon_catalog(raw.decode())
-        if rows:_catalog=(time.monotonic()+3600,rows)
+        if rows:
+            _catalog, _catalog_url = (time.monotonic()+3600, rows), location
         return rows
     except (HTTPException,httpx.HTTPError,TimeoutError,ValueError):return {}
 
 
-async def enrich(client,config,items):
+async def enrich(client,config,items, catalog_url=None):
     official=config.get('provider')=='siliconflow' and httpx.URL(config['base_url']).host=='api.siliconflow.cn'
-    catalog=await silicon_catalog(client) if official else {}
+    catalog=await silicon_catalog(client, catalog_url or getattr(client, 'catalog_url', None)) if official else {}
     for identifier,item in items.items():
         sources=item['parameter_sources']
         for field in ('context_tokens','output_tokens','dimensions'):

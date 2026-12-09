@@ -10,20 +10,26 @@ from wit.acps.identity.acs import (
     validate_registry_acs,
 )
 from avatar.core.config import aip_public_url, application_version, public_url
+from avatar.core.yaml_config import config_environment
 from avatar.protocols.identity.acs import AcsInput, AcsProviderInput, AcsSkillInput, build_acs, endpoint_alt_names
 from avatar.protocols.transport.endpoints import classify_endpoint_mode, ordered_entity_endpoints
 
 SYSTEM_ENTITY_ID = "personal-avatar-manager-system"
 
 
-def registration_urls(registry_url, ca_url, mtls_url):
+def registration_urls(registry_url, ca_url, mtls_url, *, settings=None):
+    source = config_environment() if settings is None else {
+        'WIT_REGISTRY_URL': settings.wit_registry_url,
+        'WIT_CA_URL': settings.wit_ca_url,
+        'WIT_REGISTRY_MTLS_URL': settings.wit_registry_mtls_url,
+    }
     urls = {}
     for key, env, explicit, schemes in (
         ('registry_url', 'WIT_REGISTRY_URL', registry_url, ('https', 'http')),
         ('certificate_authority_url', 'WIT_CA_URL', ca_url, ('https',)),
         ('registry_entity_mtls_url', 'WIT_REGISTRY_MTLS_URL', mtls_url, ('https',)),
     ):
-        value = explicit or os.getenv(env, '')
+        value = explicit or os.environ.get(env, source.get(env, ''))
         parsed = urlsplit(value)
         if parsed.scheme not in schemes or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
             raise ValueError(f'请配置有效的 {env}')

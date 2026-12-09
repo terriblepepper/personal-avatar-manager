@@ -16,6 +16,8 @@ def pytest_configure(config):
     run=TestRun('pytest');path=run.__enter__()
     config._avatar_test_run=run
     config._avatar_old_data_dir=os.environ.get('AVATAR_DATA_DIR')
+    config._avatar_old_config_file=os.environ.get('AVATAR_CONFIG_FILE')
+    os.environ['AVATAR_CONFIG_FILE'] = ''
     config._avatar_old_term=signal.getsignal(signal.SIGTERM)
     config.option.basetemp=str(path/'tmp')
     os.environ['AVATAR_DATA_DIR']=str(path/'default-app')
@@ -40,6 +42,11 @@ def pytest_unconfigure(config):
         original=config._avatar_old_data_dir
         if original is None:os.environ.pop('AVATAR_DATA_DIR',None)
         else:os.environ['AVATAR_DATA_DIR']=original
+        original_config = config._avatar_old_config_file
+        if original_config is None:
+            os.environ.pop('AVATAR_CONFIG_FILE', None)
+        else:
+            os.environ['AVATAR_CONFIG_FILE'] = original_config
         signal.signal(signal.SIGTERM,config._avatar_old_term)
 
 

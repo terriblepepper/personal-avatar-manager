@@ -9,6 +9,7 @@ case "$action" in
 esac
 cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
 source deploy/env.sh
+avatar_require_yaml
 if [[ "$action" == start && "${AVATAR_REDIS_SOCKET-redis/redis.sock}" != redis/redis.sock ]]; then exit 0; fi
 cd redis
 if [[ "$action" == start ]]; then
