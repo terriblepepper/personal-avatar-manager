@@ -125,7 +125,7 @@ def test_registered_acs_requires_san_for_every_endpoint(tmp_path):
     identity = Identity(system_identity_paths(tmp_path), new_aic(1), issue('Test CA'), SYSTEM_ENTITY_ID)
     domain = 'https://aip.example.test/aip/rpc'
     candidate = build_system_acs('https://platform.example.test', identity.url, domain)
-    assert [ep['url'] for ep in candidate['endPoints']] == [domain, identity.url]
+    assert [ep['url'] for ep in candidate['endPoints']] == [identity.url, domain]
     assert candidate['certificate']['altNames'] == {
         'dns': ['aip.example.test', 'platform.example.test'], 'ip': ['127.0.0.1'],
     }

@@ -21,7 +21,7 @@ from avatar.protocols.identity import document as identity_document
 from avatar.protocols.identity.document import (
     wit_candidate_config, sync_component_acs, plain_json, publish_identity_document, validate_advertised_endpoints,
 )
-from avatar.protocols.transport.endpoints import entity_endpoints,entity_oidc_identity
+from avatar.protocols.transport.endpoints import classify_endpoint_mode, entity_endpoints, entity_oidc_identity
 from avatar.contracts.profile_fields import public_profile
 from avatar.protocols.registration.demo import DemoRegistrationProvider
 
@@ -174,8 +174,11 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
         if original.get('entityMeta',{}).get('environment') in ('demo','production'):
             original={**original,'entityMeta':{**original['entityMeta'],'environment':'1.0.0'}}
         if original != candidate and state.get('registration_id') and state.get('phase') in ('pending_review', 'approved', 'active'):
-            # Resume a submitted pre-upgrade IP-only attempt with its frozen identity.
-            fixed = candidate['endPoints'][-1:]
+            # Once submitted, finish with the same frozen order or legacy IP-only ACS.
+            if (same_endpoint_identity(original, candidate)
+                    and original == {**candidate, 'endPoints': original['endPoints']}):
+                return paths, config
+            fixed = [ep for ep in candidate['endPoints'] if classify_endpoint_mode(ep['url']) == 'ip_port']
             old_sans = endpoint_alt_names(ep['url'] for ep in fixed)
             compatible = {**candidate, 'endPoints': fixed, 'certificate': {**candidate['certificate'], 'altNames': old_sans}}
             if original == compatible:
@@ -207,7 +210,8 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
             if web_app_url and document.get('webAppUrl') != web_app_url:
                 raise RegistrationFailure('Registry 正式 ACS 中的 Web App URL 与审核快照不一致',phase='identity_verification')
             candidate = await run_blocking(identity_document.registration_candidate, config)
-            if not same_endpoint_identity(document, candidate):
+            if (document.get('endPoints') != candidate.get('endPoints')
+                    or not same_endpoint_identity(document, candidate)):
                 raise RegistrationFailure('Registry 正式 ACS 中的端点或 SAN 与申请不一致', phase='identity_verification')
             await run_blocking(publish_identity_document,paths.acs,document,result.aic,user_id)
             async with blocking_context(wit_candidate_config(config)) as input_config:

@@ -118,6 +118,11 @@ def entity_endpoint(settings,user_id,*,db,allocate=True,existing_only=False):
     return {'url':entity_url(host,port),'transport':'JSONRPC','security':[{'mtls':[]}]}
 
 
+def ordered_entity_endpoints(fixed, domain=None):
+    # Keep ACS ordering independent of which ports this deployment listens on.
+    return [fixed, domain] if domain is not None else [fixed]
+
+
 def entity_endpoints(settings, user_id, *, db, allocate=True, existing_only=False, web_app_url='', require_dual=False):
     if not settings.entity_aip_enabled:
         if require_dual:
@@ -139,8 +144,8 @@ def entity_endpoints(settings, user_id, *, db, allocate=True, existing_only=Fals
         if require_dual:
             raise RegistrationFailure('注册双端点身份前请先配置个人分身固定端口')
         return []
-    endpoints = [{'url': domain, 'transport': 'JSONRPC', 'security': [{'mtls': []}]}] if domain else []
-    return [*endpoints, fixed]
+    domain_endpoint = {**fixed, 'url': domain} if domain else None
+    return ordered_entity_endpoints(fixed, domain_endpoint)
 
 
 def registered_oidc_matches(settings, user_id, metadata, *, db):
