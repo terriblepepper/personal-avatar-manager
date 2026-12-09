@@ -1,4 +1,4 @@
-# 模块说明：模型完整请求：统一平台协议、返回值与错误，固定验证后的公网 IP 并保留原 TLS 身份。
+# 模块说明：模型完整请求：统一平台协议、返回值与错误，固定验证后的上游 IP 并保留原 TLS 身份。
 """Provider-neutral text generation over OpenAI, Anthropic and Gemini APIs."""
 import asyncio
 from contextlib import aclosing
@@ -6,8 +6,10 @@ from contextvars import ContextVar
 from dataclasses import replace
 from fastapi import HTTPException
 from avatar.core.http_pool import HttpTransportPool
-from avatar.core.network import address, is_public, resolve_public, resolve_public_all
-from avatar.models.model_network import DirectFirstTransport, ModelResolver, PinnedDirectTransport, http_allowlist, resolve_model_http
+from avatar.core.network import resolve_addresses, resolve_public
+from avatar.models.model_network import (
+    DirectFirstTransport, ModelResolver, PinnedDirectTransport, model_allowlist, validate_model_addresses,
+)
 from avatar.models.codec import ModelResult, build_request, parse_response, tokens
 from avatar.models.limits import generation_deadline, generation_http_timeout, response_limit
 from avatar.models.model_stream import stream_response
@@ -31,7 +33,7 @@ def accumulate_usage(total, usage):
 
 
 # 职责：提供多平台完整与流式文本生成的统一客户端。
-# 输入：可注入 transport 进行隔离测试，resolver 验证公网地址，proxy 仅使用显式配置。
+# 输入：可注入 transport 进行隔离测试，resolver 提供候选地址，proxy 仅使用显式配置。
 # 结果与约束：HTTPS、DNS 固定、原 Host/SNI、大小和超时限制共同保护请求；关闭环境代理与自动重定向。
 class ModelClient:
     # 职责：保存模型传输、DNS 解析器和可选代理配置。
@@ -45,7 +47,7 @@ class ModelClient:
                 raise ValueError("AVATAR_MODEL_PROXY 必须为 HTTP/HTTPS 代理地址")
         self.transport, self.resolver, self.proxy = transport, resolver, proxy
         self.http_pool = HttpTransportPool()
-        self.http_allowlist = http_allowlist()
+        self.allowlists = {scheme: model_allowlist(scheme) for scheme in ('http', 'https')}
 
     def validate_endpoint(self,url):
         if url.scheme not in ('http','https'):
@@ -68,24 +70,21 @@ class ModelClient:
         self.validate_endpoint(url)
         port = url.port or (443 if url.scheme == 'https' else 80)
         try:
-            if url.scheme == 'http':
-                ips = await resolve_model_http(url.host, port, self.http_allowlist)
+            if url.scheme == 'http' or self.resolver is resolve_public:
+                ips = await resolve_addresses(url.host, port)
             elif hasattr(self.resolver, 'candidates'):
                 ips = await self.resolver.candidates(url.host, port)
-            elif self.resolver is resolve_public:
-                ips = await resolve_public_all(url.host, port)
             else:
                 ips = [await self.resolver(url.host, port)]
         except HTTPException as error:
             if error.status_code == 502:
                 raise transport_error(502, error.detail) from None
             raise
-        if url.scheme == 'https' and not all(is_public(address(ip)) for ip in ips):
-            raise HTTPException(422, '模型 HTTPS 地址必须指向公网服务')
+        public_only = validate_model_addresses(url, port, ips, self.allowlists[url.scheme])
         if self.transport is not None:
             return tuple(ips), self.transport
-        # HTTPS proxies CONNECT to a pinned IP. A forwarding HTTP proxy may resolve Host again.
-        if self.proxy and url.scheme == 'https':
+        # Only public HTTPS uses proxy CONNECT. Keep approved private endpoints on the local route.
+        if self.proxy and url.scheme == 'https' and public_only:
             transport = DirectFirstTransport(ips, url.host, self.proxy)
         else:
             transport = PinnedDirectTransport(ips, url.host)
@@ -169,7 +168,7 @@ class ModelClient:
         except TimeoutError as error:
             raise contextual(transport_failure(error,total_timeout=generation_deadline(config)),config) from None
 
-    # 职责：执行固定公网 IP 的 HTTPS 模型请求并解析完整回答。
+    # 职责：执行固定已校验 IP 的模型请求并解析完整回答。
     # 输入：参数为 build_request 所需上下文；DNS 返回值在发起请求前校验。
     # 结果与约束：保留原 Host/SNI，不跟随重定向、不继承代理；响应按输出预算限制为 2–64 MiB，连接与读超时分别设置，错误映射为脱敏 HTTPException。
     async def _generate(self, config, api_key, system, history, message):

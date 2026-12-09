@@ -283,35 +283,55 @@ def test_native_tool_html_response_and_idle_budgets_use_the_same_policy():
         assert generation_deadline(config) == generation_http_timeout(config).read == 600
 
 
-def test_http_model_addresses_require_explicit_private_allowlist(monkeypatch):
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_model_addresses_require_explicit_private_allowlist(monkeypatch, scheme):
     import socket
-    from avatar.models.model_network import PinnedDirectTransport
+    from avatar.models.model_network import ModelResolver, PinnedDirectTransport, pinned_request_url
 
     async def check():
-        monkeypatch.delenv('AVATAR_MODEL_HTTP_ALLOWLIST', raising=False)
-        target = httpx.URL('http://gateway.example:8081/v1')
-        addresses = ['192.168.82.7', '8.8.8.8']
-        monkeypatch.setattr(socket, 'getaddrinfo', lambda *args, **kwargs: [
-            (socket.AF_INET, socket.SOCK_STREAM, 6, '', (ip, 8081)) for ip in addresses])
-        with pytest.raises(HTTPException, match='422'):
-            await ModelClient().connection(target)
-        for rule in ('gateway.example:8081', '192.168.82.0/24:8081', '192.168.82.7'):
-            monkeypatch.setenv('AVATAR_MODEL_HTTP_ALLOWLIST', rule)
-            client = ModelClient(proxy='http://proxy.example')
+        allowlist = f"AVATAR_MODEL_{scheme.upper()}_ALLOWLIST"
+        other = "AVATAR_MODEL_HTTP_ALLOWLIST" if scheme == "https" else "AVATAR_MODEL_HTTPS_ALLOWLIST"
+        monkeypatch.delenv(allowlist, raising=False)
+        monkeypatch.setenv(other, "gateway.example:8081")
+        target = httpx.URL(f"{scheme}://gateway.example:8081/llm-gw/v1/models")
+        addresses = ["192.168.82.7", "8.8.8.8"]
+
+        def lookup(host, port, **kwargs):
+            assert host == ("edge.example" if scheme == "https" else target.host)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, port)) for ip in addresses]
+
+        monkeypatch.setattr(socket, "getaddrinfo", lookup)
+        resolver = ModelResolver({"gateway.example": "edge.example"})
+        with pytest.raises(HTTPException, match="422"):
+            await ModelClient(resolver=resolver).connection(target)
+        rules = ("GATEWAY.example:8081",)
+        if scheme == "http":
+            rules += ("192.168.82.0/24:8081", "192.168.82.7")
+        for rule in rules:
+            monkeypatch.setenv(allowlist, rule)
+            client = ModelClient(resolver=resolver, proxy="http://proxy.example")
             ips, transport = await client._connection(target)
             try:
                 assert ips == tuple(addresses)
                 assert isinstance(transport, PinnedDirectTransport)
+                pinned = pinned_request_url(target, ips)
+                assert pinned.host == "model-gateway.invalid"
+                assert pinned.path == target.path
             finally:
                 await transport.aclose()
-        monkeypatch.setenv('AVATAR_MODEL_HTTP_ALLOWLIST', 'gateway.example:8082')
-        with pytest.raises(HTTPException):
-            await ModelClient().connection(target)
-        monkeypatch.setenv('AVATAR_MODEL_HTTP_ALLOWLIST', 'gateway.example')
-        for special in ('127.0.0.1','169.254.0.1','0.0.0.0','224.0.0.1','::1','::ffff:127.0.0.1','100.64.0.1'):
-            addresses[:] = ['8.8.8.8', special]
-            with pytest.raises(HTTPException):
-                await ModelClient().connection(target)
+        for wrong_rule in ("edge.example:8081", "gateway.example:8082"):
+            monkeypatch.setenv(allowlist, wrong_rule)
+            with pytest.raises(HTTPException, match="422"):
+                await ModelClient(resolver=resolver).connection(target)
+        if scheme == "https":
+            monkeypatch.setenv(allowlist, "192.168.82.0/24")
+            with pytest.raises(ValueError, match=allowlist):
+                ModelClient()
+        monkeypatch.setenv(allowlist, "gateway.example")
+        for special in ("127.0.0.1", "169.254.0.1", "0.0.0.0", "224.0.0.1", "::1", "::ffff:127.0.0.1", "100.64.0.1"):
+            addresses[:] = ["8.8.8.8", special]
+            with pytest.raises(HTTPException, match="422"):
+                await ModelClient(resolver=resolver).connection(target)
     asyncio.run(check())
 
 

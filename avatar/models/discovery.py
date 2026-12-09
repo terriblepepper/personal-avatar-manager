@@ -9,7 +9,7 @@ from avatar.models.diagnostics import check_response, provider_error, connection
 from avatar.models.metadata import LABELS, describe, dimension, enrich
 
 
-# 职责：沿用模型客户端的公网 DNS 校验、固定 IP、原 Host/SNI 及显式代理，不允许重定向携带 Key。
+# 职责：沿用模型客户端的DNS 地址校验、固定 IP、原 Host/SNI 及显式代理，不允许重定向携带 Key。
 # 输入：config/Key 来自本人输入或同一目标的已保存配置，client 为应用统一模型客户端。
 # 结果与约束：GET 目录总超时 20 秒、最多十页/2000 项/4 MiB，不记录凭据或生成计费请求。
 async def discover(client,config,key):
