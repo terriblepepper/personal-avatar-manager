@@ -354,7 +354,7 @@ def usage_event(result, config):
 
 # 职责：请求上游模型并解析为平台无关的可见事件。
 # 输入：model 提供请求构建、解析器及传输；其余参数为已审核模型上下文。
-# 结果与约束：HTTPS 固定公网 IP 并保留原 Host/SNI，输出连接/生成状态、文本与用量；过滤思考内容，完整 JSON 一次输出，缺终止标记拒绝作为成功结果。
+# 结果与约束：固定已校验的 IP 并保留原 Host/SNI，输出连接/生成状态、文本与用量；过滤思考内容，完整 JSON 一次输出，缺终止标记拒绝作为成功结果。
 async def _stream_once(model, config, api_key, system, history, message, collect, exchange, report_stream):
     fmt, endpoint, headers, body = model.build_request(config, api_key, system, history, message, streaming=True)
     exchange.start(fmt,body)

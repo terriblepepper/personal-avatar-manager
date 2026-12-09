@@ -19,17 +19,18 @@ _HOST = re.compile(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*'
 
 
 def pinned_request_url(url, addresses):
-    # Private HTTP connects via PinnedDirectTransport. Keep its IP out of httpx URL logs.
+    # Private endpoints use PinnedDirectTransport. Keep internal IPs out of httpx URL logs.
     target = addresses[0]
-    if url.scheme == 'http' and not is_public(address(target)):
+    if not is_public(address(target)):
         target = 'model-gateway.invalid'
     return url.copy_with(host=target)
 
 
-def http_allowlist():
-    """Parse exact DNS names and IP networks, optionally restricted to a port."""
+def model_allowlist(scheme):
+    """HTTPS accepts exact DNS names. HTTP also accepts IP networks."""
+    name = f'AVATAR_MODEL_{scheme.upper()}_ALLOWLIST'
     rules = []
-    for raw in os.getenv('AVATAR_MODEL_HTTP_ALLOWLIST', '').split(','):
+    for raw in os.getenv(name, '').split(','):
         value = raw.strip().lower()
         if not value:
             continue
@@ -53,36 +54,40 @@ def http_allowlist():
                 target = target.rstrip('.')
                 if not _HOST.fullmatch(target):
                     raise ValueError from None
+            if scheme == 'https' and not isinstance(target, str):
+                raise ValueError
             rules.append((target, port))
         except ValueError:
-            raise ValueError('AVATAR_MODEL_HTTP_ALLOWLIST 含无效的主机、网段或端口') from None
+            allowed = '域名或端口' if scheme == 'https' else '主机、网段或端口'
+            raise ValueError(f'{name} 含无效的{allowed}') from None
     return tuple(rules)
 
 
-async def resolve_model_http(host, port, rules):
-    ips = await resolve_addresses(host, port)
-    host = host.rstrip('.').lower()
+def validate_model_addresses(url, port, ips, rules):
+    host = url.host.rstrip('.').lower()
+    public_only = True
     for value in ips:
         ip = address(value)
         if is_public(ip):
             continue
+        public_only = False
         if any(ip in net for net in _PRIVATE_RANGES) and any(
                 (allowed_port is None or allowed_port == port) and
                 (host == target if isinstance(target, str) else ip in target)
                 for target, allowed_port in rules):
             continue
-        raise HTTPException(422, '模型 HTTP 地址受限，请核对运维网关白名单')
-    return ips
+        raise HTTPException(422, f'模型 {url.scheme.upper()} 地址受限，请核对运维网关白名单')
+    return public_only
 
 
-# 职责：支持运维配置 DNS 别名的公网解析器。
+# 职责：支持运维配置的模型 DNS 别名。
 # 输入：别名只替代查询域名，不改变请求 URL、Host、TLS SNI 或证书验证对象。
-# 结果与约束：仍执行公网检查，不硬编码目标 IP，也不在此建立代理连接。
+# 结果与约束：连接前由模型客户端校验所有候选地址，不在此建立代理连接。
 class ModelResolver:
     """Operator-configured DNS alias; HTTP identity always remains the API host.
 
     An alias changes only DNS lookup, never Host, TLS verification or API URLs.
-    Public IP checks still apply; no IP is hardcoded and no proxy is used here.
+    ModelClient validates every candidate against its endpoint policy.
     """
     # 职责：校验并规范化运维配置的域名别名映射。
     # 输入：aliases 为可选域名到域名的字典，不接受地址、路径或其他对象类型。
@@ -104,5 +109,5 @@ class ModelResolver:
     async def __call__(self, host, port):
         return await resolve_public(self.aliases.get(host.rstrip('.').lower(), host), port)
 
-    async def candidates(self,host,port):
-        return await resolve_public_all(self.aliases.get(host.rstrip('.').lower(),host),port)
+    async def candidates(self, host, port):
+        return await resolve_addresses(self.aliases.get(host.rstrip('.').lower(), host), port)

@@ -8,7 +8,7 @@ from avatar.models.effort import Effort
 
 # 职责：定义用户独立保存的模型平台及凭据配置。
 # 输入：支持预设平台、自定义格式和模型 ID，API Key 使用 SecretStr 包装，max_tokens 限制输出预算。
-# 结果与约束：禁止未知字段，Key 不直接公开；字段校验不代替公网 DNS 检查或上游可用性验证。
+# 结果与约束：禁止未知字段，Key 不直接公开；字段校验不代替DNS 地址检查或上游可用性验证。
 class ModelConfigInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     provider: Literal["openai", "deepseek", "qwen", "moonshot", "glm", "siliconflow", "openrouter", "anthropic", "gemini", "custom"] = "openai"
