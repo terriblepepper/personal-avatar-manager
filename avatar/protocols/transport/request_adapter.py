@@ -143,9 +143,15 @@ class AipRequestAdapter:
         self.streams += int(stream)
         try:
             async with asyncio.timeout(self.stream_timeout if stream else self.request_timeout):
-                if any(name == b'content-length' and int(value) > self.max_body_bytes
-                       for name, value in scope['headers']):
-                    return await reject(send, 413)
+                limit = str(self.max_body_bytes).encode('ascii')
+                for name, value in scope['headers']:
+                    if name != b'content-length':
+                        continue
+                    if not value.isdigit():
+                        return await reject(send, 400)
+                    digits = value.lstrip(b'0')
+                    if (len(digits), digits) > (len(limit), limit):
+                        return await reject(send, 413)
                 body = bytearray()
                 while True:
                     event = await receive()
@@ -183,11 +189,11 @@ class AipRequestAdapter:
         endpoint = adapted.route.partner_endpoint
         host = adapted.route.domain
         entity, peer = adapted.entity, adapted.peer
+        sni = adapted.sni
+        if isinstance(endpoint, BaseDirectPartnerComponent) and host != entity.hostname.lower():
+            # The original Host and SNI were checked against the signed route. WIT accepts one logical Host per entity.
+            scope = {**scope, 'headers': [(name, entity.hostname.encode('ascii') if name == b'host' else value)
+                                          for name, value in scope['headers']]}
+            sni = None
         with use_local_entity(entity):
-            if (isinstance(endpoint, BaseDirectPartnerComponent)
-                    and (':' in host or host != entity.hostname.lower() or host != endpoint.server_name.lower())):
-                # The public WIT entry accepts one authority and splits bracketed IPv6 at the first colon.
-                # By this point this request is pinned to an alternate signed endpoint of the same identity.
-                return await endpoint._asgi_app(scope, receive, send, peer=peer, peer_aic=peer.aic)
-            return await endpoint.deliver_asgi(scope, receive, send, entity=entity, peer=peer,
-                                               tls_server_name=adapted.sni)
+            return await endpoint.deliver_asgi(scope, receive, send, entity=entity, peer=peer, tls_server_name=sni)

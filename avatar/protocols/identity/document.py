@@ -125,7 +125,11 @@ class LocalEntityDirectory:
                 trust_bundle=client['trust'],acs_fingerprint=fingerprint,
                 server_certificate=server['certificate'],server_private_key=server['private_key'],acs=document)
             validate_advertised_endpoints(material, endpoints)
-            return LocalEntity(aic=aic,material=material,generation=state['identity_generation'],hostname=urlsplit(endpoint).hostname)
+            hostname = urlsplit(endpoint).hostname
+            if ':' in hostname:
+                # WIT 3.3 splits Host at the first colon. The actual IPv6 authority stays in the verified ACS.
+                hostname = 'ipv6.aip.invalid'
+            return LocalEntity(aic=aic,material=material,generation=state['identity_generation'],hostname=hostname)
         finally:os.close(descriptor)
 
 

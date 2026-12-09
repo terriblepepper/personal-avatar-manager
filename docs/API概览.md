@@ -103,7 +103,7 @@
 **管理后台**
 
 - `GET /api/admin/overview` 返回账户、分身、待审和失败创建任务的计数。
-- `GET /api/admin/settings` 返回平台 URL、注册模式及环境信息。
+- `GET /api/admin/settings` 返回平台 URL、注册模式及环境信息。顶层只读字段 `aip_mode`、`aip_domain_port`、`aip_domain_public_port` 分别表示启动模式、共享监听端口和域名公开端口。
   - `environment` 为本次启动的环境快照，包括注册适配器与模式、配置的通信地址和端口、框架版本及手册路径。
 - `GET|PUT|DELETE /api/admin/model-defaults/{kind}` 与 `POST /api/admin/model-defaults/{kind}/options` 管理平台默认模型。`kind` 为 `llm` 或 `embedding`。保存与目录查询采用对应的个人模型输入字段，修改要求管理员会话和 CSRF。保存先验证模型可用性，配置摘要仅返回密钥是否已配置。
 - `GET /api/admin/agents/operations?search=&offset=0` 每页返回最多 10 个分身及其最新适用身份任务，并附端口池状态。`GET /api/admin/agents/{user_id}/detail` 返回单个分身的完整管理视图。
@@ -112,7 +112,7 @@
 - `POST /api/admin/reviews/{submission_id}`
 - `POST /api/admin/jobs/{job_id}/retry`
 - `POST /api/admin/agents/{user_id}/health`、`POST /api/admin/agents/{user_id}/renew`
-- `PUT /api/admin/settings`
+- `PUT /api/admin/settings` 保存五项可编辑配置。提交 `aip_mode`、`aip_domain_port` 或 `aip_domain_public_port` 返回 HTTP 422。
 
 ## 会话文件与工具（`chat_file_routes.py`，前缀 `/api/conversations`）
 

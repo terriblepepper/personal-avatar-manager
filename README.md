@@ -77,7 +77,8 @@ agent.install(AvatarPlatformComponent(serve_http=False), required=True)
 | 健康检查 | `GET /api/health` | 启动脚本用它判断是否就绪 |
 | 接口文档 | `/api/docs`、`/api/openapi.json` | 设置 `AVATAR_ENABLE_API_DOCS=1` 并重启后开启 |
 | 管理 RPC | `$AVATAR_SYSTEM_AIP_PUBLIC_URL` | 系统级 AIP，供外部智能体调用 |
-| 个人分身 RPC | `https://<host>:10001..15000/aip/rpc` | 每个分身独占一个端口，路径固定 |
+| 个人分身固定端口 RPC | `https://<IP>:<固定端口>/aip/rpc` | 默认端口池 10001–10442，每个分身保留一个端口 |
+| 个人分身域名 RPC | `https://<分身域名>/aip/rpc` | 默认公开端口 443，共享监听端口 10443，由 `AVATAR_AIP_MODE` 选择启用的入口 |
 
 HTTP 中间件会做同源 Origin 校验、按路径的请求体大小限额，并下发 CSP / X-Frame-Options / nosniff 等安全头。
 
