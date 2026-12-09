@@ -33,7 +33,7 @@ from avatar.protocols.identity.web_app import web_app_host
 from avatar.protocols.registration.entity import certificate_projection, entity_identity_paths
 from avatar.protocols.registration.maintenance import maintain_registered
 from avatar.protocols.transport.certificates import registration_component
-from avatar.protocols.transport.endpoints import classify_endpoint_mode, domain_endpoint_url, entity_url
+from avatar.protocols.transport.endpoints import classify_endpoint_mode, domain_endpoint_url, entity_url, ordered_entity_endpoints
 from avatar.protocols.transport.ready import RegistryReadyTransport
 
 
@@ -100,7 +100,7 @@ def make_candidate(settings, row, config):
             or fixed[0]['url'] != entity_url(configured_host, port)):
         raise UpgradeError('The current ACS does not match the reserved fixed endpoint')
     domain_endpoint = {**fixed[0], 'url': domain_endpoint_url(domain, settings.aip_domain_public_port)}
-    expected = [domain_endpoint, fixed[0]]
+    expected = ordered_entity_endpoints(settings.aip_mode, fixed[0], domain_endpoint)
     certificate = dict(original['certificate'], altNames=endpoint_alt_names(ep['url'] for ep in expected))
     replacement = {**original, 'endPoints': expected, 'certificate': certificate}
     validate_registration_candidate_acs(replacement)
@@ -322,7 +322,7 @@ async def roll_over(settings, connection, row, backup):
             if (current['endPoints'] == expected['endPoints']
                     and current['certificate']['altNames'] == expected['certificate']['altNames']):
                 LocalEntityDirectory.load(current_config, old)
-                return 'already dual'
+                return 'already matches the registered endpoint priority'
     old_root = previous if previous.exists() else paths.root
     old_config = configuration(settings, old_root)
     if identity_json(old_config.paths.acs_path).get('aic') != old:
@@ -396,7 +396,8 @@ async def run(args, dsn):
                     LocalEntityDirectory.load(config, row['aic'])
                     stable_trust_bundle(config, paths.root)
                     candidate = make_candidate(settings, row, config)
-                    print(f"eligible port {row['port']}; {len(candidate['endPoints'])} endpoints")
+                    primary = classify_endpoint_mode(candidate['endPoints'][0]['url'])
+                    print(f"eligible port {row['port']}; {len(candidate['endPoints'])} endpoints; preferred {primary}")
             return
         ensure_stopped()
         backup = args.backup_dir

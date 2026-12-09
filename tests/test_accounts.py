@@ -446,7 +446,7 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     generated = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'})
     assert generated.json()['document']['webAppUrl'] == 'lc.avatars.example.test'
     assert [ep['url'] for ep in generated.json()['document']['endPoints']] == [
-        'https://lc.avatars.example.test/aip/rpc', f'https://127.0.0.1:{settings.entity_aip_port}/aip/rpc',
+        f'https://127.0.0.1:{settings.entity_aip_port}/aip/rpc', 'https://lc.avatars.example.test/aip/rpc',
     ]
     english = user.post('/api/me/acs/preview', json={**payload, 'profile_name': "Ada Lovelace"})
     assert english.json()['document']['webAppUrl'] == 'ada-lovelace.avatars.example.test'
@@ -494,7 +494,13 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
                               draft['acs_input'], database=service.database, web_app_url=domain)
     assert formal['webAppUrl'] == 'https://' + domain
     assert formal['endPoints'] == draft['acs_document']['endPoints']
-    assert [ep['url'] for ep in formal['endPoints']] == [f'https://{domain}/aip/rpc', first[0]['url']]
+    assert [ep['url'] for ep in formal['endPoints']] == [first[0]['url'], f'https://{domain}/aip/rpc']
+    for mode in ('domain', 'dual'):
+        alternate = direct_candidate(replace(settings, aip_mode=mode), uid,
+                                     {**PROFILE, 'organization': 'Example University'},
+                                     draft['acs_input'], database=service.database, web_app_url=domain)
+        assert alternate['endPoints'] == formal['endPoints'][::-1]
+        assert service.identity_registration.same_endpoint_identity(formal, alternate)
     assert formal['certificate']['altNames'] == {'dns': [domain], 'ip': ['127.0.0.1']}
     from avatar.contracts.registration import RegistrationFailure
     with pytest.raises(RegistrationFailure, match='根域名'):
