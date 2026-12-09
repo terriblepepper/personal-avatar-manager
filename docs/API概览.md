@@ -1,7 +1,7 @@
 # HTTP 接口概览
 
 本文按模块列出平台对浏览器暴露的全部 HTTP 接口，帮助前端与外部集成快速定位入口。
-运维在私有环境设置 `AVATAR_ENABLE_API_DOCS=1` 并重启后，可从 `/api/openapi.json` 获取完整定义，在 `/api/docs` 交互查看。生产默认关闭这两个入口。
+运维在 config.yaml 设置 `app.enable_api_docs: true` 并重启后，可从 `/api/openapi.json` 获取完整定义，在 `/api/docs` 交互查看。生产默认关闭这两个入口。
 
 ## 会话提问与补答
 
@@ -11,7 +11,7 @@
 
 - 所有业务接口挂在 `/api` 前缀下；`/`、`/admin`、`/platform-entry` 返回同一个单页入口 `frontend/dist/index.html`。
 - Vue 构建资源位于 `/assets`；已知 Vue 子路由由 FastAPI 回退到构建后的 index。`/static` 提供构建内的协议头像与离线预览资源；未知 API 和资源返回 404，不回退为 HTML。
-- 需要登录的接口依赖会话 Cookie（`AVATAR_SECURE_COOKIE=1` 时带 `Secure`）；管理接口额外校验角色。
+- 需要登录的接口依赖会话 Cookie（`app.secure_cookie: true` 时带 `Secure`）；管理接口额外校验角色。
 - 中间件对每个请求做同源 `Origin` 校验、按路径的请求体大小限额，并下发 `Content-Security-Policy`、`X-Frame-Options`、`X-Content-Type-Options`。
 - 长耗时聊天不走「请求-等待-响应」，而是 **202 + 轮询**：`POST /api/chat/generations` 立即返回受理，结果按 `request_id` 查询；`POST /api/chat/stream` 提供 SSE 流式投递。内置网页发送 `X-Avatar-Stream: snapshots`，接收快照与终态。现有集成可继续接收默认的快照、正文增量和状态事件。断开订阅后服务端继续处理已受理的生成任务。
 - 分身对外的 ACPS RPC 不在本文范围，见 [小镇接入交接](小镇接入交接.md)。

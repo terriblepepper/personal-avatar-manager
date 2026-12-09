@@ -8,6 +8,7 @@ case "${1:-}" in
 esac
 cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
 source deploy/env.sh
+avatar_require_yaml
 if [[ "$action" == start && "${AVATAR_KAFKA_MANAGED:-0}" != 1 ]]; then exit 0; fi
 cd kafka
 key="$(printf '%s' "$PWD" | sha256sum)"

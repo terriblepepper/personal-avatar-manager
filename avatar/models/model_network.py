@@ -1,9 +1,9 @@
 """Model endpoint policy and transport compatibility exports."""
 import ipaddress
-import os
 import re
 from fastapi import HTTPException
 
+from avatar.core.yaml_config import config_value
 from avatar.core.network import (
     DirectFirstTransport, FailoverBackend, FailoverStream, NamedTLSBackend, NamedTLSStream,
     PinnedDirectTransport, PinnedProxyTransport, address, is_public, resolve_addresses,
@@ -26,11 +26,12 @@ def pinned_request_url(url, addresses):
     return url.copy_with(host=target)
 
 
-def model_allowlist(scheme):
+def model_allowlist(scheme, raw_rules=None):
     """HTTPS accepts exact DNS names. HTTP also accepts IP networks."""
     name = f'AVATAR_MODEL_{scheme.upper()}_ALLOWLIST'
     rules = []
-    for raw in os.getenv(name, '').split(','):
+    rules_from_config = config_value(name).split(',') if raw_rules is None else raw_rules
+    for raw in rules_from_config:
         value = raw.strip().lower()
         if not value:
             continue

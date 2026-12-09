@@ -1,7 +1,7 @@
 """运维授权的只读 HTTPS 资源按名称导入，沙箱内无网络权限。"""
 import asyncio
 import json
-import os
+from avatar.core.yaml_config import config_value
 import re
 from urllib.parse import urlsplit
 
@@ -10,10 +10,9 @@ from fastapi import HTTPException
 from avatar.core.network import PinnedDirectTransport, resolve_public_all
 
 
-def configured_resources():
-    raw = os.environ.get('AVATAR_SANDBOX_HTTPS_RESOURCES', '{}')
+def configured_resources(configured=None):
     try:
-        resources = json.loads(raw)
+        resources = json.loads(config_value('AVATAR_SANDBOX_HTTPS_RESOURCES', '{}')) if configured is None else configured
         if not isinstance(resources, dict) or len(resources) > 32:
             raise ValueError
         for key, url in resources.items():
@@ -29,10 +28,10 @@ def configured_resources():
     return resources
 
 
-async def fetch_inputs(names):
+async def fetch_inputs(names, configured=None):
     if not names:
         return {}
-    allowed = configured_resources()
+    allowed = configured_resources(configured)
     if (not isinstance(names, list) or len(names) > 2 or any(not isinstance(n, str) or n not in allowed for n in names)
             or len(set(names)) != len(names)):
         raise ValueError('每次仅可选择最多两项已配置的 HTTPS 资源')

@@ -9,27 +9,36 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 from avatar.contracts.db import AccountScope, ServiceScope
 from avatar.core.database_access import database_access
+from avatar.core.config import provider_base_urls
+from avatar.core.yaml_config import config_environment
 from avatar.models.effort import levels
 from avatar.models.limits import limits, validate
 from avatar.models.repository import account_configuration, default_configuration, default_reference, encrypted_model_exists
 
 PROVIDERS = {
-    "openai": ("OpenAI", "openai", os.getenv("AVATAR_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")),
-    "deepseek": ("DeepSeek", "openai", os.getenv("AVATAR_DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")),
-    "qwen": ("通义千问 / 百炼", "openai", os.getenv("AVATAR_QWEN_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1").rstrip("/")),
-    "moonshot": ("Kimi / Moonshot", "openai", os.getenv("AVATAR_MOONSHOT_BASE_URL", "https://api.moonshot.cn/v1").rstrip("/")),
-    "glm": ("智谱 GLM", "openai", os.getenv("AVATAR_GLM_BASE_URL", "https://open.bigmodel.cn/api/paas/v4").rstrip("/")),
-    "siliconflow": ("硅基流动", "openai", os.getenv("AVATAR_SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1").rstrip("/")),
-    "openrouter": ("OpenRouter", "openai", os.getenv("AVATAR_OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").rstrip("/")),
-    "anthropic": ("Anthropic / Claude", "anthropic", os.getenv("AVATAR_ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1").rstrip("/")),
-    "gemini": ("Google Gemini", "gemini", os.getenv("AVATAR_GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta").rstrip("/")),
+    "openai": ("OpenAI", "openai", "https://api.openai.com/v1"),
+    "deepseek": ("DeepSeek", "openai", "https://api.deepseek.com/v1"),
+    "qwen": ("通义千问 / 百炼", "openai", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    "moonshot": ("Kimi / Moonshot", "openai", "https://api.moonshot.cn/v1"),
+    "glm": ("智谱 GLM", "openai", "https://open.bigmodel.cn/api/paas/v4"),
+    "siliconflow": ("硅基流动", "openai", "https://api.siliconflow.cn/v1"),
+    "openrouter": ("OpenRouter", "openai", "https://openrouter.ai/api/v1"),
+    "anthropic": ("Anthropic / Claude", "anthropic", "https://api.anthropic.com/v1"),
+    "gemini": ("Google Gemini", "gemini", "https://generativelanguage.googleapis.com/v1beta"),
     "custom": ("自定义平台 / 网关", "openai", ""),
 }
 
 
 # 预设平台只连接固定官方地址，自定义网关必须显式选择 custom。
-def provider_base_url(provider,value):
-    default=PROVIDERS[provider][2]
+def effective_providers(settings=None):
+    overrides = settings.model_base_urls if settings is not None else provider_base_urls(config_environment())
+    return {name: (label, api, overrides.get(name, url).rstrip('/'))
+            for name, (label, api, url) in PROVIDERS.items()}
+
+
+def provider_base_url(provider, value, *, settings=None, base_urls=None):
+    urls = effective_providers(settings) if base_urls is None else None
+    default = urls[provider][2] if urls is not None else base_urls.get(provider, PROVIDERS[provider][2]).rstrip('/')
     if provider!='custom' and value and value.rstrip('/')!=default:
         raise HTTPException(422,'预设平台的 API 地址固定；使用其他地址请选择自定义平台 / 网关')
     return value.rstrip('/') if provider=='custom' else default
@@ -52,8 +61,8 @@ MODEL_PRESETS = {
 # 职责：组织前端可选择的平台与模型预设目录。
 # 输入：使用 PROVIDERS 与 MODEL_PRESETS 常量，无需网络请求。
 # 结果与约束：返回平台 ID、名称、接口格式、默认根地址和模型建议；实际可用性由上游账户决定。
-def catalog():
-    return [{"id": k, "name": v[0], "api_format": v[1], "base_url": v[2], "models": MODEL_PRESETS[k], "model_limits": {model: limits(k,model) for model in MODEL_PRESETS[k] if limits(k,model)}} for k, v in PROVIDERS.items()]
+def catalog(settings=None):
+    return [{"id": k, "name": v[0], "api_format": v[1], "base_url": v[2], "models": MODEL_PRESETS[k], "model_limits": {model: limits(k,model) for model in MODEL_PRESETS[k] if limits(k,model)}} for k, v in effective_providers(settings).items()]
 
 
 # 职责：提取可向前端展示的模型配置并隐藏凭据。
@@ -81,8 +90,9 @@ class SecretVault:
     # 职责：加载或首次生成模型凭据加密主密钥。
     # 输入：data_dir 为受保护数据目录，database 用于检查是否已有加密配置。
     # 结果与约束：已有密文但主密钥缺失时启动失败；首次创建使用排他写入、0600 权限和 fsync，随后初始化加密器。
-    def __init__(self, data_dir: Path, database):
+    def __init__(self, data_dir: Path, database, *, base_urls=None):
         self.database = database
+        self.base_urls = base_urls
         path = data_dir / "model-secrets.key"
         if not path.exists():
             with database.read(ServiceScope('Check stored model keys before creating the vault')) as db:
@@ -151,13 +161,13 @@ class SecretVault:
     # 职责：将本次模型配置输入与已有配置合并。
     # 输入：request 为可选 ModelConfigInput，previous 为含旧密文的配置字典。
     # 结果与约束：未提交配置时保留原值；新 Key 加密保存，只有平台、格式和地址均未变化才可沿用旧 Key，避免泄露到新端点。
-    def resolve(self, request, previous):
+    def resolve(self, request, previous, *, base_urls=None):
         if request is None:
             return previous
         data = request.model_dump(exclude={"api_key"})
         _, api_format, _ = PROVIDERS[request.provider]
         data["api_format"] = api_format if request.provider != "custom" else request.api_format
-        data["base_url"] = provider_base_url(request.provider,request.base_url)
+        data["base_url"] = provider_base_url(request.provider, request.base_url, base_urls=self.base_urls if base_urls is None else base_urls)
         key = request.api_key.get_secret_value().strip() if request.api_key else ""
         # 平台、地址或格式变化时禁止自动携带旧 Key；新目标必须由用户明确提供凭据。
         same_target = all(previous.get(k) == data[k] for k in ("provider", "api_format", "base_url"))

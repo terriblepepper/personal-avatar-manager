@@ -22,13 +22,14 @@ def dump(value):
 
 class Database(PostgresDatabase):
     def __init__(self, data_dir, database_url="", *, schema=None, service_url=None, verify_schema=None,
-                 existing_account=None, audit=None):
+                 existing_account=None, audit=None, pool_min=None, pool_max=None, pool_timeout=None):
         url = require_database_url(database_url)
         data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         data_dir.chmod(0o700)
         self.data_dir = data_dir
         super().__init__(url, schema=schema, service_url=service_url, verify_schema=verify_schema,
-                         existing_account=existing_account, audit=audit)
+                         existing_account=existing_account, audit=audit,
+                         pool_min=pool_min, pool_max=pool_max, pool_timeout=pool_timeout)
 
     @classmethod
     @contextmanager

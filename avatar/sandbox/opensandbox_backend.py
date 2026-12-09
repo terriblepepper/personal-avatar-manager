@@ -508,7 +508,7 @@ class RunSession:
 
     async def sync_inputs(self, resources, https_inputs=None):
         async with self._step():
-            remote = await fetch_inputs(https_inputs or [])
+            remote = await fetch_inputs(https_inputs or [], self.backend.settings.sandbox_https_resources)
             if len(resources) + len(remote) > MAX_ENTRIES:
                 raise ValueError('沙箱输入超过 512 个文件')
             pending = {}

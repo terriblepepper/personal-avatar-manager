@@ -214,7 +214,7 @@ def main():
         if args.mode == 'validate':
             validate_running_environment(settings)
         else:
-            offline = os.getenv('AVATAR_SANDBOX_OFFLINE') == '1'
+            offline = settings.sandbox_offline
             venv = root / 'venv'
             executable = venv / 'bin/opensandbox-server'
             if not executable.is_file():

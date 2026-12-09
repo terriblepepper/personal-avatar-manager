@@ -41,6 +41,10 @@ htmlcov/
 node_modules/
 
 # ---------- 本地配置与密钥（绝不入库）----------
+config.yaml
+config.*.yaml
+!config.example.yaml
+!deploy/*.yaml.example
 .env
 .env.*
 !.env.example

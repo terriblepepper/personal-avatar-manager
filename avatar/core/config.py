@@ -7,22 +7,22 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from avatar.core.platform_settings import normalized_base_domain
+from avatar.core.yaml_config import (
+    ROOT, SOURCE_ROOT, ModelBaseUrlsConfig, config_environment, config_value, yaml_environment,
+)
 
-SOURCE_ROOT = Path(__file__).resolve().parents[2]
-PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-ROOT = PACKAGE_ROOT / '_resources' if (PACKAGE_ROOT / '_resources').is_dir() else SOURCE_ROOT
 # Installed packages are read-only resources; mutable state stays outside site-packages.
 DEFAULT_DATA_DIR = (SOURCE_ROOT / 'data' if ROOT == SOURCE_ROOT else
                     Path(os.getenv('XDG_DATA_HOME', str(Path.home() / '.local/share'))) / 'personal-avatar-manager')
 
 
 def public_url():
-    return (os.getenv('AVATAR_PUBLIC_URL') or f"http://127.0.0.1:{os.getenv('AVATAR_PORT', '18080')}").rstrip('/')
+    return (config_value('AVATAR_PUBLIC_URL') or f"http://127.0.0.1:{os.getenv('AVATAR_PORT', '18080')}").rstrip('/')
 
 
 def aip_public_url():
-    return os.getenv('AVATAR_SYSTEM_AIP_PUBLIC_URL') or f"https://127.0.0.1:{os.getenv('AVATAR_SYSTEM_AIP_PORT', '10000')}/aip/rpc"
-
+    env = config_environment()
+    return env.get('AVATAR_SYSTEM_AIP_PUBLIC_URL') or f"https://127.0.0.1:{env.get('AVATAR_SYSTEM_AIP_PORT', '10000')}/aip/rpc"
 
 def require_database_url(value):
     from psycopg import ProgrammingError
@@ -38,7 +38,7 @@ def require_database_url(value):
 
 
 def read_port_reuse():
-    value = os.getenv('AVATAR_AIP_PORT_REUSE_ENABLED', 'false').strip().lower()
+    value = config_value('AVATAR_AIP_PORT_REUSE_ENABLED', 'false').strip().lower()
     if value not in ('true', 'false'):
         raise ValueError('AVATAR_AIP_PORT_REUSE_ENABLED 须为 true 或 false')
     return value == 'true'
@@ -127,10 +127,10 @@ class Settings:
     redis_socket: str = ""
     visitor_oidc_client_id: str = ""
     kafka_bootstrap: str = ""
-    enable_api_docs: bool = field(default_factory=lambda: os.getenv("AVATAR_ENABLE_API_DOCS") == "1")
+    enable_api_docs: bool = field(default_factory=lambda: config_value('AVATAR_ENABLE_API_DOCS') in ('1', 'true'))
     trusted_proxies: tuple = field(default_factory=lambda: tuple(
         ipaddress.ip_network(item.strip(), strict=False)
-        for item in os.getenv("AVATAR_TRUSTED_PROXIES", "").split(",") if item.strip()))
+        for item in config_value('AVATAR_TRUSTED_PROXIES').split(',') if item.strip()))
     amp_heartbeat_interval: float = 30
     amp_heartbeat_log_max_bytes: int = 10 * 1024 * 1024
     amp_heartbeat_log_backups: int = 3
@@ -170,6 +170,20 @@ class Settings:
     aip_domain_public_port: int = 443
     aip_proxy_protocol: bool = False
     system_aip_domain_url: str = ''
+    pg_pool_min: int = 1
+    pg_pool_max: int = 10
+    pg_pool_timeout: float = 30.0
+    iconify_host: str = field(default_factory=lambda: config_value('AVATAR_ICONIFY_HOST', 'api.iconify.design'))
+    siliconflow_catalog_url: str = field(default_factory=lambda: config_value(
+        'AVATAR_SILICONFLOW_CATALOG_URL', 'https://www.siliconflow.cn/models'))
+    model_base_urls: dict[str, str] = field(default_factory=lambda: provider_base_urls(config_environment()))
+    model_http_allowlist: tuple[str, ...] = field(default_factory=lambda: csv_values(config_value('AVATAR_MODEL_HTTP_ALLOWLIST')))
+    model_https_allowlist: tuple[str, ...] = field(default_factory=lambda: csv_values(config_value('AVATAR_MODEL_HTTPS_ALLOWLIST')))
+    sandbox_https_resources: dict[str, str] = field(default_factory=lambda: json.loads(config_value('AVATAR_SANDBOX_HTTPS_RESOURCES', '{}')))
+    sandbox_offline: bool = False
+    wit_registry_url: str = ''
+    wit_ca_url: str = ''
+    wit_registry_mtls_url: str = ''
 
     @property
     def system_aip_shares_domain_port(self):
@@ -207,17 +221,17 @@ class Settings:
         object.__setattr__(self, 'sandbox_data_dir', root)
 
     @staticmethod
-    def sandbox_options():
-        env = os.environ
-        managed = env.get('AVATAR_SANDBOX_MANAGED', '0') == '1'
+    def sandbox_options(env=None):
+        env = config_environment() if env is None else env
+        managed = flag(env.get('AVATAR_SANDBOX_MANAGED', '0'))
         return dict(
             sandbox_managed=managed,
-            sandbox_enabled=env.get('AVATAR_SANDBOX_ENABLED', '1' if managed or env.get('AVATAR_SANDBOX_URL') else '0') == '1',
+            sandbox_enabled=flag(env.get('AVATAR_SANDBOX_ENABLED', '1' if managed or env.get('AVATAR_SANDBOX_URL') else '0')),
             sandbox_url=env.get('AVATAR_SANDBOX_URL') or 'http://127.0.0.1:8090',
             sandbox_api_key=env.get('AVATAR_SANDBOX_API_KEY', ''),
             sandbox_data_dir=env.get('AVATAR_SANDBOX_DATA_DIR') or None,
             sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox:2.0'),
-            sandbox_use_server_proxy=env.get('AVATAR_SANDBOX_USE_SERVER_PROXY', '0') == '1',
+            sandbox_use_server_proxy=flag(env.get('AVATAR_SANDBOX_USE_SERVER_PROXY', '0')),
             sandbox_network_policy=env.get('AVATAR_SANDBOX_NETWORK_POLICY', 'deny'),
             sandbox_cpu=env.get('AVATAR_SANDBOX_CPU', '1'),
             sandbox_memory=env.get('AVATAR_SANDBOX_MEMORY', '512Mi'),
@@ -226,78 +240,138 @@ class Settings:
             sandbox_concurrency=int(env.get('AVATAR_SANDBOX_CONCURRENCY', '4')),
             sandbox_storage_mib=int(env.get('AVATAR_SANDBOX_STORAGE_MIB', '5120')),
             sandbox_per_user=int(env.get('AVATAR_SANDBOX_PER_USER', '1')),
-            sandbox_pool_enabled=env.get('AVATAR_SANDBOX_POOL_ENABLED', '1') == '1',
+            sandbox_pool_enabled=flag(env.get('AVATAR_SANDBOX_POOL_ENABLED', '1')),
             sandbox_pool_min_warm=int(env.get('AVATAR_SANDBOX_POOL_MIN_WARM', '2')),
             sandbox_pool_max_warm=int(env.get('AVATAR_SANDBOX_POOL_MAX_WARM', '12')),
             sandbox_pool_idle_ttl=float(env.get('AVATAR_SANDBOX_POOL_IDLE_TTL', '600')),
             sandbox_pool_scale_window=float(env.get('AVATAR_SANDBOX_POOL_SCALE_WINDOW', '300')),
             sandbox_ready_timeout=float(env.get('AVATAR_SANDBOX_READY_TIMEOUT', '45')),
+            sandbox_https_resources=json.loads(env.get('AVATAR_SANDBOX_HTTPS_RESOURCES', '{}')),
+            sandbox_offline=flag(env.get('AVATAR_SANDBOX_OFFLINE', '0')),
         )
 
-    # 职责：从环境变量构建启动配置。
-    # 输入：cls 为配置类型；读取 AVATAR_DATA_DIR、模型、记忆、OIDC 和 AVATAR_SYSTEM_AIP_* 环境变量。
-    # 结果与约束：返回 Settings；DNS 别名解析为 JSON，数值转为整数，错误配置直接抛出异常，不静默替换。
     @classmethod
     def from_env(cls):
-        bootstrap = os.getenv('AVATAR_KAFKA_BOOTSTRAP', '').strip()
-        amp = os.getenv('AVATAR_AMP_KAFKA_BROKERS', '').strip() or bootstrap
-        if not amp and not {'AVATAR_AMP_KAFKA_BROKERS', 'AVATAR_KAFKA_BOOTSTRAP'} <= os.environ.keys():
-            amp = '127.0.0.1:19092'
-        interval = os.getenv('AVATAR_AMP_HEARTBEAT_INTERVAL', '').strip()
-        if not interval:
+        env = config_environment()
+        get = env.get
+        bootstrap = get('AVATAR_KAFKA_BOOTSTRAP', '127.0.0.1:19092').strip()
+        amp_name = 'AVATAR_AMP_KAFKA_BROKERS'
+        if amp_name in os.environ:
+            amp = os.environ[amp_name].strip() or bootstrap
+        else:
+            amp = get(amp_name, bootstrap).strip()
+        interval_name = 'AVATAR_AMP_HEARTBEAT_INTERVAL'
+        interval = get(interval_name, '').strip()
+        if not interval or (interval_name not in os.environ and 'AVATAR_AMP_SAMPLE_INTERVAL' in os.environ):
             legacy = float(os.getenv('AVATAR_AMP_SAMPLE_INTERVAL', '').strip() or 0)
-            interval = legacy if legacy > 0 else 30
-        brokers = tuple(value.strip() for value in amp.split(',') if value.strip())
-        if amp and not brokers:
-            raise ValueError('AMP Kafka broker 列表不能为空')
-        monitor = os.getenv('AVATAR_AMP_HEARTBEAT_KAFKA_BROKERS', '').strip()
-        heartbeat_brokers = tuple(value.strip() for value in monitor.split(',') if value.strip())
-        if monitor and not heartbeat_brokers:
-            raise ValueError('AMP 心跳 Kafka broker 列表不能为空')
-        return cls(Path(os.getenv("AVATAR_DATA_DIR", str(DEFAULT_DATA_DIR))).expanduser().resolve(),
-                   os.getenv("AVATAR_SECURE_COOKIE", "0") == "1",
-                   os.getenv("AVATAR_PROVIDER", "demo"),
-                   os.getenv("AVATAR_MODEL_PROXY") or None,
-                   json.loads(os.getenv("AVATAR_MODEL_DNS_ALIASES", "{}")),
-                   int(os.getenv('AVATAR_MEMORY_RECENT_MESSAGES', '6')),
-                   os.getenv('AVATAR_OIDC_ENABLED', '0') == '1',
-                   os.getenv('AVATAR_OIDC_ISSUER', '').rstrip('/'),
-                   os.getenv('AVATAR_OIDC_CLIENT_ID', 'personal-avatar'),
-                   os.getenv('AVATAR_OIDC_CLIENT_SECRET', ''),
-                   public_url(),
-                   os.getenv('AVATAR_SYSTEM_AIP_ENABLED', '0') == '1',
-                   os.getenv('AVATAR_SYSTEM_AIP_AIC', ''),
-                   os.getenv('AVATAR_SYSTEM_AIP_HOST', '0.0.0.0'),
-                   int(os.getenv('AVATAR_SYSTEM_AIP_PORT', '10000')),
-                   aip_public_url(),
-                   os.getenv('AVATAR_SYSTEM_ATR_ENABLED', '0') == '1',
-                   os.getenv('WIT_REGISTRY_USERNAME', ''),
-                   os.getenv('WIT_REGISTRY_PASSWORD', ''),
-                   max(3600.0, float(os.getenv('AVATAR_SYSTEM_ATR_POLL_INTERVAL', '3600'))),
-                   float(os.getenv('AVATAR_SYSTEM_ATR_CALL_TIMEOUT', '60')),
-                   os.getenv('AVATAR_ENTITY_AIP_ENABLED', '0') == '1',
-                   int(os.getenv('AVATAR_ENTITY_AIP_PORT', '10001')),
-                   int(os.getenv('AVATAR_ENTITY_AIP_PORT_END', '10442')),
-                   os.getenv('AVATAR_PUBLIC_VISITOR_ENABLED', os.getenv('AVATAR_TOWN_PUBLIC_ENABLED', '0')) == '1',
-                   os.getenv('AVATAR_VISITOR_OIDC_ISSUER', os.getenv('AVATAR_TOWN_OIDC_ISSUER', '')).rstrip('/'),
-                   tuple(v.strip() for v in os.getenv('AVATAR_VISITOR_OIDC_AUDIENCES', os.getenv('AVATAR_TOWN_OIDC_AUDIENCES', '')).split(',') if v.strip()),
-                   require_database_url(os.getenv('DATABASE_URL')),
-                   os.getenv('AVATAR_REDIS_SOCKET', 'redis/redis.sock').strip(),
-                   os.getenv('AVATAR_VISITOR_OIDC_CLIENT_ID', os.getenv('AVATAR_TOWN_OIDC_CLIENT_ID', '')).strip(),
-                   bootstrap,
-                   **cls.sandbox_options(),
-                   amp_heartbeat_interval=float(interval),
-                   amp_heartbeat_log_max_bytes=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
-                   amp_heartbeat_log_backups=int(os.getenv('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
-                   log_retention_days=int(os.getenv('AVATAR_LOG_RETENTION_DAYS', '30')),
-                   aip_port_reuse_enabled=read_port_reuse(),
-                   web_app_base_domain=os.getenv('AVATAR_WEB_APP_BASE_DOMAIN', ''),
-                   aip_endpoint_base_domain=os.getenv('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', ''),
-                   aip_domain_bind_port=int(os.getenv('AVATAR_AIP_DOMAIN_PORT', '10443')),
-                   aip_domain_public_port=int(os.getenv('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '443')),
-                   aip_proxy_protocol=os.getenv('AVATAR_AIP_PROXY_PROTOCOL', '0') == '1',
-                   system_aip_domain_url=os.getenv('AVATAR_SYSTEM_AIP_DOMAIN_URL', '').strip(),
-                   amp_kafka_brokers=brokers,
-                   amp_heartbeat_kafka_brokers=heartbeat_brokers,
-                   database_service_url=os.getenv("AVATAR_PG_SERVICE_URL", ""),
-                   visitor_gateway_concurrency=int(os.getenv('AVATAR_VISITOR_GATEWAY_CONCURRENCY', os.getenv('AVATAR_TOWN_GATEWAY_CONCURRENCY')) or 4))
+            interval = legacy if legacy > 0 else (interval or 30)
+        return cls(
+            data_dir=Path(get('AVATAR_DATA_DIR', str(DEFAULT_DATA_DIR))).expanduser().resolve(),
+            secure_cookie=flag(get('AVATAR_SECURE_COOKIE', '0')),
+            provider=get('AVATAR_PROVIDER', 'demo'),
+            model_proxy=get('AVATAR_MODEL_PROXY') or None,
+            model_dns_aliases=json.loads(get('AVATAR_MODEL_DNS_ALIASES', '{}')),
+            memory_recent_messages=int(get('AVATAR_MEMORY_RECENT_MESSAGES', '6')),
+            oidc_enabled=flag(get('AVATAR_OIDC_ENABLED', '0')),
+            oidc_issuer=get('AVATAR_OIDC_ISSUER', '').rstrip('/'),
+            oidc_client_id=get('AVATAR_OIDC_CLIENT_ID', 'personal-avatar'),
+            oidc_client_secret=get('AVATAR_OIDC_CLIENT_SECRET', ''),
+            oidc_public_url=public_url(),
+            system_aip_enabled=flag(get('AVATAR_SYSTEM_AIP_ENABLED', '0')),
+            system_aip_aic=get('AVATAR_SYSTEM_AIP_AIC', ''),
+            system_aip_bind_address=get('AVATAR_SYSTEM_AIP_HOST', '0.0.0.0'),
+            system_aip_port=int(get('AVATAR_SYSTEM_AIP_PORT', '10000')),
+            system_aip_public_url=aip_public_url(),
+            system_atr_enabled=flag(get('AVATAR_SYSTEM_ATR_ENABLED', '0')),
+            registry_username=get('WIT_REGISTRY_USERNAME', ''),
+            registry_password=get('WIT_REGISTRY_PASSWORD', ''),
+            system_atr_poll_interval=max(3600.0, float(get('AVATAR_SYSTEM_ATR_POLL_INTERVAL', '3600'))),
+            system_atr_call_timeout=float(get('AVATAR_SYSTEM_ATR_CALL_TIMEOUT', '60')),
+            entity_aip_enabled=flag(get('AVATAR_ENTITY_AIP_ENABLED', '0')),
+            entity_aip_port=int(get('AVATAR_ENTITY_AIP_PORT', '10001')),
+            entity_aip_port_end=int(get('AVATAR_ENTITY_AIP_PORT_END', '10442')),
+            public_visitor_enabled=flag(get('AVATAR_PUBLIC_VISITOR_ENABLED', '0')),
+            visitor_oidc_issuer=get('AVATAR_VISITOR_OIDC_ISSUER', '').rstrip('/'),
+            visitor_oidc_audiences=csv_values(get('AVATAR_VISITOR_OIDC_AUDIENCES', '')),
+            visitor_oidc_client_id=get('AVATAR_VISITOR_OIDC_CLIENT_ID', '').strip(),
+            visitor_gateway_concurrency=int(get('AVATAR_VISITOR_GATEWAY_CONCURRENCY') or 4),
+            database_url=require_database_url(get('DATABASE_URL')),
+            database_service_url=get('AVATAR_PG_SERVICE_URL', ''),
+            redis_socket=get('AVATAR_REDIS_SOCKET', 'redis/redis.sock').strip(),
+            kafka_bootstrap=bootstrap,
+            amp_heartbeat_interval=float(interval),
+            amp_heartbeat_log_max_bytes=int(get('AVATAR_AMP_HEARTBEAT_LOG_MAX_BYTES', '10485760')),
+            amp_heartbeat_log_backups=int(get('AVATAR_AMP_HEARTBEAT_LOG_BACKUPS', '3')),
+            amp_kafka_brokers=broker_values(amp, 'AMP Kafka'),
+            amp_heartbeat_kafka_brokers=broker_values(get('AVATAR_AMP_HEARTBEAT_KAFKA_BROKERS', '').strip(), 'AMP 心跳 Kafka'),
+            log_retention_days=int(get('AVATAR_LOG_RETENTION_DAYS', '30')),
+            aip_port_reuse_enabled=read_port_reuse(),
+            web_app_base_domain=get('AVATAR_WEB_APP_BASE_DOMAIN', ''),
+            aip_endpoint_base_domain=get('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', ''),
+            aip_domain_bind_port=int(get('AVATAR_AIP_DOMAIN_PORT', '10443')),
+            aip_domain_public_port=int(get('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '443')),
+            aip_proxy_protocol=flag(get('AVATAR_AIP_PROXY_PROTOCOL', '0')),
+            system_aip_domain_url=get('AVATAR_SYSTEM_AIP_DOMAIN_URL', '').strip(),
+            pg_pool_min=int(get('AVATAR_PG_POOL_MIN', '1')),
+            pg_pool_max=int(get('AVATAR_PG_POOL_MAX', '10')),
+            pg_pool_timeout=float(get('AVATAR_PG_POOL_TIMEOUT', '30')),
+            wit_registry_url=get('WIT_REGISTRY_URL', ''),
+            wit_ca_url=get('WIT_CA_URL', ''),
+            wit_registry_mtls_url=get('WIT_REGISTRY_MTLS_URL', ''),
+            **cls.sandbox_options(env),
+        )
+
+
+def flag(value):
+    return value.strip().lower() in ('1', 'true')
+
+
+def csv_values(value):
+    return tuple(part.strip() for part in value.split(',') if part.strip())
+
+
+def broker_values(value, label):
+    brokers = csv_values(value)
+    if value and not brokers:
+        raise ValueError(f'{label} broker 列表不能为空')
+    return brokers
+
+
+def provider_base_urls(env):
+    names = {provider: f'AVATAR_{provider.upper()}_BASE_URL' for provider in ModelBaseUrlsConfig.model_fields}
+    return {provider: env[key] for provider, key in names.items() if key in env}
+
+
+SHELL_VARIABLES = {
+    'AVATAR_PUBLIC_URL', 'AVATAR_REDIS_SOCKET', 'AVATAR_KAFKA_MANAGED', 'AVATAR_KAFKA_BOOTSTRAP',
+    'AVATAR_KAFKA_PORT', 'AVATAR_KAFKA_CONTROLLER_PORT', 'AVATAR_KAFKA_IMAGE', 'AVATAR_SANDBOX_MANAGED',
+    'AVATAR_SANDBOX_ENABLED', 'AVATAR_SANDBOX_URL', 'AVATAR_SANDBOX_DATA_DIR', 'AVATAR_SANDBOX_IMAGE',
+    'AVATAR_SANDBOX_STORAGE_MIB', 'AVATAR_SANDBOX_OFFLINE', 'AVATAR_SYSTEM_AIP_DOMAIN_URL',
+}
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument('--check', action='store_true')
+    actions.add_argument('--export-shell', action='store_true')
+    options = parser.parse_args()
+    try:
+        values = yaml_environment()
+        if options.export_shell:
+            lines = []
+            for key in sorted(SHELL_VARIABLES & values.keys()):
+                value = values[key]
+                if any(char in value for char in ('\n', '\r', '\0')):
+                    raise ValueError(f'{key} 不能包含换行或 NUL')
+                lines.append(f'{key}={value}')
+            if lines:
+                print('\n'.join(lines))
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f'{exc}\n')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,5 +1,4 @@
 """Scoped PostgreSQL transactions and advisory locks."""
-import os
 from time import perf_counter
 from contextlib import contextmanager
 
@@ -9,6 +8,7 @@ from psycopg_pool import ConnectionPool
 from avatar.contracts.db import AccountScope, DbScope, PairAccountScope, PublicReadScope, ServiceScope, StatementSpec
 from avatar.core.database_access import database_access
 from avatar.core.db_session import PostgresSession
+from avatar.core.yaml_config import config_environment
 from avatar.core.performance import measure, record_duration
 
 
@@ -42,13 +42,15 @@ def lock_schema_transaction(raw, domain, *, account_scope=None, dispatch=None, s
 
 
 class PostgresDatabase:
-    def __init__(self, url, *, schema=None, service_url=None, verify_schema=None, existing_account=None, audit=None):
+    def __init__(self, url, *, schema=None, service_url=None, verify_schema=None, existing_account=None, audit=None,
+                 pool_min=None, pool_max=None, pool_timeout=None):
         self.install_schema = schema
         self.verify_schema = verify_schema
         self.existing_account = existing_account
         self.audit = audit
-        self.pool = self._pool(url)
-        self.service_pool = self._pool(service_url) if service_url else None
+        pool = (pool_min, pool_max, pool_timeout)
+        self.pool = self._pool(url, *pool)
+        self.service_pool = self._pool(service_url, *pool) if service_url else None
         self.dispatch_enabled = False
 
     @staticmethod
@@ -57,11 +59,12 @@ class PostgresDatabase:
         raw.commit()
 
     @staticmethod
-    def _pool(url):
+    def _pool(url, pool_min=None, pool_max=None, pool_timeout=None):
+        env = config_environment()
         return ConnectionPool(
-            url, min_size=int(os.getenv('AVATAR_PG_POOL_MIN', '1')),
-            max_size=int(os.getenv('AVATAR_PG_POOL_MAX', '10')),
-            timeout=float(os.getenv('AVATAR_PG_POOL_TIMEOUT', '30')),
+            url, min_size=int(env.get('AVATAR_PG_POOL_MIN', '1')) if pool_min is None else pool_min,
+            max_size=int(env.get('AVATAR_PG_POOL_MAX', '10')) if pool_max is None else pool_max,
+            timeout=float(env.get('AVATAR_PG_POOL_TIMEOUT', '30')) if pool_timeout is None else pool_timeout,
             configure=PostgresDatabase._configure_pool_connection, open=True,
         )
 

@@ -36,7 +36,7 @@ def copy_release_dependencies(staging):
     # Only public deployment inputs belong in the ZIP, even when building on a live host.
     for folder, names in (
         ('', ('run.sh', 'service.sh')),
-        ('deploy', ('env.sh', 'personal-avatar.service.in', 'town-integration.env.example', 'wit-identity.example.json')),
+        ('deploy', ('env.sh', 'personal-avatar.service.in', 'town-integration.yaml.example', 'wit-identity.example.json')),
         ('redis', ('service.sh', 'redis.conf')),
         ('kafka', ('service.sh', 'broker.env')),
         ('sandbox', ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py',
@@ -76,6 +76,7 @@ def main():
         build(ROOT / 'vendor' / 'EverOS', wheels, '--wheel')
         shutil.copy2(ROOT / 'docs' / '打包与组件部署.md', staging / '安装说明.md')
         shutil.copy2(ROOT / '.env.example', staging / 'config.env.example')
+        shutil.copy2(ROOT / 'config.example.yaml', staging / 'config.example.yaml')
         for guide in ('PostgreSQL运行.md', '操作手册.md'):
             shutil.copy2(ROOT / 'docs' / guide, staging / guide)
         files = sorted(path for path in staging.rglob('*') if path.is_file())

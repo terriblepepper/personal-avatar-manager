@@ -1,4 +1,4 @@
-include README.md pyproject.toml setup.py uv.lock .env.example
+include README.md pyproject.toml setup.py uv.lock .env.example config.example.yaml
 include run.sh service.sh
 include redis/redis.conf redis/service.sh
 include kafka/broker.env kafka/service.sh
@@ -26,7 +26,7 @@ recursive-include deploy *.in *.example *.json
 recursive-include scripts *.py
 recursive-include tests *.py
 recursive-include tools *.py *.md *.txt
-global-exclude __pycache__ *.py[cod] .env *.pem *.key *.log .DS_Store
+global-exclude __pycache__ *.py[cod] .env *.pem *.key *.log .DS_Store config.yaml
 prune data
 prune .venv
 prune dist

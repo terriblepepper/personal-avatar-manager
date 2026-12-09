@@ -20,8 +20,10 @@ npm run build
 cd ..
 uv_bin=$(source deploy/env.sh && avatar_native_tool uv) || exit 1
 "$uv_bin" sync --locked
-# 仅新部署复制模板；已有部署保留自己的 .env
+# 仅新部署复制模板；已有部署保留自己的 .env 与 config.yaml
 cp -n .env.example .env
+cp -n config.example.yaml config.yaml
+chmod 600 .env config.yaml
 # 按 docs/PostgreSQL运行.md 初始化数据库、设置 DATABASE_URL
 ./service.sh start
 ```
@@ -30,7 +32,7 @@ cp -n .env.example .env
 打开 `$AVATAR_PUBLIC_URL/admin` 登录后即可开始配置。用 `./service.sh stop` 停止。
 前端构建产物由 FastAPI 提供。默认使用项目 Redis 套接字。Debian/Ubuntu 缺少服务端时，启动脚本从系统软件源提取到项目目录。离线部署可预置原生程序或指定已有套接字。启动检查 Redis PING；运行中缓存失联时读请求回源 PostgreSQL。旧部署升级前先按[迁移与恢复说明](docs/PostgreSQL运行.md)冻结并导入历史本地存储。
 
-开发时分别运行以下两个进程；环境变量由 shell 导出，直接 Uvicorn 不自动读取 `.env`：
+开发时分别运行以下两个进程。Uvicorn 自动发现 config.yaml，可用 AVATAR_CONFIG_FILE 指定开发配置。下例直接用环境变量覆盖，并从调用环境读取数据库凭据。
 
 ```bash
 # 终端一，项目根目录；使用自己的开发库
@@ -64,7 +66,7 @@ agent = WitAgent()
 agent.install(AvatarPlatformComponent(serve_http=False), required=True)
 ```
 
-宿主进程须导出 `DATABASE_URL`。默认启动检查 Redis PING，AMP 在首次上报时连接 Kafka。请先启动 broker，并把 `AVATAR_REDIS_SOCKET` 设为宿主可访问的绝对套接字路径。AMP 默认复用 `AVATAR_KAFKA_BOOTSTRAP`，两个地址均未配置时使用 `127.0.0.1:19092`。仅需 PostgreSQL 的开发宿主可采用上方开发示例的四项环境变量。启动 `agent` 后挂载 `PLATFORM_APP`，`serve_http=False` 时由组件管理应用 lifespan。
+宿主进程须导出 `DATABASE_URL`。默认启动检查 Redis PING，AMP 在首次上报时连接 Kafka。请先启动 broker，并把 `redis.socket` 设为宿主可访问的绝对套接字路径。AMP 默认复用 `kafka.bootstrap`，两个地址均未配置时使用 `127.0.0.1:19092`。仅需 PostgreSQL 的开发宿主可采用上方开发示例的四项环境变量。启动 `agent` 后挂载 `PLATFORM_APP`，`serve_http=False` 时由组件管理应用 lifespan。
 
 ---
 
@@ -75,10 +77,10 @@ agent.install(AvatarPlatformComponent(serve_http=False), required=True)
 | 用户端 | `$AVATAR_PUBLIC_URL/` | 聊天、资料、知识库、技能、模型设置 |
 | 管理端 | `$AVATAR_PUBLIC_URL/admin` | 审核、账户、实体、系统注册 |
 | 健康检查 | `GET /api/health` | 启动脚本用它判断是否就绪 |
-| 接口文档 | `/api/docs`、`/api/openapi.json` | 设置 `AVATAR_ENABLE_API_DOCS=1` 并重启后开启 |
+| 接口文档 | `/api/docs`、`/api/openapi.json` | 设置 `app.enable_api_docs: true` 并重启后开启 |
 | 管理 RPC | `$AVATAR_SYSTEM_AIP_PUBLIC_URL` | 系统级 AIP，供外部智能体调用 |
 | 个人分身单端口 RPC | `https://<IP 或分身域名>:<固定端口>/aip/rpc` | 默认端口池 10001–10442，每个分身保留一个端口 |
-| 个人分身端口复用 RPC | `https://<分身域名>/aip/rpc` | `AVATAR_AIP_PORT_REUSE_ENABLED=true` 启用。默认公开端口 443，共享监听端口 10443 |
+| 个人分身端口复用 RPC | `https://<分身域名>/aip/rpc` | `aip.port_reuse_enabled: true` 启用。默认公开端口 443，共享监听端口 10443 |
 
 HTTP 中间件会做同源 Origin 校验、按路径的请求体大小限额，并下发 CSP / X-Frame-Options / nosniff 等安全头。
 

@@ -5,6 +5,7 @@ cd -- "$(dirname -- "$(readlink -f -- "$0")")/.."
 project=$PWD
 case "${1:-}" in start|stop|status) action=$1 ;; *) echo '用法：sandbox/service.sh start|stop|status'; exit 2 ;; esac
 source deploy/env.sh
+avatar_require_yaml
 python=$(realpath -ms -- "${AVATAR_PYTHON:-$project/.venv/bin/python}")
 data=$(realpath -m -- "${AVATAR_DATA_DIR:-$project/data}")
 root=$data/sandbox
