@@ -62,14 +62,19 @@ dev = [
 package = true
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 
 [tool.uv.sources]
 wit-acps-identity = { path = "vendor/wheels/wit_acps_identity-1.2.0-py3-none-any.whl" }
 wit-acps-amp = { path = "vendor/wheels/wit_acps_amp-1.2.0-py3-none-any.whl" }
 wit-acps-task-runtime = { path = "vendor/wheels/wit_acps_task_runtime-1.2.0-py3-none-any.whl" }
-aiokafka = { path = "vendor/wheels/aiokafka-0.15.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl" }
+aiokafka = [
+    { path = "vendor/wheels/aiokafka-0.15.0-cp314-cp314-manylinux2014_x86_64.manylinux_2_17_x86_64.manylinux_2_28_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+    { path = "vendor/wheels/aiokafka-0.15.0-cp314-cp314-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+]
 wit = [
+    { path = "vendor/wheels/wit-3.3.0-2-cp312-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
     { path = "vendor/wheels/wit-3.3.0-2-cp312-abi3-manylinux1_x86_64.manylinux_2_28_x86_64.manylinux_2_5_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
 ]
 acps-sdk = { path = "vendor/wheels/acps_sdk-2.3.0-py3-none-any.whl" }

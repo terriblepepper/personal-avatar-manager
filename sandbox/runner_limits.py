@@ -95,9 +95,11 @@ def checked(result):
 
 
 def landlock_abi():
-    abi = checked(LIBC.syscall(444, 0, 0, 1)) if os.uname().machine == 'x86_64' else 0
+    if os.uname().machine not in ('x86_64', 'aarch64'):
+        raise RuntimeError('执行沙箱仅支持 x86_64 或 aarch64 Linux')
+    abi = checked(LIBC.syscall(444, 0, 0, 1))
     if abi < 6:
-        raise RuntimeError('执行沙箱需要支持 Landlock ABI 6 的 x86_64 Linux')
+        raise RuntimeError(f'执行沙箱需要 Landlock ABI >= 6，当前为 {abi}；请升级内核或使用合规的外部执行主机')
     return abi
 
 
@@ -206,10 +208,12 @@ def seccomp(broker, abi, managed_ipc):
         # Keep all descendants in this process group. Prevent metadata changes on same-UID trusted inputs.
         blocked = ('setsid setpgid unshare setns ptrace process_vm_writev pidfd_getfd pidfd_send_signal '
                    'io_uring_setup io_uring_enter io_uring_register '
-                   'chown fchown lchown fchownat sched_setaffinity sched_setscheduler sched_setparam '
+                   'fchown fchownat sched_setaffinity sched_setscheduler sched_setparam '
                    'sched_setattr setpriority ioprio_set '
                    'setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr '
                    'open_by_handle_at').split()
+        if os.uname().machine == 'x86_64':
+            blocked.extend(('chown', 'lchown'))
         for name in blocked:
             deny(lib, context, name, errno.EPERM)
         ipc_rules(lib, context, abi, managed_ipc)

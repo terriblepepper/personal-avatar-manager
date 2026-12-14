@@ -96,7 +96,7 @@ def fuse_command(root):
     if not fuse:
         tools = root / 'disk-tools'
         fuse = str(tools / 'usr/bin/fuse2fs')
-        libs = [str(tools / p) for p in ('usr/lib/x86_64-linux-gnu', 'lib/x86_64-linux-gnu')]
+        libs = [str(tools / p / f'{os.uname().machine}-linux-gnu') for p in ('usr/lib', 'lib')]
         if old := env.get('LD_LIBRARY_PATH'):
             libs.append(old)
         env['LD_LIBRARY_PATH'] = ':'.join(libs)

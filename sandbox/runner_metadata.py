@@ -10,7 +10,9 @@ import struct
 import threading
 import time
 
-METADATA = ('chmod', 'fchmod', 'fchmodat', 'fchmodat2', 'utime', 'utimes', 'futimesat', 'utimensat')
+METADATA = ('fchmod', 'fchmodat', 'fchmodat2', 'utimensat')
+if os.uname().machine == 'x86_64':
+    METADATA += ('chmod', 'utime', 'utimes', 'futimesat')
 FDCWD = -100
 EMPTY_PATH = 0x1000
 NOFOLLOW = 0x100
@@ -184,5 +186,5 @@ class MetadataService:
 
 def syscall_number(lib, name):
     nr = lib.seccomp_syscall_resolve_name(name.encode())
-    # Debian bookworm's libseccomp may predate this x86_64 syscall.
+    # Debian bookworm's libseccomp may predate fchmodat2 (452 on both supported architectures).
     return 452 if name == 'fchmodat2' and nr < 0 else nr

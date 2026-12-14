@@ -1452,8 +1452,19 @@ def test_reaper_timer_release_wakes_pending_pool_refill(monkeypatch):
     asyncio.run(check())
 
 
-def test_runner_local_ipc_and_landlock_domains(tmp_path):
+def test_runner_local_ipc_and_landlock_domains(tmp_path, monkeypatch):
     import subprocess
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path('sandbox').resolve()))
+    import runner_limits as limits
+    with monkeypatch.context() as patch:
+        patch.setattr(limits, 'os', SimpleNamespace(uname=lambda: SimpleNamespace(machine='aarch64')))
+        patch.setattr(limits, 'LIBC', SimpleNamespace(syscall=lambda *args: 6))
+        assert limits.landlock_abi() == 6
+        patch.setattr(limits.LIBC, 'syscall', lambda *args: 1)
+        with pytest.raises(RuntimeError, match='Landlock ABI'):
+            limits.landlock_abi()
 
     probe = r"""
 import array, asyncio, errno, fcntl, multiprocessing, os, socket, sys, termios

@@ -19,14 +19,17 @@ def build(project, output, *formats):
 
 
 def copy_release_dependencies(staging):
-    packages = {p['name']: p for p in tomllib.loads((ROOT / 'uv.lock').read_text())['package']}
+    packages = tomllib.loads((ROOT / 'uv.lock').read_text())['package']
     wheels = []
     for name in ('opensandbox', 'httpx-sse', 'redis', 'wit', 'acps-sdk', 'wit-acps-identity', 'wit-acps-amp', 'wit-acps-task-runtime', 'aiokafka'):
-        wheel, = packages[name]['wheels']
+        locked = [w for p in packages if p['name'] == name for w in p['wheels']]
+        if len(locked) != (2 if name in ('wit', 'aiokafka') else 1):
+            raise ValueError(f'{name} 缺少唯一匹配的锁定依赖')
+        wheels.extend(locked)
+    kafka, = [p for p in packages if p['name'] == 'confluent-kafka']
+    for arch in ('x86_64', 'aarch64'):
+        wheel, = [w for w in kafka['wheels'] if w['url'].endswith(f'cp314-cp314-manylinux_2_28_{arch}.whl')]
         wheels.append(wheel)
-    wheel, = [w for w in packages['confluent-kafka']['wheels']
-              if w['url'].endswith('cp314-cp314-manylinux_2_28_x86_64.whl')]
-    wheels.append(wheel)
     for wheel in wheels:
         filename = wheel.get('filename') or wheel['url'].rsplit('/', 1)[1]
         source = ROOT / 'vendor' / 'wheels' / filename
