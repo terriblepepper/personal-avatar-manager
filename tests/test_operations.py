@@ -635,8 +635,9 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     assert wheels == {f.name for f in (ROOT / 'vendor/wheels').glob('*.whl')}
     for distribution in ("wit_acps_identity", "wit_acps_amp", "wit_acps_task_runtime"):
         assert f"{distribution}-1.2.0-py3-none-any.whl" in wheels
-    assert any(name.startswith("aiokafka-") and "cp314" in name for name in wheels)
-    assert any(name.endswith("cp314-cp314-manylinux_2_28_x86_64.whl") for name in wheels)
+    for arch in ('x86_64', 'aarch64'):
+        for package in ('wit-', 'aiokafka-', 'confluent_kafka-'):
+            assert any(name.startswith(package) and name.endswith(f'_{arch}.whl') for name in wheels), (package, arch)
     assert {f.name for f in (tmp_path / 'redis').iterdir()} == {'redis.conf', 'service.sh'}
     assert os.access(tmp_path / 'redis' / 'service.sh', os.X_OK)
     package = next(p for p in tomllib.loads((ROOT / 'uv.lock').read_text())['package'] if p['name'] == 'redis')

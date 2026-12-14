@@ -109,9 +109,9 @@ BASE_IMAGE = 'python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb
 CLI_PACKAGES = 'jq gawk file sqlite3 bc diffutils zip unzip xz-utils poppler-utils libseccomp2'
 
 
-def build_inputs(root):
+def build_inputs(root, platform):
     requirements = ROOT / 'sandbox/requirements.txt'
-    identity = sha256((BASE_IMAGE + CLI_PACKAGES).encode() + requirements.read_bytes()).hexdigest()[:20]
+    identity = sha256((platform + BASE_IMAGE + CLI_PACKAGES).encode() + requirements.read_bytes()).hexdigest()[:20]
     cache = root / 'build-cache'
     cache.mkdir(mode=0o700, exist_ok=True)
     location = cache / identity
@@ -132,18 +132,23 @@ def build_inputs(root):
                'apt-get -q -o APT::Update::Error-Mode=any update; '
                'apt-get -y --no-install-recommends --download-only install ' + CLI_PACKAGES +
                '; cp /var/cache/apt/archives/*.deb /out/')
-        subprocess.run(['docker', 'run', '--rm', '--network=host', *proxy_env, '--mount',
+        run = ['docker', 'run', '--rm', '--platform', platform, '--network=host', *proxy_env]
+        subprocess.run([*run, '--mount',
                         f'type=bind,source={stage / "debs"},target=/out', BASE_IMAGE, 'sh', '-ec', apt], check=True)
-        subprocess.run([sys.executable, '-m', 'pip', 'download', '--only-binary=:all:', '--python-version',
-                        '3.13', '--implementation', 'cp', '--abi', 'cp313', '--platform', 'manylinux_2_28_x86_64',
-                        '--platform', 'manylinux_2_27_x86_64', '--platform', 'manylinux2014_x86_64',
-                        '--platform', 'manylinux_2_17_x86_64', '-d', str(stage/'wheels'), '-r', str(requirements)],
-                       check=True)
+        # Resolve wheel tags with the exact interpreter and libc used by the execution image.
+        subprocess.run([*run, '--user', f'{os.getuid()}:{os.getgid()}', '--mount',
+                        f'type=bind,source={stage / "wheels"},target=/out', '--mount',
+                        f'type=bind,source={requirements},target=/requirements.txt,readonly', BASE_IMAGE,
+                        'python', '-m', 'pip', 'download', '--no-cache-dir', '--only-binary=:all:',
+                        '-d', '/out', '-r', '/requirements.txt'], check=True)
         stage.rename(location)
     return location
 
 
 def prepare_images(settings, config, offline=False):
+    platform = {'x86_64': 'linux/amd64', 'aarch64': 'linux/arm64'}.get(os.uname().machine)
+    if not platform:
+        raise RuntimeError('托管沙箱仅支持 x86_64 或 aarch64 Linux')
     fuse = shutil.which('fuse2fs') or settings.sandbox_data_dir / 'disk-tools/usr/bin/fuse2fs'
     native_tools('docker', 'findmnt', 'mkfs.ext4', 'debugfs', 'fusermount3', str(fuse))
     execd = config['runtime']['execd_image']
@@ -153,16 +158,20 @@ def prepare_images(settings, config, offline=False):
             if offline:
                 raise RuntimeError(f'离线模式缺少镜像 {image}，请先 docker load')
             if image != settings.sandbox_image:
-                subprocess.run(['docker', 'pull', image], check=True)
-                continue
-            cache = build_inputs(settings.sandbox_data_dir)
-            contexts = [arg for name in ('debs', 'wheels', 'cjk')
-                        for arg in ('--build-context', f'{name}={cache/name}')]
-            subprocess.run(['docker', 'build', '--network=none', '--build-arg', f'SANDBOX_UID={os.getuid()}',
-                            *contexts, '-t', image, str(ROOT/'sandbox')], check=True)
+                subprocess.run(['docker', 'pull', '--platform', platform, image], check=True)
+            else:
+                cache = build_inputs(settings.sandbox_data_dir, platform)
+                contexts = [arg for name in ('debs', 'wheels', 'cjk')
+                            for arg in ('--build-context', f'{name}={cache/name}')]
+                subprocess.run(['docker', 'build', '--platform', platform, '--network=none',
+                                '--build-arg', f'SANDBOX_UID={os.getuid()}', *contexts, '-t', image,
+                                str(ROOT/'sandbox')], check=True)
             inspected = subprocess.run(['docker', 'image', 'inspect', image], capture_output=True, check=True)
+        metadata = json.loads(inspected.stdout)[0]
+        if f"{metadata['Os']}/{metadata['Architecture']}" != platform:
+            raise RuntimeError(f'镜像 {image} 与主机架构不符，请导入或重建 {platform} 镜像')
         if image == settings.sandbox_image:
-            cfg = json.loads(inspected.stdout)[0]['Config']
+            cfg = metadata['Config']
             if cfg['User'].split(':')[0] != str(os.getuid()):
                 raise RuntimeError('沙箱镜像的 SANDBOX_UID 与服务账户不同，请按本机 UID 重建')
             label = (cfg.get('Labels') or {}).get('avatar.execd.baked')

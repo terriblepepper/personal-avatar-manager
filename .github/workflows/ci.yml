@@ -78,9 +78,36 @@ jobs:
           test -s "$shard"
           .venv/bin/python scripts/run_tests.py --jobs 4 all "@$shard" -q --durations=10
 
+  arm64:
+    name: ARM64 dependencies and sandbox image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: '0.12.17'
+      - name: Install and build on native ARM64
+        env:
+          AVATAR_SANDBOX_MANAGED: '1'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk fuse2fs fuse3
+          uv sync --locked --no-dev
+          uv pip check --python .venv/bin/python
+          .venv/bin/python -c 'import aiokafka, confluent_kafka, wit'
+          .venv/bin/python scripts/prepare_sandbox.py --mode initialize
+          docker run --rm --network=none --workdir /opt/avatar avatar-sandbox:2.0 python -c '
+          import numpy, pandas, platform, runner_limits
+          assert platform.machine() == "aarch64"
+          lib = runner_limits.seccomp_lib()
+          assert all(runner_limits.syscall_number(lib, name) >= 0 for name in runner_limits.METADATA)'
+
   checks:
     name: Tests and release package
-    needs: python
+    needs: [python, arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

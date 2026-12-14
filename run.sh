@@ -17,7 +17,7 @@ pg_start() (
   [[ -x "$bin/pg_ctl" ]] || { echo '存在自管 PostgreSQL 数据目录，但找不到 pg_ctl，请检查 AVATAR_PG_HOME。' >&2; return 1; }
   avatar_native_tool "$bin/pg_ctl" >/dev/null
   local log="$AVATAR_DATA_DIR/pgsql.startup.log"
-  export LD_LIBRARY_PATH="$home/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export LD_LIBRARY_PATH="$home/usr/lib/$(uname -m)-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   exec 8>"$AVATAR_DATA_DIR/pgsql.start.lock"
   flock -x 8
   local -a start=("$bin/pg_ctl" -D "$data" -l "$log" -w start)
