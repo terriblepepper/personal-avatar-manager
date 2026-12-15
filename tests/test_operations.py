@@ -132,6 +132,8 @@ def test_controller_rejects_missing_offline_image(tmp_path, monkeypatch):
     from avatar.core.config import Settings
     from scripts import prepare_sandbox
 
+    assert 'bc=1.07.1-3+b1' in prepare_sandbox.cli_packages('linux/amd64').split()
+    assert 'bc=1.07.1-3' in prepare_sandbox.cli_packages('linux/arm64').split()
     settings = Settings(data_dir=tmp_path, sandbox_offline=True)
     monkeypatch.setattr(prepare_sandbox, 'native_tools', lambda *names: None)
     def missing(args, **kwargs):

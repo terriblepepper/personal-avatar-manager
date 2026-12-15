@@ -46,14 +46,20 @@ def native_tools(*names):
 
 
 BASE_IMAGE = 'python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3'
-CLI_PACKAGES = ('jq=1.6-2.1+deb12u3 gawk=1:5.2.1-2 file=1:5.44-3 sqlite3=3.40.1-2+deb12u2 '
-                'bc=1.07.1-3+b1 diffutils=1:3.8-4 zip=3.0-13+deb12u1 unzip=6.0-28+deb12u1 '
-                'xz-utils=5.4.1-1+deb12u2 poppler-utils=22.12.0-2+deb12u3 libseccomp2=2.5.4-1+deb12u1')
+
+
+def cli_packages(platform):
+    # Bookworm published a binary-only rebuild of bc on amd64, not arm64.
+    bc = {'linux/amd64': '1.07.1-3+b1', 'linux/arm64': '1.07.1-3'}[platform]
+    return ('jq=1.6-2.1+deb12u3 gawk=1:5.2.1-2 file=1:5.44-3 sqlite3=3.40.1-2+deb12u2 '
+            f'bc={bc} diffutils=1:3.8-4 zip=3.0-13+deb12u1 unzip=6.0-28+deb12u1 '
+            'xz-utils=5.4.1-1+deb12u2 poppler-utils=22.12.0-2+deb12u3 libseccomp2=2.5.4-1+deb12u1')
 
 
 def build_inputs(root, platform, base):
     requirements = ROOT / 'sandbox/requirements.txt'
-    identity = sha256((platform + BASE_IMAGE + CLI_PACKAGES).encode() + requirements.read_bytes()).hexdigest()[:20]
+    packages = cli_packages(platform)
+    identity = sha256((platform + BASE_IMAGE + packages).encode() + requirements.read_bytes()).hexdigest()[:20]
     cache = root / 'build-cache'
     cache.mkdir(mode=0o700, exist_ok=True)
     location = cache / identity
@@ -72,7 +78,7 @@ def build_inputs(root, platform, base):
                      if name in os.environ for part in ('--env', name)]
         apt = ('sed -i s,http://deb.debian.org,https://deb.debian.org,g /etc/apt/sources.list.d/debian.sources; '
                'apt-get -q -o APT::Update::Error-Mode=any update; '
-               'apt-get -y --no-install-recommends --download-only install ' + CLI_PACKAGES +
+               'apt-get -y --no-install-recommends --download-only install ' + packages +
                '; cp /var/cache/apt/archives/*.deb /out/')
         run = ['docker', 'run', '--rm', '--pull=never', '--platform', platform, '--network=host', *proxy_env]
         subprocess.run([*run, '--mount',
