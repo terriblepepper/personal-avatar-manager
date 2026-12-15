@@ -98,15 +98,23 @@ def landlock_abi():
     if os.uname().machine not in ('x86_64', 'aarch64'):
         raise RuntimeError('执行沙箱仅支持 x86_64 或 aarch64 Linux')
     abi = checked(LIBC.syscall(444, 0, 0, 1))
-    if abi < 6:
-        raise RuntimeError(f'执行沙箱需要 Landlock ABI >= 6，当前为 {abi}；请升级内核或使用合规的外部执行主机')
+    if abi < 1:
+        raise RuntimeError(f'执行沙箱需要 Landlock ABI >= 1，当前为 {abi}；请升级内核或使用合规的外部执行主机')
     return abi
 
 
 def landlock(source, python, abi, managed_ipc=False):
     # ABI 9 added resolution control for filesystem Unix sockets, distinct from abstract names.
     resolve_unix = 1 << 16 if abi >= 9 else 0
-    rules = (ctypes.c_uint64 * 3)(0xffff | resolve_unix, 3, 3)
+    # REFER, TRUNCATE, IOCTL_DEV, network and scopes were added in different ABIs.
+    bits = 16 if abi >= 5 else 15 if abi >= 3 else 14 if abi == 2 else 13
+    mask = (1 << bits) - 1 | resolve_unix
+    fields = [mask]
+    if abi >= 4:
+        fields.append(3)
+    if abi >= 6:
+        fields.append(3)
+    rules = (ctypes.c_uint64 * len(fields))(*fields)
     rules_fd = checked(LIBC.syscall(444, ctypes.byref(rules), ctypes.sizeof(rules), 0))
 
     class Beneath(ctypes.Structure):
@@ -116,14 +124,15 @@ def landlock(source, python, abi, managed_ipc=False):
     def allow(path, access):
         fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
         try:
-            rule = Beneath(access, fd)
+            rule = Beneath(access & mask, fd)
             checked(LIBC.syscall(445, rules_fd, 1, ctypes.byref(rule), 0))
         finally:
             os.close(fd)
 
     try:
         for path in ('/usr', '/bin', '/lib', '/lib64'):
-            allow(path, READ | 1)
+            if os.path.exists(path):
+                allow(path, READ | 1)
         for path in ('/etc', '/sys/devices/system/cpu', '/opt/avatar/mpl-cache', '/opt/wheelhouse'):
             if os.path.exists(path):
                 allow(path, READ)
@@ -178,7 +187,7 @@ def ipc_rules(lib, context, abi, managed_ipc=False):
         deny(lib, context, name, errno.EPERM, unix_only)
     if abi < 9:
         # Before ABI 9, read-only bind mounts do not prevent connects to pathname sockets.
-        if not managed_ipc:
+        if abi < 6 or not managed_ipc:
             for name in ('connect', 'bind', 'listen'):
                 deny(lib, context, name, errno.EPERM)
         # Allow creation of local streams and connected stream pairs. Datagram endpoints can
@@ -214,6 +223,12 @@ def seccomp(broker, abi, managed_ipc):
                    'open_by_handle_at').split()
         if os.uname().machine == 'x86_64':
             blocked.extend(('chown', 'lchown'))
+        if abi < 6:
+            # No signal scope yet: never let the guest signal the supervisor or container init.
+            blocked.extend(('kill', 'tkill', 'tgkill', 'rt_sigqueueinfo', 'rt_tgsigqueueinfo'))
+        if abi < 3:
+            # All staged files are 0400. Do not allow path truncation on old kernels.
+            blocked.append('truncate')
         for name in blocked:
             deny(lib, context, name, errno.EPERM)
         ipc_rules(lib, context, abi, managed_ipc)

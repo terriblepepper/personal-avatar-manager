@@ -2,13 +2,13 @@
 avatar_paths() {
   local name value
   export AVATAR_DATA_DIR="${AVATAR_DATA_DIR:-$PWD/data}"
-  for name in AVATAR_DATA_DIR AVATAR_PYTHON AVATAR_UV AVATAR_SANDBOX_WHEELHOUSE AVATAR_CONFIG_FILE; do
+  for name in AVATAR_DATA_DIR AVATAR_PYTHON AVATAR_UV AVATAR_CONFIG_FILE; do
     value=${!name-}
     if [[ "$name" == AVATAR_CONFIG_FILE && -v AVATAR_CONFIG_FILE && "$value" =~ ^[[:space:]]*$ ]]; then
       export AVATAR_CONFIG_FILE=''
       continue
     fi
-    if [[ -n "$value" && "$value" != /* && ( "$value" == */* || "$name" == AVATAR_DATA_DIR || "$name" == AVATAR_SANDBOX_WHEELHOUSE || "$name" == AVATAR_CONFIG_FILE ) ]]; then
+    if [[ -n "$value" && "$value" != /* && ( "$value" == */* || "$name" == AVATAR_DATA_DIR || "$name" == AVATAR_CONFIG_FILE ) ]]; then
       export "$name=$PWD/$value"
     fi
   done

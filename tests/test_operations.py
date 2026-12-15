@@ -90,7 +90,7 @@ def test_runtime_environment_reads_package_versions_and_manual_resources(monkeyp
                           {'name': '个人分身 mTLS AIP', 'value': '12001-12010', 'aip_port_reuse_enabled': False,
                            'aip_domain_port': 10443, 'aip_domain_public_port': 443,
                            'entity_aip_port': 12001, 'entity_aip_port_end': 12010}],
-        'sandbox': {'backend': 'OpenSandbox', 'enabled': False, 'managed': False},
+        'sandbox': {'backend': 'Docker', 'enabled': False},
         'framework_versions': versions, 'manual_path': str(manual.resolve()),
     }, 'Every environment field must describe the supplied deployment'
     manual.unlink()
@@ -128,41 +128,18 @@ def test_preparation_help_exits_before_any_subprocess(name, monkeypatch, tmp_pat
     assert not list(tmp_path.iterdir()), '帮助命令不得写运行目录'
 
 
-def test_controller_uses_native_uv_and_reports_offline_install_failure(tmp_path, monkeypatch):
-    from scripts.prepare_sandbox import SERVER_VERSION, install_server
+def test_controller_rejects_missing_offline_image(tmp_path, monkeypatch):
+    from avatar.core.config import Settings
+    from scripts import prepare_sandbox
 
-    uv = tmp_path / 'uv'
-    uv.write_text(f'#!{sys.executable}\n'
-                  'import json,os,sys\n'
-                  'with open(os.environ["UV_PROBE"], "a") as stream:\n'
-                  '    print(json.dumps(sys.argv[1:]), file=stream)\n'
-                  'sys.exit(17 if sys.argv[1] == "pip" else 0)\n')
-    uv.chmod(0o755)
-    probe = tmp_path / 'probe'
-    wheelhouse = tmp_path / 'wheelhouse'
-    wheelhouse.mkdir()
-    monkeypatch.setenv('AVATAR_UV', str(uv))
-    monkeypatch.setenv('UV_PROBE', str(probe))
-    monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
-    monkeypatch.setenv('AVATAR_SANDBOX_WHEELHOUSE', str(wheelhouse))
-    venv = tmp_path / 'venv'
-    with pytest.raises(subprocess.CalledProcessError) as failure:
-        install_server(venv, offline=True)
-    commands = [json.loads(line) for line in probe.read_text().splitlines()]
-    assert commands == [
-        ['venv', '--allow-existing', '--offline', '--no-python-downloads', '--python', sys.executable, str(venv)],
-        ['pip', 'install', '--python', str(venv / 'bin/python'), '--offline', '--no-index',
-         '--find-links', str(wheelhouse), 'opensandbox-server==' + SERVER_VERSION],
-    ]
-    assert failure.value.returncode == 17, 'Controller installation must propagate the resolver error'
-    wrapper = tmp_path / 'transitional-uv'
-    wrapper.write_text('#!/bin/sh\nexec /usr/bin/snap run uv "$@"\n')
-    wrapper.chmod(0o755)
-    monkeypatch.setenv('AVATAR_UV', str(wrapper))
-    with pytest.raises(subprocess.CalledProcessError):
-        install_server(venv, offline=True)
-    assert not venv.exists(), 'A packaged launcher must not trigger a pip fallback'
-
+    settings = Settings(data_dir=tmp_path, sandbox_offline=True)
+    monkeypatch.setattr(prepare_sandbox, 'native_tools', lambda *names: None)
+    def missing(args, **kwargs):
+        assert args == ['docker', 'image', 'inspect', settings.sandbox_image]
+        return subprocess.CompletedProcess(args, 1)
+    monkeypatch.setattr(prepare_sandbox.subprocess, 'run', missing)
+    with pytest.raises(RuntimeError, match='docker load'):
+        prepare_sandbox.prepare_images(settings)
 
 
 def test_running_controller_detects_image_and_initial_storage_changes(tmp_path, capsys):
@@ -328,7 +305,7 @@ elif 'stop' in args and pid_file.exists():
            if not k.startswith('AVATAR_') and k not in ('DATABASE_URL', 'PGDATA')}
     env.update(PATH=str(binaries) + os.pathsep + env['PATH'],
                XDG_CONFIG_HOME=str(root / 'config'), AVATAR_TEST_COMMANDS=str(commands),
-               AVATAR_SANDBOX_MANAGED='0', AVATAR_KAFKA_MANAGED='0', AVATAR_REDIS_SOCKET='',
+               AVATAR_SANDBOX_ENABLED='0', AVATAR_KAFKA_MANAGED='0', AVATAR_REDIS_SOCKET='',
                AVATAR_PYTHON=sys.executable)
     def call(*args):
         return subprocess.run(['bash', str(root / 'service.sh'), *args], cwd=root,
@@ -349,14 +326,13 @@ def test_project_paths_and_reloading_an_exported_environment(service_workspace):
     ws = service_workspace
     env = dict(ws.env, AVATAR_KAFKA_MANAGED='0')
     env.pop('AVATAR_PYTHON')
-    first = "AVATAR_PORT=18081\nAVATAR_HOST=old\nAVATAR_PYTHON=.venv/bin/python\nAVATAR_UV=bin/uv\nAVATAR_SANDBOX_WHEELHOUSE=wheels\n"
+    first = "AVATAR_PORT=18081\nAVATAR_HOST=old\nAVATAR_PYTHON=.venv/bin/python\nAVATAR_UV=bin/uv\n"
     (ws.root / '.env').write_text(first)
     (ws.root / 'bin/uv').symlink_to(sys.executable)
     script = r'''source deploy/env.sh
         (cd redis && test "$(avatar_native_tool "$AVATAR_PYTHON")" = "$AVATAR_ENV_ROOT/.venv/bin/python")
         (cd redis && export AVATAR_PYTHON=.venv/bin/python && test "$(avatar_native_tool "$AVATAR_PYTHON")" = "$AVATAR_ENV_ROOT/.venv/bin/python")
         (cd kafka && test "$(avatar_native_tool uv)" = "$AVATAR_ENV_ROOT/bin/uv")
-        test "$AVATAR_SANDBOX_WHEELHOUSE" = "$PWD/wheels"
         printf '%s\n' AVATAR_PORT=18082 AVATAR_KAFKA_MANAGED=1 AVATAR_REDIS_SOCKET=redis/redis.sock >.env
         bash -ec 'source deploy/env.sh; test "$AVATAR_PORT" = 18082 && test -z "${AVATAR_HOST+x}" &&
             test "$AVATAR_KAFKA_MANAGED" = 0 && test -z "$AVATAR_REDIS_SOCKET"'
@@ -431,7 +407,6 @@ def test_current_application_process_is_reused_and_stopped(service_workspace):
     stale.touch()
     workspace.env['AVATAR_DATA_DIR'] = str(workspace.root / 'data')
     workspace.env.pop('AVATAR_SANDBOX_ENABLED', None)
-    workspace.env.pop('AVATAR_SANDBOX_URL', None)
     try:
         prepared = subprocess.run(['./run.sh', '--prepare'], cwd=workspace.root,
                                   env=workspace.env, capture_output=True, text=True, timeout=5)
@@ -624,7 +599,7 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     copy_release_dependencies(tmp_path)
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
     assert {f.name for f in (tmp_path / 'sandbox').iterdir()} == {
-        'Dockerfile', 'service.sh', 'config.toml.example', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'requirements.txt'}
+        'Dockerfile', 'service.sh', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'requirements.txt'}
     for name in ('run.sh', 'service.sh', 'deploy/personal-avatar.service.in', 'deploy/env.sh',
                  'scripts/prepare_sandbox.py', 'scripts/install_runtime.py', 'scripts/manage_accounts.py',
                  'scripts/manage_entities.py', 'scripts/init_system_identity.py', 'scripts/wit_identity.py',
@@ -1964,7 +1939,6 @@ def test_disk_admission_is_atomic_across_accounts_and_controller_restart(tmp_pat
 
     monkeypatch.setattr(disk, 'fuse_command', lambda _: ('fuse2fs', {}))
     monkeypatch.setattr(disk.subprocess, 'check_output', lambda *a, **kw: 'ext4')
-    monkeypatch.setitem(sys.modules, 'docker.errors', SimpleNamespace(NotFound=LookupError))
     size = 64 * 1024**3
     normal = size + 4 * disk.MIB
     total = 1024**4
@@ -2012,8 +1986,7 @@ def test_disk_admission_is_atomic_across_accounts_and_controller_restart(tmp_pat
     host.f_bavail = total
     cold = blank_or_owned(owners[winner])
     restarted = disk.RunDisks(tmp_path)
-    client = SimpleNamespace(containers=SimpleNamespace(get=lambda _: object()))
-    restarted.recover(client)
+    restarted.recover({*warm, cold})
     assert set(restarted.runs) == {*warm, cold}
     assert restarted._reserved == 3*normal + 2*size
     host.f_bavail = 0
@@ -2056,148 +2029,38 @@ def test_sandbox_short_code_requires_active_lease_and_private_disk(tmp_path, mon
         control.write_code(str(uuid4()), account, token, nonce, 'bash', b'x')
 
 
-@pytest.mark.parametrize('case', ['ready', 'egress-failure', 'wrong-owner', 'main-failure', 'other-version', 'unbaked'])
-def test_sandbox_waits_for_private_egress_and_gates_execd_grace(case, tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from contextlib import nullcontext
-    from threading import Event, local
-    from unittest.mock import Mock
-
-    pytest.importorskip('opensandbox_server', reason='控制端依赖安装在独立环境')
+def test_sandbox_container_has_private_network_and_resource_limits(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'sandbox'))
     from sandbox import server
+    from avatar.core.resource_budget import SandboxBudget
 
-    service = object.__new__(server.AvatarDockerService)
-    service.root, service.image_id = tmp_path, 'image'
-    service.ipc_marker = None
-    service.baked = case != 'unbaked'
-    service.execd_image = 'next' if case == 'other-version' else 'opensandbox/execd:release-1.3.0'
-    service.disks, service._metadata_store, service.docker_client = Mock(), Mock(), Mock()
-    service.disks.allocate.return_value = (tmp_path, True)
-    service._mask_inherited_system_labels = lambda image, labels, identifier: labels
-    service._resolve_platform_for_container = Mock(return_value=None)
-    service._docker_operation = lambda *args: nullcontext()
-    service.provision = local()
-    main, sidecar = Mock(), Mock()
-    created, authenticated = Event(), Event()
-    identifier = 'test-lease'
-    sidecar.name = 'sandbox-egress-' + identifier
-    sidecar.labels = {server.EGRESS_SIDECAR_LABEL: identifier}
-    docker = service.docker_client.api
-    docker.owns.return_value = case != 'wrong-owner'
+    flags = server.container_flags(tmp_path, tmp_path / 'disk', SandboxBudget(), 77)
+    for flag in ('--network=none', '--ipc=none', '--cap-drop=ALL', '--read-only',
+                 '--security-opt=no-new-privileges', '--pids-limit=77', '--memory=512m', '--cpus=1'):
+        assert flag in flags
+    assert not any('docker.sock' in arg or 'privileged' in arg for arg in flags)
+    assert f'--user={os.getuid()}:{os.getgid()}' in flags
 
-    def create_main(**kwargs):
-        created.set()
-        if case == 'main-failure':
-            raise RuntimeError('main creation failed')
-        return {'Id': 'main'}
 
-    def get_container(name):
-        if name == 'main':
-            return main
-        raise server.NotFound(name)
-
-    def start_sidecar(*args, **kwargs):
-        assert created.wait(5), 'Main creation and egress preparation should overlap'
-        main.start.assert_not_called()
-        if case == 'egress-failure':
-            raise RuntimeError('egress readiness failed')
-        authenticated.set()
-        return sidecar
-
-    def start_main():
-        assert authenticated.is_set(), 'Workload started before egress was ready'
-
-    main.start.side_effect = start_main
-    docker.create_container.side_effect = create_main
-    service.docker_client.containers.get.side_effect = get_container
-    monkeypatch.setattr(server.DockerSandboxService, '_start_egress_sidecar', start_sidecar)
-    monkeypatch.setattr(server.DockerSandboxService, '_prepare_sandbox_runtime', Mock())
-    environment = ['KEEP=yes', 'EXECD_API_GRACE_SHUTDOWN=1s']
-    failure = case in ('egress-failure', 'main-failure', 'wrong-owner')
-    with ThreadPoolExecutor(max_workers=1) as service.sidecars:
-        pending = service._start_egress_sidecar(sandbox_id=identifier)
-        with pytest.raises(server.HTTPException) if failure else nullcontext():
-            service._create_and_start_container(identifier, 'image', ['/bin/true'],
-                    {'avatar-account': '0' * 48, 'avatar-account-suffix': '0' * 16}, environment,
-                    {'avatar_disk_bytes': 104857600}, None, None)
-        if failure:
-            pending.remove(force=True)  # OpenSandbox provisioning calls this on failure.
-            main.start.assert_not_called()
-            if case != 'main-failure':
-                main.remove.assert_called_once_with(force=True)
-            if case != 'egress-failure':
-                sidecar.remove.assert_called_once_with(force=True)
-            service.disks.release.assert_called_once_with(identifier)
-        else:
-            main.start.assert_called_once_with()
-            main.remove.assert_not_called()
-            service.disks.release.assert_not_called()
-    expected = '1s' if case in ('other-version', 'unbaked') else '5ms'
-    assert docker.create_container.call_args.kwargs['environment'] == ['KEEP=yes', f'EXECD_API_GRACE_SHUTDOWN={expected}']
-
-def test_managed_unix_ipc_requires_static_boot_and_private_mounts(tmp_path, monkeypatch):
-    pytest.importorskip('opensandbox_server', reason='控制端依赖安装在独立环境')
+def test_managed_unix_ipc_requires_private_mounts_and_trusted_wheels(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'sandbox'))
     from sandbox import server
+    from avatar.core.resource_budget import SandboxBudget
 
-    identifier = 'test'
-    config = {'network_mode': 'container:sandbox-egress-test', 'security_opt': ['no-new-privileges=true'],
-              'read_only': True, 'ipc_mode': 'none', 'cap_drop': ['ALL', 'NET_ADMIN'], 'binds': []}
-    environment = list(server.IPC_ENV | {'OPENSANDBOX_ID=test'})
-    def allowed(opts=config, entry=server.IPC_COMMAND, env=environment):
-        return server.private_ipc_config(identifier, entry, env, opts)
+    def mounts():
+        return ' '.join(server.container_flags(tmp_path, tmp_path / 'disk', SandboxBudget(), 128))
 
-    assert allowed()
-    for extra in ({'binds': ['host:/mnt:ro']}, {'volumes_from': ['other']}, {'devices': ['extra']},
-                  {'pid_mode': 'host'}, {'cap_add': ['SYS_ADMIN']}, {'ipc_mode': 'host'},
-                  {'security_opt': ['no-new-privileges=true', 'apparmor=unconfined']},
-                  {'network_mode': 'host'}, {'runtime': 'other'}, {'read_only': False}):
-        assert not allowed({**config, **extra})
-    assert not allowed(entry=['/bin/true'])
-    assert not allowed(env=[*environment, 'EXECD_ISOLATION_CONFIG=/tmp/custom'])
-    marker = server.create_ipc_marker(tmp_path)
-    assert marker.read_bytes() == b'avatar-managed-unix-ipc-v1\n'
-    assert marker.stat().st_mode & 0o777 == 0o444
-    mount = {'Type': 'bind', 'RW': False, 'Propagation': 'rprivate'}
-    mounts = [{**mount, 'Destination': '/mnt/avatar-disk', 'Source': str(tmp_path)},
-              {**mount, 'Destination': '/run/avatar-managed-ipc-v1', 'Source': str(marker)}]
-    host = {'Runtime': 'runc', 'ReadonlyRootfs': True, 'IpcMode': 'none', 'CapDrop': ['ALL'],
-            'NetworkMode': config['network_mode'], 'SecurityOpt': config['security_opt'],
-            'MaskedPaths': ['/proc/kcore'], 'ReadonlyPaths': ['/proc/sys']}
-    attrs = {'Image': 'fixed-image', 'HostConfig': host, 'Mounts': mounts}
-    def attached(**changes):
-        return server.private_ipc_attached({**attrs, **changes}, 'fixed-image', identifier, tmp_path, marker)
-
-    assert attached()
-    assert not attached(Mounts=[*mounts, {**mount, 'Destination': '/opt/wheelhouse', 'Source': '/other'}])
-    assert not attached(Mounts=[{**mounts[0], 'Source': '/other'}, mounts[1]])
-    assert not attached(HostConfig={**host, 'PidMode': 'host'})
-    assert not attached(HostConfig={**host, 'Privileged': True})
-    assert not attached(Image='different-image')
-
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-    service = object.__new__(server.AvatarDockerService)
-    service.root, service.image_id, service.ipc_marker = tmp_path, 'fixed-image', marker
-    service.baked, service.execd_image = True, 'opensandbox/execd:release-1.3.0'
-    service.disks, service._metadata_store = Mock(), Mock()
-    service.disks.allocate.return_value = (tmp_path / 'disk', False)
-    service.provision = SimpleNamespace(sidecar=object())
-    create = Mock()
-    monkeypatch.setattr(server.DockerSandboxService, '_create_and_start_container', create)
-    def provision():
-        service._create_and_start_container(identifier, 'image', server.IPC_COMMAND,
-                {'avatar-account': '0' * 64}, environment, {**config, 'avatar_disk_bytes': 104857600}, None, None)
-        args = create.call_args.args
-        return {m['Target'] for m in args[5]['mounts']}, args[4]
-
-    targets, env = provision()
-    assert targets == {'/mnt/avatar-disk', '/run/avatar-managed-ipc-v1'}
-    assert 'HOME=/opt/opensandbox' in env and 'PATH=/usr/local/bin:/usr/bin:/bin' in env
-    (tmp_path / 'wheelhouse').mkdir(mode=0o700)
-    targets, env = provision()
-    assert targets == {'/mnt/avatar-disk', '/opt/wheelhouse'} and 'HOME=/tmp/sandbox-home' in env
+    assert '/run/avatar-managed-ipc-v1' in mounts()
+    wheels = tmp_path / 'wheelhouse'
+    wheels.mkdir(mode=0o700)
+    assert '/run/avatar-managed-ipc-v1' not in mounts() and '/opt/wheelhouse,readonly' in mounts()
+    wheels.chmod(0o777)
+    with pytest.raises(ValueError):
+        mounts()
+    wheels.rmdir()
+    wheels.symlink_to(tmp_path)
+    with pytest.raises(ValueError):
+        mounts()
 
 
 def test_ops_login_history_and_system_http_permissions(context, tmp_path):
@@ -2274,7 +2137,7 @@ models:
   base_urls: {openai: 'https://api.example.test/v1'}
   siliconflow_catalog_url: 'https://catalog.example.test/models'
 sandbox:
-  managed: true
+  enabled: true
   pool: {max_warm: 7}
   https_resources: {sample: 'https://assets.example.test/sample.csv'}
 """)

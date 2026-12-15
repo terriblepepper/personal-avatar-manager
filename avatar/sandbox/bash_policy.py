@@ -2,7 +2,7 @@
 import re
 from pathlib import PurePosixPath
 
-SENSITIVE = re.compile(r'/(?:opt/opensandbox|workspace/_runtime|mnt/avatar-disk/workspace/_runtime|proc/1|etc/shadow|dev/mem)(?=/|[\s\x27\x22;|&<>)]|$)')
+SENSITIVE = re.compile(r'/(?:opt/avatar|workspace/_runtime|mnt/avatar-disk/workspace/_runtime|proc/1|etc/shadow|dev/mem)(?=/|[\s\x27\x22;|&<>)]|$)')
 NETWORK = re.compile(r'(?:^|[;&|($\n])\s*(?:command\s+|exec\s+|/usr/(?:local/)?bin/)?(?:curl|wget|nc|ncat|netcat|ssh|scp|sftp)(?=\s|$)')
 PIP = re.compile(r'\b(?:pip(?:3(?:\.\d+)?)?|python(?:3(?:\.\d+)?)?\s+-m\s+pip)\s+install\b([^\n;&|]*)')
 

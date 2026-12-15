@@ -48,9 +48,7 @@ prepare() {
   pg_start
   ./redis/service.sh start
   ./kafka/service.sh start
-  local enabled=0
-  if [[ "${AVATAR_SANDBOX_MANAGED:-0}" == 1 || -n "${AVATAR_SANDBOX_URL:-}" ]]; then enabled=1; fi
-  if [[ "${AVATAR_SANDBOX_ENABLED-$enabled}" == 1 ]]; then check_sandbox; fi
+  if [[ "${AVATAR_SANDBOX_ENABLED:-0}" == 1 ]]; then check_sandbox; fi
 }
 
 case "${1:-}" in

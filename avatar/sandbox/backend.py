@@ -21,7 +21,7 @@ class SandboxExecutionError(RuntimeError):
 
 class SandboxUnavailable(SandboxExecutionError):
     def __init__(self):
-        super().__init__('服务器的代码与命令沙箱运行环境尚未就绪，请联系管理员检查 OpenSandbox。')
+        super().__init__('服务器的代码与命令沙箱运行环境尚未就绪，请联系管理员检查 Docker。')
 
 
 class SandboxSession(Protocol):

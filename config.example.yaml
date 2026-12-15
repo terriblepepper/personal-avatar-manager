@@ -146,20 +146,14 @@ models:
     # Gemini 基础 URL
     gemini: 'https://generativelanguage.googleapis.com/v1beta'
 sandbox:
-  # 是否本地托管 OpenSandbox 控制端
-  managed: false
-  # null 时由 managed or bool(url显式配置) 自动推导；布尔值显式覆写
-  enabled: null
-  # 离线准备控制端开关
+  # 是否启用本机 Docker 沙箱
+  enabled: false
+  # 仅使用已导入的执行镜像
   offline: false
-  # 区分“未显式配置（""）”与“显式配置外/内网 URL”以正确触发 enabled 自动推导
-  url: ""
   # 若设置须与 <AVATAR_DATA_DIR>/sandbox 一致
   data_dir: null
   # 沙箱容器镜像
-  image: 'avatar-sandbox:2.0'
-  # 是否经控制端代理访问数据面
-  use_server_proxy: false
+  image: 'avatar-sandbox:1.7.1'
   # 出网策略（仅允许 deny）
   network_policy: 'deny'
   # 单容器 CPU 配额
