@@ -109,6 +109,10 @@ HTTP 中间件会做同源 Origin 校验、按路径的请求体大小限额，�
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 分支命名、提交规范、PR 模板、评审与合并要求 |
 
 
+## 容器镜像
+
+Release 仅提供 wheel、源码包和 ZIP。启用沙箱时，在目标主机按架构构建执行镜像。官方 Python 和 Kafka 镜像均固定摘要，优先使用本机缓存、DaoCloud 镜像站，最后回退 Docker Hub。见[构建与离线部署](docs/打包与组件部署.md#代码与命令沙箱)。
+
 ## 第三方依赖与许可证
 
 - `vendor/wheels/` 中的 `wit-3.3.0-2-*.whl`（按 OS 与架构选用）与 `acps_sdk-2.3.0-*.whl` 通过 `[tool.uv.sources]` 以本地路径安装——**不要**在 `.gitignore` 里用通配 `*.whl` 把它们排除。

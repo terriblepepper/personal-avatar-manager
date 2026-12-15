@@ -171,6 +171,36 @@ avatar_native_tool() {
   return 1
 }
 
+# Only built-in public images go through the mirror; both sources use the same index digest.
+avatar_docker_image() {
+  local image=$1 repository digest mirror ref platform
+  case "$(uname -m)" in
+    x86_64) platform=linux/amd64 ;;
+    aarch64) platform=linux/arm64 ;;
+    *) echo 'Docker 仅支持 Linux AMD64 和 ARM64' >&2; return 1 ;;
+  esac
+  [[ "$image" =~ ^(python|apache/kafka):[^@/]+@(sha256:[0-9a-f]{64})$ ]] || return 1
+  repository=${BASH_REMATCH[1]}
+  digest=${BASH_REMATCH[2]}
+  [[ "$repository" != python ]] || repository=library/python
+  mirror="m.daocloud.io/docker.io/$repository@$digest"
+  for ref in "$image" "$mirror"; do
+    if [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref" 2>/dev/null)" == "$platform" ]]; then
+      echo "$ref"
+      return 0
+    fi
+  done
+  for ref in "$mirror" "$image"; do
+    if docker pull --platform "$platform" "$ref" >&2 &&
+       [[ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$ref")" == "$platform" ]]; then
+      echo "$ref"
+      return 0
+    fi
+  done
+  echo "无法拉取匹配 $platform 的固定镜像 $image" >&2
+  return 1
+}
+
 avatar_load_env || return $?
 unset -f avatar_paths avatar_config_names avatar_load_env avatar_clean_path avatar_yaml_path avatar_imported_value
 

@@ -1,4 +1,5 @@
-FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+ARG BASE_IMAGE=python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+FROM ${BASE_IMAGE}
 RUN --mount=type=bind,from=debs,source=/,target=/debs apt-get -y --no-install-recommends install /debs/*.deb \
  && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 COPY requirements.txt /opt/avatar/requirements.txt

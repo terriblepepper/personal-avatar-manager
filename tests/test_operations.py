@@ -595,6 +595,35 @@ def test_standalone_kafka_reads_env_and_honors_override(service_workspace):
                                 capture_output=True, text=True)
     assert overridden.returncode == 0, overridden.stderr
 
+    from scripts.prepare_sandbox import BASE_IMAGE
+    assert (ROOT / 'sandbox/Dockerfile').read_text().startswith(f'ARG BASE_IMAGE={BASE_IMAGE}\n')
+    mirror = 'm.daocloud.io/docker.io/library/python@' + BASE_IMAGE.split('@')[1]
+    script = """source deploy/env.sh
+docker() {
+    if [[ $1 == image ]]; then
+        [[ -f pulled && $(cat pulled) == "${@: -1}" ]] || return 1
+        printf '%s\n' "$platform"
+    else
+        [[ $1 == pull && $2 == --platform ]] || exit 2
+        echo "$4" >> attempts
+        [[ "$4" != "$FAIL" ]] || return 1
+        echo "$4" > pulled
+    fi
+}
+avatar_docker_image "$1"
+"""
+    def resolve(fail):
+        return subprocess.check_output(['bash', '-ec', script, 'test', BASE_IMAGE], cwd=workspace.root,
+                                       env={**env, 'FAIL': fail}, text=True).strip()
+
+    attempts = workspace.root / 'attempts'
+    assert resolve('') == mirror
+    assert resolve('') == mirror
+    assert attempts.read_text().splitlines() == [mirror]
+    (workspace.root / 'pulled').unlink()
+    assert resolve(mirror) == BASE_IMAGE
+    assert attempts.read_text().splitlines() == [mirror, mirror, BASE_IMAGE]
+
 
 @pytest.mark.quick
 def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):

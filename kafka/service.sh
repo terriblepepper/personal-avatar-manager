@@ -70,7 +70,12 @@ if [[ ! -s data/cluster.id ]]; then
   python=$(avatar_native_tool "${AVATAR_PYTHON:-python3}")
   "$python" -c 'import base64, uuid; print(base64.urlsafe_b64encode(uuid.uuid4().bytes).decode().rstrip("="))' >data/cluster.id
 fi
-docker run -d --pull=missing --name "$name" --label "personal-avatar.kafka-dir=$PWD" \
+pull=missing
+if [[ -z "${AVATAR_KAFKA_IMAGE:-}" ]]; then
+  image=$(avatar_docker_image "$image")
+  pull=never
+fi
+docker run -d --pull="$pull" --name "$name" --label "personal-avatar.kafka-dir=$PWD" \
   --label "personal-avatar.kafka-config=$config" \
   --network host --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
   --volume "$PWD:/runtime" --log-opt max-size=10m --log-opt max-file=3 \

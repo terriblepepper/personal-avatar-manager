@@ -3,3 +3,12 @@ pandas==2.3.3
 matplotlib==3.10.8
 pillow==13.0.0
 pypdf==7.2.0
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+kiwisolver==1.5.1
+packaging==26.4
+pyparsing==3.3.3
+python-dateutil==4.0.0
+pytz==2026.6
+tzdata==2026.6
