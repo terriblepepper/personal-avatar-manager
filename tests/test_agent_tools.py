@@ -1452,7 +1452,7 @@ outside.bind(''); outside.listen(1)
 outside_path = socket.socket(socket.AF_UNIX)
 outside_path.bind('outside.sock'); outside_path.listen(1)
 master, slave = os.openpty()
-abi = limits.landlock_abi()
+abi = min(limits.landlock_abi(), int(sys.argv[3]))
 limits.landlock(root / 'inputs', False, abi)
 
 def denied(connect):
@@ -1460,8 +1460,6 @@ def denied(connect):
     except PermissionError: return
     raise AssertionError('expected an isolated socket endpoint')
 
-with socket.socket(socket.AF_UNIX) as client:
-    denied(lambda: client.connect(outside.getsockname()))
 lib = limits.seccomp_lib()
 ctx = lib.seccomp_init(0x7fff0000)
 assert ctx
@@ -1470,6 +1468,8 @@ try:
     assert lib.seccomp_load(ctx) == 0
 finally:
     lib.seccomp_release(ctx)
+with socket.socket(socket.AF_UNIX) as client:
+    denied(lambda: client.connect(outside.getsockname()))
 denied(lambda: socket.socket(socket.AF_INET))
 denied(lambda: socket.socket(socket.AF_INET6))
 assert termios.tcgetattr(slave) and len(fcntl.ioctl(slave, termios.TIOCGWINSZ, bytes(8))) == 8
@@ -1519,8 +1519,11 @@ with left, right:
     child.join(5)
     assert child.exitcode == 0
 """
-    subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', probe, str(Path('sandbox').resolve()),
-                    str(tmp_path.resolve())], check=True, timeout=15)
+    for abi in (1, 9):
+        root = tmp_path / str(abi)
+        root.mkdir()
+        subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', probe, str(Path('sandbox').resolve()),
+                        str(root.resolve()), str(abi)], check=True, timeout=15)
 
 
 def test_managed_unix_ipc_requires_private_mounts(monkeypatch, tmp_path):

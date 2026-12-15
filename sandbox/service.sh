@@ -12,7 +12,7 @@ root=$data/sandbox
 [[ ! -L "$root" && "$(realpath -ms -- "${AVATAR_SANDBOX_DATA_DIR:-$root}")" == "$root" ]] ||
   { echo '沙箱数据目录必须为当前数据目录下的 sandbox' >&2; exit 1; }
 if [[ "$action" == start && "${AVATAR_SANDBOX_ENABLED:-0}" != 1 ]]; then exit 0; fi
-if [[ "$action" != start && ! -d "$root" ]]; then echo 'Docker 沙箱 已停止'; exit 0; fi
+if [[ "$action" != start && ! -d "$root" ]]; then echo 'Docker 沙箱已停止'; exit 0; fi
 mkdir -p -m 700 -- "$root"
 [[ -O "$root" && ! -L "$root/server.lock" && ! -L "$root/server.pid" ]] || exit 1
 chmod 700 "$root"
@@ -54,7 +54,6 @@ try:
         sys.exit(0 if client.get('http://sandbox/health').status_code == 200 else 1)
 except httpx.HTTPError:
     sys.exit(1)
-
 PY_HEALTH
 }
 case "$action" in
@@ -71,10 +70,10 @@ case "$action" in
     ;;
   status)
     if owned; then
-      controller_health || { echo "Docker 沙箱 未就绪，PID=$pid" >&2; exit 1; }
-      echo "Docker 沙箱 正在运行，PID=$pid"
+      controller_health || { echo "Docker 沙箱未就绪，PID=$pid" >&2; exit 1; }
+      echo "Docker 沙箱正在运行，PID=$pid"
     else
-      echo 'Docker 沙箱 已停止'
+      echo 'Docker 沙箱已停止'
     fi
     ;;
   start)
@@ -86,7 +85,7 @@ case "$action" in
       controller_health || { echo '控制端健康检查失败' >&2; exit 1; }
       exit 0
     fi
-    if [[ "$state" == active ]]; then echo 'Docker 沙箱 单元正在运行，但无法确认控制端 PID。' >&2; exit 1; fi
+    if [[ "$state" == active ]]; then echo 'Docker 沙箱单元正在运行，但无法确认控制端 PID。' >&2; exit 1; fi
     if controller_health >/dev/null 2>&1; then
       echo '已有其他健康控制端，请检查沙箱数据目录。' >&2
       exit 1

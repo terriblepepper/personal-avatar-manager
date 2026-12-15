@@ -60,6 +60,10 @@ def container_flags(root, disk, budget, pids):
     return flags
 
 
+def guard_args(budget, pids):
+    return 'guard', str(pids), str(budget.storage_bytes), str(budget.cpu), str(budget.memory_mib * MIB)
+
+
 def inspect_image(name):
     image = json.loads(subprocess.check_output(['docker', 'image', 'inspect', name], timeout=15))[0]
     cfg = image['Config']
@@ -164,6 +168,7 @@ def application(root, image, pids, storage):
         box = boxes.get(key)
         if not box or box.removing:
             return
+        box.expires = 0
         box.removing = True
         try:
             if box.container:
@@ -204,8 +209,10 @@ def application(root, image, pids, storage):
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
-            await asyncio.gather(*(remove(key) for key in list(boxes)), return_exceptions=True)
-            await asyncio.to_thread(disks.close)
+            try:
+                await asyncio.gather(*(remove(key) for key in list(boxes)))
+            finally:
+                await asyncio.to_thread(disks.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -229,13 +236,14 @@ def application(root, image, pids, storage):
                                          app.state.image_id, '/bin/sh', '-ec', BOOT)
             await docker('start', box.container)
             async with asyncio.timeout(30):
-                status, out, err = await runner(box.container, 'guard', str(pids), str(spec.budget.storage_bytes))
+                status, out, err = await runner(box.container, *guard_args(spec.budget, pids))
             if status or out.strip() != f'avatar-report-v2 {spec.budget.storage_bytes}'.encode():
                 raise RuntimeError('沙箱预检失败：' + err.decode(errors='replace')[-1600:])
             boxes[key] = box
+            if await request.is_disconnected():
+                raise HTTPException(408)
             return {'id': key}
         except BaseException as exc:
-            box.expires = 0
             boxes[key] = box
             await remove(key)
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
@@ -246,7 +254,7 @@ def application(root, image, pids, storage):
         box = boxes.get(key)
         if not box or box.removing or box.expires <= monotonic():
             raise HTTPException(404)
-        if not (claim and not box.owner[1]) and box.owner != identity(request):
+        if box.owner != identity(request) and not (claim and not box.owner[1]):
             raise HTTPException(403)
         return box
 
@@ -259,7 +267,7 @@ def application(root, image, pids, storage):
     @asynccontextmanager
     async def operation(key, request, *, claim=False):
         box = owned(key, request, claim=claim)
-        if box.busy or not identity(request)[1]:
+        if box.busy or not request.headers.get('X-Avatar-Run'):
             raise HTTPException(409)
         box.busy = True
         try:

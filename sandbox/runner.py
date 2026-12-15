@@ -85,12 +85,15 @@ def exports(*, inline=False):
     return listing
 
 
-def guard(pids, expected, managed_ipc):
+def guard(pids, expected, cpu, memory, managed_ipc):
+    cgroup = Path('/sys/fs/cgroup')
+    quota, period = map(int, (cgroup / 'cpu.max').read_text().split())
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
     mounts = {parts[4]: (parts[parts.index('-') + 1], parts[5].split(',')) for line in Path('/proc/self/mountinfo').read_text().splitlines()
               if (parts := line.split())}
     if (os.getuid() == 0 or int(status['CapEff'], 16) or int(status['NoNewPrivs']) != 1
-            or int(Path('/sys/fs/cgroup/pids.max').read_text()) > pids
+            or int((cgroup / 'pids.max').read_text()) > pids
+            or int((cgroup / 'memory.max').read_text()) > memory or quota / period > cpu + 1e-6
             or mounts.get(str(WORK), ('', []))[0] not in ('fuse.fuse2fs','ext4','xfs','btrfs')
             or 'noexec' not in mounts.get(str(WORK), ('', []))[1]
             or Path('/workspace').resolve() != GUEST
@@ -263,7 +266,7 @@ if __name__ == '__main__':
     managed_ipc = managed_unix_ipc(requested)
     action = sys.argv[1]
     if action == 'guard':
-        guard(int(sys.argv[2]), int(sys.argv[3]), managed_ipc)
+        guard(int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), int(sys.argv[5]), managed_ipc)
         print(f'avatar-report-v2 {capacity()}')
     elif action == 'run-report':
         sys.exit(reported(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[4:], sys.argv[3], managed_ipc))

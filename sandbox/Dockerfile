@@ -4,7 +4,8 @@ RUN --mount=type=bind,from=debs,source=/,target=/debs apt-get -y --no-install-re
 COPY requirements.txt /opt/avatar/requirements.txt
 RUN --mount=type=bind,from=wheels,source=/,target=/wheels pip install --no-index --no-cache-dir --find-links=/wheels -r /opt/avatar/requirements.txt
 COPY --from=cjk /NotoSansCJK-Regular.ttc /usr/local/share/fonts/NotoSansCJK-Regular.ttc
-RUN printf '\nfont.family: Noto Sans CJK JP, DejaVu Sans\n' >> "$(python -c 'import matplotlib; print(matplotlib.matplotlib_fname())')" \
+RUN sed -i '/^font.family[[:space:]]*:/d' "$(python -c 'import matplotlib; print(matplotlib.matplotlib_fname())')" \
+ && printf '\nfont.family: Noto Sans CJK JP, DejaVu Sans\n' >> "$(python -c 'import matplotlib; print(matplotlib.matplotlib_fname())')" \
  && MPLCONFIGDIR=/opt/avatar/mpl-cache python -c 'from matplotlib import font_manager; font_manager.findfont("Noto Sans CJK JP", fallback_to_default=False)' \
  && chmod 0444 /opt/avatar/mpl-cache/* && chmod 0555 /opt/avatar/mpl-cache \
  && python -m compileall -q /usr/local/lib/python3.13 \

@@ -2034,6 +2034,17 @@ def test_sandbox_container_has_private_network_and_resource_limits(tmp_path, mon
     from sandbox import server
     from avatar.core.resource_budget import SandboxBudget
 
+    from fastapi import HTTPException
+    account = '1' * 64
+    run = '2' * 48
+    request = SimpleNamespace(headers={'X-Avatar-Account': account, 'X-Avatar-Run': run})
+    assert server.identity(request) == (account, run)
+    request.headers['X-Avatar-Run'] = 'bad'
+    with pytest.raises(HTTPException) as error:
+        server.identity(request)
+    assert error.value.status_code == 403
+    assert server.guard_args(SandboxBudget(cpu=0.5, memory_mib=64, storage_mib=16), 77) == (
+        'guard', '77', '16777216', '0.5', '67108864')
     flags = server.container_flags(tmp_path, tmp_path / 'disk', SandboxBudget(), 77)
     for flag in ('--network=none', '--ipc=none', '--cap-drop=ALL', '--read-only',
                  '--security-opt=no-new-privileges', '--pids-limit=77', '--memory=512m', '--cpus=1'):

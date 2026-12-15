@@ -209,7 +209,7 @@ class DockerBackend:
             raise SandboxUnavailable()
         if self.control is None:
             path = s.sandbox_data_dir / 'docker.sock'
-            transport = SandboxTransport(uds=os.path.relpath(path), limits=httpx.Limits(
+            transport = SandboxTransport(uds=min(str(path), os.path.relpath(path), key=len), limits=httpx.Limits(
                 max_connections=256, max_keepalive_connections=64, keepalive_expiry=30))
             self.control = httpx.AsyncClient(transport=transport, base_url='http://sandbox',
                                              timeout=max(30, s.sandbox_ready_timeout))
@@ -266,7 +266,7 @@ class DockerBackend:
                 ttl = max(120, 2 * policy.timeout_seconds + self.settings.sandbox_ready_timeout)
                 box = await self.pool.acquire(user_id, run_id, policy, ttl)
                 try:
-                    session = RunSession(self, box, slots, policy, ttl, user_id, run_id)
+                    session = RunSession(self, box, slots, policy, ttl, user_id)
                     self.sessions.add(session)
                     return session
                 except BaseException:
@@ -340,7 +340,7 @@ Path('outputs/probe.txt').write_bytes(Path('inputs/check.txt').read_bytes())
 
 
 class RunSession:
-    def __init__(self, backend, box, slots, policy, ttl, user_id, run_id):
+    def __init__(self, backend, box, slots, policy, ttl, user_id):
         self.backend = backend
         self.box = box
         self.slots = slots

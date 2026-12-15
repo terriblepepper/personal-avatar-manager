@@ -98,7 +98,8 @@ jobs:
           uv sync --locked --no-dev
           uv pip check --python .venv/bin/python
           .venv/bin/python -c 'import aiokafka, confluent_kafka, wit'
-          .venv/bin/python scripts/prepare_sandbox.py --mode initialize
+          trap './sandbox/service.sh stop' EXIT
+          ./service.sh check-sandbox
           docker run --rm --network=none --workdir /opt/avatar avatar-sandbox:1.7.1 python -c '
           import numpy, pandas, platform, runner_limits
           assert platform.machine() == "aarch64"
