@@ -21,7 +21,7 @@ def build(project, output, *formats):
 def copy_release_dependencies(staging):
     packages = tomllib.loads((ROOT / 'uv.lock').read_text())['package']
     wheels = []
-    for name in ('opensandbox', 'httpx-sse', 'redis', 'wit', 'acps-sdk', 'wit-acps-identity', 'wit-acps-amp', 'wit-acps-task-runtime', 'aiokafka'):
+    for name in ('redis', 'wit', 'acps-sdk', 'wit-acps-identity', 'wit-acps-amp', 'wit-acps-task-runtime', 'aiokafka'):
         locked = [w for p in packages if p['name'] == name for w in p['wheels']]
         if len(locked) != (2 if name in ('wit', 'aiokafka') else 1):
             raise ValueError(f'{name} 缺少唯一匹配的锁定依赖')
@@ -42,7 +42,7 @@ def copy_release_dependencies(staging):
         ('deploy', ('env.sh', 'personal-avatar.service.in', 'town-integration.yaml.example', 'wit-identity.example.json')),
         ('redis', ('service.sh', 'redis.conf')),
         ('kafka', ('service.sh', 'broker.env')),
-        ('sandbox', ('service.sh', 'config.toml.example', 'Dockerfile', 'requirements.txt', 'runner.py',
+        ('sandbox', ('service.sh', 'Dockerfile', 'requirements.txt', 'runner.py',
                      'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py')),
         ('scripts', ('prepare_sandbox.py', 'install_runtime.py', 'manage_accounts.py', 'manage_entities.py',
                      'init_system_identity.py', 'wit_identity.py', 'migrate_domain_storage.py',

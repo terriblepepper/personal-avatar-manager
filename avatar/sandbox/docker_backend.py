@@ -1,4 +1,4 @@
-"""One deny-egress OpenSandbox container per authorized execution."""
+"""One deny-egress Docker container per authorized execution."""
 import asyncio
 import base64
 import binascii
@@ -8,19 +8,13 @@ import math
 import re
 from time import monotonic
 from functools import partial
-from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, nullcontext
-from datetime import timedelta
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from dataclasses import dataclass
+import os
 from pathlib import Path, PurePosixPath
 from uuid import UUID, uuid4
-from urllib.parse import urlsplit
 
 import httpx
-from opensandbox import Sandbox
-from opensandbox.config import ConnectionConfig
-from opensandbox.exceptions import SandboxApiException, SandboxError, SandboxException
-from opensandbox.models import NetworkPolicy, WriteEntry
-from opensandbox.models.execd import ExecutionHandlers
-
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 from avatar.core.resource_budget import SandboxBudget
 from avatar.core.execution import finish_on_cancel, run_blocking
@@ -30,12 +24,19 @@ from avatar.sandbox.https_inputs import fetch_inputs
 from avatar.sandbox.limits import (MAX_ENTRIES, MIB, SandboxConcurrencyLimiter, collect_inputs,
                                    user_workspace, validate_exported_files)
 
-GUEST = '/workspace/'
-DISK = '/mnt/avatar-disk/workspace/'
-RUNTIME = DISK + '_runtime/'
-RUNNER = '/opt/avatar/runner.py'
-ENV = {'MPLBACKEND': 'Agg', 'HOME': '/tmp/sandbox-home',
-       'PYTHONDONTWRITEBYTECODE': '1', 'TMPDIR': '/tmp', 'OPENBLAS_NUM_THREADS': '1'}
+RUNTIME = '_runtime/'
+
+
+def owner(user, run):
+    return {'X-Avatar-Account': hashlib.sha256(user.encode()).hexdigest(),
+            'X-Avatar-Run': hashlib.sha256(run.encode()).hexdigest()[:48]}
+
+
+@dataclass
+class Box:
+    id: str
+    _avatar_expires: float
+    owner: dict | None = None
 
 
 class BoundedStream(httpx.AsyncByteStream):
@@ -61,72 +62,39 @@ class SandboxTransport(httpx.AsyncHTTPTransport):
         if response.headers.get('content-encoding', 'identity') != 'identity':
             await response.aclose()
             raise SandboxExecutionError('沙箱数据面返回了未经允许的压缩响应')
-        if not (request.method == 'GET' and request.url.path.endswith('/files/download') and response.is_success):
+        if not (request.method == 'GET' and request.url.path.endswith('/output') and response.is_success):
             response.stream = BoundedStream(response.stream)
         return response
 
 
-def error_chain(error):
-    seen = set()
-    while error is not None and id(error) not in seen:
-        yield error
-        seen.add(id(error))
-        error = error.__cause__ or getattr(error, 'cause', None) or error.__context__
+def confirmed(response):
+    if response.status_code in (401, 403):
+        raise SandboxExecutionError('控制端拒绝平台身份或租约权限，未发送执行命令')
+    if response.status_code in (404, 410):
+        raise SandboxExecutionError('沙箱租约已过期，未发送执行命令')
+    if response.status_code == 409:
+        raise SandboxExecutionError('沙箱租约或步骤文件冲突，未发送执行命令')
+    if response.status_code == 413:
+        raise SandboxExecutionError('步骤文件大小超限，未发送执行命令')
+    if response.status_code != 204:
+        raise SandboxExecutionError('控制端未确认沙箱请求')
 
 
-async def command(box, argv, *, user_code=False, report_nonce=None):
-    size = 0
-    stdout, stderr = [], []
-
-    async def append(chunks, message):
-        nonlocal size
-        size += max(1, len(message.text.encode()))
-        # A report has its own bounded frame. Check the user text separately after extraction.
-        if size > (2 * MIB + 64 if report_nonce else MIB):
-            raise SandboxExecutionError('沙箱文字输出超过 1 MiB')
-        chunks.append(message.text)
-
-    async def unconfirmed():
-        try:
-            async with asyncio.timeout(2):
-                status = (await box.get_info()).status
-        except (SandboxException, httpx.HTTPError, OSError):
-            status = None
-        if status and any(word in f'{status.reason} {status.message}'.lower()
-                          for word in ('oomkilled', 'out of memory', 'out-of-memory')):
-            return SandboxExecutionError('沙箱内存超过限制，执行已终止')
-        return RuntimeError('沙箱命令已发出，执行回执未确认')
-
-    handlers = ExecutionHandlers(on_stdout=lambda event: append(stdout, event),
-                                 on_stderr=lambda event: append(stderr, event), skip_accumulation=True)
+async def command(client, box, argv, report_nonce):
     try:
-        result = await box.commands.run(argv, handlers=handlers)
-    except (SandboxException, httpx.HTTPError, OSError) as exc:
-        causes = list(error_chain(exc))
-        for cause in causes:
-            if isinstance(cause, SandboxExecutionError):
-                raise cause from None
-        if not user_code and any(isinstance(c, (httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError))
-                                 for c in causes):
-            raise SandboxUnavailable() from exc
-        code = getattr(getattr(exc, 'error', None), 'code', '')
-        if user_code and (code in (SandboxError.COMMAND_STREAM_INCOMPLETE, SandboxError.CONNECTION)
-                          or any(isinstance(c, (httpx.TransportError, ConnectionError)) for c in causes)
-                          or any(isinstance(c, SandboxApiException) and (c.status_code is None or c.status_code >= 500)
-                                 for c in causes)):
-            raise await unconfirmed() from exc
-        raise SandboxExecutionError('沙箱命令执行失败') from exc
-    if result.error or result.exit_code != 0:
-        if user_code:
-            if getattr(result.error, 'name', '') == 'CommandTimeout':
-                raise SandboxExecutionError('沙箱执行超时，已终止')
-            # Only a clean supervisor exit can authenticate the guest status in its final frame.
-            raise await unconfirmed()
-        detail = ''.join(stderr)[-1600:] or str(getattr(result.error, 'value', ''))[:1600]
-        raise SandboxExecutionError(f'沙箱执行失败（退出码 {result.exit_code}）{detail}')
-    body, errors = ''.join(stdout), ''.join(stderr)
-    if report_nonce is None:
-        return body.splitlines(), errors.splitlines()
+        response = await client.post(f'/boxes/{box.id}/execute', headers=box.owner, json=argv, timeout=None)
+        if response.status_code == 507:
+            raise SandboxExecutionError('沙箱内存超过限制，执行已终止')
+        if response.status_code == 413:
+            raise SandboxExecutionError('沙箱文字输出超过 1 MiB')
+        response.raise_for_status()
+        result = response.json()
+        body, errors = result['stdout'], result['stderr']
+        if (type(result['status']) is not int or result['status'] != 0
+                or not isinstance(body, str) or not isinstance(errors, str)):
+            raise ValueError('invalid execution result')
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError('沙箱命令已发出，执行回执未确认') from exc
     body, found, frame = body.rpartition('\nAVATAR-REPORT-' + report_nonce + ' ')
     if not found or len(frame.encode()) > MIB:
         raise RuntimeError('沙箱操作已执行，产物回执未确认')
@@ -146,12 +114,14 @@ async def command(box, argv, *, user_code=False, report_nonce=None):
     return body.splitlines(), errors.splitlines(), code, report['files']
 
 
-async def download(box, path, target, maximum):
+async def download(client, box, path, target, maximum):
     size = 0
-    async with aclosing(await box.files.read_bytes_stream(path)) as stream:
+    async with client.stream('GET', f'/boxes/{box.id}/output', params={'path': str(path)},
+                             headers=box.owner) as stream:
+        stream.raise_for_status()
         with target.open('xb') as output:
             target.chmod(0o600)
-            async for chunk in stream:
+            async for chunk in stream.aiter_bytes():
                 size += len(chunk)
                 if size > maximum:
                     raise RuntimeError('沙箱操作已执行，产物大小与清单不符，回执未确认')
@@ -159,7 +129,7 @@ async def download(box, path, target, maximum):
     return await run_blocking(target.read_bytes)
 
 
-async def exported(box, workspace, maximum, previous, copies, listing):
+async def exported(client, box, workspace, maximum, previous, copies, listing):
     if len(listing) > MAX_ENTRIES:
         raise SandboxExecutionError('沙箱产物清单无效')
     current = {}
@@ -202,50 +172,23 @@ async def exported(box, workspace, maximum, previous, copies, listing):
                 if folder is None:
                     await stack.enter_async_context(copies)
                     folder = stack.enter_context(workspace())
-                data = await download(box, GUEST+'outputs/'+str(path), folder/str(index), size)
+                data = await download(client, box, path, folder/str(index), size)
             if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
                 raise RuntimeError('沙箱操作已执行，产物长度或摘要不符，回执未确认')
             files.append((path.name, data))
     return validate_exported_files(files, maximum), current
 
 
-async def destroy(box):
-    try:
-        for attempt in range(3):
-            try:
-                async with asyncio.timeout(30):
-                    await box.kill()
-                return
-            except (SandboxException, httpx.HTTPError, OSError) as exc:
-                if isinstance(exc, SandboxApiException) and exc.status_code == 404:
-                    return
-                if attempt == 2:
-                    raise SandboxExecutionError('容器回收尚未确认，控制端将按 TTL 回收') from exc
-                await asyncio.sleep(.2 * (attempt + 1))
-    finally:
-        await box.close()
-
-
-def lease_labels(user, run):
-    account = hashlib.sha256(user.encode()).hexdigest() if user is not None else '0' * 64
-    run_hash = hashlib.sha256(run.encode()).hexdigest()[:48] if run is not None else 'warm'
-    return {'avatar-account': account[:48], 'avatar-account-suffix': account[48:], 'avatar-run': run_hash}
-
-
-class OpenSandboxBackend:
+class DockerBackend:
     def __init__(self, settings):
         self.settings = settings
-        self._runner_prefix = ['/usr/local/bin/python', '-I', RUNNER]
-        if settings.sandbox_managed:
-            self._runner_prefix.append('--managed-unix-ipc')
         self.limiter = SandboxConcurrencyLimiter(SandboxBudget.from_settings(settings))
-        self.transport = None
         self.control = None
         self.tasks = set()
         self.sessions = set()
         self.copies = asyncio.Semaphore(2)
         self.closed = False
-        self.pool = SandboxWarmPool(settings, self.policy, create=self._create, claim=self._claim, destroy=destroy)
+        self.pool = SandboxWarmPool(settings, self.policy, create=self._create, claim=self._claim, destroy=self._destroy)
 
     @property
     def policy(self):
@@ -262,102 +205,52 @@ class OpenSandboxBackend:
 
     def connection(self):
         s = self.settings
-        try:
-            url = urlsplit(s.sandbox_url)
-            url.port
-        except ValueError:
-            raise SandboxUnavailable() from None
-        if (self.closed or not s.sandbox_enabled or s.sandbox_network_policy != 'deny'
-                or not url.hostname or url.username is not None
-                or url.password is not None or url.path not in ('', '/') or url.query or url.fragment
-                or url.scheme not in ('http', 'https')
-                or (url.scheme == 'http' and url.hostname not in ('127.0.0.1', '::1', 'localhost'))):
+        if self.closed or not s.sandbox_enabled or s.sandbox_network_policy != 'deny':
             raise SandboxUnavailable()
-        key = s.sandbox_api_key
-        if not key and s.sandbox_managed and url.hostname == '127.0.0.1':
-            path = s.sandbox_data_dir / 'api.key'
-            try:
-                if not path.is_symlink() and path.is_file() and path.stat().st_mode & 0o077 == 0:
-                    key = path.read_text().strip()
-            except (OSError, UnicodeError):
-                raise SandboxUnavailable() from None
-        if not key or not key.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in key):
-            raise SandboxUnavailable()
-        if self.transport is None:
-            self.transport = SandboxTransport(trust_env=False, limits=httpx.Limits(
+        if self.control is None:
+            path = s.sandbox_data_dir / 'docker.sock'
+            transport = SandboxTransport(uds=min(str(path), os.path.relpath(path), key=len), limits=httpx.Limits(
                 max_connections=256, max_keepalive_connections=64, keepalive_expiry=30))
-        return ConnectionConfig(api_key=key, domain=url.netloc, protocol=url.scheme, transport=self.transport,
-                                use_server_proxy=s.sandbox_use_server_proxy, follow_redirects=False,
-                                request_timeout=timedelta(seconds=max(30, s.sandbox_ready_timeout)))
+            self.control = httpx.AsyncClient(transport=transport, base_url='http://sandbox',
+                                             timeout=max(30, s.sandbox_ready_timeout))
+        return self.control
 
     async def _create(self, policy, ttl, user, run):
-        s = self.settings
         started = monotonic()
+        headers = owner(user, run) if user is not None else None
         try:
-            box = await Sandbox.create(
-                s.sandbox_image, connection_config=self.connection(), resource={
-                    'cpu': f'{policy.cpu:g}', 'memory': f'{policy.memory_mib}Mi',
-                    'ephemeral-storage': f'{policy.storage_mib}Mi'},
-                env=ENV.copy(), network_policy=NetworkPolicy(default_action='deny', egress=[]),
-                metadata=lease_labels(user, run), timeout=timedelta(seconds=ttl),
-                ready_timeout=timedelta(seconds=s.sandbox_ready_timeout),
-                entrypoint=['/bin/sh', '-ec', 'umask 077; mkdir -p /tmp/sandbox-home /tmp/matplotlib; '
-                            'ln -s /opt/avatar/mpl-cache/fontlist-v*.json /tmp/matplotlib/; exec sleep infinity'],
-            )
-        except SandboxApiException as exc:
-            if exc.status_code in (409, 429, 507):
-                raise SandboxExecutionError('沙箱容量暂不可用') from exc
+            async with asyncio.timeout(self.settings.sandbox_ready_timeout):
+                response = await self.connection().post('/boxes', headers=headers,
+                    json={'budget': policy.model_dump(), 'ttl': ttl, 'image': self.settings.sandbox_image})
+            if response.status_code in (409, 429, 507):
+                raise SandboxExecutionError('沙箱容量暂不可用')
+            response.raise_for_status()
+            return Box(str(UUID(response.json()['id'])), started + ttl, headers)
+        except (OSError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise SandboxUnavailable() from exc
-        except (SandboxException, OSError, httpx.HTTPError, ValueError) as exc:
-            raise SandboxUnavailable() from exc
-        try:
-            async with asyncio.timeout(s.sandbox_ready_timeout):
-                capacity, _ = await command(box, [*self._runner_prefix, 'guard',
-                                                  str(s.sandbox_pids_limit), str(policy.storage_bytes)])
-                if capacity != [f'avatar-report-v2 {policy.storage_bytes}']:
-                    raise SandboxUnavailable()
-        except BaseException as exc:
-            await finish_on_cancel(destroy(box))
-            if isinstance(exc, (SandboxExecutionError, TimeoutError)):
-                raise SandboxUnavailable() from exc
-            raise
-        box._avatar_expires = started + ttl
-        return box
-
-    async def _control_put(self, box, action, *, headers=None, **payload):
-        config = box.connection_config
-        if self.control is None:
-            self.control = httpx.AsyncClient(transport=self.transport, trust_env=False, follow_redirects=False,
-                                             timeout=config.request_timeout.total_seconds())
-        endpoint = f'{config.get_base_url()}/sandboxes/{UUID(box.id)}/{action}'
-        headers = {**(headers or {}), 'OPEN-SANDBOX-API-KEY': config.get_api_key()}
-        response = await self.control.put(endpoint, headers=headers, **payload)
-        if response.status_code in (401, 403):
-            raise SandboxExecutionError('控制端拒绝平台身份或租约权限，未发送执行命令')
-        if response.status_code in (404, 410) and action != 'avatar-lease':
-            raise SandboxExecutionError('沙箱租约已过期，未发送执行命令')
-        if response.status_code == 409:
-            raise SandboxExecutionError('沙箱租约或步骤文件冲突，未发送执行命令')
-        if response.status_code == 413:
-            raise SandboxExecutionError('步骤文件大小超限，未发送执行命令')
-        # Preserve a missing warm lease status so the pool can replace it with a cold instance.
-        response.raise_for_status()
-        if response.status_code != 204:
-            raise SandboxExecutionError('控制端未确认沙箱请求')
 
     async def _claim(self, box, account, run, ttl):
-        labels = lease_labels(account, run)
-        if self.settings.sandbox_managed:
-            await self._control_put(box, 'avatar-lease', json=labels)
-        else:
-            info = await box.patch_metadata(labels)
-            metadata = info.metadata or {}
-            if any(metadata.get(key) != value for key, value in labels.items()):
-                raise SandboxExecutionError('外部控制端未确认账户和任务的租约')
+        headers = owner(account, run)
         started = monotonic()
-        if getattr(box, '_avatar_expires', 0.) < started + ttl:
-            await box.renew(timedelta(seconds=ttl))
-            box._avatar_expires = started + ttl
+        response = await self.connection().put(f'/boxes/{box.id}/lease', headers=headers, params={'ttl': ttl})
+        if response.status_code in (404, 410):
+            response.raise_for_status()
+        confirmed(response)
+        box.owner = headers
+        box._avatar_expires = started + ttl
+
+    async def _destroy(self, box):
+        for attempt in range(3):
+            try:
+                response = await self.control.delete(f'/boxes/{box.id}', headers=box.owner, timeout=30)
+                if response.status_code in (204, 404, 410):
+                    return
+                response.raise_for_status()
+                raise OSError('回收未确认')
+            except (httpx.HTTPError, OSError) as exc:
+                if attempt == 2:
+                    raise SandboxExecutionError('容器回收尚未确认，控制端将按 TTL 回收') from exc
+                await asyncio.sleep(.2 * (attempt + 1))
 
     async def open_session(self, user_id, run_id):
         if self.closed or not 0 < self.settings.sandbox_ready_timeout <= 300:
@@ -373,7 +266,7 @@ class OpenSandboxBackend:
                 ttl = max(120, 2 * policy.timeout_seconds + self.settings.sandbox_ready_timeout)
                 box = await self.pool.acquire(user_id, run_id, policy, ttl)
                 try:
-                    session = RunSession(self, box, slots, policy, ttl, user_id, run_id)
+                    session = RunSession(self, box, slots, policy, ttl, user_id)
                     self.sessions.add(session)
                     return session
                 except BaseException:
@@ -386,7 +279,7 @@ class OpenSandboxBackend:
             if exc.response.status_code in (409, 429, 507):
                 raise SandboxExecutionError('沙箱容量或租约暂不可用') from exc
             raise SandboxUnavailable() from exc
-        except (SandboxException, httpx.HTTPError) as exc:
+        except httpx.HTTPError as exc:
             raise SandboxUnavailable() from exc
         finally:
             self.tasks.discard(task)
@@ -444,12 +337,10 @@ Path('outputs/probe.txt').write_bytes(Path('inputs/check.txt').read_bytes())
         await self.pool.aclose()
         if self.control is not None:
             await self.control.aclose()
-        elif self.transport is not None:
-            await self.transport.aclose()
 
 
 class RunSession:
-    def __init__(self, backend, box, slots, policy, ttl, user_id, run_id):
+    def __init__(self, backend, box, slots, policy, ttl, user_id):
         self.backend = backend
         self.box = box
         self.slots = slots
@@ -458,10 +349,6 @@ class RunSession:
         self.expires = box._avatar_expires
         self.confirmed = False
         self.workspace = partial(user_workspace, backend.settings.sandbox_data_dir, user_id)
-        identity = lease_labels(user_id, run_id)
-        self.code_headers = {'Content-Type': 'application/octet-stream',
-                             'X-Avatar-Account': identity['avatar-account'] + identity['avatar-account-suffix'],
-                             'X-Avatar-Run': identity['avatar-run']}
         self.inputs = {}
         self.scripts = {}
         self.outputs = {}
@@ -487,14 +374,16 @@ class RunSession:
         try:
             async with asyncio.timeout(seconds):
                 if self.expires - monotonic() < seconds + 15:
-                    await self.box.renew(timedelta(seconds=self.ttl))
-                    self.expires = monotonic() + self.ttl
+                    started = monotonic()
+                    confirmed(await self.backend.control.put(f'/boxes/{self.box.id}/lease',
+                                                             headers=self.box.owner, params={'ttl': self.ttl}))
+                    self.expires = started + self.ttl
                 yield
         except BaseException as exc:
             await self.aclose()
             if isinstance(exc, TimeoutError):
                 raise SandboxExecutionError(f'沙箱执行超过 {seconds:g} 秒，已终止') from None
-            if isinstance(exc, (SandboxException, httpx.HTTPError)):
+            if isinstance(exc, httpx.HTTPError):
                 raise SandboxExecutionError('沙箱文件传输失败') from exc
             raise
         finally:
@@ -502,9 +391,17 @@ class RunSession:
             self.operation = None
             self.idle.set()
 
-    async def _write_code(self, nonce, kind, data):
-        await self.backend._control_put(self.box, f'avatar-code/{nonce}/{kind}', headers=self.code_headers,
-                                        content=data)
+    async def _upload(self, path, data):
+        async def chunks():
+            with data.open('rb') as stream:
+                while chunk := await run_blocking(stream.read, MIB):
+                    yield chunk
+
+        size = data.stat().st_size if isinstance(data, Path) else len(data)
+        response = await self.backend.control.put(f'/boxes/{self.box.id}/input',
+            headers={**self.box.owner, 'Content-Length': str(size)}, params={'path': path},
+            content=chunks() if isinstance(data, Path) else data)
+        confirmed(response)
 
     async def sync_inputs(self, resources, https_inputs=None):
         async with self._step():
@@ -527,56 +424,41 @@ class RunSession:
                 nonce = uuid4().hex
                 step_root = RUNTIME + nonce + '/'
                 scripts = {}
-                entries = []
-                replace = []
-                with ExitStack() as handles:
-                    for name, data in inputs.items():
-                        stable = name.startswith(('inputs/', 'https/'))
-                        path = DISK + name if stable else step_root + name
-                        if not stable:
-                            scripts[name] = path
-                        digest = None
-                        source = resources.get(name)
-                        if isinstance(source, VerifiedInput):
-                            digest = source.digest
-                        if stable and not digest:
-                            if isinstance(data, Path):
-                                with data.open('rb') as stream:
-                                    digest = (await run_blocking(hashlib.file_digest, stream, 'sha256')).hexdigest()
-                            else:
-                                digest = hashlib.sha256(data).hexdigest()
-                        if stable and name in self.inputs:
-                            if digest == self.inputs[name]:
-                                continue
-                            replace.append(path)
-                        if stable:
-                            self.inputs[name] = digest
-                        body = handles.enter_context(data.open('rb')) if isinstance(data, Path) else data
-                        entries.append(WriteEntry(path=path, mode=400, data=body))
-                    if replace:
-                        await self.box.files.delete_files(replace)
-                    if (self.backend.settings.sandbox_managed and len(entries) == 1
-                            and entries[0].path == step_root + '__task__.py'
-                            and isinstance(entries[0].data, bytes) and len(entries[0].data) <= 96*1024):
-                        await self._write_code(nonce, 'python', entries[0].data)
-                    elif entries:
-                        await self.box.files.write_files(entries)
+                for name, data in inputs.items():
+                    stable = name.startswith(('inputs/', 'https/'))
+                    path = name if stable else step_root + name
+                    if not stable:
+                        scripts[name] = path
+                    digest = None
+                    source = resources.get(name)
+                    if isinstance(source, VerifiedInput):
+                        digest = source.digest
+                    if stable and not digest:
+                        if isinstance(data, Path):
+                            with data.open('rb') as stream:
+                                digest = (await run_blocking(hashlib.file_digest, stream, 'sha256')).hexdigest()
+                        else:
+                            digest = hashlib.sha256(data).hexdigest()
+                    if stable and self.inputs.get(name) == digest:
+                        continue
+                    await self._upload(path, data)
+                    if stable:
+                        self.inputs[name] = digest
                 self.scripts = scripts
 
     async def _result(self, argv, nonce, authorize):
         if authorize:
             await run_blocking(authorize)
-        stdout, stderr, code, listing = await command(self.box, [*self.backend._runner_prefix, *argv],
-                                                      user_code=True, report_nonce=nonce)
+        stdout, stderr, code, listing = await command(self.backend.control, self.box, argv, nonce)
         if code:
             if authorize:
                 await run_blocking(authorize)
             return dict(status='error', exit_code=code, stdout=stdout, stderr=stderr,
                         error=f'沙箱命令退出码 {code}', files=[])
         try:
-            files, current = await exported(self.box, self.workspace, self.policy.storage_bytes,
+            files, current = await exported(self.backend.control, self.box, self.workspace, self.policy.storage_bytes,
                                             self.outputs, self.backend.copies, listing)
-        except (httpx.HTTPError, SandboxException, OSError, json.JSONDecodeError) as exc:
+        except (httpx.HTTPError, OSError, json.JSONDecodeError) as exc:
             raise RuntimeError('沙箱操作已执行，产物回执未确认') from exc
         if authorize:
             await run_blocking(authorize)
@@ -599,10 +481,7 @@ class RunSession:
             validate_bash(command, workdir)
             nonce = uuid4().hex
             path = RUNTIME + 'cmd-' + nonce + '.sh'
-            if self.backend.settings.sandbox_managed:
-                await self._write_code(nonce, 'bash', command.encode())
-            else:
-                await self.box.files.write_files([WriteEntry(path=path, mode=400, data=command.encode())])
+            await self._upload(path, command.encode())
             return await self._result(['bash-report', workdir, path, nonce], nonce, authorize)
 
     async def aclose(self, *, completed=True):

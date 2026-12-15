@@ -39,24 +39,21 @@ jobs:
           path = build_inputs(Path(os.environ["RUNNER_TEMP"]), "linux/" + os.environ["ARCH"])
           with open(os.environ["GITHUB_ENV"], "a") as env:
               print(f"inputs={path}", file=env)'
-      - name: Build offline for service UID 1000
+      - name: Build offline for the native architecture
         run: |
-          docker build --platform "linux/$ARCH" --network=none --build-arg SANDBOX_UID=1000 \
+          docker build --platform "linux/$ARCH" --network=none \
             --build-context "debs=$inputs/debs" --build-context "wheels=$inputs/wheels" \
-            --build-context "cjk=$inputs/cjk" -t avatar-sandbox:2.0 sandbox
+            --build-context "cjk=$inputs/cjk" -t avatar-sandbox:1.7.1 sandbox
       - name: Export and reload the offline image set
         run: |
-          images=(avatar-sandbox:2.0 opensandbox/execd:release-1.3.0 opensandbox/egress:release-1.3.0)
-          for image in "${images[@]:1}"; do docker pull --platform "linux/$ARCH" "$image"; done
-          archive="avatar-sandbox-2.0-linux-$ARCH.tar.gz"
-          docker save "${images[@]}" | gzip -1 > "$archive"
-          docker image rm "${images[@]}"
+          image=avatar-sandbox:1.7.1
+          archive="avatar-sandbox-1.7.1-linux-$ARCH.tar.gz"
+          docker save "$image" | gzip -1 > "$archive"
+          docker image rm "$image"
           docker load -i "$archive"
-          for image in "${images[@]}"; do
-            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
-          done
-          docker run --rm --network=none --workdir /opt/avatar avatar-sandbox:2.0 \
-            python -c 'import numpy, os, runner_limits; assert os.getuid() == 1000 and numpy.arange(4).sum() == 6'
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          docker run --rm --network=none --workdir /opt/avatar avatar-sandbox:1.7.1 \
+            python -c 'import numpy, os, runner_limits; assert os.getuid() != 0 and numpy.arange(4).sum() == 6'
           sha256sum "$archive"
       - name: Attach to the matching release
         env:
@@ -64,4 +61,4 @@ jobs:
         run: |
           tag=$(python3 -c 'import tomllib; print("v" + tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
           test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$GITHUB_SHA"
-          gh release upload "$tag" "avatar-sandbox-2.0-linux-$ARCH.tar.gz"
+          gh release upload "$tag" "avatar-sandbox-1.7.1-linux-$ARCH.tar.gz"

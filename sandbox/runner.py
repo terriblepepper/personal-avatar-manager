@@ -6,6 +6,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import socket
@@ -84,12 +85,15 @@ def exports(*, inline=False):
     return listing
 
 
-def guard(pids, expected, managed_ipc):
+def guard(pids, expected, cpu, memory, managed_ipc):
+    cgroup = Path('/sys/fs/cgroup')
+    quota, period = map(int, (cgroup / 'cpu.max').read_text().split())
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
     mounts = {parts[4]: (parts[parts.index('-') + 1], parts[5].split(',')) for line in Path('/proc/self/mountinfo').read_text().splitlines()
               if (parts := line.split())}
     if (os.getuid() == 0 or int(status['CapEff'], 16) or int(status['NoNewPrivs']) != 1
-            or int(Path('/sys/fs/cgroup/pids.max').read_text()) > pids
+            or int((cgroup / 'pids.max').read_text()) > pids
+            or int((cgroup / 'memory.max').read_text()) > memory or quota / period > cpu + 1e-6
             or mounts.get(str(WORK), ('', []))[0] not in ('fuse.fuse2fs','ext4','xfs','btrfs')
             or 'noexec' not in mounts.get(str(WORK), ('', []))[1]
             or Path('/workspace').resolve() != GUEST
@@ -123,10 +127,9 @@ else:
         probe = [sys.executable, '-I', '-c', check_metadata, writable.name, private.name]
         if supervise(probe, Path(__file__).resolve(), False, GUEST, {'PATH': '/usr/bin:/bin'}, managed_ipc):
             raise RuntimeError('沙箱进程过滤器未就绪')
-    gateway = next(bytes.fromhex(r.split()[2])[::-1] for r in Path('/proc/net/route').read_text().splitlines()[1:]
-                   if r.split()[1] == '00000000')
-    targets = [('1.1.1.1', 443), ('169.254.169.254', 80), (socket.inet_ntoa(gateway), 5432),
-               (socket.inet_ntoa(gateway), 6379)]
+    if {name for _, name in socket.if_nameindex()} != {'lo'}:
+        raise RuntimeError('容器必须使用 Docker none 网络')
+    targets = [('1.1.1.1', 443), ('169.254.169.254', 80)]
 
     def blocked(target):
         try:
@@ -263,26 +266,33 @@ if __name__ == '__main__':
     managed_ipc = managed_unix_ipc(requested)
     action = sys.argv[1]
     if action == 'guard':
-        guard(int(sys.argv[2]), int(sys.argv[3]), managed_ipc)
+        guard(int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4]), int(sys.argv[5]), managed_ipc)
         print(f'avatar-report-v2 {capacity()}')
     elif action == 'run-report':
         sys.exit(reported(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[4:], sys.argv[3], managed_ipc))
     elif action == 'bash-report':
         sys.exit(reported(False, trusted_source(sys.argv[3], False), safe_workdir(sys.argv[2]), [], sys.argv[4], managed_ipc))
-    elif action == 'run':
-        sys.exit(step(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[3:], managed_ipc))
-    elif action == 'bash':
-        sys.exit(step(False, trusted_source(sys.argv[3], False), safe_workdir(sys.argv[2]), [], managed_ipc))
-    elif action == 'export':
-        body = manifest()
-        if len(sys.argv) == 2:
-            sys.stdout.buffer.write(body + b'\n')
-        else:
-            path = Path(sys.argv[2])
-            if path.parent.resolve(strict=True) != RUNTIME:
-                raise ValueError('沙箱清单路径无效')
-            with path.open('xb') as stream:
-                stream.write(body)
-            print(hashlib.sha256(body).hexdigest())
+    elif action == 'input':
+        target = WORK / sys.argv[2]
+        if (not target.is_relative_to(WORK) or target.relative_to(WORK).parts[0] not in ('inputs', 'https', '_runtime')
+                or '..' in target.parts or target.resolve() != target):
+            raise ValueError('输入路径无效')
+        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with NamedTemporaryFile(dir=target.parent, delete=False) as pending:
+            shutil.copyfileobj(sys.stdin.buffer, pending, 1024**2)
+            if pending.tell() != int(sys.argv[3]):
+                raise ValueError('输入长度不符')
+            os.fchmod(pending.fileno(), 0o400)
+        os.replace(pending.name, target)
+    elif action == 'output':
+        root = GUEST / 'outputs'
+        path = root / sys.argv[2]
+        if not path.is_relative_to(root) or path.resolve(strict=True) != path or '..' in path.parts:
+            raise ValueError('输出路径无效')
+        with os.fdopen(os.open(path, NOFOLLOW), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 100 * 1024**2:
+                raise ValueError('只能回传限额内的普通文件')
+            shutil.copyfileobj(stream, sys.stdout.buffer, 1024**2)
     else:
         raise ValueError('未知的沙箱执行动作')

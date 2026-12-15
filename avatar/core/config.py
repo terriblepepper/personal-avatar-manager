@@ -84,8 +84,7 @@ def runtime_environment(settings, provider):
             personal,
         ],
         'framework_versions': frameworks,
-        'sandbox': {'backend': 'OpenSandbox', 'enabled': settings.sandbox_enabled,
-                    'managed': settings.sandbox_managed},
+        'sandbox': {'backend': 'Docker', 'enabled': settings.sandbox_enabled},
         'manual_path': str(manual.resolve()) if manual.is_file() else None,
     }
 
@@ -138,12 +137,8 @@ class Settings:
 
 
     sandbox_enabled: bool = False
-    sandbox_managed: bool = False
-    sandbox_url: str = 'http://127.0.0.1:8090'
-    sandbox_api_key: str = field(default='', repr=False)
     sandbox_data_dir: Path | None = None
-    sandbox_image: str = 'avatar-sandbox:2.0'
-    sandbox_use_server_proxy: bool = False
+    sandbox_image: str = 'avatar-sandbox:1.7.1'
     sandbox_network_policy: str = 'deny'
     sandbox_cpu: str = '1'
     sandbox_memory: str = '512Mi'
@@ -223,15 +218,10 @@ class Settings:
     @staticmethod
     def sandbox_options(env=None):
         env = config_environment() if env is None else env
-        managed = flag(env.get('AVATAR_SANDBOX_MANAGED', '0'))
         return dict(
-            sandbox_managed=managed,
-            sandbox_enabled=flag(env.get('AVATAR_SANDBOX_ENABLED', '1' if managed or env.get('AVATAR_SANDBOX_URL') else '0')),
-            sandbox_url=env.get('AVATAR_SANDBOX_URL') or 'http://127.0.0.1:8090',
-            sandbox_api_key=env.get('AVATAR_SANDBOX_API_KEY', ''),
+            sandbox_enabled=flag(env.get('AVATAR_SANDBOX_ENABLED', '0')),
             sandbox_data_dir=env.get('AVATAR_SANDBOX_DATA_DIR') or None,
-            sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox:2.0'),
-            sandbox_use_server_proxy=flag(env.get('AVATAR_SANDBOX_USE_SERVER_PROXY', '0')),
+            sandbox_image=env.get('AVATAR_SANDBOX_IMAGE', 'avatar-sandbox:1.7.1'),
             sandbox_network_policy=env.get('AVATAR_SANDBOX_NETWORK_POLICY', 'deny'),
             sandbox_cpu=env.get('AVATAR_SANDBOX_CPU', '1'),
             sandbox_memory=env.get('AVATAR_SANDBOX_MEMORY', '512Mi'),
@@ -344,8 +334,8 @@ def provider_base_urls(env):
 
 SHELL_VARIABLES = {
     'AVATAR_PUBLIC_URL', 'AVATAR_REDIS_SOCKET', 'AVATAR_KAFKA_MANAGED', 'AVATAR_KAFKA_BOOTSTRAP',
-    'AVATAR_KAFKA_PORT', 'AVATAR_KAFKA_CONTROLLER_PORT', 'AVATAR_KAFKA_IMAGE', 'AVATAR_SANDBOX_MANAGED',
-    'AVATAR_SANDBOX_ENABLED', 'AVATAR_SANDBOX_URL', 'AVATAR_SANDBOX_DATA_DIR', 'AVATAR_SANDBOX_IMAGE',
+    'AVATAR_KAFKA_PORT', 'AVATAR_KAFKA_CONTROLLER_PORT', 'AVATAR_KAFKA_IMAGE',
+    'AVATAR_SANDBOX_ENABLED', 'AVATAR_SANDBOX_DATA_DIR', 'AVATAR_SANDBOX_IMAGE',
     'AVATAR_SANDBOX_STORAGE_MIB', 'AVATAR_SANDBOX_OFFLINE', 'AVATAR_SYSTEM_AIP_DOMAIN_URL',
 }
 

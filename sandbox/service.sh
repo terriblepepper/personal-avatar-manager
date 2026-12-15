@@ -11,8 +11,8 @@ data=$(realpath -m -- "${AVATAR_DATA_DIR:-$project/data}")
 root=$data/sandbox
 [[ ! -L "$root" && "$(realpath -ms -- "${AVATAR_SANDBOX_DATA_DIR:-$root}")" == "$root" ]] ||
   { echo '沙箱数据目录必须为当前数据目录下的 sandbox' >&2; exit 1; }
-if [[ "$action" == start && ( "${AVATAR_SANDBOX_MANAGED:-0}" != 1 || "${AVATAR_SANDBOX_ENABLED-1}" != 1 ) ]]; then exit 0; fi
-if [[ "$action" != start && ! -d "$root" ]]; then echo 'OpenSandbox 已停止'; exit 0; fi
+if [[ "$action" == start && "${AVATAR_SANDBOX_ENABLED:-0}" != 1 ]]; then exit 0; fi
+if [[ "$action" != start && ! -d "$root" ]]; then echo 'Docker 沙箱已停止'; exit 0; fi
 mkdir -p -m 700 -- "$root"
 [[ -O "$root" && ! -L "$root/server.lock" && ! -L "$root/server.pid" ]] || exit 1
 chmod 700 "$root"
@@ -38,28 +38,22 @@ owned() {
   [[ "$pid" =~ ^[1-9][0-9]*$ && -O /proc/$pid && "$(readlink /proc/"$pid"/cwd)" == "$root" ]] || return 1
   local -a argv
   mapfile -d '' -t argv </proc/"$pid"/cmdline || return 1
-  [[ ( "${argv[1]:-}" == "$root/venv/bin/opensandbox-server" || "${argv[1]:-}" == "$project/sandbox/server.py" ) && "${argv[2]:-}" == --config &&
-     "${argv[3]:-}" == "$root/config.toml" ]]
+  [[ "${argv[1]:-}" == "$project/sandbox/server.py" && "${#argv[@]}" == 2 ]]
 }
 if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null && ! owned; then
   echo 'PID 与本项目控制端不匹配，请检查 server.pid' >&2; exit 1
 fi
 controller_health() {
   avatar_native_tool "$python" >/dev/null || return 1
-  "$python" - "${AVATAR_SANDBOX_URL:-http://127.0.0.1:8090}" <<'PY_HEALTH'
-import http.client
+  "$python" - <<'PY_HEALTH'
+import httpx
 import sys
-from urllib.parse import urlsplit
 
-url = urlsplit(sys.argv[1])
-if url.scheme != 'http' or url.hostname != '127.0.0.1' or not url.port:
-    sys.exit(1)
-client = http.client.HTTPConnection(url.hostname, url.port, timeout=1)
 try:
-    client.request('GET', '/health')
-    sys.exit(0 if client.getresponse().status == 200 else 1)
-finally:
-    client.close()
+    with httpx.Client(transport=httpx.HTTPTransport(uds='docker.sock'), timeout=2) as client:
+        sys.exit(0 if client.get('http://sandbox/health').status_code == 200 else 1)
+except httpx.HTTPError:
+    sys.exit(1)
 PY_HEALTH
 }
 case "$action" in
@@ -76,29 +70,24 @@ case "$action" in
     ;;
   status)
     if owned; then
-      controller_health || { echo "OpenSandbox 未就绪，PID=$pid" >&2; exit 1; }
-      echo "OpenSandbox 正在运行，PID=$pid"
+      controller_health || { echo "Docker 沙箱未就绪，PID=$pid" >&2; exit 1; }
+      echo "Docker 沙箱正在运行，PID=$pid"
     else
-      echo 'OpenSandbox 已停止'
+      echo 'Docker 沙箱已停止'
     fi
     ;;
   start)
     python=$(avatar_native_tool "$python")
-    if [[ -x "$root/venv/bin/python" ]]; then avatar_native_tool "$root/venv/bin/python" >/dev/null; fi
     prepare=("$python" "$project/scripts/prepare_sandbox.py" --mode)
     if owned; then
-      mapfile -d '' -t running </proc/"$pid"/cmdline
-      if [[ "${running[1]}" != "$project/sandbox/server.py" ]]; then
-        echo '请等待在途沙箱结束，停止旧控制端后再启动。' >&2; exit 1
-      fi
       echo "$pid" >server.pid
       "${prepare[@]}" validate
       controller_health || { echo '控制端健康检查失败' >&2; exit 1; }
       exit 0
     fi
-    if [[ "$state" == active ]]; then echo 'OpenSandbox 单元正在运行，但无法确认控制端 PID。' >&2; exit 1; fi
+    if [[ "$state" == active ]]; then echo 'Docker 沙箱单元正在运行，但无法确认控制端 PID。' >&2; exit 1; fi
     if controller_health >/dev/null 2>&1; then
-      echo '托管地址已有其他健康控制端，请检查 AVATAR_SANDBOX_URL 和数据目录。' >&2
+      echo '已有其他健康控制端，请检查沙箱数据目录。' >&2
       exit 1
     fi
     if [[ -z "$unit" ]] && grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status; then
@@ -109,15 +98,15 @@ case "$action" in
     [[ ! -L server.log && ! -L server.pid ]] || exit 1
     mkdir -p -m 700 -- "$root/tmp" "$root/cache"
     export TMPDIR="$root/tmp" XDG_CACHE_HOME="$root/cache"
-    export AVATAR_SANDBOX_IMAGE=${AVATAR_SANDBOX_IMAGE-avatar-sandbox:2.0}
+    export AVATAR_SANDBOX_IMAGE=${AVATAR_SANDBOX_IMAGE-avatar-sandbox:1.7.1}
     export AVATAR_SANDBOX_STORAGE_MIB=${AVATAR_SANDBOX_STORAGE_MIB-5120}
-    controller=$(avatar_native_tool "$root/venv/bin/python")
-    command=("$controller" "$project/sandbox/server.py" --config "$root/config.toml")
+    export AVATAR_SANDBOX_PIDS_LIMIT=${AVATAR_SANDBOX_PIDS_LIMIT:-128}
+    command=("$python" "$project/sandbox/server.py")
     # Pass only controller settings and host runtime connections, never the application database or identity keys.
     variables=()
     for name in HOME USER LOGNAME PATH LANG LC_ALL XDG_RUNTIME_DIR TMPDIR XDG_CACHE_HOME LD_LIBRARY_PATH \
         DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG SSL_CERT_FILE REQUESTS_CA_BUNDLE \
-        http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY AVATAR_SANDBOX_IMAGE AVATAR_SANDBOX_STORAGE_MIB; do
+        http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY AVATAR_SANDBOX_IMAGE AVATAR_SANDBOX_STORAGE_MIB AVATAR_SANDBOX_PIDS_LIMIT; do
       [[ ! -v "$name" ]] || variables+=("$name")
     done
     if [[ -n "$unit" ]]; then
@@ -136,7 +125,7 @@ case "$action" in
       pid=$!
     fi
     echo "$pid" >server.pid
-    for _ in {1..100}; do
+    for _ in {1..200}; do
       [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null || break
       if owned && controller_health >/dev/null 2>&1; then exit 0; fi
       sleep .2

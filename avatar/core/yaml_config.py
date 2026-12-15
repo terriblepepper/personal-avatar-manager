@@ -149,13 +149,10 @@ class SandboxPoolConfig(ConfigSection):
 
 
 class SandboxConfig(ConfigSection):
-    managed: bool = env_field(False, 'AVATAR_SANDBOX_MANAGED')
-    enabled: bool | None = env_field(None, 'AVATAR_SANDBOX_ENABLED')
+    enabled: bool = env_field(False, 'AVATAR_SANDBOX_ENABLED')
     offline: bool = env_field(False, 'AVATAR_SANDBOX_OFFLINE')
-    url: str = env_field("", 'AVATAR_SANDBOX_URL')
     data_dir: str | None = env_field(None, 'AVATAR_SANDBOX_DATA_DIR')
-    image: str = env_field('avatar-sandbox:2.0', 'AVATAR_SANDBOX_IMAGE')
-    use_server_proxy: bool = env_field(False, 'AVATAR_SANDBOX_USE_SERVER_PROXY')
+    image: str = env_field('avatar-sandbox:1.7.1', 'AVATAR_SANDBOX_IMAGE')
     network_policy: str = env_field('deny', 'AVATAR_SANDBOX_NETWORK_POLICY')
     cpu: str = env_field('1', 'AVATAR_SANDBOX_CPU')
     memory: str = env_field('512Mi', 'AVATAR_SANDBOX_MEMORY')

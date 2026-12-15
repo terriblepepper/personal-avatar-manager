@@ -128,30 +128,26 @@ def test_unknown_sandbox_operation_preserves_intent(interrupted):
     assert runs==[b'print(1)']
 
 
-def test_external_warm_lease_uses_sdk_metadata_and_checks_owner(tmp_path):
+def test_docker_warm_lease_requires_confirmed_owner(tmp_path):
+    import httpx
     from avatar.core.config import Settings
     from avatar.sandbox.backend import SandboxExecutionError
-    from avatar.sandbox.opensandbox_backend import OpenSandboxBackend, lease_labels
+    from avatar.sandbox.docker_backend import DockerBackend, Box
 
-    backend = OpenSandboxBackend(Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_managed=False))
-    labels = lease_labels('user', 'run')
-    box = SimpleNamespace(patch_metadata=AsyncMock(return_value=SimpleNamespace(metadata=dict(labels))),
-                          renew=AsyncMock(), _avatar_expires=0.)
-
-    async def run():
-        await backend._claim(box, 'user', 'run', 120)
-        box.patch_metadata.assert_awaited_once_with(labels)
-        box.renew.assert_awaited_once()
-        box.patch_metadata.return_value = SimpleNamespace(metadata=lease_labels('other', 'run'))
+    async def check():
+        backend = DockerBackend(Settings(data_dir=tmp_path, sandbox_enabled=True))
+        box = Box('9c83aac8-1d5a-4183-97c3-a36e30e7e1cc', 0)
+        backend.control = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(409)),
+                                            base_url='http://sandbox')
         with pytest.raises(SandboxExecutionError, match='租约'):
             await backend._claim(box, 'user', 'run', 120)
-        assert backend.control is None
+        assert not box.owner and not box._avatar_expires
         await backend.aclose()
 
-    asyncio.run(run())
+    asyncio.run(check())
 
 
-def test_opensandbox_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
+def test_docker_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
     from avatar.sandbox.limits import collect_inputs, user_workspace
     for name in ('../a', '/root', 'https/item', '_runtime/meta', 'x/../a', 'a\\b'):
         with pytest.raises(ValueError):
@@ -168,7 +164,7 @@ def test_opensandbox_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
     assert not a.exists() and not b.exists()
 
 
-def test_opensandbox_stages_verified_input_and_detects_replacement(tmp_path):
+def test_docker_stages_verified_input_and_detects_replacement(tmp_path):
     from fastapi import HTTPException
     from avatar.files.conversation.resources import scan_input
     from avatar.sandbox.effects import file_versions
@@ -193,22 +189,22 @@ def test_opensandbox_stages_verified_input_and_detects_replacement(tmp_path):
     assert exc.value.status_code == 409 and not work.exists()
 
 
-def test_opensandbox_stream_and_export_budgets():
-    from avatar.sandbox import opensandbox_backend as sdk
+def test_docker_stream_and_export_budgets():
+    from avatar.sandbox import docker_backend as docker
     from avatar.sandbox.limits import MIB, validate_exported_files
     block = b'x' * MIB
     async def raw():
         for _ in range(31):
             yield block
     async def consume():
-        async for _ in sdk.BoundedStream(raw()):
+        async for _ in docker.BoundedStream(raw()):
             pass
-    with pytest.raises(sdk.SandboxExecutionError, match='30 MiB'):
+    with pytest.raises(docker.SandboxExecutionError, match='30 MiB'):
         asyncio.run(consume())
     with pytest.raises(ValueError):
         validate_exported_files([('unsafe.sh', b'')], 32*MIB)
     assert len(validate_exported_files([('large.txt', block*31)], 32*MIB)[0]['data']) == 31*MIB
-    with pytest.raises(sdk.SandboxExecutionError):
+    with pytest.raises(docker.SandboxExecutionError):
         validate_exported_files([('a.txt', block*8)]*3, 23*MIB)
 
 
@@ -256,20 +252,18 @@ def test_live_sandbox_limits_apply_when_a_slot_is_granted():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('managed', [False, True], ids=['external', 'managed'])
-def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch, managed):
+def test_docker_contract_and_error_outcomes(tmp_path, monkeypatch):
     from hashlib import sha256
+    from uuid import uuid4
     import base64
     import json
     import httpx
     from avatar.core.config import Settings
-    from avatar.sandbox import opensandbox_backend as sdk
+    from avatar.sandbox import docker_backend as docker
     from avatar.sandbox.backend import SandboxExecutionError, SandboxUnavailable
-    from opensandbox.exceptions import SandboxConnectionException
 
-    settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_api_key='fixture', sandbox_pool_enabled=False,
-                        sandbox_managed=managed, sandbox_image='avatar-sandbox:approved-candidate')
-    backend = sdk.OpenSandboxBackend(settings)
+    settings = Settings(data_dir=tmp_path, sandbox_enabled=True, sandbox_pool_enabled=False)
+    backend = docker.DockerBackend(settings)
     sent, boxes, events = [], [], []
     disposed = []
     discard = backend.pool.discard
@@ -278,84 +272,73 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch, mana
         return discard(box, completed=completed)
     monkeypatch.setattr(backend.pool, 'discard', observe_discard)
     staging_users = []
-    user_workspace = sdk.user_workspace
+    user_workspace = docker.user_workspace
     def stage(root, user):
         staging_users.append(user)
         return user_workspace(root, user)
-    monkeypatch.setattr(sdk, 'user_workspace', stage)
+    monkeypatch.setattr(docker, 'user_workspace', stage)
     waiting = asyncio.Event()
     mode = 'success'
     output = bytearray(b'v1')
-    result = SimpleNamespace(exit_code=0, error=None)
+    destroyed = set()
 
-    async def create(image, **options):
-        sent.append(options)
-        if mode == 'offline':
-            raise SandboxConnectionException('refused')
-
-        async def run(argv, *, handlers):
-            prefix = ['/usr/local/bin/python', '-I', sdk.RUNNER]
-            if managed:
-                prefix.append('--managed-unix-ipc')
-            assert argv[:len(prefix)] == prefix
-            action, *arguments = argv[len(prefix):]
-            if action == 'guard':
-                await handlers.on_stdout(SimpleNamespace(text=f'avatar-report-v2 {5120 * 1024**2}'))
-            else:
-                assert events[-1] == 'authorize'
-                if mode == 'api-unknown':
-                    raise sdk.SandboxApiException('unknown status')
-                if mode in ('lost', 'oom'):
-                    raise SandboxConnectionException('lost')
-                if mode == 'oversize':
-                    await handlers.on_stdout(SimpleNamespace(text='x'*(1024**2+1)))
-                if mode == 'wait':
-                    waiting.set()
-                    await asyncio.Event().wait()
-                assert action in ('run-report', 'bash-report')
-                nonce = arguments[1] if action == 'run-report' else arguments[2]
-                await handlers.on_stdout(SimpleNamespace(text='6\n'))
-                listing = []
-                if mode in ('delta','corrupt-file'):
-                    row = ['result.txt', len(output), sha256(output).hexdigest()]
-                    if mode == 'corrupt-file':
-                        row[2] = '0' * 64
-                    if output == b'v1':
-                        row.append(base64.b64encode(output).decode())
-                    listing.append(row)
-                if mode != 'missing-frame':
-                    report = {'exit_code': 0, 'files': listing}
-                    if mode in ('user-nonzero', 'supervisor-failure', 'invalid-exit'):
-                        report = {'exit_code': False if mode == 'invalid-exit' else 17}
-                        await handlers.on_stderr(SimpleNamespace(text='diagnostic\n'))
-                    if mode == 'reported-oom':
-                        report = {'error': 'oom'}
-                    await handlers.on_stdout(SimpleNamespace(text=f'\nAVATAR-REPORT-{nonce} '+json.dumps(report)+'\n'))
-                    if mode == 'supervisor-failure':
-                        return SimpleNamespace(exit_code=17, error=SimpleNamespace(name='CommandExecError'))
-            return result
-
-        async def write(entries):
-            assert all(e.mode == 400 and e.path.startswith(sdk.DISK) for e in entries)
+    async def transport(request):
+        path = request.url.path.strip('/').split('/')
+        if path == ['boxes']:
+            if mode == 'offline':
+                raise httpx.ConnectError('refused')
+            sent.append(json.loads(request.content))
+            box = SimpleNamespace(id=str(uuid4()), writes=[])
+            boxes.append(box)
+            return httpx.Response(200, json={'id': box.id})
+        box = next(b for b in boxes if b.id == path[1])
+        if request.method == 'DELETE':
+            assert box.id not in destroyed
+            destroyed.add(box.id)
+            return httpx.Response(204)
+        assert len(request.headers['X-Avatar-Account']) == 64 and len(request.headers['X-Avatar-Run']) == 48
+        if path[-1] == 'input':
             events.append('write')
-            writes.extend(e.path for e in entries)
+            box.writes.append(request.url.params['path'])
+            return httpx.Response(204)
+        if path[-1] == 'output':
+            assert request.url.params['path'] == 'result.txt'
+            return httpx.Response(200, content=bytes(output))
+        assert path[-1] == 'execute' and events[-1] == 'authorize'
+        action, *arguments = json.loads(request.content)
+        assert action in ('run-report', 'bash-report')
+        nonce = arguments[1] if action == 'run-report' else arguments[2]
+        if mode == 'api-unknown':
+            return httpx.Response(502)
+        if mode == 'lost':
+            raise httpx.ReadError('lost')
+        if mode == 'oom':
+            return httpx.Response(507)
+        if mode == 'wait':
+            waiting.set()
+            await asyncio.Event().wait()
+        stdout = 'x'*(1024**2+1) if mode == 'oversize' else '6\n'
+        stderr = ''
+        listing = []
+        if mode in ('delta','corrupt-file'):
+            row = ['result.txt', len(output), sha256(output).hexdigest()]
+            if mode == 'corrupt-file':
+                row[2] = '0' * 64
+            if output == b'v1':
+                row.append(base64.b64encode(output).decode())
+            listing.append(row)
+        if mode != 'missing-frame':
+            report = {'exit_code': 0, 'files': listing}
+            if mode in ('user-nonzero', 'supervisor-failure', 'invalid-exit'):
+                report = {'exit_code': False if mode == 'invalid-exit' else 17}
+                stderr = 'diagnostic\n'
+            if mode == 'reported-oom':
+                report = {'error': 'oom'}
+            stdout += f'\nAVATAR-REPORT-{nonce} '+json.dumps(report)+'\n'
+        return httpx.Response(200, json={'stdout': stdout, 'stderr': stderr,
+                                         'status': 17 if mode == 'supervisor-failure' else 0})
 
-        async def download(path):
-            assert path == '/workspace/outputs/result.txt'
-            async def contents():
-                yield bytes(output)
-            return contents()
-
-        writes = []
-        box = SimpleNamespace(commands=SimpleNamespace(run=run), writes=writes,
-                              files=SimpleNamespace(write_files=write, read_bytes_stream=download),
-                              get_info=AsyncMock(return_value=SimpleNamespace(status=SimpleNamespace(
-                                  reason='OOMKilled' if mode == 'oom' else '', message=''))),
-                              kill=AsyncMock(), close=AsyncMock())
-        boxes.append(box)
-        return box
-
-    monkeypatch.setattr(sdk.Sandbox, 'create', create)
+    backend.control = httpx.AsyncClient(transport=httpx.MockTransport(transport), base_url='http://sandbox')
 
     async def invoke(timeout=10):
         return await backend.execute('../account', {'task.py': b'print(6)'}, 'task.py', [],
@@ -365,10 +348,9 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch, mana
         nonlocal mode
         assert (await invoke())['stdout'] == ['6']
         assert staging_users == []
-        policy = sent[0]['network_policy']
-        assert policy.default_action == 'deny' and policy.egress == []
-        assert sent[0]['resource'] == {'cpu': '1', 'memory': '512Mi', 'ephemeral-storage': '5120Mi'}
-        assert 'volumes' not in sent[0] and 'DATABASE_URL' not in sent[0]['env']
+        assert sent[0]['budget']['cpu'] == 1 and sent[0]['budget']['memory_mib'] == 512
+        assert sent[0]['budget']['storage_mib'] == 5120
+        assert 'volumes' not in sent[0] and 'env' not in sent[0]
         assert events == ['authorize', 'write', 'authorize', 'authorize']
         mode = 'offline'
         with pytest.raises(SandboxUnavailable):
@@ -422,46 +404,33 @@ def test_opensandbox_sdk_contract_and_error_outcomes(tmp_path, monkeypatch, mana
             await session.sync_inputs({'step.py': b'pass', 'inputs/a': b'original'})
             step = await session.run_python('step.py', [], authorize=authorize)
             assert step['stdout'] == ['6'] and [f['data'] for f in step['files']] == expected
-        assert boxes[-1].writes.count(sdk.DISK + 'inputs/a') == 1
+        assert boxes[-1].writes.count('inputs/a') == 1
         assert len(set(boxes[-1].writes)) == 4
         assert staging_users == ['account']  # Only the streamed v2 output needed disk staging.
         mode = 'success'
-        session._write_code = AsyncMock()
         assert (await session.run_bash('printf 6', authorize=authorize))['stdout'] == ['6']
         original = b'original'
-        verified = sdk.VerifiedInput(len(original), lambda sink: sink.write(original), sha256(original).hexdigest())
+        verified = docker.VerifiedInput(len(original), lambda sink: sink.write(original), sha256(original).hexdigest())
         await session.sync_inputs({'inputs/new': verified})
         await session.sync_inputs({'inputs/new': verified})
-        assert staging_users == ['account','account'] and boxes[-1].writes.count(sdk.DISK+'inputs/new') == 1
+        assert staging_users == ['account','account'] and boxes[-1].writes.count('inputs/new') == 1
         assert not list(settings.sandbox_data_dir.glob('workspaces/*/run-*'))
         await session.aclose()
         assert not backend.tasks and not backend.limiter.accounts
-        probe = SimpleNamespace(connection_config=backend.connection(), id='f44047f0-7f65-4151-8d46-768424acd53e')
-        response_status = 204
-        def control(request):
-            assert request.headers['OPEN-SANDBOX-API-KEY'] == 'fixture'
-            return httpx.Response(response_status)
-        backend.control = httpx.AsyncClient(transport=httpx.MockTransport(control))
-        for response_status,message in ((401,'权限'),(403,'权限'),(404,'过期'),(409,'冲突'),(413,'大小')):
-            with pytest.raises(SandboxExecutionError,match=message):
-                await backend._control_put(probe,'avatar-code/nonce/python',content=b'sample')
-        response_status = 404
-        with pytest.raises(httpx.HTTPStatusError):
-            await backend._control_put(probe,'avatar-lease',json={})
         await backend.aclose()
         assert disposed == [True] + [False] * 12
-        assert len(boxes) == 13 and all(box.kill.await_count == box.close.await_count == 1 for box in boxes)
+        assert len(boxes) == 13 and destroyed == {b.id for b in boxes}
 
     asyncio.run(check())
 
 
 @pytest.mark.parametrize('failed', ['python','bash'])
-def test_opensandbox_healthcheck_requires_successful_commands(failed, tmp_path):
+def test_docker_healthcheck_requires_successful_commands(failed, tmp_path):
     from avatar.core.config import Settings
     from avatar.sandbox.backend import SandboxExecutionError
-    from avatar.sandbox.opensandbox_backend import OpenSandboxBackend
+    from avatar.sandbox.docker_backend import DockerBackend
 
-    backend = OpenSandboxBackend(Settings(data_dir=tmp_path, sandbox_pool_enabled=False))
+    backend = DockerBackend(Settings(data_dir=tmp_path, sandbox_pool_enabled=False))
     session = SimpleNamespace(sync_inputs=AsyncMock(), aclose=AsyncMock(), run_python=AsyncMock(return_value={
         'status':'error' if failed=='python' else 'success', 'stdout':['6'], 'files':[{'filename':'probe.txt','data':b'avatar'}],
     }), run_bash=AsyncMock(return_value={'status':'error' if failed=='bash' else 'success', 'stdout':['avatar'], 'files':[]}))
@@ -1463,6 +1432,8 @@ def test_runner_local_ipc_and_landlock_domains(tmp_path, monkeypatch):
         patch.setattr(limits, 'LIBC', SimpleNamespace(syscall=lambda *args: 6))
         assert limits.landlock_abi() == 6
         patch.setattr(limits.LIBC, 'syscall', lambda *args: 1)
+        assert limits.landlock_abi() == 1
+        patch.setattr(limits.LIBC, 'syscall', lambda *args: 0)
         with pytest.raises(RuntimeError, match='Landlock ABI'):
             limits.landlock_abi()
 
@@ -1481,7 +1452,7 @@ outside.bind(''); outside.listen(1)
 outside_path = socket.socket(socket.AF_UNIX)
 outside_path.bind('outside.sock'); outside_path.listen(1)
 master, slave = os.openpty()
-abi = limits.landlock_abi()
+abi = min(limits.landlock_abi(), int(sys.argv[3]))
 limits.landlock(root / 'inputs', False, abi)
 
 def denied(connect):
@@ -1489,8 +1460,6 @@ def denied(connect):
     except PermissionError: return
     raise AssertionError('expected an isolated socket endpoint')
 
-with socket.socket(socket.AF_UNIX) as client:
-    denied(lambda: client.connect(outside.getsockname()))
 lib = limits.seccomp_lib()
 ctx = lib.seccomp_init(0x7fff0000)
 assert ctx
@@ -1499,6 +1468,8 @@ try:
     assert lib.seccomp_load(ctx) == 0
 finally:
     lib.seccomp_release(ctx)
+with socket.socket(socket.AF_UNIX) as client:
+    denied(lambda: client.connect(outside.getsockname()))
 denied(lambda: socket.socket(socket.AF_INET))
 denied(lambda: socket.socket(socket.AF_INET6))
 assert termios.tcgetattr(slave) and len(fcntl.ioctl(slave, termios.TIOCGWINSZ, bytes(8))) == 8
@@ -1548,8 +1519,11 @@ with left, right:
     child.join(5)
     assert child.exitcode == 0
 """
-    subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', probe, str(Path('sandbox').resolve()),
-                    str(tmp_path.resolve())], check=True, timeout=15)
+    for abi in (1, 9):
+        root = tmp_path / str(abi)
+        root.mkdir()
+        subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', probe, str(Path('sandbox').resolve()),
+                        str(root.resolve()), str(abi)], check=True, timeout=15)
 
 
 def test_managed_unix_ipc_requires_private_mounts(monkeypatch, tmp_path):

@@ -91,15 +91,16 @@ jobs:
           version: '0.12.17'
       - name: Install and build on native ARM64
         env:
-          AVATAR_SANDBOX_MANAGED: '1'
+          AVATAR_SANDBOX_ENABLED: '1'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk fuse2fs fuse3
           uv sync --locked --no-dev
           uv pip check --python .venv/bin/python
           .venv/bin/python -c 'import aiokafka, confluent_kafka, wit'
-          .venv/bin/python scripts/prepare_sandbox.py --mode initialize
-          docker run --rm --network=none --workdir /opt/avatar avatar-sandbox:2.0 python -c '
+          trap './sandbox/service.sh stop' EXIT
+          ./service.sh check-sandbox
+          docker run --rm --network=none --workdir /opt/avatar avatar-sandbox:1.7.1 python -c '
           import numpy, pandas, platform, runner_limits
           assert platform.machine() == "aarch64"
           lib = runner_limits.seccomp_lib()

@@ -187,8 +187,7 @@ class RunDisks:
                         old.unlink()
                     return source
 
-    def recover(self, client):
-        from docker.errors import NotFound
+    def recover(self, active_ids):
 
         for account in self.base.iterdir():
             if account == self.templates:
@@ -217,9 +216,7 @@ class RunDisks:
                 if account.name == SPARES:
                     self.release(path.name)
                     continue
-                try:
-                    client.containers.get('sandbox-' + path.name)
-                except NotFound:
+                if path.name not in active_ids:
                     self.release(path.name)
 
     @staticmethod
