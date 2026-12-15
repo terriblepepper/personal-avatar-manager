@@ -46,12 +46,20 @@ def native_tools(*names):
 
 
 BASE_IMAGE = 'python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3'
-CLI_PACKAGES = 'jq gawk file sqlite3 bc diffutils zip unzip xz-utils poppler-utils libseccomp2'
 
 
-def build_inputs(root, platform):
+def cli_packages(platform):
+    # Bookworm published a binary-only rebuild of bc on amd64, not arm64.
+    bc = {'linux/amd64': '1.07.1-3+b1', 'linux/arm64': '1.07.1-3'}[platform]
+    return ('jq=1.6-2.1+deb12u3 gawk=1:5.2.1-2 file=1:5.44-3 sqlite3=3.40.1-2+deb12u2 '
+            f'bc={bc} diffutils=1:3.8-4 zip=3.0-13+deb12u1 unzip=6.0-28+deb12u1 '
+            'xz-utils=5.4.1-1+deb12u2 poppler-utils=22.12.0-2+deb12u3 libseccomp2=2.5.4-1+deb12u1')
+
+
+def build_inputs(root, platform, base):
     requirements = ROOT / 'sandbox/requirements.txt'
-    identity = sha256((platform + BASE_IMAGE + CLI_PACKAGES).encode() + requirements.read_bytes()).hexdigest()[:20]
+    packages = cli_packages(platform)
+    identity = sha256((platform + BASE_IMAGE + packages).encode() + requirements.read_bytes()).hexdigest()[:20]
     cache = root / 'build-cache'
     cache.mkdir(mode=0o700, exist_ok=True)
     location = cache / identity
@@ -70,15 +78,15 @@ def build_inputs(root, platform):
                      if name in os.environ for part in ('--env', name)]
         apt = ('sed -i s,http://deb.debian.org,https://deb.debian.org,g /etc/apt/sources.list.d/debian.sources; '
                'apt-get -q -o APT::Update::Error-Mode=any update; '
-               'apt-get -y --no-install-recommends --download-only install ' + CLI_PACKAGES +
+               'apt-get -y --no-install-recommends --download-only install ' + packages +
                '; cp /var/cache/apt/archives/*.deb /out/')
-        run = ['docker', 'run', '--rm', '--platform', platform, '--network=host', *proxy_env]
+        run = ['docker', 'run', '--rm', '--pull=never', '--platform', platform, '--network=host', *proxy_env]
         subprocess.run([*run, '--mount',
-                        f'type=bind,source={stage / "debs"},target=/out', BASE_IMAGE, 'sh', '-ec', apt], check=True)
+                        f'type=bind,source={stage / "debs"},target=/out', base, 'sh', '-ec', apt], check=True)
         # Resolve wheel tags with the exact interpreter and libc used by the execution image.
         subprocess.run([*run, '--user', f'{os.getuid()}:{os.getgid()}', '--mount',
                         f'type=bind,source={stage / "wheels"},target=/out', '--mount',
-                        f'type=bind,source={requirements},target=/requirements.txt,readonly', BASE_IMAGE,
+                        f'type=bind,source={requirements},target=/requirements.txt,readonly', base,
                         'python', '-m', 'pip', 'download', '--no-cache-dir', '--only-binary=:all:',
                         '-d', '/out', '-r', '/requirements.txt'], check=True)
         stage.rename(location)
@@ -97,11 +105,14 @@ def prepare_images(settings):
     if inspected.returncode:
         if settings.sandbox_offline:
             raise RuntimeError(f'离线模式缺少镜像 {image}，请先 docker load')
-        cache = build_inputs(settings.sandbox_data_dir, platform)
+        base = subprocess.check_output(
+            ['bash', '-ec', 'source deploy/env.sh >&2; avatar_docker_image "$1"', 'prepare_sandbox', BASE_IMAGE],
+            cwd=ROOT, text=True).strip()
+        cache = build_inputs(settings.sandbox_data_dir, platform, base)
         contexts = [arg for name in ('debs', 'wheels', 'cjk')
                     for arg in ('--build-context', f'{name}={cache/name}')]
         subprocess.run(['docker', 'build', '--platform', platform, '--network=none',
-                        *contexts, '-t', image, str(ROOT/'sandbox')], check=True)
+                        '--build-arg', f'BASE_IMAGE={base}', *contexts, '-t', image, str(ROOT/'sandbox')], check=True)
         inspected = subprocess.run(inspect, capture_output=True, check=True)
     metadata = json.loads(inspected.stdout)[0]
     if f"{metadata['Os']}/{metadata['Architecture']}" != platform:

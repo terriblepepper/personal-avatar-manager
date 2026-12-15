@@ -78,9 +78,16 @@ jobs:
           test -s "$shard"
           .venv/bin/python scripts/run_tests.py --jobs 4 all "@$shard" -q --durations=10
 
-  arm64:
-    name: ARM64 dependencies and sandbox image
-    runs-on: ubuntu-24.04-arm
+  sandbox:
+    name: Native dependencies and sandbox (${{ matrix.arch }})
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -89,7 +96,7 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: '0.12.17'
-      - name: Install and build on native ARM64
+      - name: Build and verify from pinned inputs
         env:
           AVATAR_SANDBOX_ENABLED: '1'
         run: |
@@ -102,13 +109,13 @@ jobs:
           ./service.sh check-sandbox
           docker run --rm --network=none --workdir /opt/avatar avatar-sandbox:1.7.1 python -c '
           import numpy, pandas, platform, runner_limits
-          assert platform.machine() == "aarch64"
+          assert platform.machine() == "${{ matrix.arch }}"
           lib = runner_limits.seccomp_lib()
           assert all(runner_limits.syscall_number(lib, name) >= 0 for name in runner_limits.METADATA)'
 
   checks:
     name: Tests and release package
-    needs: [python, arm64]
+    needs: [python, sandbox]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
