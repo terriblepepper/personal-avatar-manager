@@ -147,6 +147,31 @@ def test_unknown_sandbox_operation_preserves_intent(interrupted):
     assert runs==[b'print(1)']
 
 
+def test_docker_long_socket_path_closes_directory_fd(tmp_path):
+    import errno
+    import os
+    from unittest.mock import patch
+    from avatar.core.config import Settings
+    from avatar.sandbox import docker_backend
+
+    async def check():
+        settings = Settings(data_dir=tmp_path / ('d' * 105), sandbox_enabled=True)
+        settings.sandbox_data_dir.mkdir(parents=True)
+        backend = docker_backend.DockerBackend(settings)
+        with patch.object(docker_backend, 'SandboxTransport', wraps=docker_backend.SandboxTransport) as transport:
+            backend.connection()
+            fd = backend.directory_fd
+            assert transport.call_args.kwargs['uds'] == f'/proc/self/fd/{fd}/docker.sock'
+            assert os.path.samefile(fd, settings.sandbox_data_dir)
+        await backend.aclose()
+        assert backend.directory_fd is None
+        with pytest.raises(OSError) as exc:
+            os.fstat(fd)
+        assert exc.value.errno == errno.EBADF
+
+    asyncio.run(check())
+
+
 def test_docker_warm_lease_requires_confirmed_owner(tmp_path):
     import httpx
     from avatar.core.config import Settings
@@ -159,7 +184,7 @@ def test_docker_warm_lease_requires_confirmed_owner(tmp_path):
         backend.control = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(409)),
                                             base_url='http://sandbox')
         with pytest.raises(SandboxExecutionError, match='租约'):
-            await backend._claim(box, 'user', 'run', 120)
+            await backend._claim(box, 'user', 'run', 120, backend.policy.timeout_seconds)
         assert not box.owner and not box.expires
         await backend.control.aclose()
         calls = []
@@ -174,8 +199,9 @@ def test_docker_warm_lease_requires_confirmed_owner(tmp_path):
                 return httpx.Response(504)
             return httpx.Response(204)
         backend.control = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url='http://sandbox')
-        backend.configure(SandboxBudget(timeout_seconds=300))
-        await backend._claim(box, 'user', 'run', 650)
+        policy = SandboxBudget(timeout_seconds=300)
+        backend.configure(SandboxBudget(timeout_seconds=90))
+        await backend._claim(box, 'user', 'run', 650, policy.timeout_seconds)
         assert box.expires and box.owner
         from avatar.sandbox.docker_backend import command
         with pytest.raises(SandboxExecutionError, match='300 秒'):
@@ -188,7 +214,7 @@ def test_docker_warm_lease_requires_confirmed_owner(tmp_path):
         backend.control = httpx.AsyncClient(transport=httpx.MockTransport(lost), base_url='http://sandbox')
         unknown = Box(box.id, 0)
         with pytest.raises(httpx.ReadError):
-            await backend._claim(unknown, 'user', 'run', 650)
+            await backend._claim(unknown, 'user', 'run', 650, policy.timeout_seconds)
         assert not unknown.owner and unknown.pending_owner == box.owner
         await backend._destroy(unknown)
         await backend.aclose()
@@ -1167,7 +1193,7 @@ class SandboxPoolRuntime:
         await self.create_gate.wait()
         return box
 
-    async def claim(self, box, user, run, ttl):
+    async def claim(self, box, user, run, ttl, timeout_seconds):
         self.claimed.append((box, user, run))
         await self.claim_gate.wait()
 
@@ -1291,7 +1317,7 @@ def test_evicted_ready_box_falls_back_cold_once_and_recovers():
         class Gone(Exception):
             status_code = 404
 
-        async def evicted(box, user, run, ttl):
+        async def evicted(box, user, run, ttl, timeout_seconds):
             raise Gone()
 
         pool.claim = evicted

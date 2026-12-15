@@ -150,8 +150,10 @@ async def transfer():
         raise HTTPException(408) from exc
     except (ClientDisconnect, ValueError) as exc:
         raise HTTPException(400) from exc
+    except FileExistsError as exc:
+        raise HTTPException(409) from exc
     except OSError as exc:
-        status = {errno.EEXIST: 409, errno.ENOENT: 404, errno.EFBIG: 413,
+        status = {errno.ENOENT: 404, errno.EFBIG: 413,
                   errno.ENOSPC: 507, errno.EDQUOT: 507}.get(exc.errno)
         if status is None:
             raise
@@ -298,7 +300,7 @@ def application(root, image, pids, storage):
     async def claim(key: str, request: Request, ttl: float, timeout_seconds: float):
         if not 0 < ttl <= 86400 or not 1 <= timeout_seconds <= 3600:
             raise HTTPException(400)
-        async with operation(key, request, claim=True) as box:
+        async with operation(key, request, claim=True) as box, transfer():
             owner = identity(request)
             if owner != box.owner:
                 await run_blocking(disks.claim, key, *owner)
@@ -374,6 +376,7 @@ def application(root, image, pids, storage):
 
 
 if __name__ == '__main__':
+    os.umask(0o077)
     root = private_directory(Path.cwd())
     if os.getuid() == 0:
         raise RuntimeError('沙箱需要非 root 服务账户')

@@ -64,8 +64,9 @@ class DockerEngineClient:
                 or host.query or host.fragment or '\0' in host.path):
             raise ValueError('仅支持本机 Docker Unix socket')
         self.socket = host.path
-        self.http = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=self.socket),
-                                      base_url='http://docker' + API, timeout=30)
+        limits = httpx.Limits(max_connections=128, max_keepalive_connections=64)
+        transport = httpx.AsyncHTTPTransport(uds=self.socket, limits=limits)
+        self.http = httpx.AsyncClient(transport=transport, base_url='http://docker' + API, timeout=45)
 
     async def request(self, method, path, *, missing=False, **options):
         response = await self.http.request(method, path, **options)
@@ -128,7 +129,13 @@ class DockerEngineClient:
             writer.close()
             with suppress(OSError, TimeoutError):
                 await asyncio.wait_for(writer.wait_closed(), 1)
-        state = await self.request('GET', f'/exec/{key}/json')
-        if state['Running'] or type(state['ExitCode']) is not int:
-            raise RuntimeError('Docker 执行结果未确认')
-        return state['ExitCode'], stdout, stderr
+        # Stream EOF may precede exit publication. The caller's timeout covers both.
+        delay = .005
+        while True:
+            state = await self.request('GET', f'/exec/{key}/json')
+            if state.get('Running') is False and type(state.get('ExitCode')) is int:
+                return state['ExitCode'], stdout, stderr
+            if state.get('Running') is not True:
+                raise RuntimeError('Docker 执行结果未确认')
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, .05)
