@@ -113,6 +113,10 @@ def fuse_options(version):
     return flags + (',big_writes' if match[1] == '2' else '')
 
 
+def reservation_size(size):
+    return size + min(size, DELIVERY) + RUN_OVERHEAD
+
+
 @dataclass
 class Run:
     path: Path
@@ -309,7 +313,7 @@ class RunDisks:
                     size = self._target_size
                     stale = next((k for k in self._spares if not self._usable(k, size)), None)
                     if stale is None:
-                        if not self._fits(2 * size + RUN_OVERHEAD):
+                        if not self._fits(reservation_size(size)):
                             # A release or size change wakes us sooner. Periodically recheck external free space.
                             self._change.wait(timeout=60)
                             continue
@@ -365,7 +369,7 @@ class RunDisks:
         directory = self.base / account
         run = Run(directory / identifier, size, staging=account not in (SPARES, POOL_ACCOUNT))
         # Blanks do not book staging, but must leave room to promote one disk when users arrive.
-        self._headroom(size + min(size, DELIVERY) + RUN_OVERHEAD)
+        self._headroom(reservation_size(size))
         private_directory(directory)
         run.path.mkdir(mode=0o700)
         run.lock.acquire()

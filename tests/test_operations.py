@@ -605,7 +605,12 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     (tmp_path / 'dependencies').mkdir()
     copy_release_dependencies(tmp_path)
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
-    assert {f.name for f in (tmp_path / 'sandbox').iterdir()} == {
+    sandbox_files = {f.name for f in (tmp_path / 'sandbox').iterdir()}
+    manifest = (ROOT / 'MANIFEST.in').read_text().splitlines()
+    assert {f'sandbox/{name}' for name in sandbox_files} == {
+        name for line in manifest if line.startswith('include ')
+        for name in line.split()[1:] if name.startswith('sandbox/')}
+    assert sandbox_files == {
         'Dockerfile', 'service.sh', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'docker_api.py', 'requirements.txt'}
     for name in ('run.sh', 'service.sh', 'deploy/personal-avatar.service.in', 'deploy/env.sh',
                  'scripts/prepare_sandbox.py', 'scripts/install_runtime.py', 'scripts/manage_accounts.py',
@@ -1889,18 +1894,26 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
     monkeypatch.setattr(disk.subprocess, 'check_output', lambda *a, **kw: 'ext4')
     control = disk.RunDisks(tmp_path)
     identifier = str(uuid4())
-    key = str(uuid4())
     size = 5120 * disk.MIB
     host = SimpleNamespace(f_blocks=100*1024, f_frsize=disk.MIB, f_bavail=100*1024)
     guest = SimpleNamespace(f_blocks=5120, f_frsize=disk.MIB, f_flag=os.ST_NOEXEC)
     monkeypatch.setattr(disk.os, 'statvfs', lambda p: host if p == control.base else guest)
-    with control._lock:
-        spare = control._reserve(key, disk.SPARES, size)
+    def mount_one(key, spare):
         (spare.path / 'volume.ext4').touch()
         (spare.path / 'mount' / 'workspace').mkdir(parents=True)
         spare.lock.release()
-        control._spares.append(key)
-        control._target_size = size
+        control._closing = True
+
+    # Leave exactly the filesystem floor, one volume, delivery space and overhead.
+    host.f_bavail = 10 * 1024 + 100 + 4
+    control._target_size = size
+    with monkeypatch.context() as refill:
+        refill.setattr(control, '_mount', mount_one)
+        refill.setattr(control._change, 'wait', lambda timeout: pytest.fail('备用盘容量充足却停止补盘'))
+        control._refill()
+    control._closing = False
+    key, = control._spares
+    spare = control.runs[key]
     assert control._reserved == size + 4*disk.MIB
     account = 'a' * 64
     host.f_bavail = 10*1024 + 50
@@ -2080,11 +2093,34 @@ def test_sandbox_streams_require_active_lease_and_private_disk(tmp_path, monkeyp
 
 
 
+def test_docker_exec_waits_for_exit_after_stream_eof(monkeypatch):
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from sandbox.docker_api import DockerEngineClient
+
+    async def check():
+        engine = DockerEngineClient()
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'HTTP/1.1 101 Switching Protocols\r\n\r\n')
+        reader.feed_eof()
+        writer = Mock(drain=AsyncMock(), wait_closed=AsyncMock())
+        monkeypatch.setattr(asyncio, 'open_unix_connection', AsyncMock(return_value=(reader, writer)))
+        key = 'f' * 64
+        engine.request = AsyncMock(side_effect=[{'Id': key}, {'Running': True}, {'Running': True},
+                                                {'Running': False, 'ExitCode': 0}])
+        async with engine.http, asyncio.timeout(1):
+            assert await engine.run('container', 'guard') == (0, b'', b'')
+        assert [call.args for call in engine.request.await_args_list[1:]] == [('GET', f'/exec/{key}/json')] * 3
+
+    asyncio.run(check())
+
+
 def test_engine_stream_frames_and_controller_cleanup(tmp_path, monkeypatch):
     import asyncio
+    import errno
     import httpx
     import struct
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
     monkeypatch.syspath_prepend(str(ROOT / 'sandbox'))
     from sandbox import server
     import docker_api
@@ -2140,8 +2176,14 @@ def test_engine_stream_frames_and_controller_cleanup(tmp_path, monkeypatch):
                 monkeypatch.setattr(server, 'cgroup_oom_kills', lambda _: next(counters))
                 box = (await client.post('/boxes', json=payload)).json()['id']
                 url = '/boxes/' + box
-                assert (await client.put(url+'/lease', headers=headers,
-                                         params={'ttl': 650, 'timeout_seconds': 300})).status_code == 204
+                params = {'ttl': 650, 'timeout_seconds': 300}
+                if code == 507:
+                    with monkeypatch.context() as failed:
+                        errors = [OSError(errno.ENOSPC, 'full'), FileExistsError('duplicate'), ValueError(), KeyError()]
+                        failed.setattr(disks, 'claim', Mock(side_effect=errors))
+                        for expected in (507, 409, 400, 404):
+                            assert (await client.put(url+'/lease', headers=headers, params=params)).status_code == expected
+                assert (await client.put(url+'/lease', headers=headers, params=params)).status_code == 204
                 assert (await client.put(url+'/input', headers={**headers, 'Content-Length': 'x'},
                                          params={'path': 'inputs/a'})).status_code == 400
                 bad = {'argv': ['run-report', '_runtime/a', '\x00'], 'timeout': 300}

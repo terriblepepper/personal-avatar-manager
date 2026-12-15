@@ -244,7 +244,7 @@ class SandboxWarmPool:
         else:
             box = warm.box
             try:
-                await self.claim(box, user_id, run_id, ttl)
+                await self.claim(box, user_id, run_id, ttl, policy.timeout_seconds)
             except BaseException as exc:
                 status = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
                 if status not in (404, 410):

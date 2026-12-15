@@ -273,12 +273,12 @@ class DockerBackend:
         except (OSError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise SandboxUnavailable() from exc
 
-    async def _claim(self, box, account, run, ttl):
+    async def _claim(self, box, account, run, ttl, timeout_seconds):
         headers = owner(account, run)
         started = monotonic()
         box.pending_owner = headers
         response = await self.connection().put(f'/boxes/{box.id}/lease', headers=headers,
-                                                params={'ttl': ttl, 'timeout_seconds': self.policy.timeout_seconds})
+                                                params={'ttl': ttl, 'timeout_seconds': timeout_seconds})
         if response.status_code in (204, 403, 404, 409, 410):
             box.pending_owner = None
         if response.status_code in (404, 410):
