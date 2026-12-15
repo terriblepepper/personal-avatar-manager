@@ -8,7 +8,7 @@ import math
 from operator import attrgetter
 from time import monotonic
 
-from avatar.sandbox.backend import SandboxUnavailable
+from avatar.sandbox.backend import ImageMismatch, SandboxUnavailable
 
 
 log = logging.getLogger(__name__)
@@ -162,7 +162,7 @@ class SandboxWarmPool:
             ttl = math.ceil(self.ttl + self.settings.sandbox_ready_timeout + 30)
             box = await self.create(policy, ttl, None, None)
             now = monotonic()
-            expires = min(started + self.ttl, getattr(box, '_avatar_expires', math.inf))
+            expires = min(started + self.ttl, box.expires)
             target = self._target(now)
             if self.closed or fingerprint != self.fingerprint or expires <= now or not target:
                 self.reaper.enqueue(box)
@@ -184,6 +184,10 @@ class SandboxWarmPool:
             insort_right(self.ready, slot, key=attrgetter('expires'))
             if fingerprint == self.fingerprint:
                 self.failures = 0
+        except ImageMismatch:
+            self.failures += 1
+            self.retry_at = math.inf
+            log.error('沙箱镜像不匹配，暂停预热，请重启控制端及平台')
         except Exception:
             if fingerprint == self.fingerprint:
                 self.failures = min(6, self.failures + 1)
@@ -215,7 +219,9 @@ class SandboxWarmPool:
                 replacing = min(self.ready, key=attrgetter('refresh_at'))
                 if replacing.refresh_at <= now:
                     needed = 1
-            if not self.refill_after and self.reaper.timer is None and now >= self.retry_at:
+            if self.reaper.timer is not None:
+                needed = min(needed, self.minimum - len(self.ready) - len(self.refills))
+            if not self.refill_after and now >= self.retry_at:
                 for _ in range(needed):
                     worker = asyncio.create_task(self._refill(self.policy, self.fingerprint, replacing),
                                                  name='avatar-sandbox-refill')
@@ -240,9 +246,11 @@ class SandboxWarmPool:
             try:
                 await self.claim(box, user_id, run_id, ttl)
             except BaseException as exc:
-                self.reaper.enqueue(box)
                 status = getattr(exc, 'status_code', None) or getattr(getattr(exc, 'response', None), 'status_code', None)
-                if self.closed or status not in (404, 410):
+                if status not in (404, 410):
+                    self.reaper.enqueue(box)
+                    raise
+                if self.closed:
                     raise
                 # A controller may expire an otherwise valid ready entry before the claim reaches it.
                 self.hits -= 1
@@ -302,7 +310,7 @@ class SandboxWarmPool:
         if self.leases.pop(id(box), None) is None:
             return
         if (completed and not self.closed and self.maintainer is not None and not self._under_pressure()
-                and getattr(box, '_avatar_expires', math.inf) > monotonic() + SUCCESS_REAP_GRACE):
+                and box.expires > monotonic() + SUCCESS_REAP_GRACE):
             self.reaper.postpone(box)
         else:
             self.reaper.enqueue(box)

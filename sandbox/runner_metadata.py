@@ -8,6 +8,7 @@ import socket
 import stat
 import struct
 import threading
+from contextlib import suppress
 import time
 
 METADATA = ('fchmod', 'fchmodat', 'fchmodat2', 'utimensat')
@@ -51,19 +52,23 @@ class MetadataService:
                 os.close(fd)
             raise RuntimeError('没有收到内核文件权限监听器')
         self.fd = fds[0]
-        self.thread = threading.Thread(target=self.serve, name='sandbox-file-metadata', daemon=True)
-        self.thread.start()
+        thread = threading.Thread(target=self.serve, name='sandbox-file-metadata', daemon=True)
+        thread.start()
+        self.thread = thread
 
     def close(self):
         self.child.close()
         self.parent.close()
-        if self.thread:
-            os.write(self.stop_w, b'x')
-            self.thread.join()
-        if self.fd is not None:
-            os.close(self.fd)
-        os.close(self.stop_r)
-        os.close(self.stop_w)
+        try:
+            if self.thread:
+                with suppress(OSError):
+                    os.write(self.stop_w, b'x')
+                self.thread.join()
+        finally:
+            for fd in (self.fd, self.stop_r, self.stop_w):
+                if fd is not None:
+                    with suppress(OSError):
+                        os.close(fd)
 
     def serve(self):
         req, reply = c.POINTER(Notification)(), c.POINTER(Response)()

@@ -1,18 +1,13 @@
 """Image-owned helper. Inspect outputs in a fresh interpreter after user code exits."""
-import base64
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import re
 from pathlib import Path
-import shutil
 import signal
 import subprocess
-import socket
 import stat
 import sys
-from tempfile import NamedTemporaryFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from runner_limits import GUEST, LIBC, RUNTIME, WORK, checked, managed_unix_ipc, restrict, seccomp_lib
@@ -26,9 +21,10 @@ def capacity():
     return fs.f_blocks * fs.f_frsize
 
 
-def exports(*, inline=False):
+def exports():
+    import base64
     maximum = capacity()
-    inline_budget = 32 * 1024 if inline else 0
+    inline_budget = 32 * 1024
     listing = []
     entries = total = 0
 
@@ -54,7 +50,7 @@ def exports(*, inline=False):
                         total += info.st_size
                         if total > maximum:
                             raise ValueError('生成文件超过大小限制')
-                        embed = inline and info.st_size <= min(4096, inline_budget)
+                        embed = info.st_size <= min(4096, inline_budget)
                         body = bytearray() if embed else None
                         with os.fdopen(os.dup(fd), 'rb') as stream:
                             digest = hashlib.sha256()
@@ -86,15 +82,24 @@ def exports(*, inline=False):
 
 
 def guard(pids, expected, cpu, memory, managed_ipc):
-    cgroup = Path('/sys/fs/cgroup')
-    quota, period = map(int, (cgroup / 'cpu.max').read_text().split())
+    from concurrent.futures import ThreadPoolExecutor
+    import socket
+    from tempfile import NamedTemporaryFile
+
+    def limit(name):
+        value = (Path('/sys/fs/cgroup') / name).read_text().strip()
+        if 'max' in value.split():
+            raise RuntimeError(f'容器 cgroup {name} 未设置限额')
+        return value
+
+    quota, period = map(int, limit('cpu.max').split())
     status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
     mounts = {parts[4]: (parts[parts.index('-') + 1], parts[5].split(',')) for line in Path('/proc/self/mountinfo').read_text().splitlines()
               if (parts := line.split())}
     if (os.getuid() == 0 or int(status['CapEff'], 16) or int(status['NoNewPrivs']) != 1
-            or int((cgroup / 'pids.max').read_text()) > pids
-            or int((cgroup / 'memory.max').read_text()) > memory or quota / period > cpu + 1e-6
-            or mounts.get(str(WORK), ('', []))[0] not in ('fuse.fuse2fs','ext4','xfs','btrfs')
+            or int(limit('pids.max')) > pids
+            or int(limit('memory.max')) > memory or quota / period > cpu + 1e-6
+            or mounts.get(str(WORK), ('', []))[0] != 'fuse.fuse2fs'
             or 'noexec' not in mounts.get(str(WORK), ('', []))[1]
             or Path('/workspace').resolve() != GUEST
             or GUEST.stat().st_uid != 0 or not GUEST.stat().st_mode & stat.S_ISVTX
@@ -104,6 +109,14 @@ def guard(pids, expected, cpu, memory, managed_ipc):
             or capacity() != expected or not (os.statvfs('/').f_flag & os.ST_RDONLY)
             or any(os.stat(path).st_dev != os.stat('/workspace').st_dev for path in ('/tmp', '/var/tmp'))):
         raise RuntimeError('容器隔离配置无效')
+    fonts = list(Path('/opt/avatar/mpl-cache').glob('fontlist-v*.json'))
+    if not fonts or not Path('/tmp/sandbox-home').is_dir():
+        raise RuntimeError('沙箱用户目录或字体缓存缺失')
+    for font in fonts:
+        link = Path('/tmp/matplotlib') / font.name
+        link.symlink_to(font)
+        if not link.is_file() or link.resolve() != font:
+            raise RuntimeError('沙箱字体缓存链接无效')
     # Verify both an allowed operation and a denied one inside the real notification path.
     check_metadata = """import asyncio, os, socket, sys
 async def local_ipc():
@@ -133,7 +146,7 @@ else:
 
     def blocked(target):
         try:
-            socket.create_connection(target, timeout=.5).close()
+            socket.create_connection(target, timeout=.2).close()
         except OSError:
             return
         raise RuntimeError('容器出网未被阻断')
@@ -180,7 +193,9 @@ def step(python, source, directory, args, managed_ipc):
                ['/bin/bash', '--noprofile', '--norc', '-o', 'pipefail', str(source)])
     env = {'PATH': '/workspace/.local/bin:/usr/local/bin:/usr/bin:/bin', 'LANG': 'C.UTF-8',
            'HOME': '/tmp/sandbox-home', 'TMPDIR': '/tmp', 'PYTHONDONTWRITEBYTECODE': '1',
-           'PYTHONUSERBASE': '/workspace/.local', 'PYTHONPATH': '/workspace', 'OPENBLAS_NUM_THREADS': '1', 'MPLBACKEND': 'Agg',
+           'PYTHONUSERBASE': '/workspace/.local', 'PYTHONPATH': '/workspace', 'OPENBLAS_NUM_THREADS': '1',
+           'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1', 'NUMEXPR_NUM_THREADS': '1',
+           'BLIS_NUM_THREADS': '1', 'VECLIB_MAXIMUM_THREADS': '1', 'MPLBACKEND': 'Agg',
            'MPLCONFIGDIR': '/tmp/matplotlib', 'PIP_NO_INDEX': '1', 'PIP_FIND_LINKS': '/opt/wheelhouse',
            'PIP_DISABLE_PIP_VERSION_CHECK': '1', 'PIP_CACHE_DIR': '/tmp/pip-cache'}
     return supervise(command, source, python, directory, env, managed_ipc)
@@ -225,8 +240,8 @@ def supervise(command, source, python, directory, env, managed_ipc):
             raise RuntimeError(broker.error)
 
 
-def manifest(*, inline=False):
-    body = json.dumps(exports(inline=inline), ensure_ascii=True, separators=(',', ':')).encode()
+def manifest():
+    body = json.dumps(exports(), ensure_ascii=True, separators=(',', ':')).encode()
     if len(body) > 1024**2 - 64:
         raise ValueError('沙箱产物清单超限')
     return body
@@ -250,7 +265,7 @@ def reported(python, source, directory, args, nonce, managed_ipc):
         body = json.dumps({'exit_code': code}).encode('ascii')
     else:
         try:
-            body = b'{"exit_code":0,"files":' + manifest(inline=True) + b'}'
+            body = b'{"exit_code":0,"files":' + manifest() + b'}'
         except (OSError, ValueError):
             body = b'{"error":"export"}'
     # Only the trusted supervisor writes this boundary, after collecting all descendants.
@@ -272,27 +287,5 @@ if __name__ == '__main__':
         sys.exit(reported(True, trusted_source(sys.argv[2], True), GUEST, sys.argv[4:], sys.argv[3], managed_ipc))
     elif action == 'bash-report':
         sys.exit(reported(False, trusted_source(sys.argv[3], False), safe_workdir(sys.argv[2]), [], sys.argv[4], managed_ipc))
-    elif action == 'input':
-        target = WORK / sys.argv[2]
-        if (not target.is_relative_to(WORK) or target.relative_to(WORK).parts[0] not in ('inputs', 'https', '_runtime')
-                or '..' in target.parts or target.resolve() != target):
-            raise ValueError('输入路径无效')
-        target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        with NamedTemporaryFile(dir=target.parent, delete=False) as pending:
-            shutil.copyfileobj(sys.stdin.buffer, pending, 1024**2)
-            if pending.tell() != int(sys.argv[3]):
-                raise ValueError('输入长度不符')
-            os.fchmod(pending.fileno(), 0o400)
-        os.replace(pending.name, target)
-    elif action == 'output':
-        root = GUEST / 'outputs'
-        path = root / sys.argv[2]
-        if not path.is_relative_to(root) or path.resolve(strict=True) != path or '..' in path.parts:
-            raise ValueError('输出路径无效')
-        with os.fdopen(os.open(path, NOFOLLOW), 'rb') as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 100 * 1024**2:
-                raise ValueError('只能回传限额内的普通文件')
-            shutil.copyfileobj(stream, sys.stdout.buffer, 1024**2)
     else:
         raise ValueError('未知的沙箱执行动作')

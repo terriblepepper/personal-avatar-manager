@@ -1,32 +1,34 @@
 """Local Docker controller. Only the fixed runner protocol crosses the private Unix socket."""
 import asyncio
-from contextlib import asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 import errno
 from hashlib import sha256
-import json
+import fcntl
+import socket
+import stat
 import logging
 import os
 from pathlib import Path, PurePosixPath
 import re
-import subprocess
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
 from time import monotonic
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+from starlette.requests import ClientDisconnect
 from pydantic import BaseModel, Field
 import uvicorn
 
 from avatar.core.resource_budget import SandboxBudget
-from disk import MIB, POOL_ACCOUNT, RunDisks, private_directory
+from avatar.core.execution import blocking_context, finish_on_cancel, run_blocking
+from disk import MIB, POOL_ACCOUNT, RunDisks, private_directory, validate_size
+from docker_api import DockerEngineClient, OutputLimit
 
 
 LOG = logging.getLogger(__name__)
 WORK = '/mnt/avatar-disk/workspace/'
-RUNNER = ('/usr/local/bin/python', '-I', '/opt/avatar/runner.py', '--managed-unix-ipc')
-BOOT = ('umask 077; mkdir -p /tmp/sandbox-home /tmp/matplotlib; '
-        'ln -s /opt/avatar/mpl-cache/fontlist-v*.json /tmp/matplotlib/; exec /bin/sleep infinity')
 
 
 def create_ipc_marker(root):
@@ -42,46 +44,50 @@ def create_ipc_marker(root):
     return target
 
 
-def container_flags(root, disk, budget, pids):
-    flags = ['--network=none', '--ipc=none', '--read-only', '--cap-drop=ALL',
-             '--security-opt=no-new-privileges', '--log-driver=none', '--pull=never',
-             f'--user={os.getuid()}:{os.getgid()}', f'--cpus={budget.cpu:g}', f'--pids-limit={pids}',
-             f'--memory={budget.memory_mib}m', f'--memory-swap={budget.memory_mib}m',
-             '--env=PATH=/usr/local/bin:/usr/bin:/bin', '--env=OPENBLAS_NUM_THREADS=1',
-             '--mount', f'type=bind,src={disk},dst=/mnt/avatar-disk,readonly,bind-recursive=writable']
+def container_config(root, disk, budget, pids):
+    mounts = [{'Type': 'bind', 'Source': str(disk), 'Target': '/mnt/avatar-disk',
+               'ReadOnly': True, 'BindOptions': {'ReadOnlyNonRecursive': True}}]
     wheels = root / 'wheelhouse'
     if wheels.exists() or wheels.is_symlink():
         if (wheels.is_symlink() or not wheels.is_dir() or wheels.stat().st_uid != os.getuid()
                 or wheels.stat().st_mode & 0o022):
             raise ValueError('离线软件包目录的路径、权限或归属无效')
-        flags.extend(['--mount', f'type=bind,src={wheels},dst=/opt/wheelhouse,readonly,bind-recursive=disabled'])
+        mounts.append({'Type': 'bind', 'Source': str(wheels), 'Target': '/opt/wheelhouse',
+                       'ReadOnly': True, 'BindOptions': {'NonRecursive': True}})
     else:
-        flags.extend(['--mount', f'type=bind,src={root}/managed-unix-ipc-v1,dst=/run/avatar-managed-ipc-v1,readonly'])
-    return flags
+        mounts.append({'Type': 'bind', 'Source': str(root / 'managed-unix-ipc-v1'),
+                       'Target': '/run/avatar-managed-ipc-v1', 'ReadOnly': True})
+    return {
+        'User': f'{os.getuid()}:{os.getgid()}', 'Cmd': ['/bin/sleep', 'infinity'],
+        'Env': ['PATH=/usr/local/bin:/usr/bin:/bin', 'OPENBLAS_NUM_THREADS=1', 'OMP_NUM_THREADS=1',
+                'MKL_NUM_THREADS=1', 'NUMEXPR_NUM_THREADS=1', 'BLIS_NUM_THREADS=1', 'VECLIB_MAXIMUM_THREADS=1'],
+        'HostConfig': {
+            'NetworkMode': 'none', 'IpcMode': 'none', 'ReadonlyRootfs': True, 'CapDrop': ['ALL'],
+            'SecurityOpt': ['no-new-privileges'], 'LogConfig': {'Type': 'none'},
+            'NanoCpus': round(budget.cpu * 10**9), 'PidsLimit': pids, 'Memory': budget.memory_mib * MIB,
+            'MemorySwap': budget.memory_mib * MIB, 'Mounts': mounts,
+        },
+    }
 
 
 def guard_args(budget, pids):
     return 'guard', str(pids), str(budget.storage_bytes), str(budget.cpu), str(budget.memory_mib * MIB)
 
 
-def inspect_image(name):
-    image = json.loads(subprocess.check_output(['docker', 'image', 'inspect', name], timeout=15))[0]
-    cfg = image['Config']
-    if cfg.get('Volumes') or cfg.get('Healthcheck') or cfg.get('Entrypoint'):
-        raise RuntimeError('执行镜像禁止额外卷、健康命令及自定义启动入口')
-    # Read bytes from a stopped container. No guest executable participates in attestation.
-    probe = subprocess.check_output(['docker', 'create', '--pull=never', '--network=none', '--read-only',
-                                     '--cap-drop=ALL', image['Id'], '/bin/true'], text=True, timeout=30).strip()
-    try:
-        with TemporaryDirectory() as tmp:
-            for filename in ('runner.py', 'runner_limits.py', 'runner_metadata.py'):
-                subprocess.run(['docker', 'cp', f'{probe}:/opt/avatar/{filename}', tmp], check=True, timeout=15)
-                path = Path(tmp) / filename
-                if path.is_symlink() or path.read_bytes() != Path(__file__).with_name(filename).read_bytes():
-                    raise RuntimeError('沙箱镜像协议不匹配，请重建镜像：' + filename)
-    finally:
-        subprocess.run(['docker', 'rm', '-f', probe], check=True, timeout=15)
-    return image['Id']
+def cgroup_oom_kills(container_id):
+    if not re.fullmatch('[a-f0-9]{64}', container_id):
+        return None
+    for directory in (f'system.slice/docker-{container_id}.scope', f'docker/{container_id}'):
+        with suppress(OSError, ValueError):
+            lines = (Path('/sys/fs/cgroup') / directory / 'memory.events').read_text().splitlines()
+            counters = dict(line.split() for line in lines)
+            return int(counters.get('oom_kill', 0)) + int(counters.get('oom_group_kill', 0))
+    return None
+
+
+class Execution(BaseModel):
+    argv: list[str] = Field(min_length=1, max_length=43)
+    timeout: float = Field(ge=1, le=3600)
 
 
 class Provision(BaseModel):
@@ -97,7 +103,7 @@ class Lease:
     expires: float
     budget: SandboxBudget
     busy: bool = False
-    removing: bool = False
+    remove_task: asyncio.Task | None = None
 
 
 def identity(request):
@@ -111,108 +117,104 @@ def identity(request):
     return account, run
 
 
-async def docker(*args):
-    result = await asyncio.to_thread(subprocess.run, ['docker', *args], capture_output=True, text=True, timeout=45)
-    if result.returncode:
-        raise RuntimeError(result.stderr[:512])
-    return result.stdout.strip()
+class OutputResponse(StreamingResponse):
+    def __init__(self, stack, fd, size):
+        self.stack = stack
 
+        async def chunks():
+            remaining = size
+            while remaining:
+                chunk = await run_blocking(os.read, fd, min(remaining, 256 * 1024))
+                if not chunk:
+                    raise OSError('产物传输中断')
+                remaining -= len(chunk)
+                yield chunk
 
-async def runner(container, *args, stream=None, limit=2*MIB+64):
-    proc = await asyncio.create_subprocess_exec(
-        'docker', 'exec', '-i', container, *RUNNER, *args, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-    remaining = limit
+        super().__init__(chunks(), media_type='application/octet-stream', headers={'Content-Length': str(size)})
 
-    async def read(pipe):
-        nonlocal remaining
-        chunks = []
-        while chunk := await pipe.read(65536):
-            remaining -= len(chunk)
-            if remaining < 0:
-                raise HTTPException(413)
-            chunks.append(chunk)
-        return b''.join(chunks)
-
-    async def send():
+    async def __call__(self, scope, receive, send):
         try:
-            if stream is not None:
-                async for block in stream:
-                    proc.stdin.write(block)
-                    await proc.stdin.drain()
+            async with asyncio.timeout(125):
+                await super().__call__(scope, receive, send)
         finally:
-            proc.stdin.close()
+            await finish_on_cancel(self.stack.aclose())
 
-    tasks = [asyncio.create_task(coro) for coro in (read(proc.stdout), read(proc.stderr), send())]
+
+@asynccontextmanager
+async def transfer():
     try:
-        out, err, _ = await asyncio.gather(*tasks)
-        return await proc.wait(), out, err
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if proc.returncode is None:
-            with suppress(ProcessLookupError):
-                proc.kill()
-            # Drain the bounded pipes after stopping the CLI, even on oversized output.
-            await proc.communicate()
+        yield
+    except KeyError as exc:
+        raise HTTPException(404) from exc
+    except TimeoutError as exc:
+        raise HTTPException(408) from exc
+    except (ClientDisconnect, ValueError) as exc:
+        raise HTTPException(400) from exc
+    except OSError as exc:
+        status = {errno.EEXIST: 409, errno.ENOENT: 404, errno.EFBIG: 413,
+                  errno.ENOSPC: 507, errno.EDQUOT: 507}.get(exc.errno)
+        if status is None:
+            raise
+        raise HTTPException(status) from exc
 
 
 def application(root, image, pids, storage):
-    scope = 'avatar.docker=' + sha256(os.fsencode(root)).hexdigest()
-    disks = RunDisks(root)
+    if not 1 <= pids <= 1024:
+        raise ValueError('沙箱 PID 限额必须为 1–1024')
+    validate_size(storage * MIB)
+    labels = {'avatar.docker': sha256(os.fsencode(root)).hexdigest()}
+    disks = RunDisks(root, int(os.environ.get('AVATAR_SANDBOX_POOL_MIN_WARM') or 2))
+    engine = DockerEngineClient()
     boxes = {}
-    outputs = asyncio.Semaphore(2)
+    outputs = asyncio.Semaphore(4)
+    cleanup = asyncio.Semaphore(4)
+
+    async def destroy(key, box):
+        try:
+            async with cleanup:
+                if box.container:
+                    await engine.remove(box.container)
+                await run_blocking(disks.release, key)
+                boxes.pop(key, None)
+        except BaseException:
+            box.remove_task = None
+            LOG.exception('沙箱回收失败，将重试')
+            raise
 
     async def remove(key):
         box = boxes.get(key)
-        if not box or box.removing:
+        if box is None:
             return
-        box.expires = 0
-        box.removing = True
-        try:
-            if box.container:
-                try:
-                    await docker('rm', '-f', box.container)
-                except RuntimeError:
-                    if await docker('ps', '-aq', '--filter', 'id=' + box.container):
-                        raise
-            await asyncio.to_thread(disks.release, key)
-            boxes.pop(key, None)
-        finally:
-            box.removing = False
+        if box.remove_task is None:
+            box.expires = 0
+            box.remove_task = asyncio.create_task(destroy(key, box))
+        await asyncio.shield(box.remove_task)
 
     async def sweep():
         while True:
             await asyncio.sleep(2)
-            for key, box in list(boxes.items()):
-                if box.expires <= monotonic():
-                    try:
-                        await remove(key)
-                    except Exception:
-                        LOG.exception('沙箱到期回收失败，将重试')
+            now = monotonic()
+            stale = [key for key, box in boxes.items() if box.expires + (125 if box.busy else 0) <= now]
+            await asyncio.gather(*(remove(key) for key in stale), return_exceptions=True)
 
     @asynccontextmanager
     async def lifespan(app):
-        image_id = await asyncio.to_thread(inspect_image, image)
-        app.state.image_id = image_id
-        # No client can resume an unconfirmed execution after a controller restart.
-        previous = await docker('ps', '-aq', '--no-trunc', '--filter', 'label=' + scope)
-        if previous:
-            await docker('rm', '-f', *previous.splitlines())
-        await asyncio.to_thread(disks.recover, set())
-        create_ipc_marker(root)
-        disks.start(storage * MIB)
-        worker = asyncio.create_task(sweep())
-        try:
-            yield
-        finally:
-            worker.cancel()
-            await asyncio.gather(worker, return_exceptions=True)
+        async with engine.http:
+            app.state.image_id = await engine.inspect_image(image, labels)
+            # No client can resume an unconfirmed execution after a controller restart.
+            for previous in await engine.previous('avatar.docker=' + labels['avatar.docker']):
+                await engine.remove(previous)
+            await run_blocking(disks.recover, set())
+            create_ipc_marker(root)
+            disks.start(storage * MIB)
+            worker = asyncio.create_task(sweep())
             try:
-                await asyncio.gather(*(remove(key) for key in list(boxes)))
+                yield
             finally:
-                await asyncio.to_thread(disks.close)
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                await asyncio.gather(*(remove(key) for key in list(boxes)), return_exceptions=True)
+                await run_blocking(disks.close)
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -220,39 +222,52 @@ def application(root, image, pids, storage):
     async def health():
         return {'status': 'ready'}
 
+    @app.get('/stats')
+    async def stats():
+        return {'active_boxes': len(boxes), 'removing': sum(b.remove_task is not None for b in boxes.values()),
+                'disks': await run_blocking(disks.stats)}
+
     @app.post('/boxes')
     async def create(request: Request, spec: Provision):
         if spec.image != image:
-            raise HTTPException(409)
+            raise HTTPException(409, 'image_mismatch')
         owner = identity(request)
         key = str(uuid4())
         box = Lease('', owner, monotonic() + spec.ttl, spec.budget)
-        try:
-            disk = await asyncio.to_thread(disks.create, key, owner[0], spec.budget.storage_bytes)
-            if owner[1]:
-                await asyncio.to_thread(disks.claim, key, *owner)
-            flags = container_flags(root, disk, spec.budget, pids)
-            box.container = await docker('create', '--name', 'avatar-' + key, '--label', scope, *flags,
-                                         app.state.image_id, '/bin/sh', '-ec', BOOT)
-            await docker('start', box.container)
-            async with asyncio.timeout(30):
-                status, out, err = await runner(box.container, *guard_args(spec.budget, pids))
-            if status or out.strip() != f'avatar-report-v2 {spec.budget.storage_bytes}'.encode():
-                raise RuntimeError('沙箱预检失败：' + err.decode(errors='replace')[-1600:])
-            boxes[key] = box
+
+        async def connected():
             if await request.is_disconnected():
                 raise HTTPException(408)
+
+        try:
+            disk = await run_blocking(disks.create, key, owner[0], spec.budget.storage_bytes)
+            await connected()
+            if owner[1]:
+                await run_blocking(disks.claim, key, *owner)
+            config = container_config(root, disk, spec.budget, pids)
+            config.update(Image=app.state.image_id, Labels=labels)
+            box.container = 'avatar-' + key
+            box.container = await finish_on_cancel(engine.create(box.container, config))
+            await connected()
+            await finish_on_cancel(engine.request('POST', f'/containers/{box.container}/start'))
+            await connected()
+            async with asyncio.timeout(30):
+                status, out, err = await engine.run(box.container, *guard_args(spec.budget, pids))
+            if status or out.strip() != f'avatar-report-v2 {spec.budget.storage_bytes}'.encode():
+                raise RuntimeError('沙箱预检失败：' + err.decode(errors='replace')[-1600:])
+            await connected()
+            boxes[key] = box
             return {'id': key}
         except BaseException as exc:
             boxes[key] = box
-            await remove(key)
+            await finish_on_cancel(remove(key))
             if isinstance(exc, OSError) and exc.errno == errno.ENOSPC:
                 raise HTTPException(507) from exc
             raise
 
     def owned(key, request, *, claim=False):
         box = boxes.get(key)
-        if not box or box.removing or box.expires <= monotonic():
+        if not box or box.remove_task or box.expires <= monotonic():
             raise HTTPException(404)
         if box.owner != identity(request) and not (claim and not box.owner[1]):
             raise HTTPException(403)
@@ -260,7 +275,11 @@ def application(root, image, pids, storage):
 
     @app.delete('/boxes/{key}')
     async def delete(key: str, request: Request):
-        owned(key, request)
+        box = boxes.get(key)
+        if not box:
+            raise HTTPException(404)
+        if box.owner != identity(request):
+            raise HTTPException(403)
         await remove(key)
         return Response(status_code=204)
 
@@ -276,62 +295,80 @@ def application(root, image, pids, storage):
             box.busy = False
 
     @app.put('/boxes/{key}/lease')
-    async def claim(key: str, request: Request, ttl: float):
-        if not 0 < ttl <= 86400:
+    async def claim(key: str, request: Request, ttl: float, timeout_seconds: float):
+        if not 0 < ttl <= 86400 or not 1 <= timeout_seconds <= 3600:
             raise HTTPException(400)
         async with operation(key, request, claim=True) as box:
             owner = identity(request)
             if owner != box.owner:
-                await asyncio.to_thread(disks.claim, key, *owner)
+                await run_blocking(disks.claim, key, *owner)
                 box.owner = owner
+            box.budget = box.budget.model_copy(update={'timeout_seconds': timeout_seconds})
             box.expires = monotonic() + ttl
             return Response(status_code=204)
 
     @app.put('/boxes/{key}/input')
     async def upload(key: str, path: str, request: Request):
-        async with operation(key, request) as box:
-            length = int(request.headers.get('content-length', -1))
-            if not 0 <= length <= box.budget.storage_bytes:
+        async with operation(key, request) as box, transfer(), asyncio.timeout(125):
+            raw = request.headers.get('content-length', '')
+            if not re.fullmatch('[0-9]{1,20}', raw):
+                raise HTTPException(400)
+            length = int(raw)
+            if length > box.budget.storage_bytes:
                 raise HTTPException(413)
-            short = re.fullmatch(r'_runtime/(?:cmd-([a-f0-9]{32})\.sh|([a-f0-9]{32})/__task__\.py)', path)
-            if short and 0 < length <= 96*1024:
-                body = await request.body()
-                await asyncio.to_thread(disks.write_code, key, *box.owner, short[1] or short[2],
-                                        'bash' if short[1] else 'python', body)
-            else:
-                status, _, _ = await runner(box.container, 'input', path, str(length), stream=request.stream())
-                if status:
-                    raise HTTPException(409)
+            async with blocking_context(disks.write_input_stream(key, *box.owner, path, length)) as stream:
+                total = 0
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > length:
+                        raise HTTPException(400)
+                    if chunk:
+                        await run_blocking(stream.write, chunk)
             return Response(status_code=204)
 
     @app.post('/boxes/{key}/execute')
-    async def execute(key: str, request: Request, argv: list[str]):
+    async def execute(key: str, request: Request, spec: Execution):
         async with operation(key, request) as box:
-            if not argv or not ((argv[0] == 'run-report' and 3 <= len(argv) <= 43)
-                                or (argv[0] == 'bash-report' and len(argv) == 4)):
+            argv = spec.argv
+            if any('\0' in arg for arg in argv) or not (
+                    (argv[0] == 'run-report' and 3 <= len(argv) <= 43)
+                    or (argv[0] == 'bash-report' and len(argv) == 4)):
                 raise HTTPException(400)
             index = 1 if argv[0] == 'run-report' else 2
             source = PurePosixPath(argv[index])
-            if source.parts[:1] != ('_runtime',) or '..' in source.parts:
+            if source.parts[:1] != ('_runtime',) or '..' in source.parts or str(source) != argv[index]:
                 raise HTTPException(400)
             argv[index] = WORK + str(source)
+            before = cgroup_oom_kills(box.container)
             try:
-                async with asyncio.timeout(box.budget.timeout_seconds + 5):
-                    status, out, err = await runner(box.container, *argv)
-            except BaseException:
-                await remove(key)
+                async with asyncio.timeout(min(spec.timeout, box.budget.timeout_seconds) + 5):
+                    status, out, err = await engine.run(box.container, *argv)
+                if status:
+                    after = cgroup_oom_kills(box.container)
+                    oom = before is not None and after is not None and after > before
+                    if not oom:
+                        info = await engine.request('GET', f'/containers/{box.container}/json', missing=True)
+                        if info is None:
+                            raise HTTPException(410)
+                        oom = info['State']['OOMKilled']
+                    if oom:
+                        raise HTTPException(507)
+            except BaseException as exc:
+                await finish_on_cancel(remove(key))
+                if isinstance(exc, TimeoutError):
+                    raise HTTPException(504) from exc
+                if isinstance(exc, OutputLimit):
+                    raise HTTPException(413) from exc
                 raise
-            if status and await docker('inspect', '-f', '{{.State.OOMKilled}}', box.container) == 'true':
-                raise HTTPException(507)
             return {'status': status, 'stdout': out.decode(errors='replace'), 'stderr': err.decode(errors='replace')}
 
     @app.get('/boxes/{key}/output')
     async def download(key: str, request: Request, path: str):
-        async with operation(key, request) as box, outputs:
-            status, data, _ = await runner(box.container, 'output', path, limit=100*MIB)
-            if status:
-                raise HTTPException(409)
-            return Response(data, media_type='application/octet-stream')
+        async with transfer(), AsyncExitStack() as stack:
+            box = await stack.enter_async_context(operation(key, request))
+            await stack.enter_async_context(outputs)
+            fd, size = await stack.enter_async_context(blocking_context(disks.open_output_fd(key, *box.owner, path)))
+            return OutputResponse(stack.pop_all(), fd, size)
 
     return app
 
@@ -342,4 +379,20 @@ if __name__ == '__main__':
         raise RuntimeError('沙箱需要非 root 服务账户')
     app = application(root, os.environ['AVATAR_SANDBOX_IMAGE'], int(os.environ['AVATAR_SANDBOX_PIDS_LIMIT']),
                       int(os.environ['AVATAR_SANDBOX_STORAGE_MIB']))
-    uvicorn.run(app, uds='docker.sock', access_log=False, proxy_headers=False)
+    # service.sh serializes start/stop; this lock also covers direct launches by systemd.
+    lock = os.open('controller.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    path = Path('docker.sock')
+    with suppress(FileNotFoundError):
+        info = path.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid():
+            raise RuntimeError('沙箱控制端 socket 归属或类型错误')
+        path.unlink()
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(path))
+        path.chmod(0o600)
+        try:
+            config = uvicorn.Config(app, access_log=False, proxy_headers=False, timeout_graceful_shutdown=15)
+            uvicorn.Server(config).run(sockets=[listener])
+        finally:
+            path.unlink(missing_ok=True)

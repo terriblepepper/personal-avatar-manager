@@ -43,7 +43,7 @@ def copy_release_dependencies(staging):
         ('redis', ('service.sh', 'redis.conf')),
         ('kafka', ('service.sh', 'broker.env')),
         ('sandbox', ('service.sh', 'Dockerfile', 'requirements.txt', 'runner.py',
-                     'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py')),
+                     'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'docker_api.py')),
         ('scripts', ('prepare_sandbox.py', 'install_runtime.py', 'manage_accounts.py', 'manage_entities.py',
                      'init_system_identity.py', 'wit_identity.py', 'migrate_domain_storage.py',
                      'upgrade_aip_identities.py')),

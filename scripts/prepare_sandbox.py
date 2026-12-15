@@ -154,6 +154,10 @@ def main():
         validate_running_environment(settings)
         return
     if args.mode == 'initialize':
+        legacy = [name for name in ('api.key', 'config.toml', 'store.db', 'venv', 'metadata')
+                  if (root / name).exists()]
+        if legacy:
+            print('发现旧 OpenSandbox 文件：' + '、'.join(legacy) + '。请按部署文档核实备份后手动清理。', file=sys.stderr)
         prepare_images(settings)
         return
     if args.mode == 'prepare':
@@ -162,7 +166,7 @@ def main():
     marker.unlink(missing_ok=True)
     asyncio.run(check(settings))
     atomic_write(marker, (settings.sandbox_image+' deny\n').encode())
-    print('Docker 非 root、断网、NumPy 计算及文件往返自检通过。')
+    print('Docker 非 root、断网、NumPy、Matplotlib、Bash 及文件往返自检通过。')
 
 
 if __name__ == '__main__':

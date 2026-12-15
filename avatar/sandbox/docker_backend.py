@@ -1,4 +1,4 @@
-"""One deny-egress Docker container per authorized execution."""
+"""One --network=none Docker container per authorized execution."""
 import asyncio
 import base64
 import binascii
@@ -7,22 +7,23 @@ import json
 import math
 import re
 from time import monotonic
-from functools import partial
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
+import socket
 from uuid import UUID, uuid4
 
 import httpx
+from fastapi import HTTPException
 from avatar.core.artifact_limits import MAX_SOURCE_BYTES
 from avatar.core.resource_budget import SandboxBudget
 from avatar.core.execution import finish_on_cancel, run_blocking
-from avatar.sandbox.backend import SandboxExecutionError, SandboxUnavailable, VerifiedInput
+from avatar.sandbox.backend import ImageMismatch, SandboxExecutionError, SandboxUnavailable, VerifiedInput
 from avatar.sandbox.pool import SandboxWarmPool
 from avatar.sandbox.https_inputs import fetch_inputs
 from avatar.sandbox.limits import (MAX_ENTRIES, MIB, SandboxConcurrencyLimiter, collect_inputs,
-                                   user_workspace, validate_exported_files)
+                                   clear_staging, validate_exported_files)
 
 RUNTIME = '_runtime/'
 
@@ -35,8 +36,9 @@ def owner(user, run):
 @dataclass
 class Box:
     id: str
-    _avatar_expires: float
+    expires: float
     owner: dict | None = None
+    pending_owner: dict | None = None
 
 
 class BoundedStream(httpx.AsyncByteStream):
@@ -74,15 +76,20 @@ def confirmed(response):
         raise SandboxExecutionError('沙箱租约已过期，未发送执行命令')
     if response.status_code == 409:
         raise SandboxExecutionError('沙箱租约或步骤文件冲突，未发送执行命令')
+    if response.status_code == 507:
+        raise SandboxExecutionError('沙箱磁盘容量不足，未发送执行命令')
     if response.status_code == 413:
         raise SandboxExecutionError('步骤文件大小超限，未发送执行命令')
     if response.status_code != 204:
         raise SandboxExecutionError('控制端未确认沙箱请求')
 
 
-async def command(client, box, argv, report_nonce):
+async def command(client, box, argv, report_nonce, seconds):
     try:
-        response = await client.post(f'/boxes/{box.id}/execute', headers=box.owner, json=argv, timeout=None)
+        response = await client.post(f'/boxes/{box.id}/execute', headers=box.owner,
+                                     json={'argv': argv, 'timeout': max(1, seconds)}, timeout=None)
+        if response.status_code == 504:
+            raise SandboxExecutionError(f'沙箱执行超过 {seconds:g} 秒，已终止')
         if response.status_code == 507:
             raise SandboxExecutionError('沙箱内存超过限制，执行已终止')
         if response.status_code == 413:
@@ -114,22 +121,53 @@ async def command(client, box, argv, report_nonce):
     return body.splitlines(), errors.splitlines(), code, report['files']
 
 
-async def download(client, box, path, target, maximum):
-    size = 0
+async def verified_chunks(source):
+    # The synchronous authorized reader validates its final file stamp before the last bytes are released.
+    reader, writer = socket.socketpair()
+    reader.setblocking(False)
+
+    def produce():
+        with writer, writer.makefile('wb') as stream:
+            source.read(stream)
+
+    task = asyncio.create_task(asyncio.to_thread(produce))
+    digest = hashlib.sha256()
+    total = 0
+    last = b''
+    try:
+        while chunk := await asyncio.get_running_loop().sock_recv(reader, 256 * 1024):
+            total += len(chunk)
+            if total > source.size:
+                raise HTTPException(409, '沙箱原件大小已改变')
+            digest.update(chunk)
+            if last:
+                yield last
+            last = chunk
+        await task
+        if total != source.size or (source.digest and digest.hexdigest() != source.digest):
+            raise HTTPException(409, '沙箱原件版本已改变')
+        if last:
+            yield last
+    finally:
+        reader.close()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def download(client, box, path, maximum):
+    data = bytearray()
+    digest = hashlib.sha256()
     async with client.stream('GET', f'/boxes/{box.id}/output', params={'path': str(path)},
                              headers=box.owner) as stream:
         stream.raise_for_status()
-        with target.open('xb') as output:
-            target.chmod(0o600)
-            async for chunk in stream.aiter_bytes():
-                size += len(chunk)
-                if size > maximum:
-                    raise RuntimeError('沙箱操作已执行，产物大小与清单不符，回执未确认')
-                output.write(chunk)
-    return await run_blocking(target.read_bytes)
+        async for chunk in stream.aiter_bytes():
+            if len(data) + len(chunk) > maximum:
+                raise RuntimeError('沙箱操作已执行，产物大小与清单不符，回执未确认')
+            digest.update(chunk)
+            data.extend(chunk)
+    return bytes(data), digest.hexdigest()
 
 
-async def exported(client, box, workspace, maximum, previous, copies, listing):
+async def exported(client, box, maximum, previous, copies, listing):
     if len(listing) > MAX_ENTRIES:
         raise SandboxExecutionError('沙箱产物清单无效')
     current = {}
@@ -143,7 +181,7 @@ async def exported(client, box, workspace, maximum, previous, copies, listing):
             raise SandboxExecutionError('沙箱产物路径无效')
         path = PurePosixPath(name)
         if (not path.parts or path.is_absolute() or '..' in path.parts or str(path) != name or name in current
-                or chr(92) in name or type(size) is not int or not 0 <= size <= maximum
+                or '\0' in name or chr(92) in name or type(size) is not int or not 0 <= size <= maximum
                 or not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)):
             raise SandboxExecutionError('沙箱产物路径、大小或摘要无效')
         inline = None
@@ -165,17 +203,15 @@ async def exported(client, box, workspace, maximum, previous, copies, listing):
     if delta > MAX_SOURCE_BYTES:
         raise SandboxExecutionError('单次会话交付的生成文件合计不能超过 100 MiB')
     files = []
-    async with AsyncExitStack() as stack:
-        folder = None
-        for index, (path, size, digest, data) in enumerate(changed):
-            if data is None:
-                if folder is None:
-                    await stack.enter_async_context(copies)
-                    folder = stack.enter_context(workspace())
-                data = await download(client, box, path, folder/str(index), size)
-            if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
-                raise RuntimeError('沙箱操作已执行，产物长度或摘要不符，回执未确认')
-            files.append((path.name, data))
+    for path, size, digest, data in changed:
+        if data is None:
+            async with copies:
+                data, actual = await download(client, box, path, size)
+        else:
+            actual = hashlib.sha256(data).hexdigest()
+        if len(data) != size or actual != digest:
+            raise RuntimeError('沙箱操作已执行，产物长度或摘要不符，回执未确认')
+        files.append((path.name, data))
     return validate_exported_files(files, maximum), current
 
 
@@ -186,7 +222,8 @@ class DockerBackend:
         self.control = None
         self.tasks = set()
         self.sessions = set()
-        self.copies = asyncio.Semaphore(2)
+        self.copies = asyncio.Semaphore(4)
+        self.directory_fd = None
         self.closed = False
         self.pool = SandboxWarmPool(settings, self.policy, create=self._create, claim=self._claim, destroy=self._destroy)
 
@@ -200,6 +237,7 @@ class DockerBackend:
 
     async def start(self, pressure_provider=None):
         if self.settings.sandbox_enabled:
+            await run_blocking(clear_staging, self.settings.sandbox_data_dir)
             self.pool.pressure = pressure_provider
             await self.pool.start()
 
@@ -208,8 +246,12 @@ class DockerBackend:
         if self.closed or not s.sandbox_enabled or s.sandbox_network_policy != 'deny':
             raise SandboxUnavailable()
         if self.control is None:
-            path = s.sandbox_data_dir / 'docker.sock'
-            transport = SandboxTransport(uds=min(str(path), os.path.relpath(path), key=len), limits=httpx.Limits(
+            path = str(s.sandbox_data_dir.absolute() / 'docker.sock')
+            if len(os.fsencode(path)) > 104:
+                self.directory_fd = os.open(s.sandbox_data_dir,
+                                            os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+                path = f'/proc/self/fd/{self.directory_fd}/docker.sock'
+            transport = SandboxTransport(uds=path, limits=httpx.Limits(
                 max_connections=256, max_keepalive_connections=64, keepalive_expiry=30))
             self.control = httpx.AsyncClient(transport=transport, base_url='http://sandbox',
                                              timeout=max(30, s.sandbox_ready_timeout))
@@ -222,6 +264,8 @@ class DockerBackend:
             async with asyncio.timeout(self.settings.sandbox_ready_timeout):
                 response = await self.connection().post('/boxes', headers=headers,
                     json={'budget': policy.model_dump(), 'ttl': ttl, 'image': self.settings.sandbox_image})
+            if response.status_code == 409 and response.json().get('detail') == 'image_mismatch':
+                raise ImageMismatch('沙箱镜像与运行中控制端不一致，请重启沙箱控制端')
             if response.status_code in (409, 429, 507):
                 raise SandboxExecutionError('沙箱容量暂不可用')
             response.raise_for_status()
@@ -232,17 +276,25 @@ class DockerBackend:
     async def _claim(self, box, account, run, ttl):
         headers = owner(account, run)
         started = monotonic()
-        response = await self.connection().put(f'/boxes/{box.id}/lease', headers=headers, params={'ttl': ttl})
+        box.pending_owner = headers
+        response = await self.connection().put(f'/boxes/{box.id}/lease', headers=headers,
+                                                params={'ttl': ttl, 'timeout_seconds': self.policy.timeout_seconds})
+        if response.status_code in (204, 403, 404, 409, 410):
+            box.pending_owner = None
         if response.status_code in (404, 410):
             response.raise_for_status()
         confirmed(response)
         box.owner = headers
-        box._avatar_expires = started + ttl
+        box.expires = started + ttl
 
     async def _destroy(self, box):
+        if self.control is None:
+            return
         for attempt in range(3):
             try:
                 response = await self.control.delete(f'/boxes/{box.id}', headers=box.owner, timeout=30)
+                if response.status_code == 403 and box.pending_owner:
+                    response = await self.control.delete(f'/boxes/{box.id}', headers=box.pending_owner, timeout=30)
                 if response.status_code in (204, 404, 410):
                     return
                 response.raise_for_status()
@@ -296,6 +348,19 @@ class DockerBackend:
         finally:
             await session.aclose()
 
+    async def stats(self):
+        if not self.settings.sandbox_enabled:
+            return {'state': 'disabled'}
+        pool = self.pool
+        metrics = dict(hits=pool.hits, misses=pool.misses, ready=len(pool.ready), active=len(pool.leases),
+                       refilling=len(pool.refills), failures=pool.failures)
+        try:
+            response = await self.connection().get('/stats', timeout=2)
+            response.raise_for_status()
+            return dict(state='ready', pool=metrics, controller=response.json())
+        except (httpx.HTTPError, OSError, ValueError, SandboxUnavailable):
+            return dict(state='unavailable', pool=metrics)
+
     async def healthcheck(self):
         source = b"""import os,socket
 from pathlib import Path
@@ -306,7 +371,11 @@ for host in ('1.1.1.1', 'example.com', '169.254.169.254'):
         socket.create_connection((host, 443), timeout=1).close()
     except OSError:
         continue
-    raise RuntimeError('egress reachable')
+    raise RuntimeError('network reachable')
+from matplotlib import pyplot as plt
+plt.plot([1, 2])
+plt.savefig('figure.png')
+assert Path('figure.png').read_bytes()[:4] == bytes([137, 80, 78, 71])
 print(int(np.arange(4).sum()))
 Path('outputs/probe.txt').write_bytes(Path('inputs/check.txt').read_bytes())
 """
@@ -335,8 +404,14 @@ Path('outputs/probe.txt').write_bytes(Path('inputs/check.txt').read_bytes())
         for session in list(self.sessions):
             await session.aclose()
         await self.pool.aclose()
-        if self.control is not None:
-            await self.control.aclose()
+        try:
+            if self.control is not None:
+                await self.control.aclose()
+        finally:
+            self.control = None
+            if self.directory_fd is not None:
+                os.close(self.directory_fd)
+                self.directory_fd = None
 
 
 class RunSession:
@@ -346,9 +421,7 @@ class RunSession:
         self.slots = slots
         self.policy = policy
         self.ttl = ttl
-        self.expires = box._avatar_expires
         self.confirmed = False
-        self.workspace = partial(user_workspace, backend.settings.sandbox_data_dir, user_id)
         self.inputs = {}
         self.scripts = {}
         self.outputs = {}
@@ -362,27 +435,21 @@ class RunSession:
             raise SandboxUnavailable()
         if self.operation is not None:
             raise SandboxExecutionError('当前沙箱步骤尚未结束')
-        self.confirmed = False
         if timeout is not None and (not math.isfinite(timeout) or timeout <= 0):
-            await self.aclose()
             raise ValueError('沙箱超时须为正数')
         seconds = self.policy.timeout_seconds if timeout is None else min(timeout, self.policy.timeout_seconds)
         task = asyncio.current_task()
         self.operation = task
         self.idle.clear()
         self.backend.tasks.add(task)
+        self.touched = False
         try:
-            async with asyncio.timeout(seconds):
-                if self.expires - monotonic() < seconds + 15:
-                    started = monotonic()
-                    confirmed(await self.backend.control.put(f'/boxes/{self.box.id}/lease',
-                                                             headers=self.box.owner, params={'ttl': self.ttl}))
-                    self.expires = started + self.ttl
-                yield
+            yield seconds
         except BaseException as exc:
-            await self.aclose()
+            if self.touched or not isinstance(exc, ValueError):
+                await self.aclose(completed=False)
             if isinstance(exc, TimeoutError):
-                raise SandboxExecutionError(f'沙箱执行超过 {seconds:g} 秒，已终止') from None
+                raise SandboxExecutionError('沙箱文件传输或续租超时') from exc
             if isinstance(exc, httpx.HTTPError):
                 raise SandboxExecutionError('沙箱文件传输失败') from exc
             raise
@@ -391,73 +458,87 @@ class RunSession:
             self.operation = None
             self.idle.set()
 
-    async def _upload(self, path, data):
-        async def chunks():
-            with data.open('rb') as stream:
-                while chunk := await run_blocking(stream.read, MIB):
-                    yield chunk
+    async def _renew(self, duration):
+        if self.box.expires - monotonic() < duration + 15:
+            started = monotonic()
+            ttl = max(self.ttl, duration + 30)
+            confirmed(await self.backend.control.put(f'/boxes/{self.box.id}/lease', headers=self.box.owner,
+                      params={'ttl': ttl, 'timeout_seconds': self.policy.timeout_seconds}))
+            self.box.expires = started + ttl
 
-        size = data.stat().st_size if isinstance(data, Path) else len(data)
-        response = await self.backend.control.put(f'/boxes/{self.box.id}/input',
-            headers={**self.box.owner, 'Content-Length': str(size)}, params={'path': path},
-            content=chunks() if isinstance(data, Path) else data)
-        confirmed(response)
+    async def _upload(self, path, data):
+        self.touched = True
+        self.confirmed = False
+        verified = isinstance(data, VerifiedInput)
+        size = data.size if verified else len(data)
+        stream = verified_chunks(data) if verified else None
+        content = data if not verified else stream
+        try:
+            if stream is not None and not size:
+                # A zero-length request is complete as soon as its headers are sent.
+                await anext(stream, None)
+                content = b''
+            response = await self.backend.control.put(f'/boxes/{self.box.id}/input',
+                headers={**self.box.owner, 'Content-Length': str(size)}, params={'path': path},
+                content=content)
+            confirmed(response)
+        finally:
+            if stream is not None:
+                await stream.aclose()
 
     async def sync_inputs(self, resources, https_inputs=None):
-        async with self._step():
+        async with self._step() as seconds:
             remote = await fetch_inputs(https_inputs or [], self.backend.settings.sandbox_https_resources)
-            if len(resources) + len(remote) > MAX_ENTRIES:
+            resident = {name: size for name, (_, size) in self.inputs.items()
+                        if name not in resources and name not in remote}
+            remaining = self.policy.storage_bytes - sum(resident.values())
+            inputs = await run_blocking(collect_inputs, resources, remote, remaining)
+            if len(inputs) + len(resident) > MAX_ENTRIES:
                 raise ValueError('沙箱输入超过 512 个文件')
-            pending = {}
-            remaining = self.policy.storage_bytes
-            for name, source in resources.items():
-                if (isinstance(name, str) and name.startswith('inputs/') and isinstance(source, VerifiedInput)
-                        and source.digest is not None and self.inputs.get(name) == source.digest):
-                    remaining -= source.size
-                else:
-                    pending[name] = source
-            if remaining < 0:
-                raise ValueError('输入文件超出单容器存储上限')
-            staging = self.workspace() if any(isinstance(i, VerifiedInput) for i in pending.values()) else nullcontext()
-            with staging as folder:
-                inputs = await run_blocking(collect_inputs, pending, remote, remaining, folder)
-                nonce = uuid4().hex
-                step_root = RUNTIME + nonce + '/'
-                scripts = {}
+            step_root = RUNTIME + uuid4().hex + '/'
+            scripts = {}
+            duration = max(30, min(120, seconds))
+            async with asyncio.timeout(duration):
+                await self._renew(duration)
                 for name, data in inputs.items():
-                    stable = name.startswith(('inputs/', 'https/'))
-                    path = name if stable else step_root + name
-                    if not stable:
-                        scripts[name] = path
-                    digest = None
-                    source = resources.get(name)
-                    if isinstance(source, VerifiedInput):
-                        digest = source.digest
-                    if stable and not digest:
-                        if isinstance(data, Path):
-                            with data.open('rb') as stream:
-                                digest = (await run_blocking(hashlib.file_digest, stream, 'sha256')).hexdigest()
-                        else:
-                            digest = hashlib.sha256(data).hexdigest()
-                    if stable and self.inputs.get(name) == digest:
+                    if not name.startswith(('inputs/', 'https/')):
+                        scripts[name] = step_root + name
+                        await self._upload(scripts[name], data)
                         continue
-                    await self._upload(path, data)
-                    if stable:
-                        self.inputs[name] = digest
-                self.scripts = scripts
+                    if isinstance(data, VerifiedInput):
+                        version = data.digest, data.size
+                    else:
+                        version = hashlib.sha256(data).hexdigest(), len(data)
+                    if version[0] and self.inputs.get(name) == version:
+                        continue
+                    await self._upload(name, data)
+                    self.inputs[name] = version
+            self.scripts = scripts
 
-    async def _result(self, argv, nonce, authorize):
+    async def _result(self, argv, nonce, authorize, on_start, seconds):
+        await self._renew(seconds + 5)
         if authorize:
             await run_blocking(authorize)
-        stdout, stderr, code, listing = await command(self.backend.control, self.box, argv, nonce)
+        self.touched = True
+        self.confirmed = False
+        if on_start:
+            on_start()
+        try:
+            async with asyncio.timeout(seconds):
+                stdout, stderr, code, listing = await command(self.backend.control, self.box, argv, nonce, seconds)
+        except TimeoutError:
+            raise SandboxExecutionError(f'沙箱执行超过 {seconds:g} 秒，已终止') from None
         if code:
             if authorize:
                 await run_blocking(authorize)
             return dict(status='error', exit_code=code, stdout=stdout, stderr=stderr,
                         error=f'沙箱命令退出码 {code}', files=[])
         try:
-            files, current = await exported(self.backend.control, self.box, self.workspace, self.policy.storage_bytes,
-                                            self.outputs, self.backend.copies, listing)
+            duration = max(30, min(120, seconds))
+            async with asyncio.timeout(duration):
+                await self._renew(duration)
+                files, current = await exported(self.backend.control, self.box, self.policy.storage_bytes,
+                                                self.outputs, self.backend.copies, listing)
         except (httpx.HTTPError, OSError, json.JSONDecodeError) as exc:
             raise RuntimeError('沙箱操作已执行，产物回执未确认') from exc
         if authorize:
@@ -466,30 +547,31 @@ class RunSession:
         self.confirmed = True
         return dict(status='success', exit_code=0, stdout=stdout, stderr=stderr, error='', files=files)
 
-    async def run_python(self, script, args, *, timeout=None, authorize=None):
-        async with self._step(timeout):
+    async def run_python(self, script, args, *, timeout=None, authorize=None, on_start=None):
+        async with self._step(timeout) as seconds:
             if not isinstance(script, str) or script not in self.scripts or not script.endswith('.py'):
                 raise ValueError('只支持执行本步已授权的 Python 脚本')
-            if not isinstance(args, list) or len(args) > 40 or any(not isinstance(a, str) or len(a) > 2000 for a in args):
+            if not isinstance(args, list) or len(args) > 40 or any(not isinstance(a, str) or '\0' in a or len(a) > 2000 for a in args):
                 raise ValueError('脚本参数必须为最多 40 个短字符串')
             nonce = uuid4().hex
-            return await self._result(['run-report', self.scripts[script], nonce, *args], nonce, authorize)
+            return await self._result(['run-report', self.scripts[script], nonce, *args], nonce, authorize, on_start, seconds)
 
-    async def run_bash(self, command, *, workdir='.', timeout=None, authorize=None):
+    async def run_bash(self, command, *, workdir='.', timeout=None, authorize=None, on_start=None):
         from avatar.sandbox.bash_policy import validate_bash
-        async with self._step(timeout):
+        async with self._step(timeout) as seconds:
             validate_bash(command, workdir)
             nonce = uuid4().hex
             path = RUNTIME + 'cmd-' + nonce + '.sh'
+            await self._renew(30)
             await self._upload(path, command.encode())
-            return await self._result(['bash-report', workdir, path, nonce], nonce, authorize)
+            return await self._result(['bash-report', workdir, path, nonce], nonce, authorize, on_start, seconds)
 
     async def aclose(self, *, completed=True):
         if self.closed:
             return
         self.closed = True
         completed = (completed and self.confirmed and self.operation is None and not self.backend.closed
-                     and not asyncio.current_task().cancelling() and self.expires > monotonic())
+                     and not asyncio.current_task().cancelling() and self.box.expires > monotonic())
         try:
             if self.operation is not None and self.operation is not asyncio.current_task():
                 self.operation.cancel()
