@@ -14,6 +14,8 @@ RUN sed -i '/^font.family[[:space:]]*:/d' "$(python -c 'import matplotlib; print
  && rm -rf /tmp && ln -s /mnt/avatar-disk/workspace/.tmp /tmp && ln -s /mnt/avatar-disk/workspace/work /workspace
 COPY --chmod=0444 runner_limits.py runner_metadata.py /opt/avatar/
 COPY --chmod=0555 runner.py /opt/avatar/runner.py
+RUN chmod 0444 /usr/local/share/fonts/NotoSansCJK-Regular.ttc && python -m compileall -q /opt/avatar && chmod -R a+rX /opt/avatar/__pycache__
+ENV OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 BLIS_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 ENV MPLBACKEND=Agg MPLCONFIGDIR=/tmp/matplotlib HOME=/tmp/sandbox-home PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp \
     PIP_NO_INDEX=1 PIP_FIND_LINKS=/opt/wheelhouse PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_CACHE_DIR=/tmp/pip-cache \
     PYTHONUSERBASE=/workspace/.local PATH=/workspace/.local/bin:/usr/local/bin:/usr/bin:/bin

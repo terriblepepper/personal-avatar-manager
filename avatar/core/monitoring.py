@@ -25,7 +25,8 @@ def iso_stamp(epoch):
 
 
 class PlatformMonitor:
-    def __init__(self, repository, changes, redis, heartbeat=None):
+    def __init__(self, repository, changes, redis, heartbeat=None, sandbox=None):
+        self.sandbox = sandbox
         self.heartbeat = heartbeat
         self.repository = repository
         self.changes = changes
@@ -94,7 +95,10 @@ class PlatformMonitor:
                 self.loaded = True
     async def refresh(self):
         await self.persist_completed()
-        self.services = await run_blocking(self._resources, dict(self.changes.health))
+        services = await run_blocking(self._resources, dict(self.changes.health))
+        if self.sandbox is not None:
+            services['sandbox'] = await self.sandbox.stats()
+        self.services = services
 
     async def run(self):
         try:

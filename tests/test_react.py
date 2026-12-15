@@ -714,13 +714,15 @@ def test_sandbox_run_keeps_only_its_own_workspace_and_replays_bash_receipts():
         async def sync_inputs(self, resources, https_inputs=None):
             self.resources = resources
 
-        async def run_bash(self, command, *, workdir, authorize):
+        async def run_bash(self, command, *, workdir, authorize, on_start):
             authorize()
+            on_start()
             self.calls.append(('bash', command, workdir))
             return {'status': 'success', 'stdout': ['ready'], 'files': []}
 
-        async def run_python(self, script, args, *, authorize):
+        async def run_python(self, script, args, *, authorize, on_start):
             authorize()
+            on_start()
             assert self.calls and self.resources[script] == b'print(42)'
             self.calls.append(('python', script))
             return {'status': 'success', 'stdout': ['42'], 'files': []}

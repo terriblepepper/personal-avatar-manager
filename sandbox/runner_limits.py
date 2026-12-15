@@ -57,7 +57,7 @@ def managed_unix_ipc(requested):
             if target in required:
                 continue
             if target in host_binds:
-                if kind != 'ext4' or root == '/' or 'ro' not in flags:
+                if kind not in ('ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs') or root == '/' or 'ro' not in flags:
                     return False
                 if target in files and not stat.S_ISREG(os.lstat(target).st_mode):
                     return False
@@ -99,7 +99,7 @@ def landlock_abi():
         raise RuntimeError('执行沙箱仅支持 x86_64 或 aarch64 Linux')
     abi = checked(LIBC.syscall(444, 0, 0, 1))
     if abi < 1:
-        raise RuntimeError(f'执行沙箱需要 Landlock ABI >= 1，当前为 {abi}；请升级内核或使用合规的外部执行主机')
+        raise RuntimeError(f'执行沙箱需要 Landlock ABI >= 1，当前为 {abi}；请升级本地 Docker 宿主内核')
     return abi
 
 

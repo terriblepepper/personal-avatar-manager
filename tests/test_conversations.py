@@ -466,8 +466,9 @@ def test_sandbox_inputs_cannot_expand_after_submission(context,jobs,monkeypatch)
         class Session:
             async def sync_inputs(self, resources, https_inputs=None):
                 captured.update({key: value() if callable(value) else value for key, value in resources.items()})
-            async def run_python(self, script, args, *, authorize):
+            async def run_python(self, script, args, *, authorize, on_start):
                 authorize()
+                on_start()
                 return {'status':'success','stdout':'original','files':[]}
             async def aclose(self):
                 pass

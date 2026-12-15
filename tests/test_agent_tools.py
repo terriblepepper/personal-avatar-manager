@@ -10,13 +10,32 @@ from avatar.models.client import ModelClient
 from avatar.core.execution import AgentNeedsInput
 from avatar.core.resource_budget import SandboxBudget
 from avatar.sandbox.pool import SandboxWarmPool
-from avatar.sandbox.python_tool import AtomicPython, PythonArguments
+from avatar.sandbox.tool import AtomicSandbox, PythonArguments
 from tests.support import (
     _react_probe_call,
     _react_probe_definition,
     _react_probe_receipt,
     _run_react_probe,
 )
+
+
+def session_backend(execute):
+    async def open_session(owner, run_id):
+        class Session:
+            async def sync_inputs(self, resources, https_inputs=None):
+                self.resources = resources
+
+            async def run_python(self, script, args, *, authorize, on_start):
+                authorize()
+                on_start()
+                return await execute(owner, self.resources, script, args)
+
+            async def aclose(self, *, completed=True):
+                pass
+
+        return Session()
+
+    return SimpleNamespace(open_session=open_session)
 
 
 @pytest.mark.parametrize('exit_code', [None, 17], ids=['legacy-success', 'guest-error'])
@@ -36,11 +55,11 @@ def test_repeated_python_action_keeps_result(exit_code):
         assert checkpoint.get('sandbox')==expected['sandbox']
         checkpoint.update(patch)
     store=SimpleNamespace(load=lambda: checkpoint,merge=merge)
-    runtime=SimpleNamespace(execute=execute)
+    runtime=session_backend(execute)
     def inputs():
         return {'original':{'path':'inputs/original/file.txt','read':lambda: files['original']}}
     def new_tool(config):
-        return AtomicPython(runtime,config,owner='owner',caller='visitor',conversation='c1',inputs=inputs)
+        return AtomicSandbox(runtime,config,owner='owner',caller='visitor',conversation='c1',inputs=inputs)
     args=PythonArguments(code='print(17348 * 114514)',input_file_ids=['original'])
 
     async def invoke(tool, step, call_id, replay=False):
@@ -78,7 +97,7 @@ def test_distinct_actions_stop_at_task_attempt_cap():
     async def execute(owner,resources,script,args,**kwargs):
         calls.append(resources[script])
         return {'status':'success','stdout':'','files':[]}
-    tool=AtomicPython(SimpleNamespace(execute=execute),{},owner='owner',conversation='c1',inputs=dict)
+    tool=AtomicSandbox(session_backend(execute),{},owner='owner',conversation='c1',inputs=dict)
     async def run():
         for index in range(24):
             await tool.execute(PythonArguments(code=f'print({index})'))
@@ -109,7 +128,7 @@ def test_unknown_sandbox_operation_preserves_intent(interrupted):
         return {'status':'success','stdout':'ok','files':[]}
 
     def sandbox(config):
-        return AtomicPython(SimpleNamespace(execute=execute),config,owner='owner',conversation='c1',inputs=dict)
+        return AtomicSandbox(session_backend(execute),config,owner='owner',conversation='c1',inputs=dict)
 
     async def run():
         args = PythonArguments(code='print(1)')
@@ -141,14 +160,46 @@ def test_docker_warm_lease_requires_confirmed_owner(tmp_path):
                                             base_url='http://sandbox')
         with pytest.raises(SandboxExecutionError, match='租约'):
             await backend._claim(box, 'user', 'run', 120)
-        assert not box.owner and not box._avatar_expires
+        assert not box.owner and not box.expires
+        await backend.control.aclose()
+        calls = []
+        def handle(request):
+            calls.append(request)
+            if request.method == 'PUT':
+                assert request.url.params['timeout_seconds'] == '300.0'
+                return httpx.Response(204)
+            if request.method == 'POST':
+                import json
+                assert json.loads(request.content)['timeout'] == 300
+                return httpx.Response(504)
+            return httpx.Response(204)
+        backend.control = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url='http://sandbox')
+        backend.configure(SandboxBudget(timeout_seconds=300))
+        await backend._claim(box, 'user', 'run', 650)
+        assert box.expires and box.owner
+        from avatar.sandbox.docker_backend import command
+        with pytest.raises(SandboxExecutionError, match='300 秒'):
+            await command(backend.control, box, ['run-report', 'script', 'nonce'], 'nonce', 300)
+        await backend.control.aclose()
+        def lost(request):
+            if request.method == 'PUT':
+                raise httpx.ReadError('lost claim')
+            return httpx.Response(204 if request.headers.get('X-Avatar-Run') else 403)
+        backend.control = httpx.AsyncClient(transport=httpx.MockTransport(lost), base_url='http://sandbox')
+        unknown = Box(box.id, 0)
+        with pytest.raises(httpx.ReadError):
+            await backend._claim(unknown, 'user', 'run', 650)
+        assert not unknown.owner and unknown.pending_owner == box.owner
+        await backend._destroy(unknown)
         await backend.aclose()
+        assert backend.control is None
+        await backend._destroy(unknown)
 
     asyncio.run(check())
 
 
 def test_docker_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
-    from avatar.sandbox.limits import collect_inputs, user_workspace
+    from avatar.sandbox.limits import clear_staging, collect_inputs
     for name in ('../a', '/root', 'https/item', '_runtime/meta', 'x/../a', 'a\\b'):
         with pytest.raises(ValueError):
             collect_inputs({name: b'x'}, {}, 64*1024**2)
@@ -156,19 +207,21 @@ def test_docker_rejects_unsafe_resources_and_cleans_accounts(tmp_path):
     assert collect_inputs({'a': data}, {}, len(data)) == {'a': data}
     with pytest.raises(ValueError):
         collect_inputs({'a': data}, {'https/ref': b'x'}, len(data))
-    with user_workspace(tmp_path, '../account-a') as a, user_workspace(tmp_path, 'account-b') as b:
-        assert a.parent != b.parent and a.parent.parent == b.parent.parent == tmp_path / 'workspaces'
-        (a / 'same.txt').write_bytes(b'a')
-        assert not (b / 'same.txt').exists()
-        assert a.stat().st_mode & 0o777 == 0o700
-    assert not a.exists() and not b.exists()
+    root = tmp_path / 'workspaces'
+    root.mkdir(mode=0o700)
+    account = root / ('1' * 64)
+    account.mkdir(mode=0o700)
+    orphan = account / 'run-stale'
+    orphan.mkdir(mode=0o700)
+    (account / 'run-other').symlink_to(tmp_path)
+    clear_staging(tmp_path)
+    assert not orphan.exists() and (account / 'run-other').is_symlink()
 
 
-def test_docker_stages_verified_input_and_detects_replacement(tmp_path):
-    from fastapi import HTTPException
+def test_docker_streams_verified_input_and_detects_replacement(tmp_path):
     from avatar.files.conversation.resources import scan_input
     from avatar.sandbox.effects import file_versions
-    from avatar.sandbox.limits import collect_inputs, user_workspace
+    from avatar.sandbox.docker_backend import verified_chunks
 
     original = tmp_path / 'original.txt'
     data = b'x' * (2 * 1024**2 + 1)
@@ -180,13 +233,16 @@ def test_docker_stages_verified_input_and_detects_replacement(tmp_path):
 
     resources = {}
     file_versions({'id': {'path': 'inputs/a', 'scan': scan}}, ['id'], resources, len(data))
-    with user_workspace(tmp_path, 'account') as work:
-        staged = collect_inputs(resources, {}, len(data), work)['inputs/a']
-        assert staged.parent == work and staged.read_bytes() == data
-    original.write_bytes(b'y' * len(data))
-    with user_workspace(tmp_path, 'account') as work, pytest.raises(HTTPException) as exc:
-        collect_inputs(resources, {}, len(data), work)
-    assert exc.value.status_code == 409 and not work.exists()
+
+    async def check():
+        assert b''.join([block async for block in verified_chunks(resources['inputs/a'])]) == data
+        original.write_bytes(b'y' * len(data))
+        sent = 0
+        with pytest.raises(HTTPException) as exc:
+            async for chunk in verified_chunks(resources['inputs/a']):
+                sent += len(chunk)
+        assert exc.value.status_code == 409 and sent < len(data)
+    asyncio.run(check())
 
 
 def test_docker_stream_and_export_budgets():
@@ -271,12 +327,6 @@ def test_docker_contract_and_error_outcomes(tmp_path, monkeypatch):
         disposed.append(completed)
         return discard(box, completed=completed)
     monkeypatch.setattr(backend.pool, 'discard', observe_discard)
-    staging_users = []
-    user_workspace = docker.user_workspace
-    def stage(root, user):
-        staging_users.append(user)
-        return user_workspace(root, user)
-    monkeypatch.setattr(docker, 'user_workspace', stage)
     waiting = asyncio.Event()
     mode = 'success'
     output = bytearray(b'v1')
@@ -305,7 +355,7 @@ def test_docker_contract_and_error_outcomes(tmp_path, monkeypatch):
             assert request.url.params['path'] == 'result.txt'
             return httpx.Response(200, content=bytes(output))
         assert path[-1] == 'execute' and events[-1] == 'authorize'
-        action, *arguments = json.loads(request.content)
+        action, *arguments = json.loads(request.content)['argv']
         assert action in ('run-report', 'bash-report')
         nonce = arguments[1] if action == 'run-report' else arguments[2]
         if mode == 'api-unknown':
@@ -347,7 +397,7 @@ def test_docker_contract_and_error_outcomes(tmp_path, monkeypatch):
     async def check():
         nonlocal mode
         assert (await invoke())['stdout'] == ['6']
-        assert staging_users == []
+        assert not (settings.sandbox_data_dir / 'workspaces').exists()
         assert sent[0]['budget']['cpu'] == 1 and sent[0]['budget']['memory_mib'] == 512
         assert sent[0]['budget']['storage_mib'] == 5120
         assert 'volumes' not in sent[0] and 'env' not in sent[0]
@@ -405,15 +455,19 @@ def test_docker_contract_and_error_outcomes(tmp_path, monkeypatch):
             step = await session.run_python('step.py', [], authorize=authorize)
             assert step['stdout'] == ['6'] and [f['data'] for f in step['files']] == expected
         assert boxes[-1].writes.count('inputs/a') == 1
+        session.inputs['inputs/large'] = ('0'*64, session.policy.storage_bytes - 8)
+        with pytest.raises(ValueError, match='存储'):
+            await session.sync_inputs({'inputs/other': b'x'})
+        assert not session.closed
+        session.inputs.pop('inputs/large')
         assert len(set(boxes[-1].writes)) == 4
-        assert staging_users == ['account']  # Only the streamed v2 output needed disk staging.
         mode = 'success'
         assert (await session.run_bash('printf 6', authorize=authorize))['stdout'] == ['6']
         original = b'original'
         verified = docker.VerifiedInput(len(original), lambda sink: sink.write(original), sha256(original).hexdigest())
         await session.sync_inputs({'inputs/new': verified})
         await session.sync_inputs({'inputs/new': verified})
-        assert staging_users == ['account','account'] and boxes[-1].writes.count('inputs/new') == 1
+        assert boxes[-1].writes.count('inputs/new') == 1
         assert not list(settings.sandbox_data_dir.glob('workspaces/*/run-*'))
         await session.aclose()
         assert not backend.tasks and not backend.limiter.accounts
@@ -565,6 +619,15 @@ def test_sandbox_start_failure_can_retry_without_replaying_unknown_command():
         assert (await tool.execute(args))['status'] == 'error'
         assert not store.load()['sandbox']['in_flight']
         assert not store.load()['sandbox']['receipts']
+        def success(*args, on_start, **kwargs):
+            on_start()
+            return {'status':'success','stdout':'ok','files':[]}
+        session.run_python.side_effect = success
+        from avatar.sandbox.tool import BashArguments
+        session.run_bash = AsyncMock(side_effect=SandboxExecutionError('上传失败'))
+        assert (await tool.execute(BashArguments(command='pwd')))['status'] == 'error'
+        assert not store.load()['sandbox']['receipts'] and not store.load()['sandbox']['in_flight']
+        runtime.open_session.side_effect = [session]
         assert (await tool.execute(args))['stdout'] == 'ok'
         await tool.aclose()
 
@@ -1018,12 +1081,29 @@ def test_bash_policy_validates_workdir_and_offline_commands():
             validate_bash(command, directory)
 
 
-def test_sandbox_metadata_pins_workspace_inode_and_recognizes_dead_notification(tmp_path):
+def test_sandbox_metadata_pins_workspace_inode_and_recognizes_dead_notification(tmp_path, monkeypatch):
     import ctypes
     import errno
     import os
     import stat
     from sandbox.runner_metadata import MetadataService
+    import socket
+    import threading
+
+    broker = MetadataService.__new__(MetadataService)
+    broker.parent, broker.child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    broker.stop_r, broker.stop_w = os.pipe()
+    broker.thread = broker.fd = None
+    socket.send_fds(broker.child, [b'L'], [broker.stop_r])
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, 'start', lambda thread: (_ for _ in ()).throw(RuntimeError('no PIDs')))
+        with pytest.raises(RuntimeError, match='no PIDs'):
+            broker.receive()
+        broker.close()
+    for fd in (broker.stop_r, broker.stop_w, broker.fd):
+        with pytest.raises(OSError) as error:
+            os.fstat(fd)
+        assert error.value.errno == errno.EBADF
 
     work = tmp_path / 'work'
     work.mkdir()
@@ -1080,7 +1160,9 @@ class SandboxPoolRuntime:
         self.destroy_gate.set()
 
     async def create(self, policy, ttl, user, run):
-        box = object()
+        class Blank:
+            expires = float('inf')
+        box = Blank()
         self.created.append((box, policy, ttl, user, run))
         await self.create_gate.wait()
         return box
@@ -1224,7 +1306,7 @@ def test_evicted_ready_box_falls_back_cold_once_and_recovers():
             pool.discard(box)
         finally:
             await pool.aclose()
-        assert first in runtime.destroyed
+        assert first not in runtime.destroyed
     asyncio.run(check())
 
 def test_ready_expiry_uses_start_time_across_out_of_order_guards(monkeypatch):
@@ -1366,7 +1448,7 @@ def test_pool_rotates_before_real_expiry_and_keeps_old_slots_until_replacements_
         gate = asyncio.Event()
 
         async def create(policy, ttl, user, run):
-            box = SimpleNamespace(_avatar_expires=clock[0] + 20)
+            box = SimpleNamespace(expires=clock[0] + 20)
             runtime.created.append((box, policy, ttl, user, run))
             if len(runtime.created) > 2 and user is None:
                 await gate.wait()
@@ -1554,6 +1636,9 @@ def test_managed_unix_ipc_requires_private_mounts(monkeypatch, tmp_path):
     mounts(rows)
     assert limits.managed_unix_ipc(True)
     assert not limits.managed_unix_ipc(False)
+    for kind in ('ext2', 'ext3', 'xfs', 'btrfs', 'zfs', 'tmpfs', 'nfs'):
+        mounts([(t, r, f, kind if fs == 'ext4' else fs) for t, r, f, fs in rows])
+        assert limits.managed_unix_ipc(True) == (kind not in ('tmpfs', 'nfs'))
     for extra in [('/opt/wheelhouse', '/wheels', 'ro', 'ext4'),
                   ('/sys', '/other', 'ro', 'sysfs'), ('/dev/mqueue', '/share', 'rw', 'tmpfs')]:
         mounts([*rows, extra])

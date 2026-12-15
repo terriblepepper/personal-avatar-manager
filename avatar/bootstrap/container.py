@@ -70,7 +70,7 @@ def configure(state, settings, provider, run_worker, model_client):
     state.database.changes = state.changes
     state.amp_heartbeat = AmpHeartbeatScheduler(settings)
     state.monitor = PlatformMonitor(operations, state.changes,
-                                    state.pending_reviews.client, state.amp_heartbeat)
+                                    state.pending_reviews.client, state.amp_heartbeat, state.chat.sandbox)
     state.generations = GenerationRunner(state.runtime, state.database)
     state.knowledge = KnowledgeService(state.database, state.chat, sampling=SoulSamplingRepository())
     state.soul_builds = SoulBuildWorker(state.knowledge)

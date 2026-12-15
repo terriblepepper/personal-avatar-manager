@@ -169,7 +169,7 @@ class AtomicSandbox:
             if self.receipts or ids or https:
                 self.validate()
             upload_ids = set(ids)
-            if self.session is None and hasattr(self.sandbox, 'open_session'):
+            if self.session is None:
                 # Only confirmed artifacts survive a pause; their IDs remain stable in the new workspace.
                 for receipt in self.receipts:
                     upload_ids.update(item['id'] for item in receipt['record'].get('outputs', ()))
@@ -224,32 +224,38 @@ class AtomicSandbox:
                            'steps': [{'time': now(), 'message': '正在运行' + label}]})
             self.progress({'type': 'status', 'stage': 'skill_execution', 'message': '正在运行' + label})
         started = False
+
+        def on_start():
+            nonlocal started
+            started = True
+
         try:
             await run_blocking(authorize)
-            if hasattr(self.sandbox, 'open_session'):
-                if self.session is None:
-                    self.session = await self.sandbox.open_session(self.scope[1], self.run_id)
-                await self.session.sync_inputs(resources, https_inputs=https)
-                started = True
-                if bash:
-                    result = await self.session.run_bash(source, workdir=arguments.workdir, authorize=authorize)
-                else:
-                    result = await self.session.run_python('__task__.py', [], authorize=authorize)
-            elif not bash:
-                started = True
-                result = await self.sandbox.execute(self.scope[1], resources, '__task__.py', [],
-                                                    https_inputs=https, authorize=authorize)
+            if self.session is None:
+                self.session = await self.sandbox.open_session(self.scope[1], self.run_id)
+            await self.session.sync_inputs(resources, https_inputs=https)
+            if bash:
+                result = await self.session.run_bash(source, workdir=arguments.workdir,
+                                                     authorize=authorize, on_start=on_start)
             else:
-                raise SandboxExecutionError('当前执行器未提供受限 Bash')
+                result = await self.session.run_python('__task__.py', [], authorize=authorize, on_start=on_start)
         except (SandboxExecutionError, ValueError) as exc:
-            await self.aclose(completed=False)
+            if started or not isinstance(exc, ValueError):
+                await self.aclose(completed=False)
             result = {'status': 'error', 'error': str(exc)[:2000]}
         except (RuntimeError, OSError) as exc:
             await self.aclose(completed=False)
             if self.journal and started:
                 raise AgentNeedsInput.from_context('沙箱操作未返回可确认的结果，已暂停等待核对', self.config) from exc
             result = {'status': 'error', 'error': str(exc)[:2000]}
-        await run_blocking(authorize)
+        finally:
+            if not started:
+                if self.journal:
+                    await finish_on_cancel(run_blocking(self.journal.abandon_unstarted, token))
+                self.start_failures += 1
+                self.config['_agent_checkpoint']['sandbox_actions'] = sorted(prior)
+        if started:
+            await run_blocking(authorize)
         files = result.get('files', ()) if result['status'] == 'success' else ()
         size = sum(sum(receipt['sizes']) for receipt in self.receipts) + sum(len(item['data']) for item in files)
         if size > MAX_SOURCE_BYTES or (files and not self.scope[3]):
@@ -265,12 +271,9 @@ class AtomicSandbox:
         for field in ('stdout', 'stderr'):
             value = result.get(field, '')
             record[field] = '\n'.join(map(str, value)) if isinstance(value, list) else value
-        if self.journal:
+        if self.journal and started:
             try:
-                if started:
-                    await run_blocking(self.journal.confirm, token, record, files, None)
-                else:
-                    await run_blocking(self.journal.abandon_unstarted, token)
+                await run_blocking(self.journal.confirm, token, record, files, None)
             except HTTPException:
                 raise
             except Exception as exc:
@@ -278,9 +281,6 @@ class AtomicSandbox:
         elif started:
             self.local_receipts.append({'token': token, 'action_kind': kind, 'sources': sources, 'record': record,
                                         'sizes': [len(item['data']) for item in files]})
-        if not started:
-            self.start_failures += 1
-            self.config['_agent_checkpoint']['sandbox_actions'] = sorted(prior)
         self._adopt(files)
         self.config['_validate_sandbox'] = self.validate
         if result['status'] == 'success':

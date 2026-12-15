@@ -1,5 +1,5 @@
 """Private disk quotas backed by clones of read-only ext4 templates."""
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 import errno
 import fcntl
@@ -11,7 +11,7 @@ import shutil
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Condition, RLock, Thread
+from threading import Condition, Lock, RLock, Thread
 import time
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
@@ -20,7 +20,7 @@ LOG = logging.getLogger(__name__)
 MIB = 1024**2
 POOL_ACCOUNT = '0' * 64
 SPARES = '_spares'
-SPARE_COUNT = 2
+DELIVERY = 100 * MIB
 RUN_OVERHEAD = 4 * MIB
 FICLONE = 0x40049409  # Linux _IOW(0x94, 9, int)
 TEMPLATE_PATTERN = re.compile(r'ext4-v[0-9]+-[0-9]+m\.img')
@@ -105,24 +105,34 @@ def fuse_command(root):
     return fuse, env
 
 
+def fuse_options(version):
+    match = re.search(r'FUSE library version:\s*([23])\.', version, re.I)
+    if not match:
+        raise RuntimeError('无法确认 fuse2fs 的 libfuse 版本')
+    flags = 'no_default_opts,minixdf,rw,nodev,nosuid,noexec,max_write=131072,noatime'
+    return flags + (',big_writes' if match[1] == '2' else '')
+
+
 @dataclass
 class Run:
     path: Path
     size: int
     staging: bool = False
-    lock: RLock = field(default_factory=RLock)
+    lock: Lock = field(default_factory=Lock)
 
     @property
     def charge(self):
-        # One active input batch can reach the disk quota. Export staging and upload staging are sequential.
-        return self.size + RUN_OVERHEAD + (self.size if self.staging else 0)
+        # Inputs now land directly on the quota disk. Reserve only one bounded artifact delivery.
+        return self.size + RUN_OVERHEAD + (min(self.size, DELIVERY) if self.staging else 0)
 
 
 class RunDisks:
-    def __init__(self, root):
+    def __init__(self, root, spare_target=2):
         self.base = private_directory(root / 'disks')
         self.templates = private_directory(self.base / '_templates')
-        fs = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '-T', str(self.base)], text=True).strip()
+        fs = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '-T', str(self.base)], text=True, timeout=10).strip()
+        self.spare_target = min(4, max(2, spare_target))
+        self.sparse_accounting = fs in ('ext2', 'ext3', 'ext4')
         if fs not in ('ext2', 'ext3', 'ext4', 'xfs', 'btrfs', 'zfs'):
             raise RuntimeError('沙箱镜像目录需要本地磁盘文件系统')
         self.runs = {}
@@ -137,6 +147,7 @@ class RunDisks:
         self._target_size = None
         self._pool_hits = self._pool_misses = self._cold_mounts = 0
         self.fuse, self.env = fuse_command(root)
+        self.options = None
 
     def _open_template(self, path, size):
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -150,7 +161,7 @@ class RunDisks:
         return source
 
     def _template(self, size):
-        path = self.templates / f'ext4-v2-{size // MIB}m.img'
+        path = self.templates / f'ext4-v3-{size // MIB}m.img'
         with self._lock:
             with suppress(FileNotFoundError):
                 return self._open_template(path, size)
@@ -161,7 +172,7 @@ class RunDisks:
             with TemporaryDirectory(dir=self.templates, prefix='build-') as tmp:
                 tree = Path(tmp) / 'tree'
                 tree.mkdir(mode=0o700)
-                for name in ('.tmp', 'inputs', 'https', '_runtime', 'work', 'work/outputs'):
+                for name in ('.tmp', '.tmp/sandbox-home', '.tmp/matplotlib', 'inputs', 'https', '_runtime', 'work', 'work/outputs'):
                     (tree / name).mkdir(mode=0o700)
                 for name in ('inputs', 'https'):
                     (tree / 'work' / name).symlink_to('../' + name)
@@ -170,12 +181,12 @@ class RunDisks:
                     dst.truncate(size)
                 subprocess.run(['mkfs.ext4', '-q', '-b', '4096', '-m', '0', '-O', '^has_journal',
                                 '-E', f'nodiscard,root_owner={os.getuid()}:{os.getgid()}', '-d', str(tree),
-                                str(image)], check=True)
+                                str(image)], check=True, timeout=60)
                 commands = ['set_inode_field /work mode 041777']
                 for entry in ('/work', '/work/inputs', '/work/https'):
                     commands.extend(f'set_inode_field {entry} {key} 0' for key in ('uid', 'gid'))
                 debug = subprocess.run(['debugfs', '-w', '-f', '/dev/stdin', str(image)],
-                                       input='\n'.join(commands) + '\n', capture_output=True, text=True, check=True)
+                                       input='\n'.join(commands) + '\n', capture_output=True, text=True, check=True, timeout=60)
                 if any(line and not line.startswith('debugfs ') for line in debug.stderr.splitlines()):
                     raise RuntimeError('初始化沙箱工作区属性失败')
                 image.chmod(0o400)
@@ -260,7 +271,8 @@ class RunDisks:
         with self._lock:
             ready = sum(self._usable(key, self._target_size) for key in self._spares)
             return dict(pool_hits=self._pool_hits, pool_misses=self._pool_misses,
-                        ready=ready, target_size=self._target_size)
+                        ready=ready, target_size=self._target_size, target=self.spare_target,
+                        reserved_bytes=self._reserved, cold_mounts=self._cold_mounts)
 
     def close(self):
         with self._change:
@@ -290,7 +302,7 @@ class RunDisks:
             try:
                 with self._change:
                     self._change.wait_for(lambda: self._closing or (not self._cold_mounts and (
-                        len(self._spares) < SPARE_COUNT or any(not self._usable(k, self._target_size)
+                        len(self._spares) < self.spare_target or any(not self._usable(k, self._target_size)
                                                               for k in self._spares))))
                     if self._closing:
                         return
@@ -332,9 +344,17 @@ class RunDisks:
                     self._change.wait_for(lambda: self._closing, timeout=5)
 
     def _fits(self, extra):
+        # Reflink extents may be shared. Credit only private allocated blocks on non-CoW hosts.
+        allocated = 0
+        if self.sparse_accounting:
+            for run in self.runs.values():
+                with suppress(FileNotFoundError):
+                    info = (run.path / 'volume.ext4').lstat()
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        allocated += min(run.size, info.st_blocks * 512)
         fs = os.statvfs(self.base)
         floor = max(5 * 1024**3, fs.f_blocks * fs.f_frsize // 20)
-        return fs.f_bavail * fs.f_frsize - self._reserved - extra >= floor
+        return fs.f_bavail * fs.f_frsize - (self._reserved - allocated) - extra >= floor
 
     def _headroom(self, extra):
         if not self._fits(extra):
@@ -345,7 +365,7 @@ class RunDisks:
         directory = self.base / account
         run = Run(directory / identifier, size, staging=account not in (SPARES, POOL_ACCOUNT))
         # Blanks do not book staging, but must leave room to promote one disk when users arrive.
-        self._headroom(2 * size + RUN_OVERHEAD)
+        self._headroom(size + min(size, DELIVERY) + RUN_OVERHEAD)
         private_directory(directory)
         run.path.mkdir(mode=0o700)
         run.lock.acquire()
@@ -372,7 +392,7 @@ class RunDisks:
             key = next((k for k in self._spares if self._usable(k, size)), None)
             if key is not None:
                 run = self.runs[key]
-                staging = run.size if account != POOL_ACCOUNT and not run.staging else 0
+                staging = min(run.size, DELIVERY) if account != POOL_ACCOUNT and not run.staging else 0
                 self._headroom(staging)
                 target = private_directory(self.base / account) / identifier
                 if target.exists():
@@ -416,18 +436,22 @@ class RunDisks:
             disk.mkdir(mode=0o700)
             with self._template(size) as source, image.open('xb') as target:
                 clone_image(source.fileno(), target.fileno(), size)
-            subprocess.run([self.fuse, '-o', 'no_default_opts,minixdf,rw,nodev,nosuid,noexec',
-                            str(image), str(disk)], env=self.env, check=True,
+            if self.options is None:
+                version = subprocess.run([self.fuse, '-V'], env=self.env, text=True,
+                                         capture_output=True, timeout=10, check=True)
+                self.options = fuse_options(version.stdout + version.stderr)
+            subprocess.run([self.fuse, '-o', self.options,
+                            str(image), str(disk)], env=self.env, check=True, timeout=15,
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             fs = os.statvfs(disk)
             if not mounted(disk) or fs.f_blocks * fs.f_frsize != size:
                 raise RuntimeError('容器磁盘尚未按配额挂载')
-            return parent
         except BaseException:
+            run.lock.release()
             self.release(identifier)
             raise
-        finally:
-            run.lock.release()
+        run.lock.release()
+        return parent
 
     def claim(self, identifier, account, run_hash):
         if (not account_name(account) or account == POOL_ACCOUNT or not isinstance(run_hash, str)
@@ -450,7 +474,7 @@ class RunDisks:
             if recorded is not None and recorded != expected:
                 raise ValueError('沙箱磁盘已归属另一个任务')
             if not run.staging:
-                self._headroom(run.size)
+                self._headroom(min(run.size, DELIVERY))
             if recorded is None:
                 # Publish before renaming so a retry after a crash can only finish the same claim.
                 pending = run.path / '.lease.pending'
@@ -458,7 +482,7 @@ class RunDisks:
                 pending.replace(marker)
             if not run.staging:
                 run.staging = True
-                self._reserved += run.size
+                self._reserved += min(run.size, DELIVERY)
             if previous.name != account:
                 target = private_directory(self.base / account) / identifier
                 if target.exists():
@@ -467,12 +491,11 @@ class RunDisks:
                 run.path = target
                 self._prune_account(previous)
 
-    def write_code(self, identifier, account, run_hash, nonce, kind, body):
+    @contextmanager
+    def _workspace(self, identifier, account, run_hash):
         if (not run_name(identifier) or not account_name(account) or account == POOL_ACCOUNT
-                or not isinstance(run_hash, str) or not re.fullmatch('[0-9a-f]{48}', run_hash)
-                or not isinstance(nonce, str) or not re.fullmatch('[0-9a-f]{32}', nonce)
-                or kind not in ('python', 'bash') or not isinstance(body, bytes) or not 1 <= len(body) <= 96 * 1024):
-            raise ValueError('沙箱短源码参数无效')
+                or not isinstance(run_hash, str) or not re.fullmatch('[0-9a-f]{48}', run_hash)):
+            raise ValueError('沙箱磁盘租约无效')
         with self._lock:
             run = self.runs[identifier]
         with run.lock, ExitStack() as handles:
@@ -480,14 +503,14 @@ class RunDisks:
                 if self.runs.get(identifier) is not run:
                     raise KeyError(identifier)
             if run.path.parent.name != account:
-                raise ValueError('沙箱短源码与磁盘账户不匹配')
+                raise ValueError('沙箱传输与磁盘账户不匹配')
 
             def directory(name, parent=None, *, private=True):
                 fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                 handles.callback(os.close, fd)
                 info = os.fstat(fd)
                 if info.st_uid != os.getuid() or info.st_mode & (0o077 if private else 0o022):
-                    raise ValueError('沙箱短源码目录权限不符')
+                    raise ValueError('沙箱传输目录权限不符')
                 return fd
 
             try:
@@ -500,7 +523,7 @@ class RunDisks:
                     expected = f'{account} {run_hash}\n'.encode('ascii')
                     if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
                             or info.st_size != len(expected) or record.read(len(expected) + 1) != expected):
-                        raise ValueError('沙箱短源码与磁盘任务不匹配')
+                        raise ValueError('沙箱传输与磁盘任务不匹配')
                 mount = directory('mount', lease)
                 host_device = os.fstat(base).st_dev
                 if any(os.fstat(fd).st_dev != host_device for fd in (owner, lease, mount)):
@@ -511,36 +534,75 @@ class RunDisks:
                 fs = os.fstatvfs(workspace)
                 if (device == os.fstat(mount).st_dev or fs.f_flag & flags != flags
                         or fs.f_frsize * fs.f_blocks != run.size):
-                    raise ValueError('沙箱短源码目录缺少私有配额挂载')
-                runtime = directory('_runtime', workspace)
-                if os.fstat(runtime).st_dev != device:
-                    raise ValueError('沙箱短源码目录挂载不符')
-                with ExitStack() as undo:
-                    dest = runtime
-                    filename = f'cmd-{nonce}.sh'
-                    if kind == 'python':
-                        os.mkdir(nonce, mode=0o700, dir_fd=runtime)
-                        undo.callback(os.rmdir, nonce, dir_fd=runtime)
-                        dest = directory(nonce, runtime)
-                        if os.fstat(dest).st_dev != device:
-                            raise ValueError('沙箱短源码目录挂载不符')
-                        filename = '__task__.py'
-                    fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                                 mode=0o600, dir_fd=dest)
-                    undo.callback(os.unlink, filename, dir_fd=dest)
-                    with os.fdopen(fd, 'wb') as code:
-                        info = os.fstat(fd)
-                        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                                or info.st_nlink != 1 or info.st_dev != device):
-                            raise ValueError('沙箱短源码文件归属异常')
-                        code.write(body)
-                        code.flush()
-                        os.fchmod(fd, 0o400)
-                    undo.pop_all()
+                    raise ValueError('沙箱传输目录缺少私有配额挂载')
+                yield workspace, device
             except OSError as exc:
-                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM):
-                    raise ValueError('沙箱短源码租约或私有目录无效') from exc
+                if exc.errno in (errno.ENOTDIR, errno.ELOOP, errno.EACCES, errno.EPERM, errno.ENAMETOOLONG):
+                    raise ValueError('沙箱租约或私有目录无效') from exc
                 raise
+
+    @staticmethod
+    def _parent(stack, workspace, device, path, *, upload):
+        parts = path.split('/')
+        if (len(os.fsencode(path)) > 4096 or len(parts) > 64 or '\\' in path
+                or any(ord(c) < 32 for c in path)
+                or any(p in ('', '.', '..') or len(os.fsencode(p)) > 255 for p in parts)):
+            raise ValueError('无效沙箱路径')
+        if upload:
+            if len(parts) < 2 or parts[0] not in ('inputs', 'https', '_runtime'):
+                raise ValueError('输入路径无效')
+        else:
+            parts = ['work', 'outputs', *parts]
+        parent = workspace
+        for level, part in enumerate(parts[:-1]):
+            if upload and level:
+                with suppress(FileExistsError):
+                    os.mkdir(part, mode=0o700, dir_fd=parent)
+            parent = os.open(part, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+            info = os.fstat(parent)
+            if info.st_dev != device or (upload and (info.st_uid != os.getuid() or info.st_mode & 0o077)):
+                raise ValueError('沙箱传输目录挂载或权限异常')
+        return parent, parts[-1]
+
+    @contextmanager
+    def write_input_stream(self, identifier, account, run_hash, path, length):
+        with self._workspace(identifier, account, run_hash) as (root, dev), ExitStack() as stack:
+            parent, name = self._parent(stack, root, dev, path, upload=True)
+            tmp = '.pending-' + uuid4().hex
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, 'wb') as output:
+                    info = os.fstat(fd)
+                    if (info.st_dev != dev or not stat.S_ISREG(info.st_mode)
+                            or info.st_nlink != 1 or info.st_uid != os.getuid()):
+                        raise ValueError('沙箱输入文件归属异常')
+                    yield output
+                    if output.tell() != length:
+                        raise ValueError('输入长度不符')
+                    output.flush()
+                    os.fchmod(fd, 0o400)
+                if path.startswith('_runtime/'):
+                    # A second submission must not replace code already authorized for this step.
+                    os.link(tmp, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+                else:
+                    os.replace(tmp, name, src_dir_fd=parent, dst_dir_fd=parent)
+            finally:
+                with suppress(FileNotFoundError):
+                    os.unlink(tmp, dir_fd=parent)
+
+    @contextmanager
+    def open_output_fd(self, identifier, account, run_hash, path):
+        with self._workspace(identifier, account, run_hash) as (root, dev), ExitStack() as stack:
+            parent, name = self._parent(stack, root, dev, path, upload=False)
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if info.st_dev != dev or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError('只能回传私有普通文件')
+            if info.st_size > DELIVERY:
+                raise OSError(errno.EFBIG, '产物超限')
+            yield fd, info.st_size
 
     def _prune_account(self, account):
         try:
@@ -561,7 +623,12 @@ class RunDisks:
             disk = run.path / 'mount/workspace'
             if mounted(disk):
                 for attempt in range(5):
-                    result = subprocess.run(['fusermount3', '-u', str(disk)], capture_output=True)
+                    try:
+                        result = subprocess.run(['fusermount3', '-u', str(disk)], capture_output=True, timeout=10)
+                    except subprocess.TimeoutExpired:
+                        if mounted(disk):
+                            subprocess.run(['fusermount3', '-uz', str(disk)], check=True, timeout=10)
+                        break
                     if result.returncode == 0:
                         break
                     if not mounted(disk):
@@ -570,7 +637,7 @@ class RunDisks:
                         time.sleep(.1)
                 else:
                     LOG.warning('沙箱磁盘仍占用，延迟卸载 %s', identifier)
-                    subprocess.run(['fusermount3', '-uz', str(disk)], check=True)
+                    subprocess.run(['fusermount3', '-uz', str(disk)], check=True, timeout=10)
                 if mounted(disk):
                     raise RuntimeError('沙箱磁盘未成功卸载')
             # Only remove controller-owned entries after detach. Never walk guest contents.

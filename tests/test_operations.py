@@ -146,6 +146,10 @@ def test_running_controller_detects_image_and_initial_storage_changes(tmp_path, 
     from avatar.core.config import Settings
     from scripts.prepare_sandbox import validate_running_environment
 
+    options = Settings.sandbox_options({'AVATAR_SANDBOX_IMAGE': '', 'AVATAR_SANDBOX_STORAGE_MIB': '',
+                                        'AVATAR_SANDBOX_PIDS_LIMIT': ''})
+    assert (options['sandbox_image'], options['sandbox_storage_mib'], options['sandbox_pids_limit']) == (
+        'avatar-sandbox:1.7.1', 5120, 128)
     initial = Settings(data_dir=tmp_path, sandbox_image='sandbox:test', sandbox_storage_mib=1024)
     initial.sandbox_data_dir.mkdir()
     process = subprocess.Popen(
@@ -157,6 +161,9 @@ def test_running_controller_detects_image_and_initial_storage_changes(tmp_path, 
         assert process.stdout.readline() == 'ready\n'
         (initial.sandbox_data_dir / 'server.pid').write_text(str(process.pid))
         validate_running_environment(initial)
+        with pytest.raises(RuntimeError, match='AVATAR_SANDBOX_PIDS_LIMIT'):
+            validate_running_environment(Settings(data_dir=tmp_path, sandbox_image='sandbox:test',
+                                                  sandbox_pids_limit=256))
         assert not capsys.readouterr().err
         larger = Settings(data_dir=tmp_path, sandbox_image='sandbox:test', sandbox_storage_mib=2048)
         validate_running_environment(larger)
@@ -599,7 +606,7 @@ def test_release_contains_locked_cache_client_and_only_public_files(tmp_path):
     copy_release_dependencies(tmp_path)
     assert {f.name for f in (tmp_path / 'kafka').iterdir()} == {'broker.env', 'service.sh'}
     assert {f.name for f in (tmp_path / 'sandbox').iterdir()} == {
-        'Dockerfile', 'service.sh', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'requirements.txt'}
+        'Dockerfile', 'service.sh', 'runner.py', 'runner_limits.py', 'runner_metadata.py', 'server.py', 'disk.py', 'docker_api.py', 'requirements.txt'}
     for name in ('run.sh', 'service.sh', 'deploy/personal-avatar.service.in', 'deploy/env.sh',
                  'scripts/prepare_sandbox.py', 'scripts/install_runtime.py', 'scripts/manage_accounts.py',
                  'scripts/manage_entities.py', 'scripts/init_system_identity.py', 'scripts/wit_identity.py',
@@ -1896,7 +1903,7 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
         control._target_size = size
     assert control._reserved == size + 4*disk.MIB
     account = 'a' * 64
-    host.f_bavail = 12*1024
+    host.f_bavail = 10*1024 + 50
     with pytest.raises(OSError) as error:
         control.allocate(identifier, account, size)
     assert error.value.errno == disk.errno.ENOSPC and key in control._spares
@@ -1912,7 +1919,7 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
     assert not (directory / 'lease').exists() and control._reserved == spare.charge == size + 4*disk.MIB
     host.f_bavail = 100*1024
     control.claim(identifier, account, '1'*48)
-    assert control._reserved == 2*size + 4*disk.MIB
+    assert control._reserved == size + disk.DELIVERY + 4*disk.MIB
     target = control.base / account / identifier
     assert control.runs[identifier].path == target and (target / 'volume.ext4').is_file()
     assert not directory.exists()
@@ -1920,7 +1927,7 @@ def test_warm_disk_claim_is_exclusive_and_counts_capacity(tmp_path, monkeypatch)
     for other, run_hash in [(account, '2'*48), ('b'*64, '1'*48)]:
         with pytest.raises(ValueError):
             control.claim(identifier, other, run_hash)
-    assert control._reserved == 2*size + 4*disk.MIB
+    assert control._reserved == size + disk.DELIVERY + 4*disk.MIB
     host.f_bavail = 11*1024
     with pytest.raises(OSError) as error:
         control.create(str(uuid4()), account, size)
@@ -1942,7 +1949,7 @@ def test_disk_admission_is_atomic_across_accounts_and_controller_restart(tmp_pat
     size = 64 * 1024**3
     normal = size + 4 * disk.MIB
     total = 1024**4
-    host = SimpleNamespace(f_blocks=total, f_frsize=1, f_bavail=total//20 + 4*normal + size)
+    host = SimpleNamespace(f_blocks=total, f_frsize=1, f_bavail=total//20 + 4*normal + disk.DELIVERY)
     monkeypatch.setattr(disk.os, 'statvfs', lambda _: host)
     control = disk.RunDisks(tmp_path)
     owners = ('a'*64, 'b'*64)
@@ -1975,7 +1982,7 @@ def test_disk_admission_is_atomic_across_accounts_and_controller_restart(tmp_pat
 
     with ThreadPoolExecutor(2) as threads:
         grants = list(threads.map(claim, range(2)))
-    assert sorted(grants) == [False, True] and control._reserved == 4*normal + size
+    assert sorted(grants) == [False, True] and control._reserved == 4*normal + disk.DELIVERY
     winner = grants.index(True)
     loser = 1 - winner
     assert not (control.runs[warm[loser]].path / 'lease').exists()
@@ -1988,17 +1995,18 @@ def test_disk_admission_is_atomic_across_accounts_and_controller_restart(tmp_pat
     restarted = disk.RunDisks(tmp_path)
     restarted.recover({*warm, cold})
     assert set(restarted.runs) == {*warm, cold}
-    assert restarted._reserved == 3*normal + 2*size
+    assert restarted._reserved == 3*normal + 2*disk.DELIVERY
     host.f_bavail = 0
     restarted.claim(warm[winner], owners[winner], '1'*48)
     restarted.claim(cold, owners[winner], '2'*48)
-    assert restarted._reserved == 3*normal + 2*size
+    assert restarted._reserved == 3*normal + 2*disk.DELIVERY
     for key in list(restarted.runs):
         restarted.release(key)
     assert restarted._reserved == 0
 
 
-def test_sandbox_short_code_requires_active_lease_and_private_disk(tmp_path, monkeypatch):
+def test_sandbox_streams_require_active_lease_and_private_disk(tmp_path, monkeypatch):
+    import asyncio
     from uuid import uuid4
     from sandbox import disk
 
@@ -2015,18 +2023,148 @@ def test_sandbox_short_code_requires_active_lease_and_private_disk(tmp_path, mon
     mount.mkdir(parents=True, mode=0o700)
     mount.parent.chmod(0o700)
     (mount / '_runtime').mkdir(mode=0o700)
-    for user, run, name, kind, body in [
-            ('b'*64, token, nonce, 'bash', b'x'), (account, '3'*48, nonce, 'python', b'x'),
-            (account, token, '../bad', 'python', b'x'), (account, token, nonce, 'python', b'x'*(96*1024+1)),
-            (account, token, nonce, 'invalid', b'x'), (account, token, nonce, 'python', b'')]:
-        with pytest.raises(ValueError):
-            control.write_code(identifier, user, run, name, kind, body)
-    # A bare host directory can never be used when the quota mount is absent.
-    with pytest.raises(ValueError):
-        control.write_code(identifier, account, token, nonce, 'python', b'x')
+    for user, run in [('b'*64, token), (account, '3'*48), (account, token)]:
+        # A bare host directory can never be used when the quota mount is absent.
+        with pytest.raises(ValueError), control.write_input_stream(identifier, user, run, 'inputs/a', 1):
+            pytest.fail('host mount accepted')
     assert not list((mount / '_runtime').iterdir())
-    with pytest.raises(KeyError):
-        control.write_code(str(uuid4()), account, token, nonce, 'bash', b'x')
+    with pytest.raises(KeyError), control.write_input_stream(str(uuid4()), account, token, 'inputs/a', 1):
+        pytest.fail('unknown lease')
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def workspace(*args):
+        fd = os.open(mount, os.O_PATH)
+        try:
+            yield fd, os.fstat(fd).st_dev
+        finally:
+            os.close(fd)
+    monkeypatch.setattr(control, '_workspace', workspace)
+    inputs = mount / 'inputs'
+    inputs.mkdir(mode=0o700)
+    (inputs / 'link').symlink_to(tmp_path)
+    for invalid in ('inputs/../a', 'inputs/link/a', 'inputs/\x00', 'inputs/' + 'x'*256, '/root', 'work/a'):
+        with pytest.raises((ValueError, OSError)), control.write_input_stream(identifier, account, token, invalid, 1):
+            pytest.fail(invalid)
+    args = (identifier, account, token, 'inputs/b/c', 2)
+    with control.write_input_stream(*args) as stream:
+        stream.write(b'ok')
+    for error in (asyncio.CancelledError, ValueError):
+        with pytest.raises(error), control.write_input_stream(*args) as stream:
+            stream.write(b'x')
+            if error is asyncio.CancelledError:
+                raise error
+    target = inputs / 'b/c'
+    assert list(target.parent.iterdir()) == [target]
+    assert target.read_bytes() == b'ok' and target.stat().st_mode & 0o777 == 0o400
+    outputs = mount / 'work/outputs'
+    outputs.mkdir(parents=True)
+    (outputs / 'link').symlink_to(target)
+    (outputs / 'hard').hardlink_to(target)
+    (outputs / 'file').write_bytes(b'ok')
+    with control.open_output_fd(identifier, account, token, 'file') as (fd, size):
+        assert os.read(fd, size) == b'ok'
+    for invalid in ('link', 'hard', '../inputs/b/c', 'a'*256):
+        with pytest.raises((ValueError, OSError)), control.open_output_fd(identifier, account, token, invalid):
+            pytest.fail(invalid)
+    with control.write_input_stream(identifier, account, token, '_runtime/' + nonce + '/a.py', 1) as stream:
+        stream.write(b'x')
+    with pytest.raises(FileExistsError), control.write_input_stream(
+            identifier, account, token, '_runtime/' + nonce + '/a.py', 1) as stream:
+        stream.write(b'y')
+    assert (mount / '_runtime' / nonce / 'a.py').read_bytes() == b'x'
+    assert 'big_writes' in disk.fuse_options('FUSE library version: 2.9.9')
+    flags = disk.fuse_options('FUSE library version: 3.14.0')
+    assert 'big_writes' not in flags and 'max_write=131072,noatime' in flags
+
+
+
+def test_engine_stream_frames_and_controller_cleanup(tmp_path, monkeypatch):
+    import asyncio
+    import httpx
+    import struct
+    from unittest.mock import AsyncMock
+    monkeypatch.syspath_prepend(str(ROOT / 'sandbox'))
+    from sandbox import server
+    import docker_api
+
+    async def check():
+        monkeypatch.setenv('DOCKER_HOST', 'tcp://docker:2375')
+        with pytest.raises(ValueError):
+            docker_api.DockerEngineClient()
+        monkeypatch.delenv('DOCKER_HOST')
+        engine = docker_api.DockerEngineClient()
+        await engine.http.aclose()
+        requests = []
+        def handle(request):
+            requests.append(request)
+            return httpx.Response(404)
+
+        engine.http = httpx.AsyncClient(base_url='http://docker/v1.45', transport=httpx.MockTransport(handle))
+        await engine.remove('gone')
+        assert requests[-1].method == 'DELETE' and requests[-1].url.params['force'] == 'true'
+        for size in (2, docker_api.OUTPUT_LIMIT):
+            reader = asyncio.StreamReader()
+            reader.feed_data(b'HTTP/1.1 101 Switching Protocols\r\n\r\n' +
+                             struct.pack('>B3xI', 1, 1) + b'a' + struct.pack('>B3xI', 2, size) + b'bc')
+            reader.feed_eof()
+            if size == 2:
+                assert await docker_api.read_stream(reader) == (b'a', b'bc')
+            else:
+                with pytest.raises(docker_api.OutputLimit):
+                    await docker_api.read_stream(reader)
+
+        released = []
+        disks = SimpleNamespace(create=lambda *a: tmp_path, claim=lambda *a: None, release=released.append,
+                                stats=lambda: {}, recover=lambda active: None, start=lambda size: None, close=lambda: None)
+        monkeypatch.setattr(server, 'RunDisks', lambda *a: disks)
+        monkeypatch.setattr(server, 'DockerEngineClient', lambda: engine)
+        await engine.http.aclose()
+        engine.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        engine.previous = AsyncMock(return_value=[])
+        engine.inspect_image = AsyncMock(return_value='image')
+        engine.create = AsyncMock(return_value='b'*64)
+        engine.request = AsyncMock(return_value=None)
+        engine.remove = AsyncMock()
+        engine.run = AsyncMock()
+        app = server.application(tmp_path, 'test', 128, 16)
+        headers = {'X-Avatar-Account': 'a'*64, 'X-Avatar-Run': 'c'*48}
+        payload = {'image': 'test', 'budget': {'storage_mib': 16}, 'ttl': 120}
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url='http://sandbox') as client:
+            for code in (507, 410, 504):
+                engine.run.side_effect = [(0, b'avatar-report-v2 16777216', b''),
+                                          TimeoutError() if code == 504 else (137, b'', b'')]
+                counters = iter([0, int(code == 507)])
+                monkeypatch.setattr(server, 'cgroup_oom_kills', lambda _: next(counters))
+                box = (await client.post('/boxes', json=payload)).json()['id']
+                url = '/boxes/' + box
+                assert (await client.put(url+'/lease', headers=headers,
+                                         params={'ttl': 650, 'timeout_seconds': 300})).status_code == 204
+                assert (await client.put(url+'/input', headers={**headers, 'Content-Length': 'x'},
+                                         params={'path': 'inputs/a'})).status_code == 400
+                bad = {'argv': ['run-report', '_runtime/a', '\x00'], 'timeout': 300}
+                assert (await client.post(url+'/execute', headers=headers, json=bad)).status_code == 400
+                bad['argv'][-1] = '0'*32
+                assert (await client.post(url+'/execute', headers=headers, json=bad)).status_code == code
+                assert released.count(box) == 1
+            assert (await client.get('/stats')).json()['active_boxes'] == 0
+            pending = asyncio.Event()
+            async def delayed(*args):
+                pending.set()
+                await asyncio.sleep(.02)
+                return 'b'*64
+            engine.create.side_effect = delayed
+            task = asyncio.create_task(client.post('/boxes', json=payload))
+            await pending.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert engine.remove.await_args.args == ('avatar-' + released[-1],)
+            assert len(released) == 4
+
+    asyncio.run(check())
 
 
 def test_sandbox_container_has_private_network_and_resource_limits(tmp_path, monkeypatch):
@@ -2045,12 +2183,18 @@ def test_sandbox_container_has_private_network_and_resource_limits(tmp_path, mon
     assert error.value.status_code == 403
     assert server.guard_args(SandboxBudget(cpu=0.5, memory_mib=64, storage_mib=16), 77) == (
         'guard', '77', '16777216', '0.5', '67108864')
-    flags = server.container_flags(tmp_path, tmp_path / 'disk', SandboxBudget(), 77)
-    for flag in ('--network=none', '--ipc=none', '--cap-drop=ALL', '--read-only',
-                 '--security-opt=no-new-privileges', '--pids-limit=77', '--memory=512m', '--cpus=1'):
-        assert flag in flags
-    assert not any('docker.sock' in arg or 'privileged' in arg for arg in flags)
-    assert f'--user={os.getuid()}:{os.getgid()}' in flags
+    config = server.container_config(tmp_path, tmp_path / 'disk', SandboxBudget(), 77)
+    host = config['HostConfig']
+    assert host['NetworkMode'] == host['IpcMode'] == 'none'
+    assert host['CapDrop'] == ['ALL'] and host['ReadonlyRootfs'] and host['SecurityOpt'] == ['no-new-privileges']
+    assert host['PidsLimit'] == 77 and host['NanoCpus'] == 10**9
+    assert host['Memory'] == host['MemorySwap'] == 512 * 1024**2 and host['LogConfig']['Type'] == 'none'
+    assert host['Mounts'][0]['BindOptions']['ReadOnlyNonRecursive'] and all(m['ReadOnly'] for m in host['Mounts'])
+    assert 'docker.sock' not in str(config) and not host.get('Privileged')
+    assert config['User'] == f'{os.getuid()}:{os.getgid()}' and config['Cmd'] == ['/bin/sleep', 'infinity']
+    with pytest.raises(ValueError):
+        server.application(tmp_path, 'sandbox:test', 1025, 5120)
+
 
 
 def test_managed_unix_ipc_requires_private_mounts_and_trusted_wheels(tmp_path, monkeypatch):
@@ -2059,12 +2203,12 @@ def test_managed_unix_ipc_requires_private_mounts_and_trusted_wheels(tmp_path, m
     from avatar.core.resource_budget import SandboxBudget
 
     def mounts():
-        return ' '.join(server.container_flags(tmp_path, tmp_path / 'disk', SandboxBudget(), 128))
+        return server.container_config(tmp_path, tmp_path / 'disk', SandboxBudget(), 128)['HostConfig']['Mounts'][-1]
 
-    assert '/run/avatar-managed-ipc-v1' in mounts()
+    assert mounts()['Target'] == '/run/avatar-managed-ipc-v1'
     wheels = tmp_path / 'wheelhouse'
     wheels.mkdir(mode=0o700)
-    assert '/run/avatar-managed-ipc-v1' not in mounts() and '/opt/wheelhouse,readonly' in mounts()
+    assert mounts()['Target'] == '/opt/wheelhouse' and mounts()['ReadOnly'] and mounts()['BindOptions']['NonRecursive']
     wheels.chmod(0o777)
     with pytest.raises(ValueError):
         mounts()
@@ -2196,6 +2340,7 @@ def test_env_sh_loads_reloads_and_unsets_yaml_values(service_workspace):
     config.write_text(
         "app: {public_url: 'https://yaml.example.test'}\n"
         "redis: {socket: redis/yaml.sock}\n"
+        "sandbox: {pids_limit: 256, pool: {min_warm: 3}}\n"
         "kafka: {managed: false, bootstrap: 'broker.example.test:9092'}\n"
     )
 
@@ -2211,6 +2356,8 @@ def test_env_sh_loads_reloads_and_unsets_yaml_values(service_workspace):
     assert loaded['AVATAR_CONFIG_FILE'] == str(config)
     assert loaded['AVATAR_PUBLIC_URL'] == 'https://override.example.test'
     assert loaded['AVATAR_REDIS_SOCKET'] == ''
+    assert loaded['AVATAR_SANDBOX_PIDS_LIMIT'] == '256'
+    assert loaded['AVATAR_SANDBOX_POOL_MIN_WARM'] == '3'
     assert loaded['AVATAR_KAFKA_MANAGED'] == '0'
     assert loaded['AVATAR_KAFKA_BOOTSTRAP'] == 'broker.example.test:9092'
     for component in ('kafka', 'redis'):

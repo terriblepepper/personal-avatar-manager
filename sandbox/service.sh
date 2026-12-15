@@ -63,7 +63,7 @@ case "$action" in
       systemctl --user stop "$unit"
     elif owned; then
       kill -TERM "$pid"
-      for _ in {1..50}; do owned || break; sleep .2; done
+      for _ in {1..100}; do owned || break; sleep .2; done
       if owned; then echo '控制端仍在运行' >&2; exit 1; fi
     fi
     rm -f -- "$root/server.pid" "$root/ready"
@@ -96,17 +96,28 @@ case "$action" in
     fi
     "${prepare[@]}" initialize
     [[ ! -L server.log && ! -L server.pid ]] || exit 1
+    for log in server.log{,.1,.2,.3}; do
+      [[ ! -L "$log" && ( ! -e "$log" || ( -f "$log" && -O "$log" ) ) ]] || exit 1
+      if [[ -e "$log" ]]; then chmod 600 "$log"; fi
+    done
+    if [[ -f server.log ]] && (( $(stat -c %s server.log) >= 10485760 )); then
+      for i in 2 1; do
+        if [[ -f server.log.$i ]]; then mv -f -- "server.log.$i" "server.log.$((i+1))"; fi
+      done
+      mv -f -- server.log server.log.1
+    fi
     mkdir -p -m 700 -- "$root/tmp" "$root/cache"
     export TMPDIR="$root/tmp" XDG_CACHE_HOME="$root/cache"
-    export AVATAR_SANDBOX_IMAGE=${AVATAR_SANDBOX_IMAGE-avatar-sandbox:1.7.1}
-    export AVATAR_SANDBOX_STORAGE_MIB=${AVATAR_SANDBOX_STORAGE_MIB-5120}
+    export AVATAR_SANDBOX_IMAGE=${AVATAR_SANDBOX_IMAGE:-avatar-sandbox:1.7.1}
+    export AVATAR_SANDBOX_STORAGE_MIB=${AVATAR_SANDBOX_STORAGE_MIB:-5120}
     export AVATAR_SANDBOX_PIDS_LIMIT=${AVATAR_SANDBOX_PIDS_LIMIT:-128}
+    export AVATAR_SANDBOX_POOL_MIN_WARM=${AVATAR_SANDBOX_POOL_MIN_WARM:-2}
     command=("$python" "$project/sandbox/server.py")
     # Pass only controller settings and host runtime connections, never the application database or identity keys.
     variables=()
     for name in HOME USER LOGNAME PATH LANG LC_ALL XDG_RUNTIME_DIR TMPDIR XDG_CACHE_HOME LD_LIBRARY_PATH \
         DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONFIG SSL_CERT_FILE REQUESTS_CA_BUNDLE \
-        http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY AVATAR_SANDBOX_IMAGE AVATAR_SANDBOX_STORAGE_MIB AVATAR_SANDBOX_PIDS_LIMIT; do
+        http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY AVATAR_SANDBOX_IMAGE AVATAR_SANDBOX_STORAGE_MIB AVATAR_SANDBOX_PIDS_LIMIT AVATAR_SANDBOX_POOL_MIN_WARM; do
       [[ ! -v "$name" ]] || variables+=("$name")
     done
     if [[ -n "$unit" ]]; then

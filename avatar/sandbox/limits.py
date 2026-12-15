@@ -1,11 +1,12 @@
-"""Per-account execution budgets and private, short-lived host staging."""
+"""Per-account execution budgets and input validation."""
 import asyncio
 from dataclasses import dataclass
-import hashlib
+import re
+import shutil
+import stat
 import os
-from contextlib import asynccontextmanager, contextmanager
-from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from contextlib import asynccontextmanager
+from pathlib import PurePosixPath
 
 from avatar.files.conversation.resources import validate_output
 from avatar.sandbox.backend import SandboxExecutionError, VerifiedInput
@@ -25,7 +26,7 @@ def virtual_path(name, *, remote=False):
     return name
 
 
-def collect_inputs(resources, remote, maximum, work=None):
+def collect_inputs(resources, remote, maximum):
     if len(resources) + len(remote) > MAX_ENTRIES:
         raise ValueError('沙箱输入超过 512 个文件')
     payload = {}
@@ -33,21 +34,16 @@ def collect_inputs(resources, remote, maximum, work=None):
     for mapping, trusted_https in ((resources, False), (remote, True)):
         for name, source in mapping.items():
             virtual_path(name, remote=trusted_https)
-            if isinstance(source, VerifiedInput) and source.size > maximum - size:
-                raise ValueError('输入文件超出单容器存储上限')
-            if work is not None and isinstance(source, VerifiedInput):
-                path = work / f'input-{len(payload)}'
-                with path.open('xb') as stream:
-                    source.read(stream)
-                    if stream.tell() != source.size:
-                        raise ValueError('沙箱输入大小已改变')
-                payload[name] = path
+            if isinstance(source, VerifiedInput):
+                if source.size < 0:
+                    raise ValueError('输入大小无效')
+                body = source
                 size += source.size
-                continue
-            body = source() if callable(source) else source
-            if not isinstance(body, bytes):
-                raise ValueError('沙箱输入必须为字节')
-            size += len(body)
+            else:
+                body = source() if callable(source) else source
+                if not isinstance(body, bytes):
+                    raise ValueError('沙箱输入必须为字节')
+                size += len(body)
             if size > maximum:
                 raise ValueError('输入文件超出单容器存储上限')
             payload[name] = body
@@ -72,15 +68,20 @@ def private_directory(path):
     return path
 
 
-@contextmanager
-def user_workspace(root: Path, user_id: str):
-    if not isinstance(user_id, str) or not user_id:
-        raise ValueError('沙箱需要已认证的账户')
-    root = private_directory(root)
-    users = private_directory(root / 'workspaces')
-    account = private_directory(users / hashlib.sha256(user_id.encode()).hexdigest())
-    with TemporaryDirectory(prefix='run-', dir=account) as directory:
-        yield Path(directory)
+def clear_staging(root):
+    # Only the retired staging implementation created these per-account run directories.
+    def private(path):
+        info = path.lstat()
+        return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077
+
+    users = root / 'workspaces'
+    if not users.exists() or not private(users) or not shutil.rmtree.avoids_symlink_attacks:
+        return
+    for account in users.iterdir():
+        if re.fullmatch('[0-9a-f]{64}', account.name) and private(account):
+            for path in account.glob('run-*'):
+                if private(path) and not path.is_mount():
+                    shutil.rmtree(path)
 
 
 @dataclass
