@@ -12,7 +12,9 @@ def derived_owners(db):
 
 def model_changed(db, owner, previous, current, *, embedding=False, embedding_key_changed=False):
     if embedding:
-        changed = index_identity(previous) != index_identity(current)
+        format_changed = (previous.get('multimodal_enabled') and current.get('multimodal_enabled')
+                          and previous.get('_embedding_image_format') != current.get('_embedding_image_format'))
+        changed = index_identity(previous) != index_identity(current) or format_changed
         visual = bool(previous.get('multimodal_enabled')) != bool(current.get('multimodal_enabled'))
         if embedding_key_changed or changed:
             invalidate(db, owner, force=visual)

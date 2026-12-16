@@ -26,8 +26,15 @@ def _embedding_batches(items):
     # shortcut: request budget assumes 1 MiB upstream body limit; revisit if provider limit changes.
     batch=[]
     for item in items:
+        # Compressed bytes do not bound visual tokens. Keep each image in its own request.
+        if isinstance(item[1],dict):
+            if batch:
+                yield batch
+                batch=[]
+            yield [item]
+            continue
         candidate=[*batch,item]
-        payload={'model':'x'*160,'input':candidate,'encoding_format':'float'}
+        payload={'model':'x'*160,'input':[value for _,value in candidate],'encoding_format':'float'}
         if batch and (len(candidate)>8 or
                       len(json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode())>EMBEDDING_REQUEST_BYTES):
             yield batch
@@ -108,7 +115,9 @@ class ArtifactCache:
         target={key:config.get(key) for key in ('provider','api_format','base_url','model','dimensions')}
         if config.get('_cache_epoch'):target['cache_epoch']=config['_cache_epoch']
         signature=fingerprint(target)
-        keys=[fingerprint(value) for value in inputs]
+        # Unversioned image entries may have been produced by either wire format.
+        keys=[fingerprint([config['_embedding_image_format'],value] if isinstance(value,dict) else value)
+              for value in inputs]
         if not keys:return []
         unique_keys=sorted(set(keys))
         locks=[self.locks.setdefault((user_id,signature,key),asyncio.Lock()) for key in unique_keys]

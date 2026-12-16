@@ -30,7 +30,7 @@ from avatar.core.performance import measure
 from avatar.rag.invalidation import invalidate, signature
 from avatar.files.parsing.images import image_embedding, image_input, jpeg_bytes
 from avatar.core.db import dump,now
-from avatar.models.embedding import EmbeddingSettings,embed,embedding_window,require_embedding
+from avatar.models.embedding import EmbeddingSettings,embed,embedding_window,prepare_image_format,require_embedding
 from avatar.core.tokens import estimate
 from avatar.models.artifact_cache import ArtifactCache,fingerprint
 from avatar.core.resource_budget import ResourceController
@@ -202,6 +202,7 @@ class FileRag:
                 await run_blocking(record)
                 raise
             return vectors
+        await prepare_image_format(self.chat.model_client,self.chat.service.vault,config,inputs)
         return await self.cache.vectors(user_id,config,inputs,generate,record_usage=record)
 
     async def describe(self,row,source,model, *, bounded_jpeg=False):
