@@ -951,6 +951,8 @@ def test_multimodal_embedding_probes_provider_format(supported,expected):
     client=ModelClient(httpx.MockTransport(upstream),resolver=fake_dns)
     image={'image':'data:image/jpeg;base64,AAAA'}
     assert asyncio.run(embedding.probe_image_format(client,config,'key'))==expected
+    assert [mode for mode,_ in seen]==(['image'] if supported=='image' else ['image','content-parts'])
+    seen.clear()
     runtime_config=dict(config)
     vectors,usage=asyncio.run(embedding.embed(client,runtime_config,'key',[image]))
     assert vectors==[[0.5]] and usage=={'total_tokens':2} and seen[-1][0]==expected
