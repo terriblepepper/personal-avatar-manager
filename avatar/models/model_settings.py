@@ -21,6 +21,8 @@ async def verify_api(client,config,vault,*,embedding=False):
             key=model_key(vault, config)
             if embedding:
                 await embedding_api.embed(client,config,key,['API availability check'])
+                if config.get('multimodal_enabled'):
+                    config['_embedding_image_format']=await embedding_api.probe_image_format(client,config,key)
             else:
                 result=await client.generate(config,key,
                     'Reply briefly to confirm the API is working.',[],'Reply OK.')

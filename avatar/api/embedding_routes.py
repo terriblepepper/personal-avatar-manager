@@ -24,7 +24,7 @@ async def save(body:EmbeddingInput,request:Request,user=Depends(owner)):
     saved=await asyncio.to_thread(service.save,user,body,validated=config)
     request.app.state.capability_probes.start(
         detect(service.database, user['id'], config, request.app.state.chat.model_client,
-               service.vault, on_change=service.models.on_change),
+               service.vault, on_change=service.models.on_change, embedding=True),
         name='avatar-embedding-capability-detect')
     return await asyncio.to_thread(index_status, service.database, user['id'], saved)
 

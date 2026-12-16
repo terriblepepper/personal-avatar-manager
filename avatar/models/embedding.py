@@ -18,6 +18,28 @@ from avatar.core.revisions import next_modified_at
 from avatar.core.tokens import estimate
 
 
+MAX_EMBEDDING_IMAGE_URL = 700*1024
+EMBEDDING_IMAGE_FORMATS = ('image','content-parts')
+_PROBE_IMAGE = {'image':'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwAooooA/9k='}
+
+
+def _embedding_image_url(item):
+    return item.get('image') if isinstance(item,dict) and set(item)=={'image'} and isinstance(item.get('image'),str) else None
+
+
+def _provider_inputs(texts,config):
+    mode=config.get('_embedding_image_format')
+    result=[]
+    for item in texts:
+        if not isinstance(item,dict):
+            result.append(item);continue
+        if mode=='image':result.append(item)
+        elif mode=='content-parts':
+            result.append({'content':[{'type':'image_url','image_url':{'url':item['image']}}]})
+        else:raise HTTPException(422,'嵌入图片请求格式尚未探测，请重新保存嵌入模型配置')
+    return result
+
+
 class EmbeddingInput(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
     provider:Literal['openai','qwen','glm','siliconflow','openrouter','custom']='siliconflow'
@@ -163,7 +185,22 @@ def require_embedding(config):
     if not config or not config.get('encrypted_key'):raise HTTPException(422,'请先在模型配置中保存必需的嵌入模型，才能构建、学习或检索文件')
 
 
+async def probe_image_format(client,config,key):
+    last=None
+    for mode in EMBEDDING_IMAGE_FORMATS:
+        try:
+            await _embed_once(client,{**config,'_embedding_image_format':mode,'multimodal_enabled':True},
+                              key,[_PROBE_IMAGE])
+            return mode
+        except HTTPException as error:
+            if getattr(error,'upstream_status',None) not in (400,404,415,422):raise
+            last=error
+    raise HTTPException(422,'嵌入模型图片请求格式探测失败：接口不兼容已支持的图片输入格式') from last
+
+
 async def embed(client,config,key,texts,*,retry_uncertain=True):
+    if any(isinstance(item,dict) for item in texts) and not config.get('_embedding_image_format'):
+        config['_embedding_image_format']=await probe_image_format(client,config,key)
     for attempt in range(4):
         try:return await _embed_once(client,config,key,texts)
         except HTTPException as error:
@@ -184,16 +221,17 @@ async def _embed_once(client,config,key,texts):
     for item in texts:
         if isinstance(item,str):
             if not item.strip() or estimate(item)+32>embedding_window(config):raise HTTPException(422,'嵌入输入超过配置的上下文窗口，请缩短分片或调整窗口')
-        elif isinstance(item,dict) and set(item)=={'image'} and config.get('multimodal_enabled'):
-            if not isinstance(item['image'],str) or not item['image'].startswith('data:image/') or len(item['image'])>1500000:raise HTTPException(422,'只允许已授权、本地限尺寸的图片嵌入输入')
+        elif (url:=_embedding_image_url(item)) is not None and config.get('multimodal_enabled'):
+            if not url.startswith('data:image/jpeg;base64,') or len(url)>MAX_EMBEDDING_IMAGE_URL:raise HTTPException(422,'只允许已授权、本地限尺寸的 JPEG 图片嵌入输入')
             if embedding_window(config)<4096:raise HTTPException(422,'图片嵌入至少需要 4096 Token 的输入窗口')
         else:raise HTTPException(422,'模型多模态开关未开启或嵌入输入格式不支持')
     url=httpx.URL(config['base_url'].rstrip('/')+'/embeddings')
     if url.userinfo or url.query or url.fragment:raise HTTPException(422,'嵌入模型地址不能含凭据、查询参数或片段')
     client.validate_endpoint(url)
+    inputs=_provider_inputs(texts,config)
     try:
         async with asyncio.timeout(120),client.session(url, 90) as (addresses, session):
-            async with session.stream('POST',pinned_request_url(url, addresses),headers={'Host':url.netloc.decode(),'Authorization':'Bearer '+key},json={'model':config['model'],'input':texts,'encoding_format':'float'},extensions={'sni_hostname':url.host}) as response:
+            async with session.stream('POST',pinned_request_url(url, addresses),headers={'Host':url.netloc.decode(),'Authorization':'Bearer '+key},json={'model':config['model'],'input':inputs,'encoding_format':'float'},extensions={'sni_hostname':url.host}) as response:
                 await check_response(response,key)
                 payload=bytearray()
                 async for chunk in response.aiter_bytes():

@@ -116,6 +116,7 @@ def contextual(error,config):
     result.model_diagnostic=True
     result.retryable=getattr(error,'retryable',False)
     result.request_not_sent=getattr(error,'request_not_sent',False)
+    result.upstream_status=getattr(error,'upstream_status',None)
     result.delivery_unknown=getattr(error,'delivery_unknown',False)
     result.timeout_reason=getattr(error,'timeout_reason',None)
     result.stream_exhausted=getattr(error,'stream_exhausted',False)
@@ -181,6 +182,7 @@ def provider_error(status,error,rid=None,api_key=''):
     rid=identifier(rid)
     if rid:fields.append('请求编号='+rid)
     result=HTTPException(502,cause+'（'+'；'.join(fields)+'）。系统未自动重试')
+    result.upstream_status=status
     result.stop_reason = 'cancelled' if cancelled else 'context_overflow' if overflow else 'error'
     result.retryable=not cancelled and status in (408,429,500,502,503,504) and code not in ('insufficient_quota','insufficient_balance')
     return result
