@@ -957,6 +957,14 @@ def test_multimodal_embedding_probes_provider_format(supported,expected):
     vectors,usage=asyncio.run(embedding.embed(client,runtime_config,'key',[image]))
     assert vectors==[[0.5]] and usage=={'total_tokens':2} and seen[-1][0]==expected
     assert runtime_config['_embedding_image_format']==expected
+    from types import SimpleNamespace
+    saved=dict(config,encrypted_key='mock')
+    vault=SimpleNamespace(decrypt=lambda value:'key')
+    seen.clear()
+    for batch in (['text'],[image],[image]):
+        asyncio.run(embedding.prepare_image_format(client,vault,saved,batch))
+    assert saved['_embedding_image_format']==expected
+    assert [mode for mode,_ in seen]==(['image'] if supported=='image' else ['image','content-parts'])
 
 
 def test_verify_api_stores_probed_multimodal_embedding_format(monkeypatch):
@@ -995,27 +1003,40 @@ def test_cached_embedding_batches_fit_request_body_limit(monkeypatch):
     from avatar.models import artifact_cache
     database=SimpleNamespace(write=lambda scope:nullcontext(None))
     cache=artifact_cache.ArtifactCache(database)
-    monkeypatch.setattr(cache,'_read',lambda *args: {})
-    monkeypatch.setattr(cache,'_put_batch',lambda *args,**kwargs: None)
+    saved={}
+    def read(owner,kind,signature,digests):
+        return {d:saved[d] for d in digests if d in saved}
+    def write(owner,kind,signature,pairs,**kwargs):
+        saved.update((artifact_cache.fingerprint(key),value) for key,value in pairs)
+    monkeypatch.setattr(cache,'_read',read)
+    monkeypatch.setattr(cache,'_put_batch',write)
     monkeypatch.setattr(artifact_cache,'prune',lambda *args: None)
     owner='cache-owner'
     inputs=['x'*260_000+str(index) for index in range(4)]
+    inputs.extend([{'image':'first'},{'image':'second'},'short text'])
     seen=[]
     async def generate(batch):
         seen.append(list(batch))
         return [[len(item)] for item in batch]
     config={'provider':'custom','api_format':'openai','base_url':'http://example.invalid/v1',
-            'model':'embedding','dimensions':1}
+            'model':'embedding','dimensions':1,'_embedding_image_format':'image'}
     vectors=asyncio.run(cache.vectors(owner,config,inputs,generate))
     assert vectors==[[len(item)] for item in inputs]
     assert [item for batch in seen for item in batch]==inputs
     for batch in seen:
         assert len(batch)<=8
+        if any(isinstance(item,dict) for item in batch):
+            assert len(batch)==1
         payload={'model':'x'*160,'input':batch,'encoding_format':'float'}
         assert len(json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode())<=900*1024
+    seen.clear()
+    alternate={**config,'_embedding_image_format':'content-parts'}
+    for current in (alternate,alternate,config):
+        assert asyncio.run(cache.vectors(owner,current,inputs,generate))==vectors
+    assert seen==[[inputs[-3]],[inputs[-2]]]
 
 
-def test_embedding_capability_refresh_preserves_probed_format():
+def test_embedding_capability_refresh_preserves_probed_format(monkeypatch):
     from avatar.models.capabilities import apply_capabilities
     config={'provider':'custom','api_format':'openai','base_url':'https://example.com/v1',
             'model':'vision-embed','dimensions':64,'multimodal_enabled':False}
@@ -1023,6 +1044,14 @@ def test_embedding_capability_refresh_preserves_probed_format():
           'input_modalities':['text','image'],'embedding_image_format':'image'}
     result=apply_capabilities(config,info,embedding=True)
     assert result['multimodal_enabled'] and result['_embedding_image_format']=='image'
+    verified={**config,'_embedding_image_format':'content-parts'}
+    assert apply_capabilities(verified,info,embedding=True)['_embedding_image_format']=='content-parts'
+    from avatar.runtime import model_changes
+    calls=[]
+    monkeypatch.setattr(model_changes,'invalidate',lambda db,owner,force:calls.append(('index',force)))
+    monkeypatch.setattr(model_changes,'schedule',lambda db,owner,embedding:calls.append(('soul',embedding)))
+    model_changes.model_changed(None,'owner',result,{**result,'_embedding_image_format':'content-parts'},embedding=True)
+    assert calls==[('index',False),('soul',True)]
 
 
 def test_multimodal_embedding_requests_are_serialized_per_model(monkeypatch):
@@ -1041,6 +1070,7 @@ def test_multimodal_embedding_requests_are_serialized_per_model(monkeypatch):
     image={'image':'data:image/jpeg;base64,AAAA'}
     async def check():
         await asyncio.gather(*(embedding.embed(None,dict(config),'key',[image]) for _ in range(4)))
+    asyncio.run(check())
     asyncio.run(check())
     assert max_active==1
 

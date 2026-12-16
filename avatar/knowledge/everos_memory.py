@@ -12,7 +12,7 @@ from avatar.accounts.repository import AccountRepository
 from avatar.contracts.db import AccountScope, ServiceScope
 from avatar.core.database_access import account_database_access, database_access
 from avatar.core.db import dump,now
-from avatar.models.embedding import EmbeddingSettings,embed,require_embedding
+from avatar.models.embedding import EmbeddingSettings,embed,prepare_image_format,require_embedding
 from avatar.models.artifact_cache import fingerprint as cache_signature
 from avatar.core.config import ROOT
 from avatar.core.execution import run_blocking
@@ -318,6 +318,7 @@ class EverOSMemory:
                             vectors,usage=await embed(k.chat.model_client,embedding,embedding_key,batch,retry_uncertain=False)
                             await run_blocking(record_usage,k.database,uid,embedding,usage,'soul_embedding')
                             return vectors
+                        await prepare_image_format(k.chat.model_client,k.chat.service.vault,embedding,inputs)
                         vectors=await k.chat.rag.cache.vectors(row['user_id'],embedding,inputs,generate,kind='soul_vector')
                         if len(vectors_cache) >= 32:
                             oldest = next(iter(vectors_cache))

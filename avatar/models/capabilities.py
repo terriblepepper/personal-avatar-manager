@@ -63,7 +63,7 @@ def apply_capabilities(config, info, *, embedding=False):
     result={**config,'capability_status':'confirmed' if known else 'unknown','capability_source':source,'input_modalities':modalities}
     if embedding:result['multimodal_enabled']=vision
     else:result.update(vision_enabled=vision,audio_enabled=audio)
-    if embedding and info.get('embedding_image_format') in ('image','content-parts'):
+    if embedding and not config.get('_embedding_image_format') and info.get('embedding_image_format') in ('image','content-parts'):
         result['_embedding_image_format']=info['embedding_image_format']
     return result
 

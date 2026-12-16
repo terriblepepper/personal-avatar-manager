@@ -1,6 +1,7 @@
 """账户独立嵌入配置；同目标显式复用聊天 Key，网络与聊天使用相同防护。"""
 import asyncio
 from contextlib import asynccontextmanager
+from weakref import WeakValueDictionary
 import json
 import math
 import httpx
@@ -12,8 +13,9 @@ from typing import Literal
 from avatar.models.schemas import ModelConfigInput
 from avatar.contracts.db import AccountScope
 from avatar.core.db import dump,event,now
+from avatar.core.execution import run_blocking
 from avatar.models.capabilities import automatic
-from avatar.models.model_config import complete, provider_base_url
+from avatar.models.model_config import complete, model_key, provider_base_url
 from avatar.models import platform_defaults, repository
 from avatar.core.revisions import next_modified_at
 from avatar.core.tokens import estimate
@@ -22,7 +24,7 @@ from avatar.core.tokens import estimate
 MAX_EMBEDDING_IMAGE_URL = 700*1024
 EMBEDDING_IMAGE_FORMATS = ('image','content-parts')
 _PROBE_IMAGE = {'image':'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwAooooA/9k='}
-_IMAGE_LOCKS = {}
+_IMAGE_LOCKS = WeakValueDictionary()
 
 
 @asynccontextmanager
@@ -30,7 +32,7 @@ async def _image_request_gate(config, has_image):
     if not has_image:
         yield
         return
-    key=(config.get('api_format'),config.get('base_url','').rstrip('/'),config.get('model'))
+    key=(asyncio.get_running_loop(),config.get('api_format'),config.get('base_url','').rstrip('/'),config.get('model'))
     async with _IMAGE_LOCKS.setdefault(key,asyncio.Lock()):
         yield
 
@@ -209,6 +211,15 @@ async def probe_image_format(client,config,key):
             if getattr(error,'upstream_status',None) not in (400,404,415,422):raise
             last=error
     raise HTTPException(422,'嵌入模型图片请求格式探测失败：接口不兼容已支持的图片输入格式') from last
+
+
+async def prepare_image_format(client,vault,config,inputs):
+    if config.get('_embedding_image_format') or not any(isinstance(item,dict) for item in inputs):
+        return
+    if not config.get('multimodal_enabled'):
+        raise HTTPException(422,'模型多模态开关未开启或嵌入输入格式不支持')
+    key=await run_blocking(model_key,vault,config)
+    config['_embedding_image_format']=await probe_image_format(client,config,key)
 
 
 async def embed(client,config,key,texts,*,retry_uncertain=True):
