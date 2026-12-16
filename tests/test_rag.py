@@ -927,32 +927,52 @@ def test_embedding_retries_only_transient_failures(monkeypatch):
     assert delays==[2,5,10]
 
 
-def test_multimodal_embedding_uses_content_parts():
-    from fastapi import HTTPException
+@pytest.mark.parametrize(('supported','expected'),[
+    ('image','image'),
+    ('content-parts','content-parts'),
+])
+def test_multimodal_embedding_probes_provider_format(supported,expected):
     from avatar.models import embedding
     from avatar.models.client import ModelClient
     from tests.support import fake_dns
-    import httpx
+    import httpx,json
     seen=[]
     def upstream(request):
-        seen.append(__import__('json').loads(request.content))
+        body=json.loads(request.content);item=body['input'][0]
+        actual='content-parts' if 'content' in item else 'image'
+        seen.append((actual,item))
+        if actual!=supported:
+            return httpx.Response(400,json={'error':{'code':'400','type':'invalid_request_error',
+                                                     'message':'unsupported input shape'}})
         return httpx.Response(200,json={'data':[{'index':0,'embedding':[0.5]}],
                                         'usage':{'total_tokens':2}})
     config={'model':'vision-embed','base_url':'https://example.com/v1','dimensions':1,
             'context_tokens':4096,'multimodal_enabled':True}
-    image={'content':[{'type':'image_url','image_url':{'url':'data:image/jpeg;base64,AAAA'}}]}
-    vectors,usage=asyncio.run(embedding._embed_once(
-        ModelClient(httpx.MockTransport(upstream),resolver=fake_dns),config,'key',[image]))
-    assert vectors==[[0.5]] and usage=={'total_tokens':2}
-    assert seen[0]['input']==[image]
-    with pytest.raises(HTTPException) as error:
-        asyncio.run(embedding._embed_once(
-            ModelClient(httpx.MockTransport(upstream),resolver=fake_dns),config,'key',
-            [{'image':image['content'][0]['image_url']['url']}]))
-    assert error.value.status_code==422 and len(seen)==1
+    client=ModelClient(httpx.MockTransport(upstream),resolver=fake_dns)
+    image={'image':'data:image/jpeg;base64,AAAA'}
+    assert asyncio.run(embedding.probe_image_format(client,config,'key'))==expected
+    runtime_config=dict(config)
+    vectors,usage=asyncio.run(embedding.embed(client,runtime_config,'key',[image]))
+    assert vectors==[[0.5]] and usage=={'total_tokens':2} and seen[-1][0]==expected
+    assert runtime_config['_embedding_image_format']==expected
 
 
-def test_direct_image_embedding_input_is_bounded_and_uses_content_parts(tmp_path):
+def test_verify_api_stores_probed_multimodal_embedding_format(monkeypatch):
+    from avatar.models import embedding as embedding_api
+    from avatar.models import model_settings
+    calls=[]
+    async def embed(*args):calls.append('text')
+    async def probe(*args):calls.append('probe');return 'content-parts'
+    monkeypatch.setattr(embedding_api,'embed',embed)
+    monkeypatch.setattr(embedding_api,'probe_image_format',probe)
+    monkeypatch.setattr(model_settings,'model_key',lambda vault,config:'key')
+    config={'model':'vision','base_url':'https://example.com/v1','encrypted_key':'encrypted',
+            'multimodal_enabled':True}
+    asyncio.run(model_settings.verify_api(None,config,None,embedding=True))
+    assert config['_embedding_image_format']=='content-parts' and calls==['text','probe']
+
+
+def test_direct_image_embedding_input_is_bounded(tmp_path):
     from PIL import Image
     from avatar.files.parsing.images import image_input
     import base64,random
@@ -960,10 +980,8 @@ def test_direct_image_embedding_input_is_bounded_and_uses_content_parts(tmp_path
     raw=random.Random(7).randbytes(900*900*3)
     Image.frombytes('RGB',(900,900),raw).save(path,quality=95)
     item=image_input(path)
-    assert set(item)=={'content'} and len(item['content'])==1
-    part=item['content'][0]
-    assert part['type']=='image_url'
-    url=part['image_url']['url']
+    assert set(item)=={'image'}
+    url=item['image']
     assert url.startswith('data:image/jpeg;base64,')
     assert len(base64.b64decode(url.split(',',1)[1]))<=512*1024
 
@@ -993,6 +1011,16 @@ def test_cached_embedding_batches_fit_request_body_limit(monkeypatch):
         assert len(batch)<=8
         payload={'model':'x'*160,'input':batch,'encoding_format':'float'}
         assert len(json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode())<=900*1024
+
+
+def test_embedding_capability_refresh_preserves_probed_format():
+    from avatar.models.capabilities import apply_capabilities
+    config={'provider':'custom','api_format':'openai','base_url':'https://example.com/v1',
+            'model':'vision-embed','dimensions':64,'multimodal_enabled':False}
+    info={'category':'embedding','embedding_input':'multimodal','embedding_source':'api',
+          'input_modalities':['text','image'],'embedding_image_format':'image'}
+    result=apply_capabilities(config,info,embedding=True)
+    assert result['multimodal_enabled'] and result['_embedding_image_format']=='image'
 
 
 def test_atomic_original_read_preserves_cursor_and_checks_private_access(provisioned_context, monkeypatch):

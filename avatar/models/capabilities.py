@@ -63,6 +63,8 @@ def apply_capabilities(config, info, *, embedding=False):
     result={**config,'capability_status':'confirmed' if known else 'unknown','capability_source':source,'input_modalities':modalities}
     if embedding:result['multimodal_enabled']=vision
     else:result.update(vision_enabled=vision,audio_enabled=audio)
+    if embedding and info.get('embedding_image_format') in ('image','content-parts'):
+        result['_embedding_image_format']=info['embedding_image_format']
     return result
 
 
@@ -82,10 +84,29 @@ def refresh_saved(db,user_id,on_change):
             on_change(db,user_id,previous,config,embedding=embedding)
 
 
-async def detect(database,user_id,config,client,vault,*,on_change):
+def remember_embedding_format(database,user_id,config,image_format):
+    with database.write(AccountScope(user_id)) as db:
+        row=repository.account_configuration(db,'embedding',user_id)
+        if not row:return
+        current=json.loads(row['config'])
+        same=all(current.get(key)==config.get(key) for key in
+                 ('provider','api_format','base_url','model','dimensions','encrypted_key'))
+        if same and current.get('multimodal_enabled') and not current.get('_embedding_image_format'):
+            repository.refresh_account_configuration(db,'embedding',user_id,
+                dump({**current,'_embedding_image_format':image_format}))
+
+
+async def detect(database,user_id,config,client,vault,*,on_change,embedding=False):
     if not complete(config):return
     try:
         result=await discover(client,config,model_key(vault, config))
+        info=next((row for row in result['models'] if row['id']==config.get('model')),{})
+        effective=apply_capabilities(config,info,embedding=embedding)
+        if embedding and effective.get('multimodal_enabled') and not effective.get('_embedding_image_format'):
+            from avatar.models.embedding import probe_image_format
+            image_format=await probe_image_format(client,effective,model_key(vault,config))
+            if info:info['embedding_image_format']=image_format
+            else:await run_blocking(remember_embedding_format,database,user_id,config,image_format)
     except HTTPException as error:
         log.info('Capability discovery unavailable (HTTP %s)', error.status_code)
         return
@@ -102,6 +123,10 @@ async def detect_default(database, kind, config, stamp, client, vault, *, on_cha
         return
     info = next((row for row in result['models'] if row['id'] == config['model']), {})
     refreshed = apply_capabilities(config, info, embedding=kind == 'embedding')
+    if kind == 'embedding' and refreshed.get('multimodal_enabled') and not refreshed.get('_embedding_image_format'):
+        from avatar.models.embedding import probe_image_format
+        refreshed['_embedding_image_format']=await probe_image_format(
+            client,refreshed,model_key(vault,config))
     if refreshed == config:
         return
 
@@ -126,11 +151,13 @@ async def refresh_all(database, client, vault, *, on_change, dependent_owners):
         async with semaphore:
             try:
                 identifier, raw, stamp = row['owner'], row['config'], row['updated_at']
+                config=json.loads(raw)
                 if stamp is None:
                     with account_database_access(identifier):
-                        await detect(database, identifier, json.loads(raw), client, vault, on_change=on_change)
+                        await detect(database, identifier, config, client, vault, on_change=on_change,
+                                     embedding=bool(config.get('dimensions')))
                 else:
-                    await detect_default(database, identifier, json.loads(raw), stamp, client, vault,
+                    await detect_default(database, identifier, config, stamp, client, vault,
                                          on_change=on_change, dependent_owners=dependent_owners)
             except Exception:
                 log.exception('Saved model capability refresh failed')

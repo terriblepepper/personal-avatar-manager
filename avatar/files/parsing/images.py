@@ -30,8 +30,7 @@ def jpeg_bytes(source, *, max_bytes=MAX_JPEG_BYTES):
 
 def image_embedding(source, *, max_bytes=EMBEDDING_IMAGE_BYTES):
     data=jpeg_bytes(source,max_bytes=max_bytes)
-    url='data:image/jpeg;base64,'+base64.b64encode(data).decode()
-    return {'content':[{'type':'image_url','image_url':{'url':url}}]}
+    return {'image':'data:image/jpeg;base64,'+base64.b64encode(data).decode()}
 
 
 def image_input(path):

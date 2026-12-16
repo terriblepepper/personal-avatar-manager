@@ -19,15 +19,25 @@ from avatar.core.tokens import estimate
 
 
 MAX_EMBEDDING_IMAGE_URL = 700*1024
+EMBEDDING_IMAGE_FORMATS = ('image','content-parts')
+_PROBE_IMAGE = {'image':'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwAooooA/9k='}
 
 
 def _embedding_image_url(item):
-    if not isinstance(item,dict) or set(item)!={'content'}:return None
-    parts=item['content']
-    if not isinstance(parts,list) or len(parts)!=1 or not isinstance(parts[0],dict):return None
-    part=parts[0];image=part.get('image_url')
-    if set(part)!={'type','image_url'} or part.get('type')!='image_url' or not isinstance(image,dict) or set(image)!={'url'}:return None
-    return image.get('url') if isinstance(image.get('url'),str) else None
+    return item.get('image') if isinstance(item,dict) and set(item)=={'image'} and isinstance(item.get('image'),str) else None
+
+
+def _provider_inputs(texts,config):
+    mode=config.get('_embedding_image_format')
+    result=[]
+    for item in texts:
+        if not isinstance(item,dict):
+            result.append(item);continue
+        if mode=='image':result.append(item)
+        elif mode=='content-parts':
+            result.append({'content':[{'type':'image_url','image_url':{'url':item['image']}}]})
+        else:raise HTTPException(422,'嵌入图片请求格式尚未探测，请重新保存嵌入模型配置')
+    return result
 
 
 class EmbeddingInput(BaseModel):
@@ -175,7 +185,22 @@ def require_embedding(config):
     if not config or not config.get('encrypted_key'):raise HTTPException(422,'请先在模型配置中保存必需的嵌入模型，才能构建、学习或检索文件')
 
 
+async def probe_image_format(client,config,key):
+    last=None
+    for mode in EMBEDDING_IMAGE_FORMATS:
+        try:
+            await _embed_once(client,{**config,'_embedding_image_format':mode,'multimodal_enabled':True},
+                              key,[_PROBE_IMAGE])
+            return mode
+        except HTTPException as error:
+            if getattr(error,'upstream_status',None) not in (400,404,415,422):raise
+            last=error
+    raise HTTPException(422,'嵌入模型图片请求格式探测失败：接口不兼容已支持的图片输入格式') from last
+
+
 async def embed(client,config,key,texts,*,retry_uncertain=True):
+    if any(isinstance(item,dict) for item in texts) and not config.get('_embedding_image_format'):
+        config['_embedding_image_format']=await probe_image_format(client,config,key)
     for attempt in range(4):
         try:return await _embed_once(client,config,key,texts)
         except HTTPException as error:
@@ -203,9 +228,10 @@ async def _embed_once(client,config,key,texts):
     url=httpx.URL(config['base_url'].rstrip('/')+'/embeddings')
     if url.userinfo or url.query or url.fragment:raise HTTPException(422,'嵌入模型地址不能含凭据、查询参数或片段')
     client.validate_endpoint(url)
+    inputs=_provider_inputs(texts,config)
     try:
         async with asyncio.timeout(120),client.session(url, 90) as (addresses, session):
-            async with session.stream('POST',pinned_request_url(url, addresses),headers={'Host':url.netloc.decode(),'Authorization':'Bearer '+key},json={'model':config['model'],'input':texts,'encoding_format':'float'},extensions={'sni_hostname':url.host}) as response:
+            async with session.stream('POST',pinned_request_url(url, addresses),headers={'Host':url.netloc.decode(),'Authorization':'Bearer '+key},json={'model':config['model'],'input':inputs,'encoding_format':'float'},extensions={'sni_hostname':url.host}) as response:
                 await check_response(response,key)
                 payload=bytearray()
                 async for chunk in response.aiter_bytes():
