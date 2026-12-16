@@ -1,5 +1,6 @@
 """账户独立嵌入配置；同目标显式复用聊天 Key，网络与聊天使用相同防护。"""
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import math
 import httpx
@@ -21,6 +22,17 @@ from avatar.core.tokens import estimate
 MAX_EMBEDDING_IMAGE_URL = 700*1024
 EMBEDDING_IMAGE_FORMATS = ('image','content-parts')
 _PROBE_IMAGE = {'image':'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIAAgDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwAooooA/9k='}
+_IMAGE_LOCKS = {}
+
+
+@asynccontextmanager
+async def _image_request_gate(config, has_image):
+    if not has_image:
+        yield
+        return
+    key=(config.get('api_format'),config.get('base_url','').rstrip('/'),config.get('model'))
+    async with _IMAGE_LOCKS.setdefault(key,asyncio.Lock()):
+        yield
 
 
 def _embedding_image_url(item):
@@ -189,8 +201,9 @@ async def probe_image_format(client,config,key):
     last=None
     for mode in EMBEDDING_IMAGE_FORMATS:
         try:
-            await _embed_once(client,{**config,'_embedding_image_format':mode,'multimodal_enabled':True},
-                              key,[_PROBE_IMAGE])
+            async with _image_request_gate(config,True):
+                await _embed_once(client,{**config,'_embedding_image_format':mode,'multimodal_enabled':True},
+                                  key,[_PROBE_IMAGE])
             return mode
         except HTTPException as error:
             if getattr(error,'upstream_status',None) not in (400,404,415,422):raise
@@ -199,21 +212,23 @@ async def probe_image_format(client,config,key):
 
 
 async def embed(client,config,key,texts,*,retry_uncertain=True):
-    if any(isinstance(item,dict) for item in texts) and not config.get('_embedding_image_format'):
+    has_image=any(isinstance(item,dict) for item in texts)
+    if has_image and not config.get('_embedding_image_format'):
         config['_embedding_image_format']=await probe_image_format(client,config,key)
-    for attempt in range(4):
-        try:return await _embed_once(client,config,key,texts)
-        except HTTPException as error:
-            if not getattr(error,'retryable',False) or not retry_uncertain and not getattr(error,'request_not_sent',False):raise
-            if attempt==3:
-                error.retryable=False
-                error.index_retries_exhausted=True
-                detail=str(error.detail)
-                for phrase in ('。系统未自动重试','，未自动重试','；未重发 HTTP 请求'):
-                    detail=detail.replace(phrase,'')
-                error.detail='嵌入服务在 3 次自动重试后仍失败；'+detail
-                raise
-            await asyncio.sleep((2,5,10)[attempt])
+    async with _image_request_gate(config,has_image):
+        for attempt in range(4):
+            try:return await _embed_once(client,config,key,texts)
+            except HTTPException as error:
+                if not getattr(error,'retryable',False) or not retry_uncertain and not getattr(error,'request_not_sent',False):raise
+                if attempt==3:
+                    error.retryable=False
+                    error.index_retries_exhausted=True
+                    detail=str(error.detail)
+                    for phrase in ('。系统未自动重试','，未自动重试','；未重发 HTTP 请求'):
+                        detail=detail.replace(phrase,'')
+                    error.detail='嵌入服务在 3 次自动重试后仍失败；'+detail
+                    raise
+                await asyncio.sleep((2,5,10)[attempt])
 
 
 async def _embed_once(client,config,key,texts):

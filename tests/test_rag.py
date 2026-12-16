@@ -1025,6 +1025,26 @@ def test_embedding_capability_refresh_preserves_probed_format():
     assert result['multimodal_enabled'] and result['_embedding_image_format']=='image'
 
 
+def test_multimodal_embedding_requests_are_serialized_per_model(monkeypatch):
+    from avatar.models import embedding
+    active=max_active=0
+    async def once(*args):
+        nonlocal active,max_active
+        active+=1;max_active=max(max_active,active)
+        await asyncio.sleep(.03)
+        active-=1
+        return [[1.0]],{}
+    monkeypatch.setattr(embedding,'_embed_once',once)
+    config={'provider':'custom','api_format':'openai','base_url':'https://example.com/v1',
+            'model':'vision-embed','dimensions':1,'multimodal_enabled':True,
+            '_embedding_image_format':'image'}
+    image={'image':'data:image/jpeg;base64,AAAA'}
+    async def check():
+        await asyncio.gather(*(embedding.embed(None,dict(config),'key',[image]) for _ in range(4)))
+    asyncio.run(check())
+    assert max_active==1
+
+
 def test_atomic_original_read_preserves_cursor_and_checks_private_access(provisioned_context, monkeypatch):
     from fastapi import HTTPException
 
