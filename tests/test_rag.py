@@ -927,6 +927,74 @@ def test_embedding_retries_only_transient_failures(monkeypatch):
     assert delays==[2,5,10]
 
 
+def test_multimodal_embedding_uses_content_parts():
+    from fastapi import HTTPException
+    from avatar.models import embedding
+    from avatar.models.client import ModelClient
+    from tests.support import fake_dns
+    import httpx
+    seen=[]
+    def upstream(request):
+        seen.append(__import__('json').loads(request.content))
+        return httpx.Response(200,json={'data':[{'index':0,'embedding':[0.5]}],
+                                        'usage':{'total_tokens':2}})
+    config={'model':'vision-embed','base_url':'https://example.com/v1','dimensions':1,
+            'context_tokens':4096,'multimodal_enabled':True}
+    image={'content':[{'type':'image_url','image_url':{'url':'data:image/jpeg;base64,AAAA'}}]}
+    vectors,usage=asyncio.run(embedding._embed_once(
+        ModelClient(httpx.MockTransport(upstream),resolver=fake_dns),config,'key',[image]))
+    assert vectors==[[0.5]] and usage=={'total_tokens':2}
+    assert seen[0]['input']==[image]
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(embedding._embed_once(
+            ModelClient(httpx.MockTransport(upstream),resolver=fake_dns),config,'key',
+            [{'image':image['content'][0]['image_url']['url']}]))
+    assert error.value.status_code==422 and len(seen)==1
+
+
+def test_direct_image_embedding_input_is_bounded_and_uses_content_parts(tmp_path):
+    from PIL import Image
+    from avatar.files.parsing.images import image_input
+    import base64,random
+    path=tmp_path/'noise.jpg'
+    raw=random.Random(7).randbytes(900*900*3)
+    Image.frombytes('RGB',(900,900),raw).save(path,quality=95)
+    item=image_input(path)
+    assert set(item)=={'content'} and len(item['content'])==1
+    part=item['content'][0]
+    assert part['type']=='image_url'
+    url=part['image_url']['url']
+    assert url.startswith('data:image/jpeg;base64,')
+    assert len(base64.b64decode(url.split(',',1)[1]))<=512*1024
+
+
+def test_cached_embedding_batches_fit_request_body_limit(monkeypatch):
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from avatar.models import artifact_cache
+    database=SimpleNamespace(write=lambda scope:nullcontext(None))
+    cache=artifact_cache.ArtifactCache(database)
+    monkeypatch.setattr(cache,'_read',lambda *args: {})
+    monkeypatch.setattr(cache,'_put_batch',lambda *args,**kwargs: None)
+    monkeypatch.setattr(artifact_cache,'prune',lambda *args: None)
+    owner='cache-owner'
+    inputs=['x'*260_000+str(index) for index in range(4)]
+    seen=[]
+    async def generate(batch):
+        seen.append(list(batch))
+        return [[len(item)] for item in batch]
+    config={'provider':'custom','api_format':'openai','base_url':'http://example.invalid/v1',
+            'model':'embedding','dimensions':1}
+    vectors=asyncio.run(cache.vectors(owner,config,inputs,generate))
+    assert vectors==[[len(item)] for item in inputs]
+    assert [item for batch in seen for item in batch]==inputs
+    for batch in seen:
+        assert len(batch)<=8
+        payload={'model':'x'*160,'input':batch,'encoding_format':'float'}
+        assert len(json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode())<=900*1024
+
+
 def test_atomic_original_read_preserves_cursor_and_checks_private_access(provisioned_context, monkeypatch):
     from fastapi import HTTPException
 

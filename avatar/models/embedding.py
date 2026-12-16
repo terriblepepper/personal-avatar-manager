@@ -18,6 +18,18 @@ from avatar.core.revisions import next_modified_at
 from avatar.core.tokens import estimate
 
 
+MAX_EMBEDDING_IMAGE_URL = 700*1024
+
+
+def _embedding_image_url(item):
+    if not isinstance(item,dict) or set(item)!={'content'}:return None
+    parts=item['content']
+    if not isinstance(parts,list) or len(parts)!=1 or not isinstance(parts[0],dict):return None
+    part=parts[0];image=part.get('image_url')
+    if set(part)!={'type','image_url'} or part.get('type')!='image_url' or not isinstance(image,dict) or set(image)!={'url'}:return None
+    return image.get('url') if isinstance(image.get('url'),str) else None
+
+
 class EmbeddingInput(BaseModel):
     model_config=ConfigDict(extra='forbid',str_strip_whitespace=True)
     provider:Literal['openai','qwen','glm','siliconflow','openrouter','custom']='siliconflow'
@@ -184,8 +196,8 @@ async def _embed_once(client,config,key,texts):
     for item in texts:
         if isinstance(item,str):
             if not item.strip() or estimate(item)+32>embedding_window(config):raise HTTPException(422,'嵌入输入超过配置的上下文窗口，请缩短分片或调整窗口')
-        elif isinstance(item,dict) and set(item)=={'image'} and config.get('multimodal_enabled'):
-            if not isinstance(item['image'],str) or not item['image'].startswith('data:image/') or len(item['image'])>1500000:raise HTTPException(422,'只允许已授权、本地限尺寸的图片嵌入输入')
+        elif (url:=_embedding_image_url(item)) is not None and config.get('multimodal_enabled'):
+            if not url.startswith('data:image/jpeg;base64,') or len(url)>MAX_EMBEDDING_IMAGE_URL:raise HTTPException(422,'只允许已授权、本地限尺寸的 JPEG 图片嵌入输入')
             if embedding_window(config)<4096:raise HTTPException(422,'图片嵌入至少需要 4096 Token 的输入窗口')
         else:raise HTTPException(422,'模型多模态开关未开启或嵌入输入格式不支持')
     url=httpx.URL(config['base_url'].rstrip('/')+'/embeddings')

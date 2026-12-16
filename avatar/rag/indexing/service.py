@@ -28,7 +28,7 @@ from avatar.files.word_pdfs import WORD_SUFFIXES, read_word_pdf
 from avatar.core.config import ROOT
 from avatar.core.performance import measure
 from avatar.rag.invalidation import invalidate, signature
-from avatar.files.parsing.images import image_input, jpeg_bytes
+from avatar.files.parsing.images import image_embedding, image_input, jpeg_bytes
 from avatar.core.db import dump,now
 from avatar.models.embedding import EmbeddingSettings,embed,embedding_window,require_embedding
 from avatar.core.tokens import estimate
@@ -319,7 +319,7 @@ class FileRag:
                 for index, item in enumerate(batch):
                     if direct:
                         rows.append({'page':item['page'], 'text':item['label'], 'modality':'image',
-                                     'input':{'image':'data:image/jpeg;base64,'+base64.b64encode(item['data']).decode()}})
+                                     'input':image_embedding(io.BytesIO(item['data']))})
                         coverage.append('image_direct')
                     if vision:
                         text, mode = descriptions[index]

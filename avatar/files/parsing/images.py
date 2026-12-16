@@ -6,26 +6,33 @@ from PIL import Image,ImageOps,UnidentifiedImageError
 from fastapi import HTTPException
 
 MAX_JPEG_BYTES = 1024**2
+EMBEDDING_IMAGE_BYTES = 512*1024
 
 
 # 职责：统一聊天上传和个人资料图片的视觉编码，限制像素、尺寸和输出体积，剥离原 EXIF。
 # 输入：source 为已完成归属校验的路径或二进制流；动图仅处理首帧。
-# 结果与约束：返回最大 1 MiB JPEG 字节，不修改原件；损坏或过大图片明确返回 415。
-def jpeg_bytes(source):
+# 结果与约束：默认返回最大 1 MiB JPEG，嵌入输入限定 512 KiB；不修改原件，坏图返回 415。
+def jpeg_bytes(source, *, max_bytes=MAX_JPEG_BYTES):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter('error',Image.DecompressionBombWarning)
             with Image.open(source) as image:
                 if image.width*image.height>16000000:raise ValueError()
                 image.seek(0);image=ImageOps.exif_transpose(image).convert('RGB');image.thumbnail((1600,1600))
-                result=io.BytesIO();image.save(result,format='JPEG',quality=85)
-                if result.tell()>MAX_JPEG_BYTES:
-                    image.thumbnail((1024,1024));result=io.BytesIO();image.save(result,format='JPEG',quality=75)
-                if result.tell()>MAX_JPEG_BYTES:raise ValueError()
-                return result.getvalue()
+                for size,quality in ((1600,85),(1024,75),(768,65),(512,55),(320,45)):
+                    image.thumbnail((size,size))
+                    result=io.BytesIO();image.save(result,format='JPEG',quality=quality)
+                    if result.tell()<=max_bytes:return result.getvalue()
+                raise ValueError()
     except (ValueError,OSError,UnidentifiedImageError,Image.DecompressionBombError,Image.DecompressionBombWarning):
         raise HTTPException(415,'图片损坏或超过视觉处理限制，请缩小后重新上传') from None
 
 
+def image_embedding(source, *, max_bytes=EMBEDDING_IMAGE_BYTES):
+    data=jpeg_bytes(source,max_bytes=max_bytes)
+    url='data:image/jpeg;base64,'+base64.b64encode(data).decode()
+    return {'content':[{'type':'image_url','image_url':{'url':url}}]}
+
+
 def image_input(path):
-    return {'image':'data:image/jpeg;base64,'+base64.b64encode(jpeg_bytes(path)).decode()}
+    return image_embedding(path)

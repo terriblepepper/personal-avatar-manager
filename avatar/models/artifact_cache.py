@@ -19,6 +19,22 @@ def fingerprint(value):return hashlib.sha256(dump(value).encode()).hexdigest()
 
 MAX_ITEMS = 4096
 MAX_BYTES = 64 * 1024 * 1024
+EMBEDDING_REQUEST_BYTES = 768 * 1024
+
+
+def _embedding_batches(items):
+    # shortcut: request budget assumes 1 MiB upstream body limit; revisit if provider limit changes.
+    batch=[]
+    for item in items:
+        candidate=[*batch,item]
+        payload={'model':'x'*160,'input':candidate,'encoding_format':'float'}
+        if batch and (len(candidate)>8 or
+                      len(json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode())>EMBEDDING_REQUEST_BYTES):
+            yield batch
+            batch=[item]
+        else:
+            batch=candidate
+    if batch:yield batch
 
 
 _samples = WeakKeyDictionary()
@@ -116,8 +132,7 @@ class ArtifactCache:
                 with self.database.write(AccountScope(user_id)) as db:
                     prune(db, user_id, self.database)
             try:
-                for start in range(0, len(items), 8):
-                    batch = items[start:start+8]
+                for batch in _embedding_batches(items):
                     vectors = await generate([value for _, value in batch])
                     # Finish caching every successful paid result before releasing these input locks.
                     wrote = True
