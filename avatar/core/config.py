@@ -174,6 +174,7 @@ class Settings:
     model_base_urls: dict[str, str] = field(default_factory=lambda: provider_base_urls(config_environment()))
     model_http_allowlist: tuple[str, ...] = field(default_factory=lambda: csv_values(config_value('AVATAR_MODEL_HTTP_ALLOWLIST')))
     model_https_allowlist: tuple[str, ...] = field(default_factory=lambda: csv_values(config_value('AVATAR_MODEL_HTTPS_ALLOWLIST')))
+    model_https_insecure_endpoints: tuple[str, ...] = field(default_factory=lambda: csv_values(config_value('AVATAR_MODEL_HTTPS_INSECURE_ENDPOINTS')))
     sandbox_https_resources: dict[str, str] = field(default_factory=lambda: json.loads(config_value('AVATAR_SANDBOX_HTTPS_RESOURCES', '{}')))
     sandbox_offline: bool = False
     wit_registry_url: str = ''

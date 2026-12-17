@@ -73,6 +73,7 @@ class ApplicationServices:
             model_client = model_client or ModelClient(
                 proxy=settings.model_proxy, resolver=ModelResolver(settings.model_dns_aliases),
                 http_allowlist=settings.model_http_allowlist, https_allowlist=settings.model_https_allowlist,
+                https_insecure_endpoints=settings.model_https_insecure_endpoints,
                 catalog_url=settings.siliconflow_catalog_url)
             operations = OpsRepository(database)
             registration = RegistrationLifecycle(

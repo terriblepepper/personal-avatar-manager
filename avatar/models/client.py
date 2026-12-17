@@ -39,7 +39,8 @@ class ModelClient:
     # 职责：保存模型传输、DNS 解析器和可选代理配置。
     # 输入：transport 可替换网络层，resolver 为异步解析函数，proxy 为显式 HTTP/HTTPS 代理 URL。
     # 结果与约束：非法代理结构抛出 ValueError；默认直接连接，未在构造时发送模型请求。
-    def __init__(self, transport=None, resolver=resolve_public, proxy=None, *, http_allowlist=None, https_allowlist=None, catalog_url=None):
+    def __init__(self, transport=None, resolver=resolve_public, proxy=None, *, http_allowlist=None,
+                 https_allowlist=None, https_insecure_endpoints=(), catalog_url=None):
         if proxy:
             from urllib.parse import urlsplit
             parsed = urlsplit(proxy)
@@ -48,6 +49,7 @@ class ModelClient:
         self.transport, self.resolver, self.proxy = transport, resolver, proxy
         self.http_pool = HttpTransportPool()
         self.allowlists = {'http': model_allowlist('http', http_allowlist), 'https': model_allowlist('https', https_allowlist)}
+        self.https_insecure_endpoints = frozenset(https_insecure_endpoints)
         self.catalog_url = catalog_url
 
     def validate_endpoint(self,url):
@@ -88,7 +90,11 @@ class ModelClient:
         if self.proxy and url.scheme == 'https' and public_only:
             transport = DirectFirstTransport(ips, url.host, self.proxy)
         else:
-            transport = PinnedDirectTransport(ips, url.host)
+            # Only an explicitly named private IP may opt out, never a DNS name resolving to it.
+            host = f'[{url.host}]' if ':' in url.host else url.host
+            insecure = (url.scheme == 'https' and not public_only and ips == [url.host]
+                        and f'{host}:{port}' in self.https_insecure_endpoints)
+            transport = PinnedDirectTransport(ips, url.host, verify=not insecure)
         return tuple(ips), transport
 
     # 职责：在总超时范围内生成完整模型回答。

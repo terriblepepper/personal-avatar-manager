@@ -1,5 +1,6 @@
 """Typed deployment configuration shared by Python and the startup scripts."""
 import json
+import logging
 import os
 from collections import ChainMap
 from functools import lru_cache
@@ -7,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 SOURCE_ROOT = Path(__file__).resolve().parents[2]
@@ -136,8 +137,21 @@ class ModelsConfig(ConfigSection):
     dns_aliases: dict[str, str] = env_field({}, 'AVATAR_MODEL_DNS_ALIASES')
     http_allowlist: list[str] = env_field([], 'AVATAR_MODEL_HTTP_ALLOWLIST')
     https_allowlist: list[str] = env_field([], 'AVATAR_MODEL_HTTPS_ALLOWLIST')
+    https_insecure_endpoints: list[str] = env_field([], 'AVATAR_MODEL_HTTPS_INSECURE_ENDPOINTS')
     siliconflow_catalog_url: str = env_field('https://www.siliconflow.cn/models', 'AVATAR_SILICONFLOW_CATALOG_URL')
     base_urls: ModelBaseUrlsConfig = Field(default_factory=ModelBaseUrlsConfig)
+
+    @field_validator('http_allowlist', 'https_allowlist', 'https_insecure_endpoints', mode='before')
+    @classmethod
+    def allowlist_entries(cls, value, info):
+        entries = value if isinstance(value, list) else [value]
+        valid = []
+        for index, entry in enumerate(entries, 1):
+            if isinstance(entry, str):
+                valid.append(entry)
+            else:
+                logging.getLogger(__name__).warning('models.%s 第 %d 项不是字符串，已忽略', info.field_name, index)
+        return valid
 
 
 class SandboxPoolConfig(ConfigSection):
