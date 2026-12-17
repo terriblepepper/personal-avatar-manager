@@ -193,8 +193,8 @@ class FailoverBackend(NamedTLSBackend):
 
 
 class PinnedDirectTransport(httpx.AsyncHTTPTransport):
-    def __init__(self,ips,hostname):
-        super().__init__(trust_env=False,retries=0)
+    def __init__(self,ips,hostname,*,verify=True):
+        super().__init__(trust_env=False,retries=0,verify=verify)
         self._pool._network_backend=FailoverBackend(ips,hostname)
 
 

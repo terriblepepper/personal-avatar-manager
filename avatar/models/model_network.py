@@ -1,5 +1,6 @@
 """Model endpoint policy and transport compatibility exports."""
 import ipaddress
+import logging
 import re
 from fastapi import HTTPException
 
@@ -27,15 +28,17 @@ def pinned_request_url(url, addresses):
 
 
 def model_allowlist(scheme, raw_rules=None):
-    """HTTPS accepts exact DNS names. HTTP also accepts IP networks."""
+    """Both schemes accept exact hosts and IPs; only HTTP permits network ranges."""
     name = f'AVATAR_MODEL_{scheme.upper()}_ALLOWLIST'
     rules = []
     rules_from_config = config_value(name).split(',') if raw_rules is None else raw_rules
-    for raw in rules_from_config:
-        value = raw.strip().lower()
-        if not value:
-            continue
+    for index, raw in enumerate(rules_from_config, 1):
         try:
+            if not isinstance(raw, str):
+                raise ValueError
+            value = raw.strip().lower()
+            if not value:
+                continue
             target, port = value, None
             if value.startswith('['):
                 target, suffix = value[1:].split(']', 1)
@@ -55,12 +58,11 @@ def model_allowlist(scheme, raw_rules=None):
                 target = target.rstrip('.')
                 if not _HOST.fullmatch(target):
                     raise ValueError from None
-            if scheme == 'https' and not isinstance(target, str):
+            if scheme == 'https' and '/' in value:
                 raise ValueError
             rules.append((target, port))
         except ValueError:
-            allowed = '域名或端口' if scheme == 'https' else '主机、网段或端口'
-            raise ValueError(f'{name} 含无效的{allowed}') from None
+            logging.getLogger(__name__).warning('%s 第 %d 项无效，已忽略', name, index)
     return tuple(rules)
 
 

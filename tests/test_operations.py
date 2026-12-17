@@ -2361,7 +2361,9 @@ visitor: {enabled: true, oidc: {audiences: [test-client]}}
 wit: {registry_url: 'https://reg.example.test', ca_url: 'https://ca.example.test', registry_mtls_url: 'https://mtls.example.test'}
 aip: {web_app_base_domain: avatar.example.test, system: {port: 11000}}
 models:
-  https_allowlist: [model.example.test]
+  http_allowlist: null
+  https_allowlist: [model.example.test, null, 443, {bad: entry}]
+  https_insecure_endpoints: ["192.168.82.7:8081"]
   base_urls: {openai: 'https://api.example.test/v1'}
   siliconflow_catalog_url: 'https://catalog.example.test/models'
 sandbox:
@@ -2384,7 +2386,9 @@ sandbox:
     assert settings.web_app_base_domain == 'avatar.example.test'
     assert settings.siliconflow_catalog_url == 'https://catalog.example.test/models'
     assert catalog()[0]['base_url'] == 'https://api.example.test/v1'
-    assert model_allowlist('https')
+    assert settings.model_http_allowlist == ()
+    assert settings.model_https_insecure_endpoints == ("192.168.82.7:8081",)
+    assert model_allowlist('https') == (('model.example.test', None),)
     assert settings.sandbox_enabled and settings.sandbox_pool_max_warm == 7
     assert configured_resources() == {'sample': 'https://assets.example.test/sample.csv'}
     assert registration_urls('', '', '')['registry_url'] == 'https://reg.example.test'

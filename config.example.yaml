@@ -124,6 +124,8 @@ models:
   http_allowlist: []
   # 私网 HTTPS 模型网关白名单
   https_allowlist: []
+  # 仅已放行的私网 IP:端口可跳过模型证书验证。存在密钥泄露风险，默认留空。
+  https_insecure_endpoints: []
   # 硅基流动公开模型目录 URL
   siliconflow_catalog_url: 'https://www.siliconflow.cn/models'
   base_urls:

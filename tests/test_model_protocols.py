@@ -284,7 +284,7 @@ def test_native_tool_html_response_and_idle_budgets_use_the_same_policy():
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
-def test_model_addresses_require_explicit_private_allowlist(monkeypatch, scheme):
+def test_model_addresses_require_explicit_private_allowlist(monkeypatch, caplog, scheme):
     import socket
     from avatar.models.model_network import ModelResolver, PinnedDirectTransport, pinned_request_url
 
@@ -304,7 +304,29 @@ def test_model_addresses_require_explicit_private_allowlist(monkeypatch, scheme)
         resolver = ModelResolver({"gateway.example": "edge.example"})
         with pytest.raises(HTTPException, match="422"):
             await ModelClient(resolver=resolver).connection(target)
-        rules = ("GATEWAY.example:8081",)
+        shared = ("192.168.82.7:8081", "bad.example:65536", "https://hidden.example/path")
+        client = ModelClient(resolver=resolver, http_allowlist=shared, https_allowlist=shared)
+        ip_url = httpx.URL(f"{scheme}://192.168.82.7:8081/")
+        ip, transport = await client.connection(ip_url)
+        assert ip == "192.168.82.7"
+        await transport.aclose()
+        with pytest.raises(HTTPException, match="422"):
+            await client.connection(ip_url.copy_with(port=8082))
+        assert allowlist in caplog.text and "hidden.example" not in caplog.text
+        if scheme == "https":
+            import ssl
+            client = ModelClient(resolver=resolver, https_allowlist=("192.168.82.7", "gateway.example"),
+                                 https_insecure_endpoints=("192.168.82.7:8081",))
+            for endpoint, mode in ((ip_url, ssl.CERT_NONE), (ip_url.copy_with(port=8082), ssl.CERT_REQUIRED),
+                                   (target, ssl.CERT_REQUIRED)):
+                _, transport = await client.connection(endpoint)
+                try:
+                    assert transport._pool._ssl_context.verify_mode == mode
+                finally:
+                    await transport.aclose()
+            with pytest.raises(HTTPException, match="422"):
+                await ModelClient(https_allowlist=(), https_insecure_endpoints=shared).connection(ip_url)
+        rules = ("GATEWAY.example:8081", "gateway.example")
         if scheme == "http":
             rules += ("192.168.82.0/24:8081", "192.168.82.7")
         for rule in rules:
@@ -325,8 +347,8 @@ def test_model_addresses_require_explicit_private_allowlist(monkeypatch, scheme)
                 await ModelClient(resolver=resolver).connection(target)
         if scheme == "https":
             monkeypatch.setenv(allowlist, "192.168.82.0/24")
-            with pytest.raises(ValueError, match=allowlist):
-                ModelClient()
+            with pytest.raises(HTTPException, match="422"):
+                await ModelClient(resolver=resolver).connection(target)
         monkeypatch.setenv(allowlist, "gateway.example")
         for special in ("127.0.0.1", "169.254.0.1", "0.0.0.0", "224.0.0.1", "::1", "::ffff:127.0.0.1", "100.64.0.1"):
             addresses[:] = ["8.8.8.8", special]
