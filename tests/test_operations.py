@@ -710,6 +710,13 @@ def test_aip_requires_explicit_dedicated_ports(monkeypatch):
     monkeypatch.setenv('AVATAR_SYSTEM_AIP_PUBLIC_URL', 'https://rpc.example.test:10000/aip/rpc')
     fixed = Settings.from_env()
     assert fixed.web_app_base_domain == 'identity.example.test'
+    with monkeypatch.context() as env:
+        env.setenv('AVATAR_SYSTEM_AIP_PORT', '12000')
+        env.setenv('AVATAR_SYSTEM_AIP_PUBLIC_URL', 'https://rpc.example.test:12000/aip/rpc')
+        env.setenv('AVATAR_ENTITY_AIP_PORT', '12001')
+        env.setenv('AVATAR_ENTITY_AIP_PORT_END', '12010')
+        sandbox = Settings(**Settings.sandbox_options())
+        assert (sandbox.system_aip_port, sandbox.entity_aip_port, sandbox.entity_aip_port_end) == (12000, 12001, 12010)
 
     with pytest.raises(ValueError, match='端口'):
         system_aip_endpoint('https://rpc.example.test/aip/rpc')

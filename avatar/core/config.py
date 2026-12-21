@@ -112,7 +112,7 @@ class Settings:
     system_aip_enabled: bool = False
     system_aip_aic: str = ''
     system_aip_bind_address: str = '0.0.0.0'
-    system_aip_port: int = 10000
+    system_aip_port: int = field(default_factory=lambda: int(config_value('AVATAR_SYSTEM_AIP_PORT', '10000')))
     system_aip_public_url: str = field(default_factory=aip_public_url)
     system_atr_enabled: bool = False
     registry_username: str = field(default='', repr=False)
@@ -120,8 +120,8 @@ class Settings:
     system_atr_poll_interval: float = 3600.0
     system_atr_call_timeout: float = 60.0
     entity_aip_enabled: bool = False
-    entity_aip_port: int = 10001
-    entity_aip_port_end: int = 10442
+    entity_aip_port: int = field(default_factory=lambda: int(config_value('AVATAR_ENTITY_AIP_PORT', '10001')))
+    entity_aip_port_end: int = field(default_factory=lambda: int(config_value('AVATAR_ENTITY_AIP_PORT_END', '10442')))
 
     public_visitor_enabled: bool = False
     visitor_oidc_issuer: str = ''
@@ -262,7 +262,6 @@ class Settings:
             system_aip_enabled=flag(get('AVATAR_SYSTEM_AIP_ENABLED', '0')),
             system_aip_aic=get('AVATAR_SYSTEM_AIP_AIC', ''),
             system_aip_bind_address=get('AVATAR_SYSTEM_AIP_HOST', '0.0.0.0'),
-            system_aip_port=int(get('AVATAR_SYSTEM_AIP_PORT', '10000')),
             system_aip_public_url=aip_public_url(),
             system_atr_enabled=flag(get('AVATAR_SYSTEM_ATR_ENABLED', '0')),
             registry_username=get('WIT_REGISTRY_USERNAME', ''),
@@ -270,8 +269,6 @@ class Settings:
             system_atr_poll_interval=max(3600.0, float(get('AVATAR_SYSTEM_ATR_POLL_INTERVAL', '3600'))),
             system_atr_call_timeout=float(get('AVATAR_SYSTEM_ATR_CALL_TIMEOUT', '60')),
             entity_aip_enabled=flag(get('AVATAR_ENTITY_AIP_ENABLED', '0')),
-            entity_aip_port=int(get('AVATAR_ENTITY_AIP_PORT', '10001')),
-            entity_aip_port_end=int(get('AVATAR_ENTITY_AIP_PORT_END', '10442')),
             public_visitor_enabled=flag(get('AVATAR_PUBLIC_VISITOR_ENABLED', '0')),
             visitor_oidc_issuer=get('AVATAR_VISITOR_OIDC_ISSUER', '').rstrip('/'),
             visitor_oidc_audiences=csv_values(get('AVATAR_VISITOR_OIDC_AUDIENCES', '')),
