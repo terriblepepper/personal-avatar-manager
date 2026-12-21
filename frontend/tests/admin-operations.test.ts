@@ -32,7 +32,7 @@ it('shows separate env domains and submits only editable identity fields',async(
   request.mockImplementation(async (path: string, method?: string, body?: unknown) => {
     if (path === '/admin/settings') return method === 'PUT' ? body : {
       settings, mode: 'acps-direct',
-      web_app_base_domain: 'avatars.example.org', aip_endpoint_base_domain: 'rpc.example.org'
+      web_app_base_domain: 'avatars.example.org'
     }
     if (path.endsWith('/registration')) return {enabled: false, phase: 'initial'}
     return {certificate: null, renewal: {}}
@@ -42,8 +42,6 @@ it('shows separate env domains and submits only editable identity fields',async(
   try {
     expect(wrapper.text()).toContain('Web App URL 根域名')
     expect(wrapper.text()).toContain('avatars.example.org')
-    expect(wrapper.text()).toContain('AIP 端点根域名')
-    expect(wrapper.text()).toContain('rpc.example.org')
     expect(wrapper.find('#web-app-root-domain').exists()).toBe(false)
     expect(wrapper.find('[role=radiogroup]').exists()).toBe(false)
     expect(wrapper.findAll('form input')).toHaveLength(4)
@@ -55,25 +53,19 @@ it('shows separate env domains and submits only editable identity fields',async(
   }
 })
 
-it.each([[false,'单端口模式'], [true,'端口复用模式']] as const)(
-  'shows the matching listeners when reuse is %s', async(aip_port_reuse_enabled,label)=>{
+it('shows the fixed port pool for the public host', async()=>{
   request.mockResolvedValue({
     items: [], total: 0, offset: 0, mode: 'acps-direct', entity_registration_enabled: true,
     entity_port_pool: {
-      aip_port_reuse_enabled, domain: 'avatars.example.org', domain_port: 10443, domain_public_port: 443,
-      host: '192.0.2.10', start: 10001, end: 10442, allocated: 4, registered: 3, online: 2
+      host: 'avatars.example.org', start: 10001, end: 10442, allocated: 4, registered: 3, online: 2
     }
   })
   const wrapper = mount(OperationsPanel,{props:{page:'agents'}})
   await flushPromises()
   const card = wrapper.get('.info-card').text()
   expect(card).toContain('个人分身通信入口')
-  expect(card).toContain(label)
   expect(card).toContain('avatars.example.org')
-  if (!aip_port_reuse_enabled) expect(card).toContain('10001–10442')
-  else expect(card).not.toContain('192.0.2.10')
-  if (aip_port_reuse_enabled) expect(card).toContain('10443')
-  else expect(card).not.toContain('10443')
+  expect(card).toContain('10001–10442')
   expect(card).toContain('已分配 4')
   expect(card).toContain('正式身份 3')
   expect(card).toContain('在线监听 2')

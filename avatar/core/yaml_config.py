@@ -97,7 +97,6 @@ class SystemAipConfig(ConfigSection):
     host: str = env_field('0.0.0.0', 'AVATAR_SYSTEM_AIP_HOST')
     port: int = env_field(10000, 'AVATAR_SYSTEM_AIP_PORT')
     public_url: str = env_field("", 'AVATAR_SYSTEM_AIP_PUBLIC_URL')
-    domain_url: str = env_field("", 'AVATAR_SYSTEM_AIP_DOMAIN_URL')
     atr_enabled: bool = env_field(False, 'AVATAR_SYSTEM_ATR_ENABLED')
     atr_poll_interval: float = env_field(3600.0, 'AVATAR_SYSTEM_ATR_POLL_INTERVAL')
     atr_call_timeout: float = env_field(60.0, 'AVATAR_SYSTEM_ATR_CALL_TIMEOUT')
@@ -111,11 +110,6 @@ class EntityAipConfig(ConfigSection):
 
 class AipConfig(ConfigSection):
     web_app_base_domain: str = env_field("", 'AVATAR_WEB_APP_BASE_DOMAIN')
-    endpoint_base_domain: str = env_field("", 'AVATAR_AIP_ENDPOINT_BASE_DOMAIN')
-    port_reuse_enabled: bool = env_field(False, 'AVATAR_AIP_PORT_REUSE_ENABLED')
-    domain_port: int = env_field(10443, 'AVATAR_AIP_DOMAIN_PORT')
-    domain_public_port: int = env_field(443, 'AVATAR_AIP_DOMAIN_PUBLIC_PORT')
-    proxy_protocol: bool = env_field(False, 'AVATAR_AIP_PROXY_PROTOCOL')
     system: SystemAipConfig = Field(default_factory=SystemAipConfig)
     entity: EntityAipConfig = Field(default_factory=EntityAipConfig)
 
@@ -269,10 +263,8 @@ def config_fields(section, prefix=(), *, explicit=True):
             yield path, info.json_schema_extra['env'], value
 
 
-def shell_value(path, value):
+def shell_value(value):
     if isinstance(value, bool):
-        if path == ('aip', 'port_reuse_enabled'):
-            return 'true' if value else 'false'
         return '1' if value else '0'
     if isinstance(value, list):
         return ','.join(value)
@@ -283,7 +275,7 @@ def shell_value(path, value):
 
 @lru_cache(maxsize=8)
 def _yaml_env(path, stamp):
-    return {name: shell_value(keys, value) for keys, name, value in config_fields(load_yaml_config(path))
+    return {name: shell_value(value) for _, name, value in config_fields(load_yaml_config(path))
             if value is not None}
 
 

@@ -89,7 +89,7 @@ def make_candidate(settings, row, config):
     user_id, port = row['user_id'], row['port']
     if config.mode != 'integrated' or document.get('entityUserId') != user_id:
         raise UpgradeError('Only standalone personal identities may be migrated')
-    expected = [personal_endpoint(settings, document.get('webAppUrl'), port)]
+    expected = [personal_endpoint(settings, port)]
     certificate = dict(original['certificate'], altNames=endpoint_alt_names(ep['url'] for ep in expected))
     replacement = {**original, 'endPoints': expected, 'certificate': certificate}
     validate_registration_candidate_acs(replacement)
@@ -97,7 +97,7 @@ def make_candidate(settings, row, config):
 
 
 def plan_ports(settings, connection, rows):
-    if settings.aip_port_reuse_enabled or all(row['port'] is not None for row in rows):
+    if all(row['port'] is not None for row in rows):
         return rows
     start, end, _ = entity_ingress_config(settings)
     reserved = {row['port'] for row in connection.execute('SELECT port FROM avatar_entity_ports')}
@@ -326,7 +326,7 @@ async def roll_over(settings, connection, row, backup):
             if (current['endPoints'] == expected['endPoints']
                     and current['certificate']['altNames'] == expected['certificate']['altNames']):
                 LocalEntityDirectory.load(current_config, old)
-                return 'already matches the registered endpoint priority'
+                return 'already matches the registered endpoint'
     old_root = previous if previous.exists() else paths.root
     old_config = configuration(settings, old_root)
     if identity_json(old_config.paths.acs_path).get('aic') != old:

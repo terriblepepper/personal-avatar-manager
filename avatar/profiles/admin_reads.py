@@ -24,8 +24,7 @@ def settings_view(state):
     rows = state.service.system_settings.settings(keys)
     values = {row['key']: json.loads(row['value']) for row in rows}
     return {'settings': values, 'environment': state.environment, 'mode': getattr(state.service.provider, 'mode', 'demo'),
-            'web_app_base_domain': state.settings.web_app_base_domain,
-            'aip_endpoint_base_domain': state.settings.aip_endpoint_base_domain}
+            'web_app_base_domain': state.settings.web_app_base_domain}
 
 
 def agent_detail(state, user_id):
@@ -62,7 +61,7 @@ def agent_details(state, db, rows):
         agent = state.service.decode_agent(row)
         agent.update(model_config=public_config(apply_capabilities(config,evidence.get(uid,{}))) if config else fallback,
                      attachments=files.get(uid,[]), protocol=state.personal_aip.status(uid,
-                         endpoint_result=(urls.get(uid), errors.get(uid) or pool.get('error'))),
+                         endpoint_result=(urls.get(uid), errors.get(uid))),
                      staged_identity=state.service.identity_registration.staged_entity_metadata(state.settings.data_dir,uid))
         items.append(agent)
     return items

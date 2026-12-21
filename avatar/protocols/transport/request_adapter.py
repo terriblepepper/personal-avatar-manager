@@ -51,7 +51,6 @@ class EntityRoute:
     partner_endpoint: object
     public_endpoint: str
     adapter: 'AipRequestAdapter'
-    require_sni: bool
     domain: str = field(init=False)
     public_port: int = field(init=False)
     base_path: str = field(init=False)
@@ -62,20 +61,13 @@ class EntityRoute:
         base_path = self.partner_endpoint.base_path.rstrip('/')
         if (url.scheme != 'https' or url.path != f'{base_path}/rpc' or url.query or url.fragment):
             raise ValueError('AIP 入口须是已配置 Partner 路径的 HTTPS RPC 端点')
-        if self.require_sni:
-            try:
-                ipaddress.ip_address(host)
-            except ValueError:
-                pass
-            else:
-                raise ValueError('共享 SNI 入口须使用域名')
         object.__setattr__(self, 'domain', host)
         object.__setattr__(self, 'public_port', port)
         object.__setattr__(self, 'base_path', base_path)
 
     def verify(self, entity):
         declared = entity.material.acs['endPoints']
-        if entity.aic != self.aic or not any(endpoint['url'] == self.public_endpoint for endpoint in declared):
+        if entity.aic != self.aic or len(declared) != 1 or declared[0]['url'] != self.public_endpoint:
             raise ValueError('监听端点与已注册身份不符')
 
 
@@ -96,7 +88,7 @@ async def adapt_http_request(scope, binding, peer):
         host, port = parse_authority(hosts[0].decode('ascii'))
     except ValueError:
         raise RequestRejected(400) from None
-    if (host != route.domain or port != route.public_port or (route.require_sni and sni is None)
+    if (host != route.domain or port != route.public_port
             or (sni is not None and sni != host)
             or not scope['path'].startswith(route.base_path + '/')):
         raise RequestRejected(403)

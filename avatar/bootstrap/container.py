@@ -22,7 +22,6 @@ from avatar.rag.stores.repository import rag_queue_depth
 from avatar.protocols.tasks.dialogues import PeerDialogueTasks
 from avatar.protocols.transport.peer import PeerTransport
 from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
-from avatar.protocols.transport.tls_listener import SharedMtlsIngress
 from avatar.runtime.personal_aip import PersonalAipRuntime
 from avatar.runtime.ops_repository import OpsRepository, take_dispatch_batch
 from avatar.runtime.resource_settings import ResourceSettingsService
@@ -78,15 +77,8 @@ def configure(state, settings, provider, run_worker, model_client):
     state.oidc = OidcService(state.database, settings, initialize_profile=ProfileRepository.initial_draft)
     state.identity_migration = IdentityMigrationService(state.database, settings)
 
-    state.aip_ingress = None
-    if settings.aip_port_reuse_enabled and (run_worker and settings.entity_aip_enabled
-                                           or settings.system_aip_enabled and settings.system_aip_shares_domain_port):
-        state.aip_ingress = SharedMtlsIngress(
-            bind_address=settings.system_aip_bind_address, bind_port=settings.aip_domain_bind_port,
-            trusted_proxies=settings.trusted_proxies, proxy_protocol=settings.aip_proxy_protocol,
-        )
     state.system_aip = SystemAipRuntime(settings, state.database, state.chat.model_client, state.service.vault,
-                                        heartbeat=state.amp_heartbeat, ingress=state.aip_ingress)
+                                        heartbeat=state.amp_heartbeat)
     state.system_registration = SystemRegistrationRuntime(settings, state.system_aip)
     state.platform_certificate = PlatformCertificate(state.database, settings)
     state.entity_lifecycle = EntityLifecycleService(
@@ -94,6 +86,6 @@ def configure(state, settings, provider, run_worker, model_client):
     transport = PeerTransport(lambda: state.personal_aip, lambda: state.dialogues)
     state.dialogues = AgentDialogues(state.database, state.chat, transport=transport)
     state.personal_aip = PersonalAipRuntime(
-        settings, state.chat, heartbeat=state.amp_heartbeat, ingress=state.aip_ingress,
+        settings, state.chat, heartbeat=state.amp_heartbeat,
         peer_dialogues=PeerDialogueTasks(state.dialogues, settings), turn_execution=state.chat.turn_execution,
     )

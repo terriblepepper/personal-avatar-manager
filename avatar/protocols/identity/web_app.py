@@ -18,16 +18,19 @@ def web_app_host(url):
         return ''
 
 
-def registry_web_app_url(value):
+def registry_web_app_url(value, base_domain):
     host = web_app_host(value)
-    return f'https://{host}' if host else ''
+    label, _, suffix = host.partition('.')
+    if not base_domain or suffix != base_domain or not DNS_LABEL.fullmatch(label):
+        return ''
+    return f'https://{host}'
 
 
-def resolve_web_app_url(template, name, prefix, reserved, *, endpoint_domain=''):
+def resolve_web_app_url(template, name, prefix, reserved):
     """Return the URL and any field error. None selects automatic generation."""
     if not template:
         return '', '请联系管理员设置根域名'
-    limit = min(63, 252 - max(len(template), len(endpoint_domain)))
+    limit = min(63, 252 - len(template))
     if prefix is not None:
         prefix = prefix.lower()
         if not prefix:

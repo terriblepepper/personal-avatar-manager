@@ -4,7 +4,7 @@ import ssl
 from urllib.parse import urlsplit
 import httpx
 from avatar.core.execution import run_blocking
-from avatar.protocols.identity.system import SYSTEM_ENTITY_ID, system_aip_endpoints, system_identity_paths
+from avatar.protocols.identity.system import SYSTEM_ENTITY_ID, system_aip_endpoint, system_identity_paths
 from avatar.protocols.errors import RegistrationConfigurationError
 from avatar.protocols.identity.document import plain_json, publish_identity_document, registration_candidate
 from avatar.protocols.transport.certificates import CertificateTransport
@@ -29,8 +29,7 @@ def validate_system_registration(settings, config, *, expected_entity_id=SYSTEM_
         raise RegistrationConfigurationError('trusted_ca_invalid') from None
     try:
         candidate = registration_candidate(config)
-        endpoints = (system_aip_endpoints(settings.system_aip_public_url, settings.system_aip_domain_url)
-                     if require_service_san else [])
+        endpoints = [system_aip_endpoint(settings.system_aip_public_url)] if require_service_san else []
     except (ValueError, OSError):
         raise RegistrationConfigurationError('invalid_candidate') from None
     expected_mode = 'integrated' if require_service_san else 'ontology'
@@ -39,7 +38,7 @@ def validate_system_registration(settings, config, *, expected_entity_id=SYSTEM_
     declared = candidate.get('endPoints', [])
     if not require_service_san and declared:
         raise RegistrationConfigurationError('ontology_endpoint_forbidden')
-    if candidate.get('entityUserId') != expected_entity_id or any(endpoint not in declared for endpoint in endpoints):
+    if candidate.get('entityUserId') != expected_entity_id or declared != endpoints:
         raise RegistrationConfigurationError('candidate_endpoint_mismatch')
     sans = candidate.get('certificate', {}).get('altNames', {})
     ips = {ipaddress.ip_address(value) for value in sans.get('ip', [])}

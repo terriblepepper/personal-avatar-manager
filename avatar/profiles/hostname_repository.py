@@ -13,19 +13,17 @@ _TAKEN = StatementSpec('profile.web_app_hostname_taken',
 
 
 class ReservedIdentityHostnames:
-    def __init__(self, db, user_id, *, match_prefix=False):
+    def __init__(self, db, user_id):
         self.db = db
         self.user_id = user_id
-        self.match_prefix = match_prefix
 
     def __contains__(self, hostname):
-        label = hostname.partition('.')[0]
-        return self.db.query_one(_TAKEN, (self.user_id, label if self.match_prefix else hostname))['taken']
+        return self.db.query_one(_TAKEN, (self.user_id, hostname))['taken']
 
 
 def install_hostname_lookup(connection):
     schema = SchemaRegistry.namespace(connection)
-    host_match = sql.SQL("{host}=lower($2) OR (strpos($2,'.')=0 AND split_part({host},'.',1)=lower($2))").format(host=sql.SQL(_HOST))
+    host_match = sql.SQL("{}=lower($2)").format(sql.SQL(_HOST))
     SchemaRegistry.install_objects(connection, sql.SQL("""
         CREATE INDEX IF NOT EXISTS profiles_web_app_hostname ON {}.profiles (({}));
         CREATE INDEX IF NOT EXISTS avatars_web_app_hostname ON {}.avatars (({}))

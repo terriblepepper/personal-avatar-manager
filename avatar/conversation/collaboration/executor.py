@@ -368,7 +368,7 @@ class PeerTurnExecutor:
     # 发言使用发送前选定的通道；ACPS 以真实证书复用 taskId/sessionId，内部通道保持相同会话与权限边界。
     async def turn(self,job):
         transport = self.transport()
-        if transport is None:raise HTTPException(503,'ACPS 分身传输未就绪，请先完成正式证书及共享入口部署')
+        if transport is None:raise HTTPException(503,'ACPS 分身传输未就绪，请先完成正式证书及独立端口部署')
         speaker, peer = await run_blocking(self.prepare_delivery, job)
         result=await transport.exchange(job,peer['user_id'],speaker['user_id'])
         if await run_blocking(self.deliver, job, speaker, peer, result):

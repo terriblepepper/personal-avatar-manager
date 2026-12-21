@@ -67,16 +67,15 @@ def wit_candidate_config(config):
         yield replace(config, paths=replace(config.paths, acs_path=path))
 
 
-def validate_advertised_endpoints(material, endpoints):
+def validate_advertised_endpoint(material, url):
     from wit.acps.identity.certificates import validate_certificate_material
 
-    for endpoint in endpoints:
-        validate_certificate_material(
-            aic=material.aic, client_certificate_pem=material.certificate.encode(),
-            client_private_key_pem=material.private_key.encode(), server_certificate_pem=material.server_certificate.encode(),
-            server_private_key_pem=material.server_private_key.encode(), trust_bundle_pem=material.trust_bundle.encode(),
-            public_endpoint=endpoint['url'],
-        )
+    validate_certificate_material(
+        aic=material.aic, client_certificate_pem=material.certificate.encode(),
+        client_private_key_pem=material.private_key.encode(), server_certificate_pem=material.server_certificate.encode(),
+        server_private_key_pem=material.server_private_key.encode(), trust_bundle_pem=material.trust_bundle.encode(),
+        public_endpoint=url,
+    )
 
 
 class LocalEntityDirectory:
@@ -119,12 +118,12 @@ class LocalEntityDirectory:
                 return row
             client,server=record('client'),record('server')
             endpoints=document.get('endPoints',[])
-            if not endpoints:raise ValueError('正式 ACS 缺少端点')
+            if len(endpoints) != 1:raise ValueError('正式 ACS 必须声明唯一端点')
             endpoint=endpoints[0]['url']
             material=IdentityMaterial(aic=aic,certificate=client['certificate'],private_key=client['private_key'],
                 trust_bundle=client['trust'],acs_fingerprint=fingerprint,
                 server_certificate=server['certificate'],server_private_key=server['private_key'],acs=document)
-            validate_advertised_endpoints(material, endpoints)
+            validate_advertised_endpoint(material, endpoint)
             hostname = urlsplit(endpoint).hostname
             if ':' in hostname:
                 # WIT 3.3 splits Host at the first colon. The actual IPv6 authority stays in the verified ACS.

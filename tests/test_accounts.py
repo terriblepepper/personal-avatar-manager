@@ -472,10 +472,10 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
                    ('{"webAppUrl":"https://lc.old.example.test"}', identity(other)['id']))
     with monkeypatch.context() as changed:
         changed.setattr(service.provider.runner, 'settings',
-                        replace(settings, aip_port_reuse_enabled=True, aip_endpoint_base_domain='rpc.example.test'))
-        shared_preview = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'}).json()['document']
-        assert shared_preview['webAppUrl'] == 'lc-2.avatars.example.test'
-        assert [ep['url'] for ep in shared_preview['endPoints']] == ['https://lc-2.rpc.example.test/aip/rpc']
+                        replace(settings, system_aip_public_url='https://rpc.example.test:10000/aip/rpc'))
+        preview = user.post('/api/me/acs/preview', json={**payload, 'profile_name': '刘畅'}).json()['document']
+        assert preview['webAppUrl'] == 'lc.avatars.example.test'
+        assert [ep['url'] for ep in preview['endPoints']] == [f'https://rpc.example.test:{settings.entity_aip_port}/aip/rpc']
     connect.reset_mock()
     preview = user.post('/api/me/acs/preview', json=payload)
     candidate = preview.json()['document']['endPoints']
@@ -504,22 +504,19 @@ def test_direct_reads_project_ports_and_only_save_reserves(context, monkeypatch)
     assert formal['endPoints'] == draft['acs_document']['endPoints']
     assert [ep['url'] for ep in formal['endPoints']] == [first[0]['url']]
     assert formal['certificate']['altNames'] == {'dns': [], 'ip': ['127.0.0.1']}
-    label = domain.partition('.')[0]
-    for reuse in (False, True):
-        alternate = direct_candidate(
-            replace(settings, aip_port_reuse_enabled=reuse, aip_endpoint_base_domain='rpc.example.test'),
-            uid, {**PROFILE, 'organization': 'Example University'}, draft['acs_input'],
-            database=service.database, web_app_url=domain,
-        )
-        port = '' if reuse else f':{settings.entity_aip_port}'
-        endpoint_host = f'{label}.rpc.example.test'
-        assert alternate['webAppUrl'] == 'https://' + domain
-        assert [ep['url'] for ep in alternate['endPoints']] == [f'https://{endpoint_host}{port}/aip/rpc']
-        assert alternate['certificate']['altNames'] == {'dns': [endpoint_host], 'ip': []}
+    alternate = direct_candidate(
+        replace(settings, system_aip_public_url='https://rpc.example.test:10000/aip/rpc'),
+        uid, {**PROFILE, 'organization': 'Example University'}, draft['acs_input'],
+        database=service.database, web_app_url=domain,
+    )
+    assert alternate['webAppUrl'] == 'https://' + domain
+    assert [ep['url'] for ep in alternate['endPoints']] == [f'https://rpc.example.test:{settings.entity_aip_port}/aip/rpc']
+    assert alternate['certificate']['altNames'] == {'dns': ['rpc.example.test'], 'ip': []}
     from avatar.contracts.registration import RegistrationFailure
-    with pytest.raises(RegistrationFailure, match='根域名'):
-        direct_candidate(settings, uid, {**PROFILE, 'organization': 'Example University'},
-                         draft['acs_input'], database=service.database)
+    for invalid_url in ('', 'https://lc.unrelated.example.test', 'a.b.avatars.example.test'):
+        with pytest.raises(RegistrationFailure, match='根域名'):
+            direct_candidate(settings, uid, {**PROFILE, 'organization': 'Example University'},
+                             draft['acs_input'], database=service.database, web_app_url=invalid_url)
     read = Mock(wraps=service.database.read)
     write = Mock(wraps=service.database.write)
     monkeypatch.setattr(service.database, 'read', read)
@@ -837,7 +834,7 @@ def test_admin_page_budgets_and_detail(context, monkeypatch):
     assert overview.json()['counts']['agents'] == 12
     settings, config = read('settings')
     assert set(settings.json()) == {
-        'settings', 'environment', 'mode', 'web_app_base_domain', 'aip_endpoint_base_domain',
+        'settings', 'environment', 'mode', 'web_app_base_domain',
     }
     assert 'unrelated' not in settings.json()['settings']
     assert len(config) <= 4 and all('avatars' not in s for s in config)
@@ -923,14 +920,13 @@ def test_review_badge_tracks_transaction_and_session(context):
     assert fields.status_code == 200 and fields.json()
 
     settings = {'public_url': 'https://avatar.example'}
-    fields = {'web_app_url_template', 'web_app_base_domain', 'aip_endpoint_base_domain', 'aip_port_reuse_enabled', 'aip_mode'}
+    fields = {'web_app_url_template', 'web_app_base_domain', 'aip_mode'}
     for field in fields:
         assert admin.put('/api/admin/settings', json={**settings, field: 'example.test'}).status_code == 422
     assert user.put('/api/admin/settings', json=settings).status_code == 403
     assert admin.put('/api/admin/settings', json=settings).status_code == 200
     platform = admin.get('/api/admin/settings').json()
     assert platform['web_app_base_domain'] == app.state.settings.web_app_base_domain
-    assert platform['aip_endpoint_base_domain'] == app.state.settings.aip_endpoint_base_domain
     assert not fields & platform['settings'].keys()
     assert platform['settings']['public_url'] == settings['public_url']
 

@@ -32,13 +32,13 @@ class PeerAcpsTransport:
         return self._runtime() if callable(self._runtime) else self._runtime
 
     def ready(self,left,right):
-        """只检查真实共享入口是否已装载双方身份；不以 Demo AIC 或磁盘文件冒充上线。"""
+        """只检查双方的独立监听是否就绪；不以 Demo AIC 或磁盘文件冒充上线。"""
         return all((instance := self.runtime.instances.get(uid)) and instance[2] and instance[2].serving for uid in (left,right))
 
     async def send(self,job,leader_id,partner_id,operation,command_id):
         local=self.runtime.instances.get(leader_id);remote=self.runtime.instances.get(partner_id)
         if not self.ready(leader_id,partner_id):
-            raise PeerEndpointUnavailable('分身 ACPS 证书或共享入口尚未就绪，尚未发出本轮调用')
+            raise PeerEndpointUnavailable('分身 ACPS 证书或监听端口尚未就绪，尚未发出本轮调用')
         try:
             entity=await self.runtime.directories[leader_id].select(local[0])
         except CertificateStatusRateLimited:

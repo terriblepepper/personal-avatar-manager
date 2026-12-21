@@ -16,15 +16,9 @@ visitor:
     audiences: [example-town-client]
 aip:
   web_app_base_domain: avatars.example.org
-  endpoint_base_domain: ""
-  port_reuse_enabled: false
-  domain_port: 10443
-  domain_public_port: 443
-  proxy_protocol: false
   system:
     port: 10000
     public_url: https://192.0.2.10:10000/aip/rpc
-    domain_url: ""
   entity:
     aip_enabled: true
     port_start: 10001

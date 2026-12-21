@@ -20,11 +20,6 @@ interface Agent {
 }
 interface Job {id:string;status:string;action?:string;error?:string}
 interface EntityPortPool {
-  aip_port_reuse_enabled?: boolean
-  domain?: string
-  domain_port?: number
-  domain_public_port?: number
-  error?: string
   host?: string
   start?: number
   end?: number
@@ -36,7 +31,6 @@ interface AgentPage {items:Agent[];total:number;offset:number;mode?:string;entit
 const confirmAction = useConfirmation()
 const props=defineProps<{page:string}>(), data=ref<AgentPage|null>(null), agentDetail=ref<Agent|null>(null), busy=ref(false)
 const portPool = computed(() => data.value?.entity_port_pool)
-const portsShared = computed(() => portPool.value?.aip_port_reuse_enabled ?? false)
 const processing=ref(''), feedback=ref<Record<string,string>>({}), checks=ref<Record<string,Health & {aic:string}>>({})
 const search=ref(''), offset=ref(0), detailTitle=ref(''), detailError=ref('')
 let listSequence=0, detailSequence=0, disposed=false
@@ -128,15 +122,8 @@ onBeforeUnmount(()=>{disposed=true;listSequence++;detailSequence++})
   <p v-if="data" class="notice">{{ data.mode==='acps-direct'?'新分身按独立实体申请，经平台与 Registry 审核、证书核验后上线。':'当前使用本地演示注册器，Demo 身份和证书仅用于流程演示。' }}</p>
   <section v-if="data?.entity_registration_enabled && portPool" class="card info-card">
     <h2>个人分身通信入口</h2>
-    <p v-if="portPool.error" role="alert">{{ portPool.error }}</p>
-    <template v-else>
-      <p class="info-value">
-        {{ portsShared ? '端口复用模式' : '单端口模式' }} · 端点根域名 {{ portPool.domain || '未配置' }}
-        <template v-if="portsShared"> · 共享监听端口 {{ portPool.domain_port }} · 对外端口 {{ portPool.domain_public_port }}</template>
-        <template v-if="!portsShared && portPool.host"> · {{ portPool.host }} · 固定端口 {{ portPool.start }}–{{ portPool.end }}</template>
-      </p>
-      <p class="info-value">已分配 {{ portPool.allocated ?? 0 }} · 正式身份 {{ portPool.registered ?? 0 }} · 在线监听 {{ portPool.online ?? 0 }}</p>
-    </template>
+    <p class="info-value">{{ portPool.host }} · 固定端口 {{ portPool.start }}–{{ portPool.end }}</p>
+    <p class="info-value">已分配 {{ portPool.allocated ?? 0 }} · 正式身份 {{ portPool.registered ?? 0 }} · 在线监听 {{ portPool.online ?? 0 }}</p>
   </section>
   <section class="card">
     <div class="cardhead"><h2>分身管理</h2><button type="button" class="button small" :disabled="busy" @click="load">刷新</button></div>

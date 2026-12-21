@@ -30,7 +30,7 @@ from avatar.files.conversation.peer import PeerResources
 
 
 
-# 调度与生成分离；共享入口就绪走 Partner，否则使用用户授权的同平台内部传输，通道在发起前确定。
+# 调度与生成分离；双方监听就绪走 Partner，否则使用用户授权的同平台内部传输，通道在发起前确定。
 class AgentDialogues:
     def __init__(self,database,chat,transport=None):
         self.database,self.chat,self.transport=database,chat,transport

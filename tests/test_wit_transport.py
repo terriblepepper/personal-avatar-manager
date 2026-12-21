@@ -64,7 +64,7 @@ def key_pem(key):
 
 
 class Identity:
-    def __init__(self, paths, aic, ca, user_id, *, port=None, domain=None, domain_port=None, host='127.0.0.1', web_app_domain=None):
+    def __init__(self, paths, aic, ca, user_id, *, port=None, domain=None, host='127.0.0.1', web_app_domain=None):
         self.paths, self.aic, self.ca = paths, aic, ca
         self.domain, self.host = domain, host
         if port is None:
@@ -73,22 +73,16 @@ class Identity:
                 sock.bind((host, 0))
                 port = sock.getsockname()[1]
         self.port = port
-        authority = f'[{host}]' if ':' in host else host
+        authority = domain or (f'[{host}]' if ':' in host else host)
         self.url = f'https://{authority}:{port}/aip/rpc'
-        self.domain_url = f'https://{domain}:{domain_port}/aip/rpc' if domain else None
         if user_id == SYSTEM_ENTITY_ID:
-            candidate = build_system_acs('https://127.0.0.1', self.url, self.domain_url) if domain else build_system_acs('https://127.0.0.1', self.url)
+            candidate = build_system_acs('https://127.0.0.1', self.url)
         else:
             ontology = dict(build_avatar_ontology_acs('https://example.test'), aic=new_aic(0), active=True)
             candidate = build_entity_candidate(ontology, user_id, {}, system_aip_endpoint(self.url),
                 {'keycloakIssuer':'https://issuer.example.test', 'keycloakSubject':user_id})
-            if domain:
-                candidate['endPoints'].insert(0, system_aip_endpoint(self.domain_url))
-                candidate['certificate']['altNames'] = {'dns': [domain], 'ip': [host]}
-                candidate['webAppUrl'] = f'https://{web_app_domain or domain}'
-                if web_app_domain:
-                    candidate['endPoints'] = candidate['endPoints'][:1]
-                    candidate['certificate']['altNames']['ip'] = []
+            if web_app_domain:
+                candidate['webAppUrl'] = f'https://{web_app_domain}'
         document = dict(candidate, aic=aic, active=True, lastModifiedTime=datetime.now(UTC).isoformat())
         paths.certificates.mkdir(mode=0o700, parents=True)
         (paths.certificates / '.atr.lock').touch(mode=0o600)
@@ -120,20 +114,19 @@ class Identity:
         return self.state['certificates'][0]['certificate']
 
 
-def test_registered_acs_requires_san_for_every_endpoint(tmp_path):
+def test_registered_acs_requires_san_for_endpoint(tmp_path):
     from avatar.protocols.identity.atr_config import read_atr_config
     from avatar.protocols.identity.document import LocalEntityDirectory
     from wit.acps.identity.certificates import CertificateValidationError
 
     identity = Identity(system_identity_paths(tmp_path), new_aic(1), issue('Test CA'), SYSTEM_ENTITY_ID)
-    domain = 'https://aip.example.test/aip/rpc'
-    candidate = build_system_acs('https://platform.example.test', identity.url, domain)
-    assert [ep['url'] for ep in candidate['endPoints']] == [identity.url, domain]
+    domain = f'https://aip.example.test:{identity.port}/aip/rpc'
+    candidate = build_system_acs('https://platform.example.test', domain)
+    assert candidate['webAppUrl'] == 'https://platform.example.test'
+    assert [ep['url'] for ep in candidate['endPoints']] == [domain]
     assert candidate['certificate']['altNames'] == {
-        'dns': ['aip.example.test', 'platform.example.test'], 'ip': ['127.0.0.1'],
+        'dns': ['aip.example.test', 'platform.example.test'], 'ip': [],
     }
-    # Leave the working IP endpoint first to ensure a missing SAN on the second one is caught.
-    candidate['endPoints'].reverse()
     state = identity.state
     document = dict(state['final_acs'], endPoints=candidate['endPoints'], certificate=candidate['certificate'])
     fingerprint = hashlib.sha256(json.dumps(candidate, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
@@ -330,7 +323,7 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
     config = json.loads(system.paths.registration.read_text())
     system.paths.registration.write_text(json.dumps({**config, 'ca_cert_path': ca_file.name}))
     personal = Identity(entity_identity_paths(data, uid), new_aic(2), ca, uid)
-    settings = replace(app.state.settings, system_atr_enabled=True, system_aip_public_url=system.url,
+    settings = replace(app.state.settings, system_atr_enabled=True, system_aip_public_url=system.url, system_aip_port=system.port,
                        system_aip_aic=system.aic, registry_username='fixture-registry',
                        registry_password='fixture-registry-password', entity_aip_enabled=True)
     registration = SystemRegistrationRuntime(settings, app.state.system_aip)
@@ -435,28 +428,29 @@ def test_admin_identity_requests_advance_registration_and_renewal(context, monke
     asyncio.run(check())
 
 
-def add_personal_identity(db, identity, owner, *, reserve=True):
+def add_personal_identity(db, identity, owner):
     db.execute("INSERT INTO users(id,username,password,role,created_at) VALUES(?,?,'unused','user',now())", (owner, owner))
     db.execute("""INSERT INTO avatars(user_id,aic,certificate,profile,last_modified_at,created_at,updated_at)
                   VALUES(?,?,'{}','{}',now(),now(),now())""", (owner, identity.aic))
     db.execute("""INSERT INTO account_oidc_identities(issuer,subject,user_id,username)
                   VALUES('https://issuer.example.test',?,?,?)""", (owner, owner, owner))
-    if reserve:
-        db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
+    db.execute("INSERT INTO avatar_entity_ports(user_id,port) VALUES(?,?)", (owner, identity.port))
 
 
-def test_domain_runtime_rejects_legacy_personal_identity(tmp_path):
+def test_runtime_rejects_extra_personal_endpoint(tmp_path):
     from avatar.protocols.errors import RegistrationFailure
 
     identity = Identity(entity_identity_paths(tmp_path, 'owner'), new_aic(9), issue('Fixture CA'), 'owner')
     settings = Settings(data_dir=tmp_path, entity_aip_enabled=True, entity_aip_port=identity.port,
-                        entity_aip_port_end=identity.port, aip_port_reuse_enabled=True,
-                        aip_endpoint_base_domain='aip.example.test')
+                        entity_aip_port_end=identity.port)
+    document = json.loads(identity.paths.acs.read_text())
+    document['endPoints'].append(system_aip_endpoint('https://old.example.test:10443/aip/rpc'))
+    identity.paths.acs.write_text(json.dumps(document))
     runtime = PersonalAipRuntime.__new__(PersonalAipRuntime)
     runtime.settings = settings
     runtime.endpoint_repository = SimpleNamespace(reserved_identity=lambda *_: (identity.port, True))
 
-    with pytest.raises(RegistrationFailure, match='Web App URL 前缀'):
+    with pytest.raises(RegistrationFailure, match='配置端点不一致'):
         runtime._materials({'user_id': 'owner', 'aic': identity.aic})
 
 
@@ -572,10 +566,8 @@ def test_personal_mtls_access_health_and_identity_reload(tmp_path, pg_database, 
     asyncio.run(check())
 
 
-@pytest.mark.parametrize(('reuse', 'system_shared'), ((False, False), (True, True), (True, False)))
-def test_single_endpoint_personal_tls_topology(tmp_path, pg_database, monkeypatch, reuse, system_shared):
+def test_single_endpoint_personal_tls_topology(tmp_path, pg_database, monkeypatch):
     from contextlib import ExitStack
-    from avatar.protocols.transport.tls_listener import SharedMtlsIngress
 
     from avatar.protocols.transport.access import LoggedDirectPartnerComponent
 
@@ -590,16 +582,15 @@ def test_single_endpoint_personal_tls_topology(tmp_path, pg_database, monkeypatc
 
     with ExitStack() as sockets:
         ports = []
-        for _ in range(4):
+        for _ in range(3):
             reservation = sockets.enter_context(socket.socket())
             reservation.bind(('127.0.0.1', 0))
             ports.append(reservation.getsockname()[1])
-        shared, first, second, independent = sorted(ports)
-    system_port = shared if system_shared else independent
+        system_port, first, second = sorted(ports)
     ca = issue('AIP domain topology CA')
     system, owner, other = [
         Identity(paths, new_aic(number), ca, user_id, port=port,
-                 domain=f'{label}.aip.example.test', domain_port=shared if reuse and label != 'system' else port,
+                 domain='aip.example.test',
                  web_app_domain=f'{label}.identity.example.test' if label != 'system' else None)
         for paths, number, user_id, port, label in (
             (system_identity_paths(tmp_path), 40, SYSTEM_ENTITY_ID, system_port, 'system'),
@@ -615,37 +606,29 @@ def test_single_endpoint_personal_tls_topology(tmp_path, pg_database, monkeypatc
         return lookup('127.0.0.1' if name in domains else host, *args, **kwargs)
 
     monkeypatch.setattr(socket, 'getaddrinfo', local_lookup)
-    settings = Settings(data_dir=tmp_path, aip_port_reuse_enabled=reuse, aip_domain_bind_port=shared,
-                        aip_endpoint_base_domain='aip.example.test', web_app_base_domain='identity.example.test',
-                        aip_domain_public_port=shared, entity_aip_enabled=True,
+    settings = Settings(data_dir=tmp_path, web_app_base_domain='identity.example.test', entity_aip_enabled=True,
                         entity_aip_port=first, entity_aip_port_end=second,
                         system_aip_enabled=True, system_aip_aic=system.aic, system_aip_bind_address='127.0.0.1',
-                        system_aip_port=system_port, system_aip_public_url=system.url, system_aip_domain_url=system.domain_url)
+                        system_aip_port=system_port, system_aip_public_url=system.url)
     chat = SimpleNamespace(service=SimpleNamespace(database=pg_database, attachments=SimpleNamespace(directory=tmp_path)))
-    ingress = SharedMtlsIngress(bind_address='127.0.0.1', bind_port=shared) if reuse else None
-    personal = PersonalAipRuntime(settings, chat, ingress=ingress)
-    platform = SystemAipRuntime(settings, pg_database, ingress=ingress)
+    personal = PersonalAipRuntime(settings, chat)
+    platform = SystemAipRuntime(settings, pg_database)
     with pg_database.connect(write=True) as db:
-        add_personal_identity(db, owner, 'owner', reserve=not reuse)
-        add_personal_identity(db, other, 'other', reserve=not reuse)
+        add_personal_identity(db, owner, 'owner')
+        add_personal_identity(db, other, 'other')
 
     async def check():
-        if ingress is not None:
-            await ingress.start()
         try:
             await platform.start()
             await personal.sync()
             assert set(personal.instances) == {'owner', 'other'}, personal.failure_reasons
-            assert set(platform.status()['endpoints']) == ({'domain'} if reuse else {'ip_port'})
-            personal_channel = 'shared' if reuse else 'fixed'
+            assert platform.status()['endpoint'] == system.url
             for identity, label in ((owner, 'owner'), (other, 'other')):
                 result = await personal.health(label)
-                assert result['ok'] and set(result['endpoints']) == {personal_channel}, result
-                assert personal.status(label)['endpoint'] == identity.domain_url
-            for url in platform.status()['endpoints'].values():
-                target = SimpleNamespace(aic=system.aic, ca=ca, url=url)
-                result = await rpc(system, target, command(system, system, 'unknown-' + uuid4().hex, 'get'))
-                assert result['error']['code'] == -32001, result
+                assert result['ok'] and result['endpoint'] == identity.url, result
+                assert personal.status(label)['endpoint'] == identity.url
+            result = await rpc(system, system, command(system, system, 'unknown-' + uuid4().hex, 'get'))
+            assert result['error']['code'] == -32001, result
 
             assert delivered == [owner.aic, other.aic, system.aic]
 
@@ -659,8 +642,6 @@ def test_single_endpoint_personal_tls_topology(tmp_path, pg_database, monkeypatc
         finally:
             await personal.stop()
             await platform.stop()
-            if ingress is not None:
-                await ingress.stop()
 
     asyncio.run(check())
 
