@@ -80,15 +80,14 @@ def test_runtime_environment_reads_package_versions_and_manual_resources(monkeyp
     versions = {'wit': '8.7.6', 'acps-sdk': '5.4.3'}
     monkeypatch.setattr(metadata, 'version', lambda name: versions[name])
     settings = config.Settings(provider='acps-direct', web_app_base_domain='id.example.test', oidc_public_url='https://platform.test',
-                               system_aip_enabled=True, system_aip_public_url='https://system.test/aip/rpc',
+                               system_aip_enabled=True, system_aip_public_url='https://system.test:10000/aip/rpc',
                                entity_aip_enabled=True, entity_aip_port=12001, entity_aip_port_end=12010)
     environment = config.runtime_environment(settings, SimpleNamespace(mode='acps-direct'))
     assert environment == {
         'registration_adapter': 'SimpleNamespace', 'registration_mode': 'acps-direct',
         'communication': [{'name': 'Web', 'value': 'https://platform.test'},
-                          {'name': '系统 mTLS AIP', 'value': 'https://system.test/aip/rpc'},
-                          {'name': '个人分身 mTLS AIP', 'value': '12001-12010', 'aip_port_reuse_enabled': False,
-                           'aip_domain_port': 10443, 'aip_domain_public_port': 443,
+                          {'name': '系统 mTLS AIP', 'value': 'https://system.test:10000/aip/rpc'},
+                          {'name': '个人分身 mTLS AIP', 'value': '12001-12010',
                            'entity_aip_port': 12001, 'entity_aip_port_end': 12010}],
         'sandbox': {'backend': 'Docker', 'enabled': False},
         'framework_versions': versions, 'manual_path': str(manual.resolve()),
@@ -699,42 +698,32 @@ def test_amp_configuration_uses_platform_kafka_or_override(monkeypatch):
     assert configured.amp_heartbeat_kafka_brokers == ('monitor.test:9092', 'backup.test:9093')
 
 
-def test_aip_port_reuse_requires_endpoint_domain_and_is_frozen(monkeypatch):
+def test_aip_requires_explicit_dedicated_ports(monkeypatch):
+    from avatar.protocols.identity.system import system_aip_endpoint
     from avatar.core.config import Settings
 
     monkeypatch.setenv('DATABASE_URL', 'postgresql:///avatar_test')
     monkeypatch.setenv('AVATAR_PROVIDER', 'acps-direct')
     monkeypatch.setenv('AVATAR_WEB_APP_BASE_DOMAIN', 'Identity.Example.Test')
-    monkeypatch.delenv('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', raising=False)
-    monkeypatch.setenv('AVATAR_AIP_PORT_REUSE_ENABLED', 'false')
     monkeypatch.setenv('AVATAR_ENTITY_AIP_PORT_END', '10442')
     monkeypatch.setenv('AVATAR_PORT', '18080')
-    monkeypatch.setenv('AVATAR_AIP_DOMAIN_PORT', '10443')
-    monkeypatch.setenv('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '11443')
+    monkeypatch.setenv('AVATAR_SYSTEM_AIP_PUBLIC_URL', 'https://rpc.example.test:10000/aip/rpc')
     fixed = Settings.from_env()
-    assert not fixed.aip_port_reuse_enabled and fixed.aip_endpoint_base_domain == ''
     assert fixed.web_app_base_domain == 'identity.example.test'
 
-    monkeypatch.setenv('AVATAR_AIP_PORT_REUSE_ENABLED', 'true')
-    with pytest.raises(ValueError, match='AVATAR_AIP_ENDPOINT_BASE_DOMAIN'):
-        Settings.from_env()
-    monkeypatch.setenv('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', 'rpc.example.test')
-    reusable = Settings.from_env()
-    assert reusable.aip_port_reuse_enabled
-    assert reusable.aip_endpoint_base_domain == 'rpc.example.test'
-    assert (reusable.aip_domain_bind_port, reusable.aip_domain_public_port) == (10443, 11443)
-
+    with pytest.raises(ValueError, match='端口'):
+        system_aip_endpoint('https://rpc.example.test/aip/rpc')
     for name, value in (
-        ('AVATAR_AIP_PORT_REUSE_ENABLED', 'dual'),
         ('AVATAR_WEB_APP_BASE_DOMAIN', ''),
-        ('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', 'https://rpc.example.test'),
-        ('AVATAR_AIP_DOMAIN_PORT', '10001'),
-        ('AVATAR_AIP_DOMAIN_PORT', '443'),
-        ('AVATAR_AIP_DOMAIN_PORT', '18080'),
-        ('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '0'),
+        ('AVATAR_SYSTEM_AIP_PORT', '10001'),
+        ('AVATAR_SYSTEM_AIP_PORT', '18080'),
+        ('AVATAR_ENTITY_AIP_PORT_END', '18080'),
+        ('AVATAR_SYSTEM_AIP_PUBLIC_URL', 'https://rpc.example.test:10003/aip/rpc'),
     ):
-        with monkeypatch.context() as env, pytest.raises(ValueError, match=name):
+        with monkeypatch.context() as env, pytest.raises(ValueError, match='AVATAR_'):
             env.setenv(name, value)
+            if name == 'AVATAR_SYSTEM_AIP_PORT':
+                env.setenv('AVATAR_SYSTEM_AIP_PUBLIC_URL', f'https://rpc.example.test:{value}/aip/rpc')
             Settings.from_env()
 
 
@@ -857,7 +846,7 @@ def test_system_aip_partial_start_releases_agent(tmp_path,monkeypatch,failure):
     from avatar.runtime import system_aip as module
     from avatar.runtime.system_registration import SystemRegistrationRuntime
 
-    url='https://system.test/aip/rpc'
+    url='https://system.test:10000/aip/rpc'
     settings=Settings(data_dir=tmp_path,system_aip_enabled=True,system_aip_public_url=url,system_aip_aic='system')
     acs=tmp_path/'candidate.json'
     acs.write_text(json.dumps({'entityUserId':module.SYSTEM_ENTITY_ID,'endPoints':[module.system_aip_endpoint(url)]}))
@@ -2327,7 +2316,7 @@ def test_yaml_config_rejects_unknown_keys_secrets_and_missing_explicit_file(tmp_
         load_yaml_config()
     for body, message in (
         ('- invalid', '键值映射'),
-        ('aip: {domain_por: 443}', 'domain_por'),
+        ('aip: {unexpected: 443}', 'unexpected'),
         ('oidc: {client_secret: do-not-print}', '凭据与数据库 DSN'),
         ('app: {trusted_proxies: [1]}', 'trusted_proxies'),
     ):

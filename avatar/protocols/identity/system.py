@@ -9,10 +9,9 @@ from wit.acps.identity.acs import (
     validate_registration_candidate_acs,
     validate_registry_acs,
 )
-from avatar.core.config import aip_public_url, application_version, public_url
+from avatar.core.config import aip_public_url, application_version, parse_aip_url, public_url
 from avatar.core.yaml_config import config_environment
 from avatar.protocols.identity.acs import AcsInput, AcsProviderInput, AcsSkillInput, build_acs, endpoint_alt_names
-from avatar.protocols.transport.endpoints import classify_endpoint_mode, ordered_entity_endpoints
 
 SYSTEM_ENTITY_ID = "personal-avatar-manager-system"
 
@@ -41,34 +40,8 @@ def registration_urls(registry_url, ca_url, mtls_url, *, settings=None):
 # 输入：url 为运维确认的 HTTPS 地址，路径固定 /aip/rpc，不接受凭据或查询参数。
 # 结果与约束：仅声明 JSONRPC 和 mTLS；不虚构 AMQP、流式或通知端点，监听启用另由证书就绪状态决定。
 def system_aip_endpoint(url):
-    parsed = urlsplit(url)
-    if (
-        parsed.scheme != "https"
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or parsed.path != "/aip/rpc"
-        or any(ord(char) <= 32 for char in url)
-    ):
-        raise ValueError(
-            "系统 AIP 地址必须为 HTTPS，路径为 /aip/rpc，且不带凭据、查询参数或 fragment"
-        )
-    if parsed.port is not None and not 1 <= parsed.port <= 65535:
-        raise ValueError("系统 AIP 端口无效")
+    parse_aip_url(url)
     return {"url": url, "transport": "JSONRPC", "security": [{"mtls": []}]}
-
-
-def system_aip_endpoints(aip_url, aip_domain_url=None):
-    endpoint = system_aip_endpoint(aip_url)
-    if not aip_domain_url:
-        return [endpoint]
-    domain = system_aip_endpoint(aip_domain_url)
-    if (classify_endpoint_mode(aip_domain_url) != 'domain'
-            or classify_endpoint_mode(aip_url) != 'ip_port'):
-        raise ValueError('系统 AIP 双端点需要分别配置域名和 IP 地址')
-    return ordered_entity_endpoints(endpoint, domain)
 
 
 # 职责：集中表达一个服务或本体的持久身份文件路径。
@@ -100,7 +73,7 @@ def system_identity_paths(data_dir):
 # 职责：生成管理系统唯一服务身份的完整 ACS 注册候选。
 # 输入：base_url 为 Web 根地址，aip_url 为独立 mTLS RPC 地址，不读取个人档案或登录信息。
 # 结果与约束：候选保留空 AIC 和 active=false，提前声明 RPC 端点；以普通服务注册，不派生第二个管理身份。
-def build_system_acs(base_url=None, aip_url=None, aip_domain_url=None):
+def build_system_acs(base_url=None, aip_url=None):
     base_url = (base_url or public_url()).rstrip("/")
     content = AcsInput(
         name="镜像 · 个人分身智能体管理系统",
@@ -151,6 +124,7 @@ def build_system_acs(base_url=None, aip_url=None, aip_domain_url=None):
         content,
         SYSTEM_ENTITY_ID,
         base_url,
+        web_app_url=base_url,
         modified=REGISTRATION_CANDIDATE_LAST_MODIFIED_TIME,
     )
     document["entityMeta"].update(
@@ -158,9 +132,9 @@ def build_system_acs(base_url=None, aip_url=None, aip_domain_url=None):
         serviceMode="personal-avatar-management",
         aipRole="partner",
     )
-    endpoints = system_aip_endpoints(aip_url or aip_public_url(), aip_domain_url)
-    document["endPoints"] = endpoints
-    document["certificate"]["altNames"] = endpoint_alt_names([ep['url'] for ep in endpoints] + [base_url])
+    endpoint = system_aip_endpoint(aip_url or aip_public_url())
+    document["endPoints"] = [endpoint]
+    document["certificate"]["altNames"] = endpoint_alt_names([endpoint['url'], base_url])
     validate_registration_candidate_acs(document)
     return document
 
@@ -206,14 +180,13 @@ def initialize_system_identity(
     ca_url=None,
     aip_url=None,
     mtls_url=None,
-    aip_domain_url=None,
 ):
     data_dir = Path(data_dir)
     paths = system_identity_paths(data_dir)
     for directory in (data_dir, paths.root, paths.certificates, paths.ca_bundle.parent):
         private_directory(directory)
     urls = {} if paths.registration.exists() else registration_urls(registry_url, ca_url, mtls_url)
-    candidate = create_identity_json(paths.acs, build_system_acs(base_url, aip_url, aip_domain_url))
+    candidate = create_identity_json(paths.acs, build_system_acs(base_url, aip_url))
     if candidate.get("entityUserId") != SYSTEM_ENTITY_ID:
         raise ValueError("已有 ACS 不属于管理系统，拒绝覆盖或复用")
     (

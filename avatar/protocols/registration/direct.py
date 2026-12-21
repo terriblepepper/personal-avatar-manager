@@ -19,9 +19,9 @@ from avatar.protocols.identity.web_app import registry_web_app_url, web_app_host
 from avatar.protocols.identity.system import private_directory,create_identity_json,system_identity_paths
 from avatar.protocols.identity import document as identity_document
 from avatar.protocols.identity.document import (
-    wit_candidate_config, sync_component_acs, plain_json, publish_identity_document, validate_advertised_endpoints,
+    wit_candidate_config, sync_component_acs, plain_json, publish_identity_document, validate_advertised_endpoint,
 )
-from avatar.protocols.transport.endpoints import entity_endpoints, entity_oidc_identity
+from avatar.protocols.transport.endpoints import entity_endpoint, entity_oidc_identity
 from avatar.contracts.profile_fields import public_profile
 from avatar.protocols.registration.demo import DemoRegistrationProvider
 
@@ -107,15 +107,18 @@ def direct_candidate(settings,user_id,profile,stored,*,database,web_app_url=''):
     require_profile(profile)
     content=personal_input(stored,profile)
     if content.errors():raise RegistrationFailure('ACS 技能配置不完整：'+'；'.join(content.errors()))
+    web_app_url = registry_web_app_url(web_app_url, settings.web_app_base_domain)
+    if not web_app_url:
+        raise RegistrationFailure('请先配置 Web App 根域名并填写有效的 Web App URL')
     with database.write(ServiceScope('Reserve personal registration endpoint'),
                                 advisory_lock_key='profiles:entity-reservations') as db:
         base = public_base_url(db)
-        endpoints = entity_endpoints(settings, user_id, db=db, web_app_url=web_app_url, required=True)
+        endpoint = entity_endpoint(settings, user_id, db=db, required=True)
         identity = entity_oidc_identity(settings, user_id, db=db)
     content=content.model_copy(update={'icon_url':content.icon_url or base.rstrip('/')+'/static/system-avatar.svg','documentation_url':content.documentation_url or base.rstrip('/')+'/api/docs','provider':content.provider.model_copy(update={'url':content.provider.url or base})})
-    doc=build_acs(content,user_id,base,web_app_url=registry_web_app_url(web_app_url))
-    doc.update(lastModifiedTime=REGISTRATION_CANDIDATE_LAST_MODIFIED_TIME,endPoints=endpoints)
-    doc['certificate']['altNames'] = endpoint_alt_names(ep['url'] for ep in endpoints)
+    doc=build_acs(content,user_id,base,web_app_url=web_app_url)
+    doc.update(lastModifiedTime=REGISTRATION_CANDIDATE_LAST_MODIFIED_TIME,endPoints=[endpoint])
+    doc['certificate']['altNames'] = endpoint_alt_names([endpoint['url']])
     doc['entityMeta'].update(environment='1.0.0',registrationMode='direct',**identity)
     validate_registration_candidate_acs(doc)
     return doc
@@ -173,18 +176,12 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
             original={key:value for key,value in original.items() if key!='webAppUrl'}
         if original.get('entityMeta',{}).get('environment') in ('demo','production'):
             original={**original,'entityMeta':{**original['entityMeta'],'environment':'1.0.0'}}
-        if original != candidate and state.get('registration_id') and state.get('phase') in ('pending_review', 'approved', 'active'):
-            # A submitted candidate keeps its signed endpoints while its other fields still match.
-            frozen = {**candidate, 'endPoints': original['endPoints'],
-                      'certificate': {**candidate['certificate'], 'altNames': original['certificate']['altNames']}}
-            if original == frozen:
-                return paths, config
         if original != candidate:
             raise RegistrationFailure('当前候选与正在审核的 ACS 不同；保留原申请，禁止自动覆盖或重复注册')
         return paths,config
 
     async def advance(self,user_id,profile,stored=None,*,web_app_url=''):
-        web_app_url = registry_web_app_url(web_app_url)
+        web_app_url = registry_web_app_url(web_app_url, self.settings.web_app_base_domain)
         async with asyncio.timeout(self.settings.system_atr_call_timeout):
             paths,config=await self.configuration(user_id,profile,stored,web_app_url=web_app_url)
             async with blocking_context(wit_candidate_config(config)) as input_config:
@@ -206,8 +203,7 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
             if web_app_url and document.get('webAppUrl') != web_app_url:
                 raise RegistrationFailure('Registry 正式 ACS 中的 Web App URL 与审核快照不一致',phase='identity_verification')
             candidate = await run_blocking(identity_document.registration_candidate, config)
-            if (document.get('endPoints') != candidate.get('endPoints')
-                    or not same_endpoint_identity(document, candidate)):
+            if not same_endpoint_identity(document, candidate):
                 raise RegistrationFailure('Registry 正式 ACS 中的端点或 SAN 与申请不一致', phase='identity_verification')
             await run_blocking(publish_identity_document,paths.acs,document,result.aic,user_id)
             async with blocking_context(wit_candidate_config(config)) as input_config:
@@ -216,9 +212,9 @@ class DirectRegistrationRunner(EntityRegistrationRunner):
             if (material.aic!=document['aic'] or document.get('entityUserId')!=user_id or document.get('active') is not True):raise RegistrationFailure('证书与正式 ACS 不一致，拒绝上线')
             from wit.acps.identity.certificates import CertificateValidationError
             try:
-                await run_blocking(validate_advertised_endpoints, material, document['endPoints'])
+                await run_blocking(validate_advertised_endpoint, material, document['endPoints'][0]['url'])
             except CertificateValidationError:
-                raise RegistrationFailure('签发证书未覆盖正式 ACS 中声明的全部端点', phase='identity_verification') from None
+                raise RegistrationFailure('签发证书未覆盖正式 ACS 中声明的端点', phase='identity_verification') from None
             certificate=certificate_projection(material,generation,'');certificate.update(mode='acps-direct');certificate.pop('ontology_aic',None)
             return {'aic':material.aic,'certificate':certificate,'acs_document':document}
 

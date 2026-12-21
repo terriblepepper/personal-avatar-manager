@@ -19,8 +19,7 @@ def system_acs(request: Request):
     try:
         if path.exists():
             return json.loads(path.read_text())
-        return build_system_acs(settings.oidc_public_url, settings.system_aip_public_url,
-                                settings.system_aip_domain_url)
+        return build_system_acs(settings.oidc_public_url, settings.system_aip_public_url)
     except (ValueError, OSError):
         raise HTTPException(503, '系统 ACS 暂不可用') from None
 

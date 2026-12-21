@@ -814,7 +814,7 @@ def test_system_runtime_rules_receipts_and_scope(pg_database):
     from avatar.protocols.tasks.store import SystemTaskStore
 
     service = SystemManagementService(pg_database, 'https://example.invalid')
-    acs = build_system_acs('https://example.invalid', 'https://example.invalid/aip/rpc')
+    acs = build_system_acs('https://example.invalid', 'https://example.invalid:10000/aip/rpc')
     directory = SimpleNamespace(select=AsyncMock(return_value=SimpleNamespace(
         aic='system', material=SimpleNamespace(acs=acs))))
     context = AipContext('system', 'peer')

@@ -37,11 +37,19 @@ def require_database_url(value):
     return value
 
 
-def read_port_reuse():
-    value = config_value('AVATAR_AIP_PORT_REUSE_ENABLED', 'false').strip().lower()
-    if value not in ('true', 'false'):
-        raise ValueError('AVATAR_AIP_PORT_REUSE_ENABLED 须为 true 或 false')
-    return value == 'true'
+def parse_aip_url(url):
+    parsed = urlsplit(url)
+    if (parsed.scheme != 'https' or not parsed.hostname or parsed.username is not None
+            or parsed.path != '/aip/rpc' or '?' in url or '#' in url
+            or any(ord(char) <= 32 for char in url)):
+        raise ValueError('AVATAR_SYSTEM_AIP_PUBLIC_URL 必须是 https://主机:端口/aip/rpc')
+    if not parsed.port:
+        raise ValueError('AVATAR_SYSTEM_AIP_PUBLIC_URL 必须指定有效端口')
+    try:
+        ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        normalized_base_domain(parsed.hostname, 'AVATAR_SYSTEM_AIP_PUBLIC_URL')
+    return parsed
 
 
 def application_version():
@@ -67,14 +75,10 @@ def runtime_environment(settings, provider):
         except PackageNotFoundError:
             frameworks[package] = None
     manual = ROOT / 'docs' / '操作手册.md'
-    personal = {'name': '个人分身 mTLS AIP', 'value': None, 'aip_port_reuse_enabled': settings.aip_port_reuse_enabled,
-                'aip_domain_port': settings.aip_domain_bind_port,
-                'aip_domain_public_port': settings.aip_domain_public_port,
+    personal = {'name': '个人分身 mTLS AIP', 'value': None,
                 'entity_aip_port': settings.entity_aip_port, 'entity_aip_port_end': settings.entity_aip_port_end}
     if settings.entity_aip_enabled:
-        fixed = f'{settings.entity_aip_port}-{settings.entity_aip_port_end}'
-        domain = f'域名入口 {settings.aip_domain_public_port}（监听 {settings.aip_domain_bind_port}）'
-        personal['value'] = domain if settings.aip_port_reuse_enabled else fixed
+        personal['value'] = f'{settings.entity_aip_port}-{settings.entity_aip_port_end}'
     return {
         'registration_adapter': type(provider).__name__,
         'registration_mode': getattr(provider, 'mode', settings.provider),
@@ -158,13 +162,7 @@ class Settings:
     amp_heartbeat_kafka_brokers: tuple[str, ...] = ()
     database_service_url: str = field(default="", repr=False)
     log_retention_days: int = 30
-    aip_port_reuse_enabled: bool = False
     web_app_base_domain: str = ''
-    aip_endpoint_base_domain: str = ''
-    aip_domain_bind_port: int = 10443
-    aip_domain_public_port: int = 443
-    aip_proxy_protocol: bool = False
-    system_aip_domain_url: str = ''
     pg_pool_min: int = 1
     pg_pool_max: int = 10
     pg_pool_timeout: float = 30.0
@@ -181,27 +179,20 @@ class Settings:
     wit_ca_url: str = ''
     wit_registry_mtls_url: str = ''
 
-    @property
-    def system_aip_shares_domain_port(self):
-        return self.system_aip_port == self.aip_domain_bind_port
-
     def __post_init__(self):
         web_app_domain = normalized_base_domain(self.web_app_base_domain, 'AVATAR_WEB_APP_BASE_DOMAIN')
-        endpoint_domain = normalized_base_domain(self.aip_endpoint_base_domain, 'AVATAR_AIP_ENDPOINT_BASE_DOMAIN')
         if self.provider == 'acps-direct' and not web_app_domain:
             raise ValueError('正式个人注册必须配置 AVATAR_WEB_APP_BASE_DOMAIN')
-        if self.aip_port_reuse_enabled and not endpoint_domain:
-            raise ValueError('AIP 端口复用必须配置 AVATAR_AIP_ENDPOINT_BASE_DOMAIN')
         object.__setattr__(self, 'web_app_base_domain', web_app_domain)
-        object.__setattr__(self, 'aip_endpoint_base_domain', endpoint_domain)
         web = urlsplit(self.oidc_public_url)
         web_ports = (int(os.getenv('AVATAR_PORT', '18080')), web.port or (443 if web.scheme == 'https' else 80))
-        if (not 1024 <= self.aip_domain_bind_port <= 65535
-                or self.entity_aip_port <= self.aip_domain_bind_port <= self.entity_aip_port_end
-                or self.aip_domain_bind_port in web_ports):
-            raise ValueError('AVATAR_AIP_DOMAIN_PORT 须为 1024 至 65535，且不可与 Web 或个人固定端口段重叠')
-        if not 1 <= self.aip_domain_public_port <= 65535:
-            raise ValueError('AVATAR_AIP_DOMAIN_PUBLIC_PORT 须为 1 至 65535')
+        if parse_aip_url(self.system_aip_public_url).port != self.system_aip_port:
+            raise ValueError('AVATAR_SYSTEM_AIP_PUBLIC_URL 端口必须与 AVATAR_SYSTEM_AIP_PORT 一致')
+        if self.system_aip_port in web_ports:
+            raise ValueError('AVATAR_SYSTEM_AIP_PORT 不可与 Web 端口重叠')
+        start, end = self.entity_aip_port, self.entity_aip_port_end
+        if not 1024 <= start <= end <= 65535 or any(start <= p <= end for p in (*web_ports, self.system_aip_port)):
+            raise ValueError('AVATAR_ENTITY_AIP_PORT 端口段无效或与 Web、系统 AIP 端口重叠')
         if not 1 <= self.log_retention_days <= 3650:
             raise ValueError('AVATAR_LOG_RETENTION_DAYS 须为 1 至 3650')
         if not 1 <= self.visitor_gateway_concurrency <= 8:
@@ -296,13 +287,7 @@ class Settings:
             amp_kafka_brokers=broker_values(amp, 'AMP Kafka'),
             amp_heartbeat_kafka_brokers=broker_values(get('AVATAR_AMP_HEARTBEAT_KAFKA_BROKERS', '').strip(), 'AMP 心跳 Kafka'),
             log_retention_days=int(get('AVATAR_LOG_RETENTION_DAYS', '30')),
-            aip_port_reuse_enabled=read_port_reuse(),
             web_app_base_domain=get('AVATAR_WEB_APP_BASE_DOMAIN', ''),
-            aip_endpoint_base_domain=get('AVATAR_AIP_ENDPOINT_BASE_DOMAIN', ''),
-            aip_domain_bind_port=int(get('AVATAR_AIP_DOMAIN_PORT', '10443')),
-            aip_domain_public_port=int(get('AVATAR_AIP_DOMAIN_PUBLIC_PORT', '443')),
-            aip_proxy_protocol=flag(get('AVATAR_AIP_PROXY_PROTOCOL', '0')),
-            system_aip_domain_url=get('AVATAR_SYSTEM_AIP_DOMAIN_URL', '').strip(),
             pg_pool_min=int(get('AVATAR_PG_POOL_MIN', '1')),
             pg_pool_max=int(get('AVATAR_PG_POOL_MAX', '10')),
             pg_pool_timeout=float(get('AVATAR_PG_POOL_TIMEOUT', '30')),
@@ -338,7 +323,7 @@ SHELL_VARIABLES = {
     'AVATAR_KAFKA_PORT', 'AVATAR_KAFKA_CONTROLLER_PORT', 'AVATAR_KAFKA_IMAGE',
     'AVATAR_SANDBOX_ENABLED', 'AVATAR_SANDBOX_DATA_DIR', 'AVATAR_SANDBOX_IMAGE',
     'AVATAR_SANDBOX_PIDS_LIMIT', 'AVATAR_SANDBOX_POOL_MIN_WARM',
-    'AVATAR_SANDBOX_STORAGE_MIB', 'AVATAR_SANDBOX_OFFLINE', 'AVATAR_SYSTEM_AIP_DOMAIN_URL',
+    'AVATAR_SANDBOX_STORAGE_MIB', 'AVATAR_SANDBOX_OFFLINE',
 }
 
 

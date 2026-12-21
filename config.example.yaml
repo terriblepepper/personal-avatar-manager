@@ -79,16 +79,6 @@ wit:
 aip:
   # 个人分身身份纯根域名
   web_app_base_domain: ""
-  # 个人分身端点纯根域名
-  endpoint_base_domain: ""
-  # AIP 端口复用模式开关
-  port_reuse_enabled: false
-  # 域名复用共享监听端口
-  domain_port: 10443
-  # 域名复用公开端口
-  domain_public_port: 443
-  # 启用 PROXY protocol v1/v2 开关
-  proxy_protocol: false
   system:
     # 系统级 mTLS AIP 开关
     aip_enabled: false
@@ -98,10 +88,8 @@ aip:
     host: '0.0.0.0'
     # 系统 AIP 监听端口
     port: 10000
-    # 系统 AIP 公开 URL（空值回退 https://127.0.0.1:<port>/aip/rpc）
+    # 系统和个人共用此主机，端口须与上方监听端口一致；留空使用 https://127.0.0.1:<port>/aip/rpc
     public_url: ""
-    # 可选系统 AIP 域名 RPC URL
-    domain_url: ""
     # 系统 ATR 自动注册轮询开关
     atr_enabled: false
     # ATR 轮询间隔秒数（代码下限 3600）

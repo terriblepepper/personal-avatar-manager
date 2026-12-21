@@ -22,12 +22,11 @@ type IdentitySettings = Record<keyof typeof urls, string>
 interface SettingsResponse {
   settings: Partial<IdentitySettings>
   web_app_base_domain: string
-  aip_endpoint_base_domain: string
   environment?: { registration_mode?: string }
   mode?: string
 }
 const settings = ref(editableSettings({}))
-const identityDomains = ref<Pick<SettingsResponse, 'web_app_base_domain' | 'aip_endpoint_base_domain'> | null>(null)
+const webAppBaseDomain = ref<string | null>(null)
 const mode=ref(''), busy=ref(false), active=ref(true)
 
 function editableSettings(values: Partial<IdentitySettings>): IdentitySettings {
@@ -66,10 +65,7 @@ async function loadSettings(){
     const data = await request<SettingsResponse>('/admin/settings')
     if(disposed)return
     settings.value = editableSettings(data.settings)
-    identityDomains.value = {
-      web_app_base_domain: data.web_app_base_domain,
-      aip_endpoint_base_domain: data.aip_endpoint_base_domain
-    }
+    webAppBaseDomain.value = data.web_app_base_domain
     mode.value=data.environment?.registration_mode||data.mode||'未配置'
   }catch(e){if(!disposed)notifyError(e)}
 }
@@ -122,9 +118,8 @@ onBeforeUnmount(() => { disposed = true })
         </div>
         <button class="button primary" :disabled="busy || !mode">保存配置</button>
       </form>
-      <dl v-if="identityDomains" class="kv">
-        <dt>Web App URL 根域名</dt><dd>{{ identityDomains.web_app_base_domain || '未配置' }}</dd>
-        <dt>AIP 端点根域名</dt><dd>{{ identityDomains.aip_endpoint_base_domain || '未配置' }}</dd>
+      <dl v-if="webAppBaseDomain !== null" class="kv">
+        <dt>Web App URL 根域名</dt><dd>{{ webAppBaseDomain || '未配置' }}</dd>
       </dl>
     </section>
     <section class="card">

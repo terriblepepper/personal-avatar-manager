@@ -1,4 +1,4 @@
-# 模块说明：个人派生身份维护队列入口：默认仅排队，停服后可 --execute 离线处理；plan-sni 只读输出迁移规划。
+# 模块说明：个人派生身份维护队列入口：默认仅排队，停服后可 --execute 离线处理；plan 只读输出迁移规划。
 """个人派生身份运维入口；读取 .env 后运行，复用管理员持久队列。"""
 import argparse
 import asyncio
@@ -18,7 +18,7 @@ from avatar.profiles.entity_lifecycle import EntityLifecycleService
 from avatar.profiles.repository import ProfileRepository
 from avatar.protocols.registration.lifecycle import RegistrationLifecycle
 from avatar.protocols.registration.entity import staged_entity_metadata
-from avatar.protocols.transport.endpoints import entity_endpoints, entity_oidc_identity
+from avatar.protocols.transport.endpoints import entity_endpoint, entity_oidc_identity
 
 
 async def execute(args):
@@ -29,20 +29,18 @@ async def execute(args):
 
 
 async def manage(args, settings, database):
-    if args.action in ('plan','plan-sni'):
+    if args.action == 'plan':
         if args.execute:
-            raise ValueError('plan-sni 只读，不允许 --execute')
+            raise ValueError('plan 只读，不允许 --execute')
         with database.read(ServiceScope('Preview personal identity endpoint')) as db:
             rows = ProfileRepository.identity_inventory(db, user_id=args.user_id, demo_only=args.all_demo)
             for row in rows:
-                web_app_url = json.loads(row['acs_document']).get('webAppUrl', '')
-                endpoints = entity_endpoints(settings, row['user_id'], allocate=False, db=db, web_app_url=web_app_url)
-                endpoint = endpoints[0] if endpoints else None
+                endpoint = entity_endpoint(settings, row['user_id'], allocate=False, db=db)
                 staged = staged_entity_metadata(settings.data_dir, row['user_id']) or {}
                 print(json.dumps({'user_id': row['user_id'], 'current_aic': row['aic'],
                                   'staged_aic': staged.get('aic'), 'endpoint': endpoint,
                                   'entityMeta': entity_oidc_identity(settings, row['user_id'], db=db),
-                                  'notice': '只读规划。单端口注册会保留固定端口，域名端点需要已保存的 Web App URL 前缀。'}, ensure_ascii=False))
+                                  'notice': '只读规划。正式注册时保留固定端口。'}, ensure_ascii=False))
         return
     service = EntityLifecycleService(
         database, settings, RegistrationLifecycle(database, settings=settings), ConversationIdentityRepository(),
@@ -75,7 +73,7 @@ async def manage(args, settings, database):
 
 def main():
     parser = argparse.ArgumentParser(description='个人正式身份维护；不输出私钥、Token 或账号密码')
-    parser.add_argument('action', choices=('register', 'renew', 'unregister', 'plan','plan-sni'))
+    parser.add_argument('action', choices=('register', 'renew', 'unregister', 'plan'))
     scope = parser.add_mutually_exclusive_group(required=True)
     scope.add_argument('--user-id')
     scope.add_argument('--all-demo', action='store_true')

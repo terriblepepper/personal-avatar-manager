@@ -72,16 +72,15 @@ class AvatarService:
         if getattr(self.provider,'mode','demo')!='acps-direct' or settings is None:
             return document
         try:
-            endpoints = self.identity_registration.entity_endpoints(
-                settings, user_id, db=db, allocate=allocate, web_app_url=document.get('webAppUrl', ''),
-                required=required,
+            endpoint = self.identity_registration.entity_endpoint(
+                settings, user_id, db=db, allocate=allocate, required=required,
             )
         except RegistrationFailure as exc:
             raise HTTPException(409, str(exc)) from None
-        document={**document,'endPoints':endpoints}
+        document={**document,'endPoints':[endpoint] if endpoint else []}
         document['entityMeta']={**document.get('entityMeta',{}),'environment':'1.0.0'}
-        if endpoints:
-            names = self.identity_registration.endpoint_alt_names(ep['url'] for ep in endpoints)
+        if endpoint:
+            names = self.identity_registration.endpoint_alt_names([endpoint['url']])
             document['certificate']={**document['certificate'],'altNames':names}
         return document
 
@@ -90,11 +89,9 @@ class AvatarService:
             return None, '', ''
         settings = self.provider.runner.settings
         template = settings.web_app_base_domain
-        endpoint_domain = settings.aip_endpoint_base_domain
         url, error = self.identity_registration.resolve_web_app_url(
             template, name, content.web_app_url_prefix,
-            ReservedIdentityHostnames(db, user_id, match_prefix=bool(endpoint_domain)),
-            endpoint_domain=endpoint_domain,
+            ReservedIdentityHostnames(db, user_id),
         )
         return url, error, template
 

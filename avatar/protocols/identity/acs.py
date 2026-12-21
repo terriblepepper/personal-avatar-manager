@@ -95,9 +95,8 @@ def endpoint_alt_names(urls_or_hosts: Iterable[str]) -> dict[str, list[str]]:
 
 def same_endpoint_identity(document, previous):
     current, old = document.get('endPoints', []), previous.get('endPoints', [])
-    # Ordering affects discovery priority, while the signed endpoint identities stay the same.
-    same_routes = current == old or len(current) == len(old) == 2 and current == old[::-1]
-    return same_routes and document.get('certificate', {}).get('altNames') == previous.get('certificate', {}).get('altNames')
+    return (len(current) <= 1 and current == old
+            and document.get('certificate', {}).get('altNames') == previous.get('certificate', {}).get('altNames'))
 
 
 # 职责：根据表单与平台状态生成示例结构的完整 ACS 候选。
