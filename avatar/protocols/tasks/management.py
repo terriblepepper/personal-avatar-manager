@@ -152,14 +152,10 @@ class SystemManagementService:
             not review and re.search(r'(?<![a-z0-9])AIC(?![a-z0-9])', prompt, re.I))
         management = account or settings or review or '配置' in prompt
         parsed = parse_directory_rule(prompt, enabled_teams)
-        directory_intent = bool(
-            explicit_directory
-            or (not management and (
-                re.search(r'分身|老师|教师|教授|副教授|讲师|导师|团队', prompt)
-                or re.search(r'姓\s*[\u4e00-\u9fff]|男|女', prompt)
-            ))
-        )
-        if directory_intent and not management:
+        if explicit_directory or (not management and (
+            re.search(r'分身|老师|教师|教授|副教授|讲师|导师|团队', prompt)
+            or re.search(r'姓\s*[\u4e00-\u9fff]|男|女', prompt)
+        )):
             if parsed['surname'] or parsed['gender'] or parsed['teacher_team']:
                 return ManagementInput(skillId=DISCOVERY, **parsed)
             if re.search(r'哪些|列表|目录|列出|所有|全部|分身名称[和及、\s]*AIC', prompt, re.I):
