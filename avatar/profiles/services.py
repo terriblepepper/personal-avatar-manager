@@ -14,7 +14,8 @@ from avatar.profiles.schemas import Profile
 from avatar.profiles.repository import ProfileRepository
 from avatar.profiles.attachments_repository import remove_attachment_references
 from avatar.files.library.attachments import AttachmentService
-from avatar.contracts.profile_fields import public_profile, FIXED_PUBLIC_FIELDS
+from avatar.contracts.profile_fields import catalog as profile_field_catalog, public_profile, FIXED_PUBLIC_FIELDS
+from avatar.profiles.data_dictionaries import DataDictionaries
 from avatar.contracts.registration import RegistrationFailure
 from avatar.core.revisions import next_modified_at
 from avatar.models.model_settings import ModelSettingsService
@@ -35,6 +36,7 @@ class AvatarService:
         self.vault = vault
         self.identity_registration = identity_registration
         self.system_settings = system_settings
+        self.data_dictionaries = DataDictionaries(database, system_settings)
         self.attachments = AttachmentService(
             database, avatar_revision=ProfileRepository.avatar_revision, avatar_aic=ProfileRepository.avatar_aic,
             public_avatar_owner=ProfileRepository.public_avatar_owner,
@@ -237,7 +239,15 @@ class AvatarService:
     # 职责：保存本人资料草稿。
     # 输入：user 为当前账户，request 含资料日期及 Profile。
     # 结果与约束：检查状态及修改日期，允许本人选择资料身份；姓名和分身名称固定公开且文字可编辑，既有学号不自动合并；加密 Key 后更新草稿，返回最新概览。
+    def profile_fields(self):
+        return profile_field_catalog({'teacher_team': self.data_dictionaries.enabled_options('teacher_team')})
+
     def save_draft(self, user, request):
+        enabled_teams = (
+            self.data_dictionaries.enabled_options('teacher_team')
+            if request.profile.person_type == 'teacher' and request.profile.teacher_team
+            else ()
+        )
         # 固定端口池跨账户分配，需要与其他分配者串行。
         lock_key = 'profiles:entity-reservations' if getattr(self.provider, 'mode', 'demo') == 'acps-direct' else None
         with self.database.write(AccountScope(user['id']), advisory_lock_key=lock_key) as db:
@@ -255,6 +265,15 @@ class AvatarService:
             profile.visibility.update({key: 'public' for key in FIXED_PUBLIC_FIELDS})
             save_identity(db, user, profile)
             saved = json.loads(p['draft'])
+            agent = self.decode_agent(ProfileRepository.avatar(db, user["id"]))
+            if profile.person_type == 'teacher' and profile.teacher_team:
+                preserved = {
+                    val for val in (
+                        saved.get('teacher_team'),
+                        (agent['profile'] if agent else {}).get('teacher_team'),
+                    ) if isinstance(val, str) and val
+                }
+                self.data_dictionaries.validate_teacher_team(profile.teacher_team, enabled_teams, preserved=preserved)
             previous = self.personal_acs(json.loads(p['acs_input']), saved)
             fields = request.acs_input.model_dump() if request.acs_input else previous.model_dump()
             baseline = saved.get('avatar_name') or previous.name
@@ -266,7 +285,6 @@ class AvatarService:
             fields['name'] = name
             content = self.personal_acs(fields, profile.model_dump())
             profile.avatar_name = content.name
-            agent = self.decode_agent(ProfileRepository.avatar(db, user["id"]))
             url, url_error, _ = self._web_app_url(db, user['id'], content, profile.name)
             if url_error and content.web_app_url_prefix is not None:
                 raise HTTPException(422, url_error)

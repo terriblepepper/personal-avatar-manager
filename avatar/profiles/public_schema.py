@@ -74,6 +74,39 @@ def install_profile_projections(connection):
                    (SELECT count(*) FROM matches)
         $body$;
 
+        CREATE OR REPLACE FUNCTION avatar_public_directory_catalog(include_demo boolean)
+        RETURNS TABLE(aic text,avatar_name text,name text,preferred_name text,person_type text,
+                      bio text,organization text,specialty text,gender text,teacher_team text)
+        LANGUAGE plpgsql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
+        BEGIN
+            IF $1 THEN
+                IF nullif(current_setting('avatar.user_id',true),'') IS NULL AND session_user<>current_user THEN
+                    IF to_regclass('avatar_rls_configuration') IS NULL THEN
+                        RETURN;
+                    END IF;
+                    IF NOT EXISTS (SELECT FROM avatar_rls_configuration WHERE service_role=session_user) THEN
+                        RETURN;
+                    END IF;
+                END IF;
+            END IF;
+            RETURN QUERY
+            SELECT a.aic,
+                   coalesce(a.avatar_name,''),
+                   coalesce(a.public_summary_json->>'name',''),
+                   a.public_summary_json->>'preferred_name',
+                   a.public_summary_json->>'person_type',
+                   a.public_summary_json->>'bio',
+                   a.public_summary_json->>'organization',
+                   a.public_summary_json->>'specialty',
+                   a.public_summary_json->>'gender',
+                   a.public_summary_json->>'teacher_team'
+            FROM avatars a
+            WHERE a.account_status='active' AND a.identity_status='active'
+              AND ($1 OR (a.is_published AND a.aic NOT LIKE 'DEMO-%'))
+            ORDER BY a.aic;
+        END
+        $body$;
+
         CREATE OR REPLACE FUNCTION avatar_available_entity_port(first_port bigint,last_port bigint) RETURNS bigint
         LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path TO {}, pg_temp AS $body$
             SELECT candidate FROM generate_series(greatest($1,1024),least($2,65535)) candidate
@@ -122,9 +155,10 @@ def install_profile_projections(connection):
         REVOKE ALL ON FUNCTION avatar_public_identity(text,boolean), avatar_console_avatar_catalog(text),
             avatar_public_acs(text,text),
             avatar_public_directory_page(text,integer,integer),
+            avatar_public_directory_catalog(boolean),
             avatar_available_entity_port(bigint,bigint),
             avatar_audit_event_rows(text,boolean,pg_snapshot) FROM PUBLIC
-    """).format(schema, schema, schema, schema, schema, schema))
+    """).format(schema, schema, schema, schema, schema, schema, schema))
     SchemaRegistry.install_objects(connection, sql.SQL("""
         CREATE OR REPLACE FUNCTION avatar_admin_profile_labels()
         RETURNS TABLE(user_id text,name text,employee_id text,aic text)

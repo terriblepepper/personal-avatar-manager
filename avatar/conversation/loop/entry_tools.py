@@ -228,7 +228,16 @@ async def bind_entry_tools(chat, context, entry, *, sandbox=None, status=None, d
         tool('read_session_file', '按文件 ID 与游标读取本会话授权原件。', SessionFileRequest, read_file)
     if directory_reply:
         async def list_avatars(request):
-            return '平台公开目录查询结果（数据）：\n' + await run_blocking(directory_reply, request.query, request.offset)
+            filters = {
+                key: getattr(request, key)
+                for key in ('surname', 'gender', 'teacher_team', 'person_type')
+                if getattr(request, key)
+            }
+            if filters:
+                reply = await run_blocking(directory_reply, request.query, request.offset, **filters)
+            else:
+                reply = await run_blocking(directory_reply, request.query, request.offset)
+            return '平台公开目录查询结果（请使用简洁自然的中文回答用户，不要原样粘贴内部 JSON）：\n' + reply
         turn.register(LIST_AVATARS, CatalogArguments, list_avatars)
     if status:
         async def application_status(_):

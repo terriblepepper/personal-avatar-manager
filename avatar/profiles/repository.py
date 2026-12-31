@@ -95,6 +95,7 @@ _ASSISTANT_CATALOG = StatementSpec('profile.assistant_catalog', """SELECT user_i
     profile::jsonb AS profile FROM avatar_console_avatar_catalog(%s)""")
 _PUBLISHED_ACS = StatementSpec('profile.published_acs', 'SELECT acs_document FROM avatar_public_acs(%s,%s)')
 _PUBLIC_DIRECTORY = StatementSpec('profile.public_directory', 'SELECT * FROM avatar_public_directory_page(%s,%s,%s)')
+_DIRECTORY_CATALOG = StatementSpec('profile.directory_catalog', 'SELECT * FROM avatar_public_directory_catalog(%s)')
 _IDENTITY_QUEUE_DEPTH = StatementSpec('profile.identity_queue_depth', """SELECT
     count(*) FILTER (WHERE status='queued') AS queued,
     count(*) FILTER (WHERE status='running') AS running
@@ -282,6 +283,11 @@ class ProfileRepository:
             result = session.query_one(_PUBLIC_DIRECTORY, (query, offset, limit))
         items = [{key: value[:500] for key, value in row.items()} for row in result['items']]
         return items, result['total']
+
+    def directory_catalog(self, include_demo=False, *, db=None):
+        scope = ServiceScope('Read the authenticated avatar directory catalog') if include_demo else PublicReadScope()
+        with (nullcontext(db) if db is not None else self.database.read(scope)) as session:
+            return [dict(row) for row in session.query_all(_DIRECTORY_CATALOG, (bool(include_demo),))]
 
     @staticmethod
     def record_rows(db,user,collection,admin,offset,search,status):

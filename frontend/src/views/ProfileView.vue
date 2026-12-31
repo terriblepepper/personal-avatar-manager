@@ -75,6 +75,7 @@ const groups: Record<string, string[]> = {
     'highest_degree',
     'title',
     'supervisor_qualification',
+    'teacher_team',
     'appointments',
     'research_outputs',
     'supervised_students'
@@ -91,6 +92,9 @@ const shownFields = computed(() =>
       groups[tab.value]?.includes(f.key) && (f.audience === 'both' || f.audience === kind.value)
   )
 )
+function isLegacyOption(field: Field) {
+  return field.type === 'select' && !!values[field.key] && !(field.options || []).includes(values[field.key])
+}
 function display(value: unknown): string {
   if (Array.isArray(value))
     return value
@@ -181,6 +185,7 @@ async function save(submit: boolean) {
       person_type: kind.value,
       student_id: kind.value === 'teacher' ? '' : original.value.student_id || '',
       employee_id: kind.value === 'student' ? '' : original.value.employee_id || '',
+      teacher_team: kind.value === 'student' ? '' : String(values.teacher_team || original.value.teacher_team || ''),
       visibility: { ...visibility }
     }
     for (const field of fields.value.filter(
@@ -318,6 +323,7 @@ onMounted(load)
             :disabled="locked"
           >
             <option value="">请选择</option>
+            <option v-if="isLegacyOption(field)" :value="values[field.key]">{{ values[field.key] }}（已停用，保留原值）</option>
             <option v-for="option in field.options" :key="option">{{ option }}</option></select
           ><input
             v-else-if="field.key === 'avatar_name'"
@@ -341,6 +347,7 @@ onMounted(load)
             rows="4"
           /></label
         ><small v-if="field.type === 'strings'">每行一项</small
+        ><small v-if="isLegacyOption(field)">该选项已停用，保留不变仍可保存或提交；如需更换请选择启用项。</small
         ><label v-if="field.fixed_public" class="privacy">可见性：公开（固定）</label
         ><label v-else class="privacy"
           >可见性<select class="form-control" v-model="visibility[field.key]" :disabled="locked">

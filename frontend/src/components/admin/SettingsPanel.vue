@@ -5,12 +5,14 @@ import SettingsModels from './SettingsModels.vue'
 import SettingsIdentity from './SettingsIdentity.vue'
 import SettingsResources from './SettingsResources.vue'
 import SettingsEnvironment from './SettingsEnvironment.vue'
+import SettingsData from './SettingsData.vue'
 
 const categories = [
   { id: 'models', label: '默认模型', panel: SettingsModels },
   { id: 'identity', label: '注册与身份', panel: SettingsIdentity },
   { id: 'resources', label: '资源与并发', panel: SettingsResources },
   { id: 'environment', label: '环境信息', panel: SettingsEnvironment },
+  { id: 'data', label: '数据管理', panel: SettingsData },
 ] as const
 const route = useRoute(), router = useRouter()
 const selected = computed(() => categories.find(category => route.query.tab === category.id) || categories[0])

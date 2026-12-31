@@ -1681,3 +1681,66 @@ def test_managed_unix_ipc_requires_private_mounts(monkeypatch, tmp_path):
     assert not limits.managed_unix_ipc(True)
     marker.symlink_to(hosts[0])
     assert not limits.managed_unix_ipc(True)
+
+
+def test_assistant_directory_search_uses_structured_filters_and_natural_language(monkeypatch):
+    from avatar.conversation import avatar_assistant as aa
+    from avatar.conversation.loop.entry_tools import EntryToolContext, bind_entry_tools
+
+    rows = [
+        {'aic': 'AIC-1', 'name': '张敏', 'avatar_name': '张敏老师的分身',
+         'person_type': 'teacher', 'gender': '女', 'teacher_team': '智能通信与网络团队',
+         'organization': '信息学院', 'specialty': '无线网络', 'bio': '研究无线网络'},
+        {'aic': 'AIC-2', 'name': '张伟', 'avatar_name': '张伟的分身',
+         'person_type': 'teacher', 'gender': '男', 'teacher_team': '人工智能与视觉团队',
+         'organization': '信通院', 'specialty': 'AI', 'bio': '研究大模型'},
+    ]
+    router = aa.AvatarAssistantRouter(database=None)
+    monkeypatch.setattr(router, '_directory_rows', lambda: rows)
+    monkeypatch.setattr(router, '_enabled_teams', lambda: ('智能通信与网络团队', '人工智能与视觉团队'))
+
+    reply = router.catalog_reply(surname='张', gender='女', teacher_team='智能通信')
+    assert '张敏' in reply and '张伟' not in reply
+    assert not reply.startswith('平台公开分身（共') and '- 张敏（AIC：' not in reply
+
+    # Verify list_avatars schema & entry tool guidance
+    assert {'query', 'surname', 'gender', 'teacher_team', 'person_type', 'offset'} <= set(aa.LIST_AVATARS['parameters']['properties'])
+    from avatar.conversation.agent_loop import run_agent
+
+    recorded = {}
+    calls = 0
+
+    def capture(query='', offset=0, **filters):
+        recorded.update(query=query, offset=offset, **filters)
+        return reply
+
+    async def stream(settings, *_):
+        nonlocal calls
+        calls += 1
+        tool = next(t for t in settings['_tools'] if t['name'] == 'list_avatars')
+        assert 'surname' in tool['parameters']['properties']
+        if calls == 1:
+            yield _react_probe_receipt(_react_probe_call('c1', 'list_avatars', {
+                'query': '', 'offset': 0, 'surname': '张', 'gender': '女', 'teacher_team': '智能通信',
+            }))
+        else:
+            tool_messages = [m for m in _[2] if isinstance(m, dict) and m.get('role') == 'tool']
+            assert any('不要原样粘贴内部 JSON' in m.get('content', '') and '张敏' in m.get('content', '') for m in tool_messages)
+            yield {'type': 'delta', 'text': '找到张敏老师。'}
+            yield _react_probe_receipt(reason='stop')
+
+    rag = SimpleNamespace(validate=lambda _: None)
+    chat = SimpleNamespace(rag=rag, model_client=SimpleNamespace(stream=stream))
+    rag.chat = chat
+
+    async def run():
+        context = await bind_entry_tools(
+            chat, ({'context_tokens': 32768}, 'key', '测试', []),
+            EntryToolContext('owner', 'aic', {'id': 'session'}, []),
+            directory_reply=capture,
+        )
+        result = await run_agent(rag, context, '找姓张的女老师')
+        assert '张敏' in result.text
+
+    asyncio.run(run())
+    assert recorded == {'query': '', 'offset': 0, 'surname': '张', 'gender': '女', 'teacher_team': '智能通信'}

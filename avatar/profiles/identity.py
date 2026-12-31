@@ -15,6 +15,8 @@ def save_identity(db, user, profile):
         raise HTTPException(422, '教师资料没有学号字段')
     if profile.person_type == 'student' and profile.employee_id:
         raise HTTPException(422, '学生资料没有教师工号字段')
+    if profile.person_type == 'student' and profile.teacher_team:
+        raise HTTPException(422, '学生资料不包含所属教师团队')
     if profile.person_type == 'student':
         AccountRepository.set_student_id(db, user['id'], profile.student_id)
     if profile.person_type == account_type:

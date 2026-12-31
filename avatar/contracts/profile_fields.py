@@ -1,5 +1,6 @@
 # 模块说明：资料字段契约：根据学生 JSON 和教师模板定义控件、身份范围与公开规则。
 """Shared field contract based on candidate.json and teacher import workbook."""
+GENDER_OPTIONS = ("男", "女", "其他", "不愿透露")
 FIELDS = [
     ("name", "姓名", "text", "both", "public"),
     ("avatar_name", "分身名称", "text", "both", "public"),
@@ -28,6 +29,7 @@ FIELDS = [
     ("highest_degree", "最高学历", "text", "teacher", "public"),
     ("title", "职称", "text", "teacher", "public"),
     ("supervisor_qualification", "导师资格", "text", "teacher", "public"),
+    ("teacher_team", "所属教师团队", "select", "teacher", "public"),
     ("appointments", "任职（机构、角色、起止日期）", "flextext", "teacher", "public"),
     ("research_outputs", "科研成果", "strings", "teacher", "public"),
     ("supervised_students", "指导学生", "flextext", "teacher", "private"),
@@ -39,13 +41,28 @@ FIXED_PUBLIC_FIELDS = frozenset({'name', 'avatar_name'})
 
 
 # 职责：生成前端学生与教师资料字段定义。
-# 输入：读取 FIELDS 中键、标签、控件类型、适用身份及默认可见性。
+# 输入：dynamic_options 可传入受管动态下拉选项（如 teacher_team）。
 # 结果与约束：返回目录及固定公开标记；姓名和分身名称不允许选私密，文字内容仍按普通审核流程修改。
-def catalog():
-    return [{"key": k, "label": label, "type": kind, "audience": audience, "visibility": visibility,
-             "fixed_public": k in FIXED_PUBLIC_FIELDS,
-             **({"options": ["男", "女", "其他", "不愿透露"]} if k == "gender" else {})}
-            for k, label, kind, audience, visibility in FIELDS]
+def catalog(dynamic_options=None):
+    extra = dynamic_options or {}
+    result = []
+    for k, label, kind, audience, visibility in FIELDS:
+        entry = {
+            "key": k,
+            "label": label,
+            "type": kind,
+            "audience": audience,
+            "visibility": visibility,
+            "fixed_public": k in FIXED_PUBLIC_FIELDS,
+        }
+        if k == "gender":
+            entry["options"] = list(GENDER_OPTIONS)
+        elif k == "teacher_team":
+            entry["options"] = list(extra.get(k, ()))
+        elif k in extra:
+            entry["options"] = list(extra[k])
+        result.append(entry)
+    return result
 
 
 # 职责：筛选当前身份允许公开的个人资料字段。

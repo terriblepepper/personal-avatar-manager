@@ -13,6 +13,7 @@ from avatar.protocols.identity.system import (
     SYSTEM_ENTITY_ID,
 )
 from avatar.protocols.tasks.management import SystemManagementService
+from avatar.runtime.ops_repository import OpsRepository
 from avatar.runtime.system_partner import SystemPartnerHandler
 from avatar.protocols.transport.heartbeat import AmpHeartbeatScheduler
 from avatar.protocols.transport.request_logs import AipRequestLog
@@ -44,7 +45,7 @@ class SystemAipRuntime:
         self.owns_heartbeat = heartbeat is None
         self.request_log = AipRequestLog(settings, 'platform')
         self.settings = settings
-        self.management = SystemManagementService(database, settings.oidc_public_url, model_client, vault)
+        self.management = SystemManagementService(database, settings.oidc_public_url, model_client, vault, system_settings=OpsRepository(database))
         self.agent = None
         self.listener = None
         self.directory = self.aic = None

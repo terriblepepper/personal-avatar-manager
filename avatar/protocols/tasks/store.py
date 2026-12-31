@@ -48,8 +48,9 @@ def set_answer(document, prompt, data):
     text = data['text']
     if data.get('links'):
         text += '\n' + '\n'.join(f'{label}：{url}' for label, url in data['links'].items())
+    payload = data['public_data'] if 'public_data' in data else data
     document['products'] = [{'id': uuid4().hex, 'dataItems': [
-        {'type': 'text', 'text': text}, {'type': 'data', 'data': data}]}]
+        {'type': 'text', 'text': text}, {'type': 'data', 'data': payload}]}]
     question = prompt if isinstance(prompt, str) else prompt.query or prompt.skillId
     document['_history'] = (document.get('_history', []) + [
         {'role': 'user', 'content': question}, {'role': 'assistant', 'content': data['text'][:1500]},
