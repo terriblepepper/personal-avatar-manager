@@ -75,7 +75,7 @@ class AvatarChat:
         self.chat_files = ChatFiles(service.database, service.attachments, workspace_access=WorkspaceRepository)
         self.tools=ConversationTools(self.chat_files)
         self.memory = ConversationMemory(service.database)
-        self.assistant_router = AvatarAssistantRouter(service.database)
+        self.assistant_router = AvatarAssistantRouter(service.database, data_dictionaries=service.data_dictionaries)
         self.rag=MaterialRag(self, agent_answer=run_agent, resources=resources)
 
     # 职责：解析本人频道的默认或指定会话。
@@ -592,7 +592,15 @@ class AvatarChat:
         observation=None
         if action in ('list_avatars','application_status'):
             if action=='list_avatars':
-                observation=await run_blocking(self.assistant_router.catalog_reply,arguments.get('query',''),arguments.get('offset',0))
+                observation=await run_blocking(
+                    self.assistant_router.catalog_reply,
+                    arguments.get('query',''),
+                    arguments.get('offset',0),
+                    surname=arguments.get('surname',''),
+                    gender=arguments.get('gender',''),
+                    teacher_team=arguments.get('teacher_team',''),
+                    person_type=arguments.get('person_type',''),
+                )
             else:
                 observation=self.assistant_reply(overview,'查询我的申请状态')
             if not overview['agent'] or (not request.personal and not declared):

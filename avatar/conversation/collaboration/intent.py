@@ -6,7 +6,8 @@ import uuid
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
-from avatar.conversation.avatar_assistant import CatalogArguments, LIST_AVATARS, QueryArguments, normalized
+from avatar.contracts.directory import AvatarDirectoryQuery, match_directory
+from avatar.conversation.avatar_assistant import CatalogArguments, LIST_AVATARS, QueryArguments
 from avatar.contracts.db import AccountScope
 from avatar.conversation import message_repository
 from avatar.conversation.collaboration import intent_repository as store
@@ -60,20 +61,25 @@ class DialogueIntent:
     def __init__(self, dialogues):
         self.dialogues = dialogues
 
-    def search(self, user, query='', offset=0):
-        """关键词仅用于用户可编辑的目录搜索；候选全部来自实时公开目录。"""
-        if len(query)>200 or not 0<=offset<=2**63-1:
+    def search(self, user, query='', offset=0, *, surname='', gender='', teacher_team='', person_type=''):
+        """关键词与结构化条件均仅用于用户可编辑的目录搜索；候选全部来自实时公开目录。"""
+        if len(query) > 200 or not 0 <= offset <= 2**31 - 1:
             raise HTTPException(422, '分身搜索参数无效')
-        words=normalized(query).split()
-        rows=[]
-        for t in self.dialogues.chat.assistant_router.catalog():
-            if t['row']['user_id']==user['id'] or t['row']['identity_status']!='active':
-                continue
-            haystack=' '.join([normalized(t['name']), normalized(t['aic']), *t['aliases']])
-            if all(word in haystack for word in words):
-                rows.append({'aic':t['aic'], 'name':t['name']})
-        total=len(rows);offset=min(offset,((max(total,1)-1)//10)*10)
-        return {'items':rows[offset:offset+10], 'total':total, 'offset':offset, 'search':query}
+        with self.dialogues.database.read(AccountScope(user['id'])) as db:
+            own = ProfileRepository.avatar_aic(db, user['id'])
+        own_aic = own['aic'] if own else ''
+        router = self.dialogues.chat.assistant_router
+        query_obj = AvatarDirectoryQuery(
+            query=query, surname=surname, gender=gender,
+            teacher_team=teacher_team, person_type=person_type,
+            offset=offset, limit=10,
+        )
+        match = match_directory(
+            router._directory_rows(), query_obj,
+            enabled_teams=router._enabled_teams(), exclude_aic=own_aic,
+        )
+        items = [{'aic': row['aic'], 'name': row.get('avatar_name') or row.get('name') or row['aic']} for row in match.items]
+        return {'items': items, 'total': match.total, 'offset': match.offset, 'search': query}
 
     async def model_selection(self, uid, conversation_id, config, key, system, history, message):
         usage = None

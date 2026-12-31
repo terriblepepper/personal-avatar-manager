@@ -27,6 +27,7 @@ _ROUTINES = (
     RoutineAccess('avatar_console_avatar_catalog(text)', runtime=True),
     RoutineAccess('avatar_public_acs(text,text)'),
     RoutineAccess('avatar_public_directory_page(text,integer,integer)', runtime=True),
+    RoutineAccess('avatar_public_directory_catalog(boolean)', runtime=True),
     RoutineAccess('avatar_admin_profile_labels()'),
     RoutineAccess('avatar_admin_approved_profile(text)'),
     RoutineAccess('avatar_available_entity_port(bigint,bigint)', runtime=True),

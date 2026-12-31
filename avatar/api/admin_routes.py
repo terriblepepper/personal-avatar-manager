@@ -6,6 +6,7 @@ from typing import Literal
 from pydantic import BaseModel
 from pydantic import ConfigDict
 from pydantic import Field
+from pydantic import StrictBool
 import avatar.accounts.auth as auth
 from avatar.profiles.schemas import ReviewRequest
 from avatar.core.platform_settings import PlatformSettings
@@ -102,6 +103,32 @@ def renew(user_id: str, request: Request, user=Depends(admin)):
 @router.put("/admin/settings")
 def settings(body: PlatformSettings, request: Request, user=Depends(admin)):
     return request.app.state.service.save_settings(user, body)
+
+
+class DictionaryItemRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    value: str = Field(max_length=200)
+
+
+class DictionaryToggleRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    value: str = Field(max_length=200)
+    enabled: StrictBool
+
+
+@router.get('/admin/data-dictionaries')
+def data_dictionaries(request: Request, user=Depends(admin)):
+    return request.app.state.service.data_dictionaries.list_dictionaries()
+
+
+@router.post('/admin/data-dictionaries/{key}/items')
+def add_data_dictionary_item(key: str, body: DictionaryItemRequest, request: Request, user=Depends(admin)):
+    return request.app.state.service.data_dictionaries.add_item(user, key, body.value)
+
+
+@router.patch('/admin/data-dictionaries/{key}/items')
+def toggle_data_dictionary_item(key: str, body: DictionaryToggleRequest, request: Request, user=Depends(admin)):
+    return request.app.state.service.data_dictionaries.set_item_enabled(user, key, body.value, body.enabled)
 
 
 # 职责：提供十条一页的记录列表，统计不受旧概览快照上限影响。

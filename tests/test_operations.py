@@ -1833,11 +1833,12 @@ def test_system_management_model_turns_preserve_scope_and_public_data(pg_databas
             unchanged = await get()
             assert unchanged['status'] == result['status'] and unchanged['products'] == result['products']
             audit.assert_any_await(bad, context, 'rejected', 'rejected')
+            assert result['products'][0]['dataItems'][0]['text'] == '公开分身研究数值分析。'
             data = result['products'][0]['dataItems'][1]['data']
-            assert data['total'] == 1 and data['items'] == [{
-                'aic': 'AIC-public', 'name': '公开姓名', 'avatar_name': '公开分身', 'bio': '数值分析方向',
-            }]
-            assert data['text'] == '公开分身研究数值分析。'
+            assert data == {
+                'count': 1, 'total': 1, 'has_more': False,
+                'applied_filters': {'query': '数值分析'},
+            }
 
             await runtime.close()
             runtime = SystemTaskStore(service, 'system', audit, AsyncMock(), repository=SystemManagementRepository(service.database, 'system'))
@@ -2442,3 +2443,85 @@ def test_env_sh_loads_reloads_and_unsets_yaml_values(service_workspace):
     config.write_text('kafka: [')
     failure = load(loaded, check=False)
     assert failure.returncode and 'YAML 配置格式无效' in failure.stderr.decode()
+
+
+def test_directory_query_matching_fuzzy_and_formatting():
+    from avatar.contracts.directory import (
+        AvatarDirectoryQuery,
+        format_directory_reply,
+        match_directory,
+        parse_directory_rule,
+        present_directory_result,
+    )
+    from avatar.protocols.tasks import management
+
+    teams = ('智能通信与网络团队', '人工智能与视觉团队')
+    rows = [
+        {'user_id': 'u1', 'aic': 'AIC-ZW', 'name': '张伟', 'avatar_name': '张伟的分身',
+         'person_type': 'teacher', 'gender': '男', 'teacher_team': '智能通信与网络团队',
+         'organization': '信息学院', 'specialty': '无线通信', 'bio': '研究 6G 网络', 'visibility': {'gender': 'public'}},
+        {'user_id': 'u2', 'aic': 'AIC-ZM', 'name': '张敏', 'avatar_name': '张敏老师的分身',
+         'person_type': 'teacher', 'gender': '女', 'teacher_team': '智能通信与网络团队',
+         'organization': '信息学院', 'specialty': '无线网络优化', 'bio': '优化研究'},
+        {'user_id': 'u3', 'aic': 'AIC-OY', 'name': '欧阳明', 'avatar_name': '欧阳明的分身',
+         'person_type': 'teacher', 'gender': None, 'teacher_team': '人工智能与视觉团队',
+         'organization': '人工智能学院', 'specialty': '计算机视觉', 'bio': '视觉大模型'},
+        {'user_id': 'u4', 'aic': 'AIC-LZW', 'name': '李张伟', 'avatar_name': '李张伟的分身',
+         'person_type': 'student', 'gender': '男', 'teacher_team': None,
+         'organization': '软件学院', 'specialty': '系统', 'bio': '本科生'},
+    ]
+
+    # Compound surname precision vs single surname prefix
+    oy = match_directory(rows, AvatarDirectoryQuery(surname='欧阳'), enabled_teams=teams)
+    assert [r['aic'] for r in oy.items] == ['AIC-OY']
+    assert match_directory(rows, AvatarDirectoryQuery(surname='欧'), enabled_teams=teams).items == []
+    zhang = match_directory(rows, AvatarDirectoryQuery(surname='张'), enabled_teams=teams)
+    assert {r['aic'] for r in zhang.items} == {'AIC-ZW', 'AIC-ZM'}
+
+    # Combined filters + partial team resolution
+    combo = match_directory(rows, AvatarDirectoryQuery(surname='张', gender='女', teacher_team='智能通信'), enabled_teams=teams)
+    assert [r['aic'] for r in combo.items] == ['AIC-ZM']
+    assert combo.resolved_team == '智能通信与网络团队'
+
+    # Privacy: gender=None is not matched
+    female_ai = match_directory(rows, AvatarDirectoryQuery(gender='女', teacher_team='人工智能'), enabled_teams=teams)
+    assert female_ai.items == []
+    zero_reply = format_directory_reply([], 0, AvatarDirectoryQuery(gender='女', teacher_team='人工智能'),
+                                        resolved_team=female_ai.resolved_team)
+    assert '可能未公开性别或所属团队' in zero_reply
+
+    # Honorific stripping
+    direct = match_directory(rows, AvatarDirectoryQuery(query='查一下张伟老师的分身'), enabled_teams=teams)
+    assert direct.items[0]['aic'] == 'AIC-ZW' and direct.fuzzy is False
+
+    # Fuzzy fallback only when exact/token recall is empty
+    fuzzy = match_directory(rows, AvatarDirectoryQuery(query='张韦'), enabled_teams=teams)
+    assert [r['aic'] for r in fuzzy.items] == ['AIC-ZW'] and fuzzy.fuzzy is True
+    assert fuzzy.items[0]['match_kind'] == 'fuzzy'
+    fuzzy_reply = format_directory_reply(fuzzy.items, fuzzy.total, AvatarDirectoryQuery(query='张韦'), fuzzy=True)
+    assert '相近' in fuzzy_reply and '张伟' in fuzzy_reply and '{' not in fuzzy_reply
+    assert match_directory(rows, AvatarDirectoryQuery(query='量子计算'), enabled_teams=teams).items == []
+
+    # Sanitization strips internal keys
+    public_item = present_directory_result(oy.items[0])
+    assert 'user_id' not in public_item and 'visibility' not in public_item and public_item['aic'] == 'AIC-OY'
+
+    # Natural-language prose with pagination note
+    paged = format_directory_reply(zhang.items[:1], 12, AvatarDirectoryQuery(surname='张'), offset=0, limit=1)
+    assert '共找到 12' in paged and '1 /' not in paged and '{' not in paged
+
+    # Rule fallback parsing
+    r1 = parse_directory_rule('找一下姓张的女老师', teams)
+    assert (r1['surname'], r1['gender'], r1['person_type']) == ('张', '女', 'teacher')
+    r2 = parse_directory_rule('智能通信团队有哪些老师', teams)
+    assert (r2['teacher_team'], r2['person_type']) == ('智能通信与网络团队', 'teacher')
+    r3 = parse_directory_rule('欧阳老师', teams)
+    assert (r3['surname'], r3['person_type']) == ('欧阳', 'teacher')
+    r4 = parse_directory_rule('帮我找李明', teams)
+    assert r4['query'] == '李明'
+    r5 = parse_directory_rule('有哪些公开分身', teams)
+    assert not any(r5.values())
+
+    # Route prompt preserves base compatibility when empty and embeds teams when present
+    assert management.route_prompt(()) == management.ROUTE_PROMPT
+    assert '智能通信与网络团队' in management.route_prompt(teams)

@@ -9,7 +9,6 @@ from typing import Literal
 import avatar.accounts.auth as auth
 from avatar.profiles.schemas import DraftRequest
 from avatar.profiles.schemas import SubmitRequest
-from avatar.contracts.profile_fields import catalog
 from avatar.core.performance import measure
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
@@ -22,8 +21,8 @@ router = APIRouter()
 # 输入：user 仅用于保证已登录及临时会话范围允许。
 # 结果与约束：返回字段名称、控件、身份范围和默认隐私定义，不返回个人数据。
 @router.get("/profile-fields")
-async def profile_fields(user=Depends(auth.current_user)):
-    return catalog()
+def profile_fields(request: Request, user=Depends(auth.current_user)):
+    return request.app.state.service.profile_fields()
 
 
 # 职责：提供按 AIC 访问的分身公开档案。

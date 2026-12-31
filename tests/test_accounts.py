@@ -1703,3 +1703,101 @@ def test_platform_model_defaults_are_private_and_independent(context, monkeypatc
     with app.state.database.connect() as db:
         assert db.execute("SELECT COUNT(*) FROM account_model_settings WHERE kind='llm'").fetchone()[0] == 0
         assert db.execute("SELECT COUNT(*) FROM account_model_settings WHERE kind='embedding'").fetchone()[0] == 0
+
+
+def test_data_dictionaries_and_teacher_team_lifecycle(context, monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from avatar.protocols.registration.direct import direct_candidate
+
+    app, user, admin = context
+    service = app.state.service
+    base = '/api/admin/data-dictionaries'
+
+    # Non-admin denied
+    assert user.get(base).status_code == 403
+    assert user.post(f'{base}/teacher_team/items', json={'value': '未授权团队'}).status_code == 403
+    assert user.patch(f'{base}/teacher_team/items', json={'value': '未授权团队', 'enabled': False}).status_code == 403
+
+    # Unknown dictionary and invalid inputs
+    assert admin.post(f'{base}/unknown/items', json={'value': 'x'}).status_code == 404
+    for bad in ('', '   ', '包含\n换行', 'x' * 61, '控制\x00字符'):
+        assert admin.post(f'{base}/teacher_team/items', json={'value': bad}).status_code == 422
+
+    initial = admin.get(base)
+    assert initial.status_code == 200
+    assert initial.json()['dictionaries'][0]['key'] == 'teacher_team'
+    assert initial.json()['dictionaries'][0]['items'] == []
+    assert initial.json()['dictionaries'][0]['max_items'] == 200
+    assert initial.json()['dictionaries'][0]['max_length'] == 60
+
+    # Add two teams and reject NFKC/whitespace duplicates
+    assert admin.post(f'{base}/teacher_team/items', json={'value': '智能通信与网络团队'}).status_code == 200
+    assert admin.post(f'{base}/teacher_team/items', json={'value': '人工智能与视觉团队'}).status_code == 200
+    assert admin.post(f'{base}/teacher_team/items', json={'value': '  智能通信 与 网络团队  '}).status_code == 409
+    assert admin.post(f'{base}/teacher_team/items', json={'value': 'ＡＩ 团队'}).status_code == 200
+    assert admin.post(f'{base}/teacher_team/items', json={'value': 'ai团队'}).status_code == 409
+
+    # /api/profile-fields exposes dynamic enabled options and confirmed defaults
+    fields = {item['key']: item for item in user.get('/api/profile-fields').json()}
+    assert fields['gender']['visibility'] == 'private'
+    assert fields['teacher_team']['type'] == 'select'
+    assert fields['teacher_team']['audience'] == 'teacher'
+    assert fields['teacher_team']['visibility'] == 'public'
+    assert fields['teacher_team']['options'] == ['智能通信与网络团队', '人工智能与视觉团队', 'AI 团队']
+
+    def save(client, overrides):
+        me = client.get('/api/me').json()['profile']
+        draft = {**PROFILE, **overrides}
+        return client.put('/api/me/profile', json={'profile': draft, 'last_modified_at': me['last_modified_at']})
+
+    # Student cannot set teacher_team; invalid gender rejected
+    assert save(user, {'person_type': 'student', 'teacher_team': '智能通信与网络团队'}).status_code == 422
+    assert save(user, {'person_type': 'teacher', 'gender': '外星人'}).status_code == 422
+    assert save(user, {'person_type': 'teacher', 'teacher_team': '不存在团队'}).status_code == 422
+
+    # Teacher saves valid team and gets approved with public teacher_team & private gender
+    saved = save(user, {'person_type': 'teacher', 'student_id': '', 'gender': '女', 'teacher_team': '智能通信与网络团队'})
+    assert saved.status_code == 200, saved.text
+    sub = user.post('/api/me/submit', json={'last_modified_at': saved.json()['profile']['last_modified_at']})
+    assert sub.status_code == 200, sub.text
+    sub_id = sub.json()['history'][0]['id']
+
+    # Disable team while submission is pending; admin approval still succeeds
+    toggled = admin.patch(f'{base}/teacher_team/items', json={'value': '智能通信与网络团队', 'enabled': False})
+    assert toggled.status_code == 200
+    assert admin.patch(f'{base}/teacher_team/items', json={'value': '不存在团队', 'enabled': False}).status_code == 404
+    fields_after = {item['key']: item for item in user.get('/api/profile-fields').json()}
+    assert '智能通信与网络团队' not in fields_after['teacher_team']['options']
+
+    approve(admin, sub_id)
+    assert asyncio.run(app.state.worker.once())
+
+    uid = current_user_id(user)
+    with app.state.database.connect() as db:
+        raw_summary = db.execute('SELECT public_summary_json FROM avatars WHERE user_id=?', (uid,)).fetchone()[0]
+    summary = raw_summary if isinstance(raw_summary, dict) else json.loads(raw_summary)
+    assert summary['teacher_team'] == '智能通信与网络团队'
+    assert 'gender' not in summary
+
+    # Teacher keeping historical disabled team can save; switching to another invalid team fails 422
+    keep = save(user, {'person_type': 'teacher', 'student_id': '', 'gender': '女', 'teacher_team': '智能通信与网络团队'})
+    assert keep.status_code == 200, keep.text
+    assert save(user, {'person_type': 'teacher', 'student_id': '', 'teacher_team': '不存在团队'}).status_code == 422
+
+    # Online teacher updating teacher_team in acps-direct mode preserves reuse_signed_acs == 1
+    settings = replace(app.state.settings, entity_aip_enabled=True, web_app_base_domain='avatars.example.test',
+                       system_aip_public_url='https://127.0.0.1:10000/aip/rpc')
+    monkeypatch.setattr(service, 'provider', SimpleNamespace(mode='acps-direct', runner=SimpleNamespace(settings=settings)))
+    with app.state.database.connect(write=True) as db:
+        db.execute('INSERT INTO account_oidc_identities(issuer,subject,username,user_id) VALUES(?,?,?,?) ON CONFLICT DO NOTHING',
+                   (settings.oidc_issuer, 'team-teacher', 'tester', uid))
+        db.execute("UPDATE profiles SET status='active', reuse_signed_acs=TRUE WHERE user_id=?", (uid,))
+    changed = save(user, {'person_type': 'teacher', 'student_id': '', 'gender': '女', 'teacher_team': '人工智能与视觉团队'})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()['profile']['reuse_signed_acs'] is True
+
+    # Re-enable restores option in /api/profile-fields
+    reenabled = admin.patch(f'{base}/teacher_team/items', json={'value': '智能通信与网络团队', 'enabled': True})
+    assert reenabled.status_code == 200
+    assert '智能通信与网络团队' in {item['key']: item for item in user.get('/api/profile-fields').json()}['teacher_team']['options']

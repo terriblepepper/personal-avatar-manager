@@ -1292,6 +1292,12 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                     assert json.loads(identity['profile']) == {'name': 'Public Name'}
                     directory = query("SELECT total FROM avatar_public_directory_page('',0,10)")
                     assert db.query_one(directory) == {'total': 1}
+                    public_catalog = db.query_all(query('SELECT * FROM avatar_public_directory_catalog(false)'))
+                    assert len(public_catalog) == 1
+                    assert 'user_id' not in public_catalog[0]
+                    assert public_catalog[0]['gender'] is None
+                    assert public_catalog[0]['teacher_team'] is None
+                    assert db.query_all(query('SELECT * FROM avatar_public_directory_catalog(true)')) == []
                 admin.execute("UPDATE users SET account_status='disabled' WHERE id='rls-a'")
                 try:
                     with database.read(PublicReadScope()) as db:
@@ -1314,6 +1320,8 @@ def test_native_rls_restricts_runtime_transactions_and_shared_reads(postgres_url
                     ]
                     assert db.query_one(query('SELECT owner_user_id AS user_id FROM model_calls WHERE id=%s'),
                                         (call_id,)) == {'user_id': None}
+                    service_catalog = db.query_all(query('SELECT * FROM avatar_public_directory_catalog(true)'))
+                    assert len(service_catalog) >= 1 and 'user_id' not in service_catalog[0]
 
                 records_app = FastAPI()
                 records_app.include_router(records_router, prefix='/api')

@@ -302,3 +302,66 @@ it('polls only permitted profile indexes and keeps partial and blocked states id
     expect(indexCalls()).toHaveLength(2)
   } finally { view.unmount(); vi.useRealTimers() }
 })
+
+
+it('preserves a disabled teacher_team value and clears it when switching to student', async () => {
+  const { default: ProfileView } = await import('../src/views/ProfileView.vue')
+  const { useSessionStore } = await import('../src/stores/session')
+  const session = useSessionStore()
+  session.user = { id: 't1', username: 'teacher', account_status: 'active', person_type: 'teacher', role: 'user', access_scope: 'full' }
+  const saved: { draft: Record<string, unknown> | null } = { draft: null }
+  request.mockImplementation(async (path: string, method?: string, body?: { profile?: Record<string, unknown> }) => {
+    if (path === '/profile-fields') return [
+      { key: 'name', label: '姓名', type: 'text', audience: 'both', visibility: 'public', fixed_public: true },
+      { key: 'teacher_team', label: '所属教师团队', type: 'select', audience: 'teacher', visibility: 'public', fixed_public: false, options: ['人工智能与视觉团队'] },
+    ]
+    if (path === '/me' && (!method || method === 'GET')) return {
+      profile: {
+        draft: { person_type: 'teacher', name: '张老师', teacher_team: '旧停用团队', visibility: { teacher_team: 'public' } },
+        last_modified_at: '2026-12-31T10:00:00+00:00',
+        status: 'draft',
+        acs_input: null,
+        acs_document: null,
+        acs_online: false,
+        acs_active_input: null,
+        acs_active_document: null,
+        acs_direct: false,
+        acs_editing: false,
+      },
+    }
+    if (path === '/me/profile' && method === 'PUT') {
+      saved.draft = body?.profile || null
+      return {
+        profile: {
+          draft: saved.draft,
+          last_modified_at: '2026-12-31T10:01:00+00:00',
+          status: 'draft',
+          acs_input: null,
+          acs_document: null,
+          acs_online: false,
+          acs_active_input: null,
+          acs_active_document: null,
+          acs_direct: false,
+          acs_editing: false,
+        },
+      }
+    }
+    return {}
+  })
+  const view = mount(ProfileView)
+  try {
+    await flushPromises()
+    const teacherTab = view.findAll('.profile-tabs button').find(button => button.text() === '教师信息')!
+    await teacherTab.trigger('click'); await flushPromises()
+    expect(view.text()).toContain('旧停用团队（已停用，保留原值）')
+    expect(view.text()).toContain('该选项已停用')
+    const saveDraft = view.findAll('button').find(button => button.text().includes('保存草稿'))!
+    await saveDraft.trigger('click'); await flushPromises()
+    expect(saved.draft?.teacher_team).toBe('旧停用团队')
+
+    const kindSelect = view.findAll('select').find(sel => sel.findAll('option').some(opt => opt.attributes('value') === 'student'))!
+    await kindSelect.setValue('student'); await flushPromises()
+    await saveDraft.trigger('click'); await flushPromises()
+    expect(saved.draft?.teacher_team).toBe('')
+  } finally { view.unmount() }
+})

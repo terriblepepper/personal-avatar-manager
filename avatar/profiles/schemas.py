@@ -6,7 +6,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from avatar.accounts.schemas import normalize_student_id
-from avatar.contracts.profile_fields import FIELD_NAMES, FIXED_PUBLIC_FIELDS
+from avatar.contracts.profile_fields import FIELD_NAMES, FIXED_PUBLIC_FIELDS, GENDER_OPTIONS
 from avatar.core.revisions import ModifiedAt
 from avatar.files.library.attachments import AttachmentRef
 from avatar.contracts.acs import AcsInput
@@ -41,6 +41,7 @@ class Profile(BaseModel):
     highest_degree: str = Field(default="", max_length=80)
     title: str = Field(default="", max_length=80)
     supervisor_qualification: str = Field(default="", max_length=160)
+    teacher_team: str = Field(default="", max_length=60)
     current_projects: FlexibleRecords = Field(default_factory=list)
     skills: FlexibleRecords = Field(default_factory=list)
     projects: FlexibleRecords = Field(default_factory=list)
@@ -67,6 +68,13 @@ class Profile(BaseModel):
     # 职责：校验隐私映射只引用已定义资料字段。
     # 输入：value 为字段名到 public 或 private 的映射。
     # 结果与约束：未知字段或将姓名/分身名称设为私密时拒绝；固定字段补为公开，其文字仍可修改并提交审核。
+    @field_validator("gender")
+    @classmethod
+    def valid_gender(cls, value):
+        if value and value not in GENDER_OPTIONS:
+            raise ValueError("性别选项无效")
+        return value
+
     @field_validator("visibility")
     @classmethod
     def valid_visibility(cls, value):
@@ -87,6 +95,10 @@ class Profile(BaseModel):
             raise HTTPException(422, "教师资料不包含学号")
         if self.person_type == "student" and self.employee_id:
             raise HTTPException(422, "学生资料不包含教师工号")
+        if self.person_type == "student" and self.teacher_team:
+            raise HTTPException(422, "学生资料不包含所属教师团队")
+        if self.gender and self.gender not in GENDER_OPTIONS:
+            raise HTTPException(422, "性别选项无效")
         if self.contact and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+|\+?[\d ()-]{7,25}", self.contact):
             raise HTTPException(422, "联系方式请填写邮箱或电话号码")
         if self.email and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", self.email):

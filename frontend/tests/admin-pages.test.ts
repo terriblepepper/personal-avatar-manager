@@ -198,3 +198,49 @@ describe('accounts and question bank', () => {
     wrapper.unmount()
   })
 })
+
+
+it('manages teacher team options in the platform settings data tab', async () => {
+  const items: { value: string; enabled: boolean; created_at: string }[] = [
+    { value: '智能通信与网络团队', enabled: true, created_at: '2026-12-31T10:00:00+00:00' },
+  ]
+  request.mockImplementation(async (path: string, method?: string, body?: { value?: string; enabled?: boolean }) => {
+    if (path === '/admin/data-dictionaries' && (!method || method === 'GET')) {
+      return { dictionaries: [{ key: 'teacher_team', label: '所属教师团队', max_items: 200, max_length: 60, items: [...items] }] }
+    }
+    if (path === '/admin/data-dictionaries/teacher_team/items' && method === 'POST') {
+      if (body?.value === '智能通信与网络团队') throw new ApiError('该选项已存在（含已停用项）', 409)
+      items.push({ value: body!.value!, enabled: true, created_at: '2026-12-31T10:05:00+00:00' })
+      return { key: 'teacher_team', label: '所属教师团队', max_items: 200, max_length: 60, items: [...items] }
+    }
+    if (path === '/admin/data-dictionaries/teacher_team/items' && method === 'PATCH') {
+      const target = items.find(entry => entry.value === body?.value)!
+      target.enabled = !!body?.enabled
+      return { key: 'teacher_team', label: '所属教师团队', max_items: 200, max_length: 60, items: [...items] }
+    }
+    return {}
+  })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/admin/:page?', component: AdminView }] })
+  await router.push('/admin/settings?tab=data'); await router.isReady()
+  const view = mount(AdminView, { global: { plugins: [router] } })
+  try {
+    await flushPromises()
+    expect(view.text()).toContain('数据管理')
+    expect(view.text()).toContain('所属教师团队')
+    expect(view.text()).toContain('共 1 个启用项')
+
+    await view.get('.dict-add input').setValue('智能通信与网络团队')
+    await view.get('.dict-add').trigger('submit'); await flushPromises()
+    expect(view.get('[role="alert"]').text()).toContain('已存在')
+
+    await view.get('.dict-add input').setValue('人工智能与视觉团队')
+    await view.get('.dict-add').trigger('submit'); await flushPromises()
+    expect(view.text()).toContain('人工智能与视觉团队')
+    expect(view.text()).toContain('共 2 个启用项')
+
+    const firstRowButton = view.findAll('.dict-table tbody tr')[0].get('button')
+    await firstRowButton.trigger('click'); await flushPromises()
+    expect(view.text()).toContain('已停用')
+    expect(view.text()).toContain('共 1 个启用项')
+  } finally { view.unmount() }
+})
